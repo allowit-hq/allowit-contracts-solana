@@ -584,6 +584,24 @@ fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
             NOW,
         )
         .unwrap();
+    // The owner's client signs only the creation that it builds from the draft itself.
+    {
+        let info = create.0.provider().owner_info(&create.0).unwrap();
+        let message = STANDARD
+            .decode(String::from_utf8(info.signing_payload).unwrap())
+            .unwrap();
+        use allowit_solana::vault_client::check_creation;
+        check_creation(&config, 10 * TOKEN, &message).unwrap();
+        assert!(check_creation(&config, 9 * TOKEN, &message).is_err());
+        assert!(check_creation(&config, 0, &message).is_err());
+        let mut other = config.clone();
+        other.agent = address(&signer(9)).to_string();
+        assert!(check_creation(&other, 10 * TOKEN, &message).is_err());
+        let mut simple = config.clone();
+        simple.tier = Some(Tier::Simple);
+        simple.rules.clear();
+        assert!(check_creation(&simple, 10 * TOKEN, &message).is_err());
+    }
     assert_eq!(owner_step(&f, &create), Status::Confirmed);
     assert!(!f.runtime.wallet_closed(&i).unwrap());
     assert_eq!(f.balance(&vault.token_account()), 10 * TOKEN);

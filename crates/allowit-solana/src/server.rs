@@ -34,8 +34,9 @@ pub static PROFILES: &[ProfileInfo] = &[
     },
 ];
 
-/// The profile of the vault program's wallets.
-pub const VAULT_PROFILE: &str = "allowit-vault-v1";
+/// The profile of the vault program's wallets: the id under which every host names a contract
+/// wallet of the standard tiers, Standard first as the default tier of the profile.
+pub const VAULT_PROFILE: &str = "allowit-policy-wallet-v1";
 
 /// The rail's server hooks.
 pub static HOOKS: Hooks = Hooks;

@@ -30,6 +30,7 @@ pub mod rpc;
 pub mod runtime;
 pub mod server;
 pub mod vault;
+pub mod vault_client;
 pub mod vault_runtime;
 pub mod x402;
 

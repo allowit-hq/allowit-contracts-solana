@@ -80,6 +80,7 @@ fn not_yet(what: &str) -> Error {
 /// The verbs of the rail, in the order of the hosts' list.
 const VERBS: &[&str] = &[
     "wallet setup",
+    "policy deploy",
     "wallet import",
     "policy fund",
     "policy activate",
@@ -767,10 +768,10 @@ impl ExecutionProvider for Execution {
 }
 
 impl OwnerProvider for Owner {
-    fn deploy(&self, _: &owner::Context<'_>, _: owner::Deploy<'_>) -> Result<Value> {
-        Err(Error::unsupported(
-            "A Native wallet of the Solana rail has no code to deploy",
-        ))
+    /// The deployment of a vault draft: one owner transaction creates and funds the vault. A
+    /// Native wallet is set up instead (`wallet setup`).
+    fn deploy(&self, cx: &owner::Context<'_>, r: owner::Deploy<'_>) -> Result<Value> {
+        crate::vault_client::deploy(cx, r)
     }
     fn fund(
         &self,
@@ -981,13 +982,13 @@ mod tests {
             "policy export",
             "policy owner-status",
             "policy generate",
+            "policy deploy",
             "wallet import",
             "exec",
             "status",
         ] {
             assert!(verbs.contains(&verb), "{verb}");
         }
-        assert!(!verbs.contains(&"policy deploy"));
         assert!(!verbs.contains(&"keys fund"));
         assert!(PLUGIN.fund_key(DEVNET, USDC_DEVNET, None).is_err());
     }
