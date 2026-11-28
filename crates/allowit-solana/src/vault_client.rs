@@ -278,8 +278,17 @@ struct Retained {
     network: String,
     policy_id: String,
     wallet: String,
+    /// The SHA-256 of the installation document that the creation was checked against.
+    configuration: String,
+    units: u64,
     signed: String,
     transaction_hash: String,
+}
+
+fn configuration_hash(config: &WalletConfig) -> Result<String> {
+    let bytes =
+        serde_json::to_vec(config).map_err(|_| Error::config("Cannot encode the installation"))?;
+    Ok(hex32::encode(&message_hash(&bytes)))
 }
 
 fn record_name(request_id: &str) -> Result<String> {
@@ -339,14 +348,28 @@ pub fn deploy(cx: &Context<'_>, r: Deploy<'_>) -> Result<Value> {
     let retained: Option<Retained> = (cx.store)()?.load(&name)?;
     let signed = match retained {
         Some(retained) => {
+            // The same request sends the same creation again: the same draft, roles, params and
+            // funding, and bytes that are still that creation.
             if retained.network != network
                 || retained.policy_id != policy_id
                 || retained.wallet != config.wallet
+                || retained.configuration != configuration_hash(&config)?
+                || retained.units != units
             {
                 return Err(Error::usage(
-                    "This request ID deployed another draft; use a new request ID",
+                    "This request ID deployed another draft, roles or funding; use a new request ID",
                 ));
             }
+            let wire = STANDARD
+                .decode(&retained.signed)
+                .map_err(|_| Error::config("The retained creation is not base64"))?;
+            let message = wire
+                .get(65..)
+                .filter(|_| wire.first() == Some(&1))
+                .ok_or_else(|| {
+                    Error::config("The retained creation is not a signed transaction")
+                })?;
+            check_creation(&config, units, message)?;
             retained.signed
         }
         None => {
@@ -362,7 +385,7 @@ pub fn deploy(cx: &Context<'_>, r: Deploy<'_>) -> Result<Value> {
                 true,
             )?;
             if reply.get("step").is_none() {
-                // The ledger holds the vault already: the server installed it.
+                // The ledger holds the vault already: the server says that it installed it.
                 return installed(reply, &config);
             }
             let step = &reply["step"];
@@ -396,6 +419,8 @@ pub fn deploy(cx: &Context<'_>, r: Deploy<'_>) -> Result<Value> {
                     network: network.into(),
                     policy_id: policy_id.clone(),
                     wallet: config.wallet.clone(),
+                    configuration: configuration_hash(&config)?,
+                    units,
                     signed: signed.clone(),
                     transaction_hash: hex32::encode(&message_hash(&message)),
                 },
@@ -413,13 +438,16 @@ pub fn deploy(cx: &Context<'_>, r: Deploy<'_>) -> Result<Value> {
     installed(reply, &config)
 }
 
-/// The server's reply with the vault that this client derived.
+/// The server's reply that it installed the vault that this client derived. Any other reply
+/// leaves the deployment uncertain: the creation may be on the ledger.
 fn installed(mut reply: Value, config: &WalletConfig) -> Result<Value> {
-    if let Some(wallet) = reply.get("wallet").and_then(Value::as_str)
-        && wallet != config.wallet
+    if reply["installed"] != true
+        || reply["installation"]["wallet"] != config.wallet.as_str()
+        || reply["installation"]["policyInstance"]
+            != hex32::encode(&config.policy_instance).as_str()
     {
         return Err(Error::uncertain(
-            "The server names another wallet than the vault of this draft; inspect the owner workspace",
+            "The server did not say that it installed the vault of this draft; run the deployment again with the same request ID, or inspect the owner workspace",
         ));
     }
     reply["wallet"] = json!(config.wallet);
@@ -533,6 +561,24 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         let mut kind = draft("simple");
         kind["walletKind"] = json!("standard");
         assert!(check_draft(&kind, DEVNET, &t, WalletKind::Simple).is_err());
+    }
+
+    #[test]
+    fn only_the_servers_installation_of_this_vault_is_a_deployment() {
+        let config = installation(&draft("common"), &address(1), &address(2), &address(3)).unwrap();
+        let reply = json!({"installed": true, "policyId": "policy-1",
+            "installation": {"wallet": config.wallet, "policyInstance": "07".repeat(32)}});
+        let done = installed(reply.clone(), &config).unwrap();
+        assert_eq!(done["configuration"]["wallet"], json!(config.wallet));
+        for other in [
+            json!({}),
+            json!({"installed": false, "installation": reply["installation"]}),
+            json!({"installed": true, "installation": {"wallet": address(9), "policyInstance": "07".repeat(32)}}),
+            json!({"installed": true, "wallet": config.wallet}),
+        ] {
+            let refused = installed(other, &config).unwrap_err();
+            assert_eq!(refused.code, Error::uncertain("").code);
+        }
     }
 
     #[test]

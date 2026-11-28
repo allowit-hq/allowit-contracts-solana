@@ -206,6 +206,15 @@ impl WalletConfig {
                 }
                 self.stored_policy()
                     .map_err(|_| invalid("its rules cannot be stored by the vault"))?;
+                // The rules are the checks that Core's derivation keeps on chain, in source
+                // order: never a list that the document chose.
+                if self.tier == Some(Tier::Standard)
+                    && vault::standard_rules(&self.policy_source)? != self.rules
+                {
+                    return Err(invalid(
+                        "its rules are not the standard checks that its source keeps on chain",
+                    ));
+                }
                 let vault = self.vault()?.expect("a vault route");
                 if vault.state().to_string() != self.wallet {
                     return Err(invalid(
@@ -620,6 +629,14 @@ pub(crate) mod tests {
         config.tier = Some(tier);
         config.module_digest = crate::vault::DEVNET_PROGRAM_SHA256;
         if tier == Tier::Standard {
+            let source = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])?;
+    Ok(())
+}
+";
+            config.policy_source = source.into();
+            config.source_hash = source_hash(source);
             config.rules = vec!["payment_limit".into()];
             config.params.insert(
                 "payment_limit".into(),
@@ -668,6 +685,19 @@ pub(crate) mod tests {
         assert!(change(Tier::Standard, &|c| c.rules = vec!["note".into()]));
         assert!(change(Tier::Standard, &|c| c.tier = Some(Tier::Custom)));
         assert!(change(Tier::Standard, &|c| c.tier = None));
+        // A negative limit is refused before any owner signs it, as the vault refuses it.
+        assert!(change(Tier::Standard, &|c| {
+            c.params.insert(
+                "payment_limit".into(),
+                PolicyValue(allowit_core::AllowitValue::Int(-1)),
+            );
+        }));
+        // The rules are the source's kept checks: a source that keeps none is no Standard vault.
+        assert!(change(Tier::Standard, &|c| {
+            c.policy_source =
+                "pub fn execute(ctx: &AllowitContext) -> allowit::Result { Ok(()) }".into();
+            c.source_hash = source_hash(&c.policy_source);
+        }));
         // A Native document with a tier or rules is refused.
         let mut native = sample();
         native.tier = Some(Tier::Simple);

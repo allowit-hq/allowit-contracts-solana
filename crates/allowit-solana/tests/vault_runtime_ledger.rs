@@ -106,7 +106,7 @@ fn vault_fixture(balance: u64) -> VaultFixture {
     let payee = Address::new_from_array([8; 32]);
     let account = token_account(&svm, &mint, &payee_owner);
     svm.set_account(payee, account).unwrap();
-    let source = "pub async fn evaluate(ctx:&Context)->PolicyResult{Ok(())}";
+    let source = STANDARD_SOURCE;
     let mut config = WalletConfig {
         network: DEVNET.into(),
         policy_instance: [5; 32],
@@ -372,6 +372,9 @@ fn the_vault_takes_one_payment_per_nonce_and_enforces_its_rules_again() {
     f.runtime.broadcast(&first, NOW).unwrap();
     assert_eq!(f.runtime.status(&first).unwrap(), Status::Confirmed);
     assert!(f.runtime.revalidate(&i, &second, NOW).is_err());
+    // Neither key signs it either: signing reads the vault's state too.
+    assert!(f.runtime.sign(&i, &second, &f.server, NOW).is_err());
+    assert!(f.runtime.sign(&i, &second, &f.agent, NOW).is_err());
 
     // Over the stored payment limit: the server did not stop it here, the vault does.
     let (_, over) = f.signed(&i, 3, 6 * TOKEN);

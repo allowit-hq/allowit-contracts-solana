@@ -414,6 +414,11 @@ pub fn fund(
             "The installation belongs to another network than this request",
         ));
     }
+    if config.route == crate::config::Route::Vault {
+        return Err(Error::unsupported(
+            "A Simple or Standard vault is funded by the owner's deposit step, which the server prepares; this client refills Native wallets only",
+        ));
+    }
     let wallet = config.roles()?;
     if config.owner != cx.signer.address() {
         return Err(Error::usage("Only the wallet's owner refills it"));

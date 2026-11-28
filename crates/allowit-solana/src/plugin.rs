@@ -994,6 +994,27 @@ mod tests {
     }
 
     #[test]
+    fn a_native_consent_signed_without_a_tier_stays_valid() {
+        let mut bundle = fixture_bundle();
+        bundle
+            .consent
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .remove("tier");
+        let message = consent_message(&bundle.consent.payload).unwrap();
+        let owner = KeySigner(KEYS.derive(&[1; 32]).unwrap());
+        bundle.consent.signature =
+            bs58::encode(owner.sign_bytes(message.as_bytes()).unwrap()).into_string();
+        bundle.validate().unwrap();
+        // A vault's consent names its tier.
+        let mut vault = bundle.clone();
+        vault.config =
+            crate::config::tests::vault_sample(allowit_core::vendor::runtime::Tier::Simple);
+        assert!(vault.validate().is_err());
+    }
+
+    #[test]
     fn a_vault_profile_is_its_kind_and_sends_exact_offers_to_a_native_wallet() {
         use allowit_core::vendor::runtime::Tier;
         let mut bundle = fixture_bundle();

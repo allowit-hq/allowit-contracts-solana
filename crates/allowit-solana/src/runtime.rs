@@ -174,7 +174,11 @@ impl Bundle {
                 "route",
                 config::custody_encoding(route_custody(self.config.route))?,
             )
-            && same("tier", config::tier_encoding(self.config.tier)?)
+            && match self.config.tier {
+                // A Native consent written before vaults existed may leave the tier out.
+                None => payload.get("tier").is_none_or(Value::is_null),
+                Some(_) => same("tier", config::tier_encoding(self.config.tier)?),
+            }
             && same(
                 "policyInstance",
                 json!(hex32::encode(&self.config.policy_instance)),
@@ -760,6 +764,10 @@ impl RuntimeProvider for Runtime {
         let (doc, wallet, message) = self.prepared_doc(i, p)?;
         if now >= doc.expires_at {
             return Err(Error::usage("The prepared payment expired"));
+        }
+        // A vault payment binds the vault's state: it is signed only while the ledger holds it.
+        if doc.vault.is_some() {
+            self.vault_revalidate(&doc, now)?;
         }
         day_end(now)?;
         let key = if s.identity() == doc.config.agent {

@@ -544,6 +544,17 @@ pub fn standard_policy(
         values.push(param(index, rule, value)?);
         indices.push(index);
     }
+    // The program checks the stored values with Core before it takes them: so does the rail,
+    // before an owner signs a creation or an update that would fail on chain.
+    let mut stored = allowit_core::AllowitMap::new();
+    for rule in rules {
+        stored.insert(rule.as_str().into(), params[rule].0.clone());
+    }
+    allowit_core::check_params(&stored, allowit_core::AllowitTier::Standard).map_err(|error| {
+        Error::usage(format!(
+            "The vault refuses these params ({error:?}): correct them before deploying"
+        ))
+    })?;
     Ok((indices, values))
 }
 
