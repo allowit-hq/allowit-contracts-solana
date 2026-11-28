@@ -5,19 +5,37 @@ use crate::{keys, networks};
 use allowit_core::vendor::{
     error::{Error, Result},
     plugin::{ProfileInfo, ServerHooks},
-    runtime::{ReceiptInfo, owner::Custody},
+    runtime::{ReceiptInfo, Tier, owner::Custody},
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Value;
 
-/// The wallet profiles a server offers. The Native wallet is the only kind until a contract
-/// wallet joins: the owner's token account, with the agent and the server as its delegate.
-pub static PROFILES: &[ProfileInfo] = &[ProfileInfo {
-    id: "allowit-native-v1",
-    custody: Custody::Owner,
-    tier: None,
-    label: "Native delegated token account",
-}];
+/// The wallet profiles a server offers: the Native wallet (the owner's token account, with the
+/// agent and the server as its delegate) and the vaults of the vault program, Simple and
+/// Standard, which share one profile as one program serves both.
+pub static PROFILES: &[ProfileInfo] = &[
+    ProfileInfo {
+        id: "allowit-native-v1",
+        custody: Custody::Owner,
+        tier: None,
+        label: "Native delegated token account",
+    },
+    ProfileInfo {
+        id: VAULT_PROFILE,
+        custody: Custody::Policy,
+        tier: Some(Tier::Standard),
+        label: "Standard vault: the standard rules on chain",
+    },
+    ProfileInfo {
+        id: VAULT_PROFILE,
+        custody: Custody::Policy,
+        tier: Some(Tier::Simple),
+        label: "Simple vault",
+    },
+];
+
+/// The profile of the vault program's wallets.
+pub const VAULT_PROFILE: &str = "allowit-vault-v1";
 
 /// The rail's server hooks.
 pub static HOOKS: Hooks = Hooks;
@@ -189,13 +207,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_server_offers_the_native_wallet_only() {
+    fn the_server_offers_the_native_wallet_and_the_two_vaults() {
         let kinds: Vec<_> = HOOKS
             .profiles()
             .iter()
             .map(ProfileInfo::wallet_kind)
             .collect();
-        assert_eq!(kinds, [Some(WalletKind::Native)]);
+        assert_eq!(
+            kinds,
+            [
+                Some(WalletKind::Native),
+                Some(WalletKind::Standard),
+                Some(WalletKind::Simple)
+            ]
+        );
     }
 
     #[test]

@@ -281,7 +281,7 @@ impl ProfileBinding for Bundle {
         Ok(())
     }
     fn wallet_kind(&self) -> Option<WalletKind> {
-        Some(WalletKind::Native)
+        Some(self.config.kind())
     }
 }
 
@@ -496,10 +496,17 @@ fn transfer(bundle: &Bundle, request: &Request) -> Result<(String, u64)> {
     use allowit_core::vendor::input::asset::Asset;
     if request.op != "transfer" || request.token_out.is_some() || request.args.is_some() {
         return Err(Error::unsupported(
-            "A Native wallet of the Solana rail makes plain transfers only",
+            "A wallet of the Solana rail makes plain transfers only",
         ));
     }
     if request.paid_service.is_some() {
+        // A vault pays a seller that takes a settled payment as proof; an x402 `exact` offer
+        // is settled by the seller's facilitator from the payer's own token account.
+        if bundle.config.route == crate::config::Route::Vault {
+            return Err(Error::unsupported(
+                "A Simple or Standard wallet pays only sellers that accept a settled payment as proof; this seller's x402 `exact` offer needs a Native wallet",
+            ));
+        }
         return Err(not_yet("pay a seller's challenge from the client"));
     }
     if request
@@ -949,10 +956,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_plugin_serves_devnet_with_the_native_wallet_only() {
+    fn the_plugin_serves_devnet_with_the_native_wallet_and_two_vaults() {
         assert_eq!(PLUGIN.id(), "solana");
         assert_eq!(PLUGIN.networks().len(), 1);
-        assert_eq!(PLUGIN.wallet_kinds(DEVNET), [WalletKind::Native]);
+        assert_eq!(
+            PLUGIN.wallet_kinds(DEVNET),
+            [WalletKind::Native, WalletKind::Simple, WalletKind::Standard]
+        );
         assert_eq!(PLUGIN.native_asset(DEVNET).unwrap().symbol, "SOL");
         assert_eq!(PLUGIN.asset_display(DEVNET, "USDC").unwrap().decimals, 6);
         assert_eq!(
@@ -980,6 +990,36 @@ mod tests {
         assert!(!verbs.contains(&"policy deploy"));
         assert!(!verbs.contains(&"keys fund"));
         assert!(PLUGIN.fund_key(DEVNET, USDC_DEVNET, None).is_err());
+    }
+
+    #[test]
+    fn a_vault_profile_is_its_kind_and_sends_exact_offers_to_a_native_wallet() {
+        use allowit_core::vendor::runtime::Tier;
+        let mut bundle = fixture_bundle();
+        bundle.config = crate::config::tests::vault_sample(Tier::Standard);
+        assert_eq!(bundle.wallet_kind(), Some(WalletKind::Standard));
+        bundle.config = crate::config::tests::vault_sample(Tier::Simple);
+        assert_eq!(bundle.wallet_kind(), Some(WalletKind::Simple));
+        let mut request = ask(units(
+            allowit_core::vendor::input::asset::Asset::Installed,
+            1_000,
+        ));
+        request.paid_service = Some(
+            serde_json::from_value(json!({
+                "resource": "https://seller.example/report",
+                "payTo": solana_address::Address::new_from_array([8; 32]).to_string(),
+                "amount": "1000",
+                "asset": USDC_DEVNET,
+                "settledBy": "seller",
+            }))
+            .unwrap(),
+        );
+        let refused = transfer(&bundle, &request).unwrap_err();
+        assert!(
+            refused.message.contains("Native wallet"),
+            "{}",
+            refused.message
+        );
     }
 
     #[test]
