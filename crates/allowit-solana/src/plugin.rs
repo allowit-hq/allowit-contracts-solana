@@ -807,6 +807,8 @@ fn fixture_bundle() -> Bundle {
         agent: key(2).identity().into(),
         server: key(3).identity().into(),
         route: Route::Native,
+        tier: None,
+        rules: Vec::new(),
         mint: USDC_DEVNET.into(),
         asset_symbol: "USDC".into(),
         decimals: 6,

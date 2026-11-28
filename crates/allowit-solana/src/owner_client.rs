@@ -222,6 +222,8 @@ pub fn installation(network: &str, wallet: &Wallet, found: &Template) -> Result<
         agent: wallet.agent.to_string(),
         server: wallet.server.to_string(),
         route: Route::Native,
+        tier: None,
+        rules: Vec::new(),
         mint: found.mint.clone(),
         asset_symbol: found.symbol.clone(),
         decimals: found.decimals,
