@@ -281,7 +281,8 @@ fn a_standard_vault_runs_its_whole_life_through_the_rails_instructions() {
             .contains("Custom(6)")
     );
     l.send(&[v.set_pause(false, 2)], &owner, &[]).unwrap();
-    l.send(&[v.recover(USDC)], &owner, &[]).unwrap();
+    l.send(&[v.recover(USDC, &v.owner_token_account())], &owner, &[])
+        .unwrap();
     assert_eq!(l.balance(&v.owner_token_account()), USDC);
 
     // A new limit at the next version; usage stays.

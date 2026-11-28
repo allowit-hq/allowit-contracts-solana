@@ -37,6 +37,21 @@ pub const ASSOCIATED_TOKEN_PROGRAM: Address =
     address!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 /// The immutable vault program on Solana Devnet (`docs/vault-abi3.md`, "Devnet deployment").
 pub const DEVNET_PROGRAM: Address = address!("4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc");
+/// The SHA-256 of the Devnet program's ELF: the code that a vault installation names.
+pub const DEVNET_PROGRAM_SHA256: [u8; 32] = [
+    0x4d, 0x3d, 0xd6, 0x1d, 0xad, 0x87, 0x51, 0x31, 0xf3, 0x93, 0x29, 0xc9, 0x4e, 0x7e, 0x31, 0x65,
+    0xac, 0x48, 0x7b, 0xe5, 0xc2, 0x32, 0x2a, 0x40, 0xe8, 0x2a, 0x4f, 0x14, 0x61, 0xee, 0xea, 0x7b,
+];
+
+/// The SHA-256 of the vault program's ELF on a network of the rail.
+pub fn program_digest(network: &str) -> Result<[u8; 32]> {
+    match crate::networks::network(network)?.id {
+        crate::networks::DEVNET => Ok(DEVNET_PROGRAM_SHA256),
+        _ => Err(Error::unsupported(
+            "The Solana rail serves no vault program on this network",
+        )),
+    }
+}
 
 /// The vault program that a network of the rail serves.
 pub fn program(network: &str) -> Result<Address> {
@@ -337,11 +352,44 @@ impl Vault {
         )
     }
 
-    /// Move `amount` to the owner's token account.
-    pub fn recover(&self, amount: u64) -> Instruction {
-        self.instruction(
-            &VaultInstruction::Recover { amount },
-            self.owner_transfer_accounts(),
+    /// Move `amount` to `to`, a token account of the mint that the owner owns.
+    pub fn recover(&self, amount: u64, to: &Address) -> Instruction {
+        let mut accounts = self.owner_transfer_accounts();
+        accounts[4] = w(*to);
+        self.instruction(&VaultInstruction::Recover { amount }, accounts)
+    }
+
+    /// The owner's transfer of `amount` from the owner's token account into the vault.
+    pub fn deposit(&self, amount: u64) -> Instruction {
+        let mut data = vec![12u8];
+        data.extend_from_slice(&amount.to_le_bytes());
+        data.push(DECIMALS);
+        Instruction::new_with_bytes(
+            TOKEN_PROGRAM,
+            &data,
+            vec![
+                w(self.owner_token_account()),
+                r(self.mint),
+                w(self.token_account()),
+                rs(self.owner),
+            ],
+        )
+    }
+
+    /// Open the owner's associated token account of the mint if it is not open: the account
+    /// that `stop` and `close` move the balance to. The owner pays its deposit.
+    pub fn open_owner_token_account(&self) -> Instruction {
+        Instruction::new_with_bytes(
+            ASSOCIATED_TOKEN_PROGRAM,
+            &[1],
+            vec![
+                ws(self.owner),
+                w(self.owner_token_account()),
+                r(self.owner),
+                r(self.mint),
+                r(SYSTEM_PROGRAM),
+                r(TOKEN_PROGRAM),
+            ],
         )
     }
 
@@ -457,6 +505,19 @@ fn param(index: u8, key: &str, value: &PolicyValue) -> Result<Param> {
         },
         _ => return Err(invalid_param(key, "it is not a standard param")),
     })
+}
+
+/// The standard rules that a Standard vault of `source` enforces on chain: the canonical
+/// checks that Core's derivation keeps on chain, in source order. A param that no kept check
+/// reads activates nothing.
+pub fn standard_rules(source: &str) -> Result<Vec<String>> {
+    let derived = allowit_core::policy_source::derive(source)
+        .map_err(|error| Error::usage(format!("The policy source cannot be derived: {error}")))?;
+    Ok(derived
+        .kept
+        .into_iter()
+        .filter(|check| STANDARD_PARAMS.contains(&check.as_str()))
+        .collect())
 }
 
 /// The rules and values that a Standard vault stores for `rules` (standard param names, in the

@@ -408,12 +408,26 @@ impl RailPlugin for Plugin {
     ) -> Result<Box<dyn RuntimeProvider>> {
         Ok(Box::new(Runtime::new(network, Arc::new(Rpc(transport)))?))
     }
-    /// A Native wallet is installed by its owner's setup, whose document the server registers:
-    /// there is no policy wallet to bind an installation to.
-    fn install(&self, _: PolicyInstallation) -> Result<Installation> {
-        Err(Error::unsupported(
-            "The Solana rail installs Native wallets only, through the owner's setup",
-        ))
+    /// A vault (Simple, Standard) of the server's portable installation. A Native wallet is
+    /// installed by its owner's setup instead, whose document the server registers.
+    fn install(&self, i: PolicyInstallation) -> Result<Installation> {
+        let config = crate::config::vault_installation(&i)?;
+        let raw = serde_json::to_string(&config)
+            .ok()
+            .and_then(|text| RawValue::from_string(text).ok())
+            .ok_or_else(|| Error::config("Cannot encode the installation"))?;
+        let mut description = i.description;
+        description.wallet = config.wallet.clone();
+        description.asset = config.mint.clone();
+        description.asset_symbol = config.asset_symbol.clone();
+        description.source_hash = crate::config::hex32::encode(&config.source_hash);
+        description.module_digest = crate::config::hex32::encode(&config.module_digest);
+        Ok(Installation {
+            description,
+            config: raw,
+            export: None,
+            authority: None,
+        })
     }
     fn restore(&self, kind: Kind, raw: Box<RawValue>) -> Result<Packet> {
         packets::restore(kind, raw)

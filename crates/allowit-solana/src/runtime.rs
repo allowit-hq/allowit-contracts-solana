@@ -989,9 +989,7 @@ impl RuntimeProvider for Runtime {
     ) -> Result<OwnerPacket> {
         let (config, wallet) = self.config(i)?;
         if config.route == Route::Vault {
-            return Err(Error::unsupported(
-                "The Solana rail does not prepare a vault's owner steps yet",
-            ));
+            return self.vault_prepare_owner(&config, a, fee_limit, now);
         }
         if fee_limit < config::MIN_FEE_LAMPORTS {
             return Err(Error::usage(
@@ -1187,6 +1185,62 @@ impl RuntimeProvider for Runtime {
             return Ok(self.vault_held(&config)?.is_none());
         }
         Ok(self.held(&wallet)?.is_none())
+    }
+
+    /// A vault's params change by an owner step at its next version. A Native wallet's params
+    /// are the server's: a new policy is approved by the owner, not written to the ledger.
+    fn prepare_params_update(
+        &self,
+        i: &Installation,
+        update: &allowit_core::vendor::runtime::ParamsUpdate,
+        fee_limit: u64,
+        now: u64,
+    ) -> Result<OwnerPacket> {
+        let (config, _) = self.config(i)?;
+        if config.route != Route::Vault {
+            return Err(unsupported(
+                "keeps its params on the server: the owner approves a new policy",
+            ));
+        }
+        self.vault_prepare_params_update(&config, update, fee_limit, now)
+    }
+
+    /// The vault program is immutable and deployed once per network: no code to upload. A
+    /// vault installation names it by its hash, and the creation by its address.
+    fn prepare_code_within(
+        &self,
+        i: &Installation,
+        code: &[u8],
+        _: u64,
+        _: u64,
+    ) -> Result<Option<Signed>> {
+        let (config, _) = self.config(i)?;
+        let vault = config.vault()?.ok_or_else(|| unsupported("has no code"))?;
+        if !code.is_empty() && <[u8; 32]>::from(Sha256::digest(code)) != config.module_digest {
+            return Err(Error::usage(
+                "The code is not the vault program that the installation names",
+            ));
+        }
+        if self
+            .chain
+            .account(&vault.program)?
+            .is_none_or(|program| program.data.is_empty())
+        {
+            return Err(Error::config(
+                "The vault program is not on this network; the rail deploys none",
+            ));
+        }
+        Ok(None)
+    }
+
+    fn prepare_code_until(
+        &self,
+        i: &Installation,
+        code: &[u8],
+        max_fee: u64,
+        validity: Validity,
+    ) -> Result<Option<Signed>> {
+        self.prepare_code_within(i, code, max_fee, validity.now)
     }
 
     fn prepare_close(&self, i: &Installation, fee_limit: u64, now: u64) -> Result<OwnerPacket> {

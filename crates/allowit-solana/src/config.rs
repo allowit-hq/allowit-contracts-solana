@@ -215,6 +215,9 @@ impl WalletConfig {
                 if self.decimals != vault::DECIMALS {
                     return Err(invalid("a vault holds a mint of 6 decimals"));
                 }
+                if self.module_digest != vault::program_digest(&self.network)? {
+                    return Err(invalid("the code is not the network's vault program"));
+                }
             }
         }
         let token = networks::tokens(network)
@@ -338,10 +341,112 @@ pub fn encode(config: &WalletConfig) -> Result<Configuration> {
     configured(config, raw)
 }
 
+/// The vault installation of `config` with `update` applied to its params: the same vault,
+/// roles, source and rules.
+pub fn with_params_of(
+    config: &WalletConfig,
+    update: &allowit_core::vendor::runtime::ParamsUpdate,
+) -> Result<WalletConfig> {
+    if config.route != Route::Vault {
+        return Err(Error::unsupported(
+            "A Native wallet's params are the server's: the owner approves a new policy",
+        ));
+    }
+    let mut next = config.clone();
+    next.params = update.apply(&config.params)?;
+    next.validate()?;
+    Ok(next)
+}
+
+/// The configuration `c` after its confirmed params update.
+pub fn with_params(
+    c: &Configuration,
+    update: &allowit_core::vendor::runtime::ParamsUpdate,
+) -> Result<Configuration> {
+    encode(&with_params_of(&WalletConfig::decode(c.bytes())?, update)?)
+}
+
+/// A vault installation of the server's portable installation `i`: the vault of its owner and
+/// policy instance, which holds the listed token. A Standard vault stores the canonical checks
+/// that Core's derivation keeps on chain, with their values.
+pub fn vault_installation(
+    i: &allowit_core::vendor::runtime::PolicyInstallation,
+) -> Result<WalletConfig> {
+    use allowit_core::vendor::input::asset::Asset;
+    let d = &i.description;
+    let network = networks::network(&d.network)?.id;
+    let mint = match &i.asset {
+        Asset::Token {
+            issuer: Some(mint), ..
+        }
+        | Asset::Contract(mint) => mint.clone(),
+        Asset::Installed => d.asset.clone(),
+        _ => {
+            return Err(Error::usage(
+                "A vault holds a listed SPL token, named by its mint",
+            ));
+        }
+    };
+    let token = networks::tokens(network)
+        .iter()
+        .find(|token| token.issuer == Some(mint.as_str()))
+        .ok_or_else(|| invalid("the network does not list the mint"))?;
+    let rules = match i.tier {
+        Tier::Simple => Vec::new(),
+        Tier::Standard => {
+            let rules = vault::standard_rules(&d.source)?;
+            if rules.is_empty() {
+                return Err(Error::usage(
+                    "A Standard vault enforces at least one standard rule of its source on chain; this source keeps none: choose Simple",
+                ));
+            }
+            rules
+        }
+        Tier::Custom => {
+            return Err(Error::unsupported(
+                "The Solana rail does not serve Custom wallets yet",
+            ));
+        }
+    };
+    let mut config = WalletConfig {
+        network: network.into(),
+        policy_instance: i.policy_instance,
+        wallet: String::new(),
+        owner: d.owner.clone(),
+        agent: d.agent.clone(),
+        server: d.server.clone(),
+        route: Route::Vault,
+        tier: Some(i.tier),
+        rules,
+        mint,
+        asset_symbol: token.code.into(),
+        decimals: token.decimals,
+        policy_source: d.source.clone(),
+        source_hash: source_hash(&d.source),
+        module_digest: vault::program_digest(network)?,
+        params: d.params.clone(),
+        max_fee_lamports: i.max_fee_units,
+    };
+    config.wallet = config.vault()?.expect("a vault route").state().to_string();
+    if !d.wallet.is_empty() && d.wallet != config.wallet {
+        return Err(Error::usage(
+            "The installation names another wallet than the vault of its owner and policy instance",
+        ));
+    }
+    config.validate()?;
+    Ok(config)
+}
+
 /// The installation `c` with the policy that the owner approved. The wallet stays the same
-/// account, so the owner, the mint and the agent stay: another agent is another wallet.
+/// account, so the owner, the mint and the agent stay: another agent is another wallet. A
+/// vault's policy is on the ledger: it changes by an owner step, not by an approval.
 pub fn with_policy(c: &Configuration, identity: PolicyIdentity) -> Result<Configuration> {
     let mut config = WalletConfig::decode(c.bytes())?;
+    if config.route == Route::Vault {
+        return Err(Error::unsupported(
+            "A vault's policy is on the ledger: the owner changes its params by an owner step",
+        ));
+    }
     if identity.asset != config.mint
         || identity.asset_symbol != config.asset_symbol
         || identity.asset_issuer.as_deref() != Some(config.mint.as_str())
@@ -505,6 +610,7 @@ pub(crate) mod tests {
         let mut config = sample();
         config.route = Route::Vault;
         config.tier = Some(tier);
+        config.module_digest = crate::vault::DEVNET_PROGRAM_SHA256;
         if tier == Tier::Standard {
             config.rules = vec!["payment_limit".into()];
             config.params.insert(

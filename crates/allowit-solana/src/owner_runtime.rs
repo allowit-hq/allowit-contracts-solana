@@ -76,22 +76,39 @@ impl OwnerRuntime for OwnerSteps {
         config::with_policy(c, identity)
     }
 
-    fn code_hash(&self, _: &[u8]) -> Result<[u8; 32]> {
-        Err(Error::unsupported(
-            "A Native wallet of the Solana rail has no code",
-        ))
+    fn with_params(
+        &self,
+        c: &Configuration,
+        update: &allowit_core::vendor::runtime::ParamsUpdate,
+    ) -> Result<Configuration> {
+        config::with_params(c, update)
+    }
+
+    /// The code of a vault is the vault program's ELF: its SHA-256.
+    fn code_hash(&self, code: &[u8]) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        Ok(Sha256::digest(code).into())
     }
 
     fn fee_bounds(&self) -> FeeBounds {
         config::fee_bounds()
     }
 
-    /// A Native wallet's address needs its mint and its agent, which an owner and an instance do
-    /// not give: the installation states the wallet.
-    fn wallet_address(&self, _: &str, _: &str, _: &[u8; 32]) -> Result<String> {
-        Err(Error::unsupported(
-            "The Solana rail derives a wallet from its owner, mint and agent, not from an instance",
-        ))
+    /// The vault of `owner` and `instance` on `network`: its state PDA. A Native wallet's
+    /// address needs its mint and its agent instead, which its installation states.
+    fn wallet_address(&self, network: &str, owner: &str, instance: &[u8; 32]) -> Result<String> {
+        let owner = owner
+            .parse()
+            .map_err(|_| Error::usage("The owner is not a Solana address"))?;
+        Ok(crate::vault::Vault {
+            program: crate::vault::program(network)?,
+            owner,
+            instance: *instance,
+            // The mint does not name the state; only its token account.
+            mint: owner,
+        }
+        .state()
+        .to_string())
     }
 
     fn custody_encoding(&self, c: Custody) -> Result<Value> {
@@ -114,9 +131,15 @@ impl OwnerRuntime for OwnerSteps {
                 "The consent names another source than the installation holds",
             ));
         }
-        if input.tier != "native" && !input.tier.is_empty() {
-            return Err(Error::unsupported(
-                "A Native wallet of the Solana rail has no tier",
+        let tier = config::tier_encoding(config.tier)?;
+        let named = match (config.tier, input.tier) {
+            (None, "native" | "") => true,
+            (Some(_), tier_text) => tier.as_str() == Some(tier_text),
+            _ => false,
+        };
+        if !named {
+            return Err(Error::usage(
+                "The consent names another tier than the installation holds",
             ));
         }
         let payload = consent_payload(
@@ -295,11 +318,27 @@ mod tests {
                 .source_consent(&input("another source"))
                 .is_err()
         );
-        assert!(OWNER_RUNTIME.code_hash(b"code").is_err());
-        assert!(
+        // A vault's code is the program's ELF, named by its SHA-256; its address is the state
+        // PDA of the owner and the instance.
+        use sha2::Digest as _;
+        assert_eq!(
+            OWNER_RUNTIME.code_hash(b"code").unwrap(),
+            <[u8; 32]>::from(sha2::Sha256::digest(b"code"))
+        );
+        let mut vault = crate::config::tests::vault_sample(Tier::Simple);
+        vault.policy_instance = [1; 32];
+        assert_ne!(
             OWNER_RUNTIME
                 .wallet_address(DEVNET, &config.owner, &[1; 32])
-                .is_err()
+                .unwrap(),
+            vault.wallet
+        );
+        vault.wallet = vault.vault().unwrap().unwrap().state().to_string();
+        assert_eq!(
+            OWNER_RUNTIME
+                .wallet_address(DEVNET, &config.owner, &[1; 32])
+                .unwrap(),
+            vault.wallet
         );
     }
 }
