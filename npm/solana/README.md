@@ -44,6 +44,21 @@ signature. A wallet that changes the transaction, for example by adding its own 
 `wallet_signed_other_transaction` and nothing is reported as signed. The signed payload is the base64 text of the whole
 signed transaction, which is what the server's `native/owner/submit` reads.
 
+#### The installation of a step
+
+A Native wallet's address binds its owner, its token and its agent and leaves the server out, so an owner step or a
+policy approval is held to an installation: the wallet with its agent and its server. `owner-sign` takes it from one of
+two places.
+
+- The host states it in `data.expected` (`{wallet, agent, server}`). A step or an approval that names another wallet,
+  agent or server is not shown. An `expected` that names only part of an installation is refused.
+- The host states none. The element shows the agent and the server that the step names and, right before the wallet
+  signs, reads the wallet from the finalized bank (`installationOnChain`): the wallet's token account names its
+  delegate, and that delegate must be the rail's two-of-two multisig of exactly that agent and that server. A step
+  that names another server is then refused with `wallet_mismatch`, and nothing reaches the wallet. So is a step on a
+  wallet that names no delegate, never approved or stopped: the network then says nothing of its server, and the host
+  must state the installation. A node that cannot be read is an error.
+
 `wallet-sign-in` signs only a CAIP-122 message whose first line names the current site and whose second line is the
 wallet account. The signature is the wallet's Ed25519 signature over the message bytes, as base64 text.
 

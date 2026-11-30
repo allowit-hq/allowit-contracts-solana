@@ -334,6 +334,36 @@ export function installationOf(value) {
     return typeof wallet === 'string' && address(wallet) && canSign(agent) && canSign(server) && agent !== server
         ? { wallet, agent: agent, server: server } : null;
 }
+/** Whether `value` states an installation, valid or not: a host that names a wallet, an agent or a server states one. */
+export function statesInstallation(value) {
+    return object(value) && ['wallet', 'agent', 'server'].some(key => value[key] !== undefined && value[key] !== null);
+}
+/**
+ * The installation of `wallet` as the finalized bank holds it, or null when the bank does not establish one. The
+ * wallet is a token account that names its delegate; the delegate is a two-of-two SPL Token multisig, whose signers
+ * are the agent and the server. They are the wallet's roles only when the rail's own addresses of the account's owner
+ * and mint with that agent and server are this wallet and this delegate: any other delegate is not the wallet's.
+ * A wallet without a delegate (never approved, or stopped) names no server, and the bank establishes nothing for it.
+ * An unreadable node throws.
+ */
+export async function installationOnChain(network, wallet, send) {
+    if (!address(wallet))
+        return null;
+    const held = await account(network, wallet, send);
+    if (!held || held.owner !== TOKEN_PROGRAM || held.data.length !== TOKEN_ACCOUNT_LEN || held.data[108] !== 1
+        || !equal(held.data.subarray(72, 76), Uint8Array.of(1, 0, 0, 0)))
+        return null;
+    const [mint, owner, delegate] = [base58(held.data.subarray(0, 32)), base58(held.data.subarray(32, 64)), base58(held.data.subarray(76, 108))];
+    const signers = await account(network, delegate, send);
+    if (!signers || signers.owner !== TOKEN_PROGRAM || signers.data.length !== MULTISIG_LEN
+        || signers.data[0] !== 2 || signers.data[1] !== 2 || signers.data[2] !== 1)
+        return null;
+    const [agent, server] = [base58(signers.data.subarray(3, 35)), base58(signers.data.subarray(35, 67))];
+    if (!canSign(agent) || !canSign(server) || agent === server)
+        return null;
+    const own = walletOf({ owner, mint, agent, server });
+    return own.tokenAccount === wallet && own.delegate === delegate ? { wallet, agent, server } : null;
+}
 /** Whether owner steps act on the wallet of `installation`, with its agent and server: their delegate is then its delegate. */
 export function stepsHold(facts, installation) {
     const stated = installationOf(installation);
