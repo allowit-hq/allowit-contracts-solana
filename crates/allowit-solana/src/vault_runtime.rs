@@ -22,6 +22,7 @@ use crate::packets::{
 };
 use crate::runtime::{MAX_VALIDITY_SECS, OPERATION_REFUSED, Runtime, day_end};
 use crate::vault::{self, VaultState};
+use allowit_core::vendor::kinds::WalletKind;
 use allowit_core::vendor::{
     error::{Error, Result},
     runtime::{
@@ -192,13 +193,39 @@ impl Runtime {
         }))
     }
 
-    /// A vault is present while its state is; its code is the program, immutable.
+    /// The check program of a Custom vault as the installation names it: deployed at the
+    /// address of the vault's owner and policy instance, immutable, and of the code whose hash
+    /// the owner's build of the source gave. The vault calls whatever sits at that address, so
+    /// a payment is prepared and signed only for that exact code. Other kinds have none.
+    pub(crate) fn check_program_ready(&self, config: &WalletConfig) -> Result<()> {
+        if config.kind() != WalletKind::Custom {
+            return Ok(());
+        }
+        let vault = config.vault()?.expect("a vault document");
+        match self.chain.program(&vault.check_program())? {
+            None => Err(Error::usage(
+                "The wallet's check program is not deployed on the ledger",
+            )),
+            Some(program) if !program.immutable => Err(Error::config(
+                "The wallet's check program can still be changed: it has an upgrade authority",
+            )),
+            Some(program) if program.digest != config.module_digest => Err(Error::config(
+                "The wallet's check program on the ledger is not the code that the installation names",
+            )),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// A vault is present while its state is; its code is the program, immutable, and for a
+    /// Custom vault also its check program.
     pub(crate) fn vault_resources(&self, config: &WalletConfig) -> Result<Resources> {
         let vault = config.vault()?.expect("a vault document");
         let code_present = self
             .chain
             .account(&vault.program)?
-            .is_some_and(|program| !program.data.is_empty());
+            .is_some_and(|program| !program.data.is_empty())
+            && (config.kind() != WalletKind::Custom
+                || self.chain.program(&vault.check_program())?.is_some());
         Ok(Resources {
             code_present,
             wallet_present: self.vault_held(config)?.is_some(),
@@ -216,6 +243,7 @@ impl Runtime {
         v: Validity,
     ) -> Result<Prepared> {
         let wallet = config.roles()?;
+        self.check_program_ready(config)?;
         let snapshot = self.vault_observed(config, accounting)?;
         if snapshot.paused {
             return Err(Error::usage("The owner paused this wallet"));
@@ -290,6 +318,7 @@ impl Runtime {
                 "The prepared payment binds another recipient than its request",
             ));
         }
+        self.check_program_ready(&doc.config)?;
         if !self.vault_recipient_owns(&doc.config, &doc.request.recipient)? {
             return Err(Error::uncertain(
                 "The payee's token account changed its owner before signing",
@@ -360,6 +389,9 @@ impl Runtime {
             if self.vault_held(config)?.is_some() {
                 return Err(Error::usage("The vault exists already"));
             }
+            // A Custom vault is created for a check program that the ledger already holds as
+            // the installation names it: the vault pins that address for good.
+            self.check_program_ready(config)?;
             if !wasm.is_empty() && <[u8; 32]>::from(Sha256::digest(wasm)) != config.module_digest {
                 return Err(Error::usage(
                     "The reviewed code is not the vault program that the installation names",

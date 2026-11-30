@@ -275,6 +275,8 @@ pub fn payment_message(
         let expires_at =
             i64::try_from(binding.expires_at).map_err(|_| bad("the vault's expiry"))?;
         let budget = VAULT_PAYMENT_BUDGET;
+        let check = (config.kind() == allowit_core::vendor::kinds::WalletKind::Custom)
+            .then(|| vault.check_program());
         let ixs = [
             native::compute_unit_limit(budget.units),
             native::compute_unit_price(budget.micro_lamports_per_unit),
@@ -285,7 +287,8 @@ pub fn payment_message(
                 request.units,
                 binding.bound(),
                 expires_at,
-                None,
+                // A Custom vault calls its check program, which the transaction must name.
+                check.as_ref().map(|program| (program, None)),
             ),
             solana_instruction::Instruction::new_with_bytes(
                 native::MEMO_PROGRAM,

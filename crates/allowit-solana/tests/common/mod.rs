@@ -70,6 +70,8 @@ pub struct State {
     pub finalized: BTreeMap<[u8; 64], Finalized>,
     /// Each account's finalized transactions, in the order the ledger took them.
     pub named: BTreeMap<Address, Vec<[u8; 64]>>,
+    /// The deployed programs that the ledger reports: whether each is immutable, and its hash.
+    pub programs: BTreeMap<Address, allowit_solana::runtime::Program>,
 }
 pub struct Svm(pub Mutex<State>);
 impl Ledger for Svm {
@@ -177,6 +179,9 @@ impl Receipts for Svm {
     }
 }
 impl Chain for Svm {
+    fn program(&self, at: &Address) -> Result<Option<allowit_solana::runtime::Program>> {
+        Ok(self.0.lock().unwrap().programs.get(at).copied())
+    }
     fn bank(&self) -> Result<Bank> {
         Ok(Bank {
             height: self.0.lock().unwrap().height,
@@ -247,6 +252,7 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
         submissions: 0,
         finalized: BTreeMap::new(),
         named: BTreeMap::new(),
+        programs: BTreeMap::new(),
     })));
     let setup = Request::Setup {
         allowance,

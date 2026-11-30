@@ -156,12 +156,17 @@ impl WalletConfig {
     }
 
     /// The policy that the vault of this document stores: its source hash and, for Standard,
-    /// its rules with their values. No check program: Custom is not served yet.
+    /// its rules with their values. A Custom vault stores no rules: it stores its check
+    /// program, the account of its owner and policy instance, and calls it on every payment.
     pub fn stored_policy(&self) -> Result<StoredPolicy> {
         let (rules, params) = vault::standard_policy(&self.rules, &self.params)?;
+        let check_program = match (self.kind(), self.vault()?) {
+            (WalletKind::Custom, Some(vault)) => vault.check_program().to_bytes(),
+            _ => [0; 32],
+        };
         Ok(StoredPolicy {
             source_hash: self.source_hash,
-            check_program: [0; 32],
+            check_program,
             rules,
             params,
         })
@@ -193,14 +198,12 @@ impl WalletConfig {
                 match self.tier {
                     Some(Tier::Simple) if self.rules.is_empty() => {}
                     Some(Tier::Standard) if !self.rules.is_empty() => {}
-                    Some(Tier::Custom) => {
-                        return Err(Error::unsupported(
-                            "The Solana rail does not serve Custom wallets yet",
-                        ));
-                    }
+                    // A Custom vault stores no rules: its check program holds the source's
+                    // on-chain part.
+                    Some(Tier::Custom) if self.rules.is_empty() => {}
                     _ => {
                         return Err(invalid(
-                            "a vault is Simple without rules or Standard with its rules",
+                            "a vault is Simple or Custom without rules, or Standard with its rules",
                         ));
                     }
                 }
@@ -224,7 +227,17 @@ impl WalletConfig {
                 if self.decimals != vault::DECIMALS {
                     return Err(invalid("a vault holds a mint of 6 decimals"));
                 }
-                if self.module_digest != vault::program_digest(&self.network)? {
+                // The code of a Simple or Standard vault is the network's vault program. The code
+                // of a Custom vault is its check program, built from its source: the document
+                // names that code's hash, and the runtime compares it with the ledger's.
+                let program = vault::program_digest(&self.network)?;
+                if self.tier == Some(Tier::Custom) {
+                    if self.module_digest == [0; 32] || self.module_digest == program {
+                        return Err(invalid(
+                            "a Custom vault names the code of its check program",
+                        ));
+                    }
+                } else if self.module_digest != program {
                     return Err(invalid("the code is not the network's vault program"));
                 }
             }
@@ -263,13 +276,10 @@ pub fn custody_encoding(custody: Custody) -> Result<Value> {
     }
 }
 
-/// How a tier is written: a Native wallet has none; a vault is `simple` or `common`.
+/// How a tier is written: a Native wallet has none; a vault is `simple`, `common` or `custom`.
 pub fn tier_encoding(tier: Option<Tier>) -> Result<Value> {
     match tier {
         None => Ok(Value::Null),
-        Some(Tier::Custom) => Err(Error::unsupported(
-            "The Solana rail does not serve Custom wallets yet",
-        )),
         Some(tier) => {
             serde_json::to_value(tier).map_err(|_| Error::config("Cannot encode the tier"))
         }
@@ -419,11 +429,16 @@ pub fn vault_installation(
             }
             rules
         }
-        Tier::Custom => {
-            return Err(Error::unsupported(
-                "The Solana rail does not serve Custom wallets yet",
-            ));
-        }
+        // The check program holds the on-chain part of the source; the vault stores no rules.
+        Tier::Custom => Vec::new(),
+    };
+    // A Custom vault's code is the check program that the owner built from the source: the
+    // description names its hash.
+    let module_digest = match i.tier {
+        Tier::Custom => hex32::decode(&d.module_digest).ok_or_else(|| {
+            Error::usage("A Custom vault names the hash of the check program built from its source")
+        })?,
+        _ => vault::program_digest(network)?,
     };
     let mut config = WalletConfig {
         network: network.into(),
@@ -440,7 +455,7 @@ pub fn vault_installation(
         decimals: token.decimals,
         policy_source: d.source.clone(),
         source_hash: source_hash(&d.source),
-        module_digest: vault::program_digest(network)?,
+        module_digest,
         params: d.params.clone(),
         max_fee_lamports: i.max_fee_units,
     };
@@ -715,7 +730,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             tier_encoding(Some(Tier::Standard)).unwrap(),
             json!("common")
         );
-        assert!(tier_encoding(Some(Tier::Custom)).is_err());
+        assert_eq!(tier_encoding(Some(Tier::Custom)).unwrap(), json!("custom"));
         let bounds = fee_bounds();
         assert_eq!(
             (bounds.minimum, bounds.default_execution, bounds.decimals),
