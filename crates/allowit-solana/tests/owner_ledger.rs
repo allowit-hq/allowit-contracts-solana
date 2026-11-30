@@ -46,6 +46,10 @@ struct Svm {
     height: Cell<u64>,
     lose: Cell<bool>,
     submissions: Cell<usize>,
+    /// A node that keeps a short history: it answers no status for a transaction that ran.
+    forgets: Cell<bool>,
+    /// Whether the wallet's history proves that a lapsed transaction never ran.
+    absent: Cell<bool>,
 }
 impl Ledger for Svm {
     fn account(&self, at: &Address) -> Result<Option<owner::Account>> {
@@ -83,6 +87,7 @@ impl Ledger for Svm {
     fn observe(&self, signature: &[u8; 64]) -> Result<Observation> {
         let svm = self.svm.borrow();
         let status = match svm.get_transaction(&Signature::from(*signature)) {
+            _ if self.forgets.get() => Status::Unknown,
             None => Status::Unknown,
             Some(result) => Status::Finalized {
                 failed: result.is_err(),
@@ -92,6 +97,9 @@ impl Ledger for Svm {
             status,
             finalized_height: self.height.get(),
         })
+    }
+    fn never_ran(&self, _: &[u8; 64], _: &Address, _: u64) -> Result<bool> {
+        Ok(self.absent.get())
     }
 }
 
@@ -135,6 +143,8 @@ fn fixture() -> Fixture {
             height: Cell::new(1_000),
             lose: Cell::new(false),
             submissions: Cell::new(0),
+            forgets: Cell::new(false),
+            absent: Cell::new(false),
         },
         book: Book::default(),
         owner,
@@ -223,6 +233,12 @@ fn a_lapsed_setup_is_prepared_again_and_the_old_bytes_cannot_run() {
     f.ledger.lose.set(false);
     f.ledger.svm.borrow_mut().expire_blockhash();
     f.ledger.height.set(1_151);
+    // The owner's history proves that the lost setup never ran.
+    assert_eq!(
+        f.send("setup", &SETUP),
+        Outcome::Unresolved { signature: first }
+    );
+    f.ledger.absent.set(true);
     let Outcome::Pending { signature: second } = f.send("setup", &SETUP) else {
         panic!("the replacement is pending");
     };
@@ -269,6 +285,59 @@ fn a_refill_adds_to_what_is_left_and_its_repeat_adds_nothing_more() {
     assert_eq!(f.approval(), Some((None, 0)));
     f.send("resume", &refill);
     assert_eq!(f.approval(), Some((Some(f.wallet.delegate()), 2_000_000)));
+}
+
+/// A refill that ran on a node that then forgot its status must not be approved a second time:
+/// a second approval reads the raised allowance and adds the amount again.
+#[test]
+fn an_unresolved_refill_is_not_replaced_and_adds_its_amount_once() {
+    let f = fixture();
+    f.send("setup", &SETUP);
+    let refill = Request::Refill {
+        units: 2_000_000,
+        decimals: DECIMALS,
+    };
+    let Outcome::Pending { signature } = f.send("refill", &refill) else {
+        panic!("a new refill is pending");
+    };
+    assert_eq!(f.approval(), Some((Some(f.wallet.delegate()), 7_000_000)));
+    let kept = f.book.load("refill").unwrap().unwrap();
+    // Its blockhash lapsed, the node answers no status for it, and its history proves nothing.
+    f.ledger.forgets.set(true);
+    f.ledger.svm.borrow_mut().expire_blockhash();
+    f.ledger.height.set(1_151);
+    let submissions = f.ledger.submissions.get();
+    for _ in 0..2 {
+        assert_eq!(f.send("refill", &refill), Outcome::Unresolved { signature });
+    }
+    // Nothing was signed or sent, the allowance is what the owner approved, and the journal
+    // keeps the transaction that the owner signed.
+    assert_eq!(f.ledger.submissions.get(), submissions);
+    assert_eq!(f.approval(), Some((Some(f.wallet.delegate()), 7_000_000)));
+    assert_eq!(f.book.load("refill").unwrap().unwrap(), kept);
+    // A node that keeps the history resolves the same request ID: the refill settled.
+    f.ledger.forgets.set(false);
+    assert_eq!(f.send("refill", &refill), Outcome::Settled { signature });
+
+    // A refill that was lost before it reached the ledger: with the history's proof that it
+    // never ran, its replacement adds the amount once.
+    f.ledger.lose.set(true);
+    let Outcome::Unconfirmed { signature: lost } = f.send("again", &refill) else {
+        panic!("a lost refill is unconfirmed");
+    };
+    f.ledger.lose.set(false);
+    f.ledger.svm.borrow_mut().expire_blockhash();
+    f.ledger.height.set(1_500);
+    assert_eq!(
+        f.send("again", &refill),
+        Outcome::Unresolved { signature: lost }
+    );
+    f.ledger.absent.set(true);
+    let Outcome::Pending { signature: second } = f.send("again", &refill) else {
+        panic!("the replacement is pending");
+    };
+    assert_ne!(second, lost);
+    assert_eq!(f.approval(), Some((Some(f.wallet.delegate()), 9_000_000)));
 }
 
 #[test]

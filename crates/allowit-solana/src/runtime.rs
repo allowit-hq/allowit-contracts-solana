@@ -457,10 +457,15 @@ impl Runtime {
             return Ok(Status::Submitted);
         }
         // A refusal proves nothing by itself: the ledger says whether it holds the transaction.
-        Ok(match self.chain.observe(signature)?.status {
-            Seen::Finalized { .. } | Seen::Pending => Status::Submitted,
-            Seen::Unknown => Status::SubmissionUnknown,
-        })
+        // A read that fails after it proves nothing either: the node may have taken the
+        // transaction and lost its answer. The submission is unknown then, never an error that
+        // a host could read as a rejection and answer with a second signature.
+        Ok(
+            match self.chain.observe(signature).map(|seen| seen.status) {
+                Ok(Seen::Finalized { .. } | Seen::Pending) => Status::Submitted,
+                Ok(Seen::Unknown) | Err(_) => Status::SubmissionUnknown,
+            },
+        )
     }
 
     fn owner_doc(&self, p: &OwnerSigned) -> Result<(OwnerSignedDoc, Vec<u8>, [u8; 64])> {
@@ -1182,12 +1187,29 @@ impl RuntimeProvider for Runtime {
         })
     }
 
-    /// The lapse of a signed owner step: no status at a finalized height past its blockhash.
+    /// The lapse of a signed owner step: no status at a finalized height past its blockhash,
+    /// and the owner's own finalized history proves that the step never ran. The hosts discard
+    /// a lapsed step and may prepare it again, and a refill or a withdrawal would then take
+    /// effect twice: a node that keeps a short history answers no status for a step that ran.
+    /// Every owner step names the owner as its fee payer, so the owner's history lists it. A
+    /// history that proves nothing, or that the node refuses, is no lapse: the step stays.
     fn owner_step_lapsed(&self, p: &OwnerSigned, _: u64) -> Result<bool> {
         let (doc, _, signature) = self.owner_doc(p)?;
         let seen = self.chain.observe(&signature)?;
-        Ok(seen.status == Seen::Unknown
-            && seen.finalized_height > doc.original.last_valid_block_height)
+        if seen.status != Seen::Unknown
+            || seen.finalized_height <= doc.original.last_valid_block_height
+        {
+            return Ok(false);
+        }
+        let owner: Address = doc
+            .original
+            .owner
+            .parse()
+            .map_err(|_| Error::config("Invalid owner step"))?;
+        Ok(self
+            .chain
+            .never_ran(&signature, &owner, doc.original.last_valid_block_height)
+            .unwrap_or(false))
     }
 
     fn wallet_closed(&self, i: &Installation) -> Result<bool> {
