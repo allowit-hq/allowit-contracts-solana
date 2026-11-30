@@ -8,12 +8,13 @@
 //! A status is `Prepared` again only on the proof of a lapse: a finalized block height past the
 //! blockhash's last valid block height with no status for the signature. Until then an unknown
 //! outcome stays unknown.
-use crate::config::{self, WalletConfig, hex32};
+use crate::config::{self, Route, WalletConfig, hex32};
 use crate::native::{Address, OwnerStep, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, Wallet, fee};
 use crate::owner::{Ledger, Status as Seen};
 use crate::packets::{
     self, OwnerDoc, OwnerSignedDoc, PACKETS, PreparedDoc, ReceiptDoc, Request, SignedDoc,
-    SnapshotDoc, Transfer, decode, message_hash, packet, payment_message, request_hash,
+    SnapshotDoc, Transfer, check_request, decode, message_hash, packet, payment_message,
+    request_hash,
 };
 use crate::payment::{self, Finalized, Receipts};
 use allowit_core::vendor::{
@@ -83,6 +84,14 @@ pub fn day_end(now: u64) -> Result<()> {
 /// Allowance for a host clock ahead of the ledger's block time, in seconds.
 const HISTORY_CLOCK_MARGIN_SECS: u64 = 600;
 
+fn route_custody(route: Route) -> allowit_core::vendor::runtime::owner::Custody {
+    use allowit_core::vendor::runtime::owner::Custody;
+    match route {
+        Route::Native => Custody::Owner,
+        Route::Vault => Custody::Policy,
+    }
+}
+
 /// The public profile of an installed wallet: its installation and the owner's consent to its
 /// policy source. A server imports it; an agent's client carries it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,7 +138,7 @@ pub fn consent_payload(
         "revision": revision,
         "network": config.network,
         "wallet": config.wallet,
-        "route": "native",
+        "route": config::custody_encoding(route_custody(config.route)).unwrap_or_default(),
         "policyInstance": hex32::encode(&config.policy_instance),
         "source": config.policy_source,
         "sourceHash": hex32::encode(&config.source_hash),
@@ -140,7 +149,7 @@ pub fn consent_payload(
         "server": config.server,
         "maxFeeLamports": config.max_fee_lamports,
         "language": language,
-        "tier": Value::Null,
+        "tier": config::tier_encoding(config.tier).unwrap_or_default(),
         "rules": rules,
         "params": params,
         "paramsHash": params_hash,
@@ -161,7 +170,15 @@ impl Bundle {
         if !(same("policyId", json!(self.policy_id))
             && same("network", json!(self.config.network))
             && same("wallet", json!(self.config.wallet))
-            && same("route", json!("native"))
+            && same(
+                "route",
+                config::custody_encoding(route_custody(self.config.route))?,
+            )
+            && match self.config.tier {
+                // A Native consent written before vaults existed may leave the tier out.
+                None => payload.get("tier").is_none_or(Value::is_null),
+                Some(_) => same("tier", config::tier_encoding(self.config.tier)?),
+            }
             && same(
                 "policyInstance",
                 json!(hex32::encode(&self.config.policy_instance)),
@@ -269,7 +286,7 @@ impl Runtime {
     /// The recipient's token account of the wallet's mint, as the finalized bank holds it. A
     /// payment to anything else fails on the ledger and costs the fee, so it is refused before
     /// anything is prepared or signed. Opening that account is the recipient's step.
-    fn recipient_ready(&self, wallet: &Wallet, recipient: &str) -> Result<()> {
+    pub(crate) fn recipient_ready(&self, wallet: &Wallet, recipient: &str) -> Result<Address> {
         let at: Address = recipient
             .parse()
             .map_err(|_| Error::usage("The recipient is not a Solana address"))?;
@@ -297,7 +314,9 @@ impl Runtime {
             )));
         }
         match account.data[108] {
-            1 => Ok(()),
+            1 => Ok(Address::new_from_array(
+                account.data[32..64].try_into().expect("32 bytes"),
+            )),
             2 => Err(refused(
                 "is frozen by its mint's freeze authority and can receive nothing".into(),
             )),
@@ -311,6 +330,9 @@ impl Runtime {
         wallet: &Wallet,
         accounting: Option<&Accounting>,
     ) -> Result<Snapshot> {
+        if config.route == Route::Vault {
+            return self.vault_observed(config, accounting);
+        }
         // The server keeps the counters of a Native wallet: the ledger holds none.
         let accounting = accounting.cloned().ok_or_else(|| {
             Error::config("A Native wallet requires the server's own account of its usage")
@@ -329,6 +351,7 @@ impl Runtime {
             delegate: held.delegate.map(|delegate| delegate.to_string()),
             allowance: held.allowance,
             balance: held.balance,
+            vault: None,
         };
         Ok(Snapshot {
             accounting,
@@ -376,10 +399,15 @@ impl Runtime {
         let moved = match transfer {
             Some((wallet, config, request)) if !finalized.failed => {
                 let keys = payment::account_keys(message)?;
-                let recipient: Address = request
-                    .recipient
-                    .parse()
-                    .map_err(|_| differs("the recipient"))?;
+                // A vault payment credits the associated token account of the payee it names.
+                let recipient: Address = match config.route {
+                    Route::Native => request
+                        .recipient
+                        .parse()
+                        .map_err(|_| differs("the recipient"))?,
+                    Route::Vault => Self::vault_destination(config, &request.recipient)
+                        .map_err(|_| differs("the recipient"))?,
+                };
                 let change = |account: &Address| {
                     let index = keys.iter().position(|key| key == account)?;
                     finalized
@@ -388,7 +416,7 @@ impl Runtime {
                         .find(|balance| balance.index == index && balance.mint == wallet.mint)
                         .map(|balance| (balance.before, balance.after))
                 };
-                let (before, after) = change(&wallet.token_account())
+                let (before, after) = change(&config.token_account()?)
                     .ok_or_else(|| differs("the wallet's balance"))?;
                 let debit = before
                     .checked_sub(after)
@@ -508,7 +536,11 @@ impl RuntimeProvider for Runtime {
                 "The wallet profile names another server than the configured authority",
             ));
         }
-        if self.held(&wallet)?.is_none() {
+        let closed = match bundle.config.route {
+            Route::Native => self.held(&wallet)?.is_none(),
+            Route::Vault => self.vault_held(&bundle.config)?.is_none(),
+        };
+        if closed {
             return Err(Error::config("The wallet's token account is closed"));
         }
         let raw = |text: String| {
@@ -551,7 +583,7 @@ impl RuntimeProvider for Runtime {
             units: units(amount)?,
         };
         // The message is built once here, so a request that cannot become a payment is refused.
-        payment_message(&wallet, &config, &request, solana_hash::Hash::default())?;
+        check_request(&wallet, &config, &request)?;
         Ok(RequestPacket(packet(self.network, &request)?))
     }
 
@@ -562,7 +594,7 @@ impl RuntimeProvider for Runtime {
         if request.policy_instance != config.policy_instance {
             return Err(Error::usage("The request belongs to another installation"));
         }
-        payment_message(&wallet, &config, &request, solana_hash::Hash::default())?;
+        check_request(&wallet, &config, &request)?;
         let raw = std::str::from_utf8(bytes)
             .ok()
             .and_then(|text| RawValue::from_string(text.into()).ok())
@@ -583,6 +615,9 @@ impl RuntimeProvider for Runtime {
         if request.policy_instance != config.policy_instance {
             return Err(Error::usage("The request belongs to another installation"));
         }
+        // The policy evaluates the recipient that the request names, with no ledger read: a
+        // Native wallet's is the token account that it credits, a vault's the payee's wallet
+        // address, the owner of the destination that the vault's rules read.
         Ok(Action::Transfer {
             recipient: request.recipient,
             units: i128::from(request.units),
@@ -591,7 +626,10 @@ impl RuntimeProvider for Runtime {
 
     /// A Native wallet has no code: it is present while its token account is.
     fn resources(&self, i: &Installation) -> Result<Resources> {
-        let (_, wallet) = self.config(i)?;
+        let (config, wallet) = self.config(i)?;
+        if config.route == Route::Vault {
+            return self.vault_resources(&config);
+        }
         Ok(Resources {
             code_present: true,
             wallet_present: self.held(&wallet)?.is_some(),
@@ -636,6 +674,9 @@ impl RuntimeProvider for Runtime {
             return Err(Error::usage("The payment's validity is already over"));
         }
         day_end(v.now)?;
+        if config.route == Route::Vault {
+            return self.vault_prepare(&config, request, a, v);
+        }
         let snapshot = self.observed(&config, &wallet, a)?;
         if snapshot.paused {
             return Err(Error::usage(
@@ -644,7 +685,7 @@ impl RuntimeProvider for Runtime {
         }
         self.recipient_ready(&wallet, &request.recipient)?;
         let recent = self.chain.recent()?;
-        let message = payment_message(&wallet, &config, &request, recent.blockhash)?;
+        let message = payment_message(&wallet, &config, &request, recent.blockhash, None)?;
         packets::prepared(&PreparedDoc {
             version: 1,
             request_hash: request_hash(&request)?,
@@ -656,6 +697,7 @@ impl RuntimeProvider for Runtime {
             expires_at: v.expires_at.min(v.now + MAX_VALIDITY_SECS),
             config,
             request,
+            vault: None,
         })
     }
 
@@ -702,6 +744,10 @@ impl RuntimeProvider for Runtime {
     /// blockhash, and the wallet can still pay it.
     fn revalidate(&self, i: &Installation, p: &Prepared, now: u64) -> Result<Prepared> {
         let (doc, wallet, _) = self.prepared_doc(i, p)?;
+        if doc.vault.is_some() {
+            self.vault_revalidate(&doc, now)?;
+            return Ok(p.clone());
+        }
         if now >= doc.expires_at || self.chain.bank()?.height > doc.last_valid_block_height {
             return Err(Error::usage("The prepared payment expired"));
         }
@@ -726,6 +772,10 @@ impl RuntimeProvider for Runtime {
         let (doc, wallet, message) = self.prepared_doc(i, p)?;
         if now >= doc.expires_at {
             return Err(Error::usage("The prepared payment expired"));
+        }
+        // A vault payment binds the vault's state: it is signed only while the ledger holds it.
+        if doc.vault.is_some() {
+            self.vault_revalidate(&doc, now)?;
         }
         day_end(now)?;
         let key = if s.identity() == doc.config.agent {
@@ -854,7 +904,8 @@ impl RuntimeProvider for Runtime {
             return Ok(false);
         }
         let since = doc.created_at.saturating_sub(HISTORY_CLOCK_MARGIN_SECS);
-        for signature in self.chain.history(&wallet.token_account(), since)? {
+        let _ = wallet;
+        for signature in self.chain.history(&doc.config.token_account()?, since)? {
             let finalized = self.chain.transaction(&signature)?.ok_or_else(|| {
                 Error::uncertain(
                     "The ledger lists a transaction of the wallet that it does not return; the lapse is not proven",
@@ -922,7 +973,7 @@ impl RuntimeProvider for Runtime {
         };
         // The fee of a payment is fixed when it is built; the ceiling must cover it and stay
         // within what the installation allows.
-        if ceiling.max_fee_units < u128::from(fee(2, packets::PAYMENT_BUDGET))
+        if ceiling.max_fee_units < u128::from(fee(2, packets::payment_budget(&config)))
             || ceiling.max_fee_units > u128::from(config.max_fee_lamports)
         {
             return Err(Error::usage(
@@ -953,6 +1004,9 @@ impl RuntimeProvider for Runtime {
         now: u64,
     ) -> Result<OwnerPacket> {
         let (config, wallet) = self.config(i)?;
+        if config.route == Route::Vault {
+            return self.vault_prepare_owner(&config, a, fee_limit, now);
+        }
         if fee_limit < config::MIN_FEE_LAMPORTS {
             return Err(Error::usage(
                 "The fee limit is below the fee of one owner signature",
@@ -1159,8 +1213,67 @@ impl RuntimeProvider for Runtime {
     }
 
     fn wallet_closed(&self, i: &Installation) -> Result<bool> {
-        let (_, wallet) = self.config(i)?;
+        let (config, wallet) = self.config(i)?;
+        if config.route == Route::Vault {
+            return Ok(self.vault_held(&config)?.is_none());
+        }
         Ok(self.held(&wallet)?.is_none())
+    }
+
+    /// A vault's params change by an owner step at its next version. A Native wallet's params
+    /// are the server's: a new policy is approved by the owner, not written to the ledger.
+    fn prepare_params_update(
+        &self,
+        i: &Installation,
+        update: &allowit_core::vendor::runtime::ParamsUpdate,
+        fee_limit: u64,
+        now: u64,
+    ) -> Result<OwnerPacket> {
+        let (config, _) = self.config(i)?;
+        if config.route != Route::Vault {
+            return Err(unsupported(
+                "keeps its params on the server: the owner approves a new policy",
+            ));
+        }
+        self.vault_prepare_params_update(&config, update, fee_limit, now)
+    }
+
+    /// The vault program is immutable and deployed once per network: no code to upload. A
+    /// vault installation names it by its hash, and the creation by its address.
+    fn prepare_code_within(
+        &self,
+        i: &Installation,
+        code: &[u8],
+        _: u64,
+        _: u64,
+    ) -> Result<Option<Signed>> {
+        let (config, _) = self.config(i)?;
+        let vault = config.vault()?.ok_or_else(|| unsupported("has no code"))?;
+        if !code.is_empty() && <[u8; 32]>::from(Sha256::digest(code)) != config.module_digest {
+            return Err(Error::usage(
+                "The code is not the vault program that the installation names",
+            ));
+        }
+        if self
+            .chain
+            .account(&vault.program)?
+            .is_none_or(|program| program.data.is_empty())
+        {
+            return Err(Error::config(
+                "The vault program is not on this network; the rail deploys none",
+            ));
+        }
+        Ok(None)
+    }
+
+    fn prepare_code_until(
+        &self,
+        i: &Installation,
+        code: &[u8],
+        max_fee: u64,
+        validity: Validity,
+    ) -> Result<Option<Signed>> {
+        self.prepare_code_within(i, code, max_fee, validity.now)
     }
 
     fn prepare_close(&self, i: &Installation, fee_limit: u64, now: u64) -> Result<OwnerPacket> {
