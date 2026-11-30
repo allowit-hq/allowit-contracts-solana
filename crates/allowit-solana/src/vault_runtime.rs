@@ -3,9 +3,11 @@
 //! The server evaluates the whole policy before it prepares, as for a Native wallet, and the
 //! vault program runs the transfer: it checks the agent's and the server's signatures, the
 //! pause, the state's nonce, version and creation slot, the expiry and, for Standard, the stored
-//! standard rules again. The recipient that a policy evaluates is the owner of the destination
-//! token account, because that is what the vault's rules read on chain; the payment still names
-//! the token account that it credits.
+//! standard rules again. A vault payment names the payee's wallet address, and that address is
+//! the recipient that a policy evaluates: the vault's rules read the owner of the destination
+//! token account on chain. The destination is the address's associated token account of the
+//! wallet's mint, so the request alone fixes both, and no ledger read stands between what the
+//! policy evaluated and what the payment credits.
 //!
 //! A prepared payment binds the vault's nonce. The vault takes one payment per nonce, so a second
 //! payment prepared against the same state fails on chain as stale; it is refused before signing
@@ -18,7 +20,7 @@ use crate::packets::{
     self, OwnerDoc, PreparedDoc, Request, SnapshotDoc, VaultBinding, VaultSeen, message_hash,
     packet, payment_message, request_hash,
 };
-use crate::runtime::{MAX_VALIDITY_SECS, Runtime, day_end};
+use crate::runtime::{MAX_VALIDITY_SECS, OPERATION_REFUSED, Runtime, day_end};
 use crate::vault::{self, VaultState};
 use allowit_core::vendor::{
     error::{Error, Result},
@@ -135,15 +137,56 @@ impl Runtime {
         })
     }
 
-    /// The recipient that a policy evaluates for a payment to the token account `destination`:
-    /// its owner, as the vault reads it.
-    pub(crate) fn vault_recipient(
+    /// The token account that a vault payment to the wallet address `recipient` credits: the
+    /// address's associated token account of the wallet's mint.
+    pub(crate) fn vault_destination(config: &WalletConfig, recipient: &str) -> Result<Address> {
+        let payee: Address = recipient
+            .parse()
+            .map_err(|_| Error::usage("The recipient is not a Solana address"))?;
+        Ok(vault::associated_token_account(
+            &payee,
+            &config.roles()?.mint,
+        ))
+    }
+
+    /// Before a vault payment to the wallet address `recipient` is prepared or signed: its
+    /// destination is a ready token account of the mint and `recipient` owns it, which is what
+    /// the vault's rules read on chain. A token account in place of the wallet address is
+    /// refused by name.
+    pub(crate) fn vault_recipient_ready(
         &self,
         config: &WalletConfig,
-        destination: &str,
-    ) -> Result<String> {
+        recipient: &str,
+    ) -> Result<Address> {
         let wallet = config.roles()?;
-        Ok(self.recipient_ready(&wallet, destination)?.to_string())
+        let destination = Self::vault_destination(config, recipient)?;
+        let refused = |what: &str| {
+            Error::coded(
+                OPERATION_REFUSED,
+                format!("The recipient {recipient} {what}. Nothing was signed."),
+            )
+            .with_details(serde_json::json!({
+                "reason": "recipient_token_account",
+                "recipient": recipient,
+                "destination": destination.to_string(),
+            }))
+        };
+        let payee: Address = recipient.parse().expect("parsed above");
+        if self
+            .chain
+            .account(&payee)?
+            .is_some_and(|account| account.owner == TOKEN_PROGRAM)
+        {
+            return Err(refused(
+                "is a token account. A payment from this wallet names the payee's wallet address and goes to that address's associated token account",
+            ));
+        }
+        if self.recipient_ready(&wallet, &destination.to_string())? != payee {
+            return Err(refused(
+                "does not own its associated token account: the account has another owner",
+            ));
+        }
+        Ok(destination)
     }
 
     /// A vault is present while its state is; its code is the program, immutable.
@@ -181,7 +224,8 @@ impl Runtime {
                 held.balance
             )));
         }
-        let recipient_owner = self.vault_recipient(config, &request.recipient)?;
+        self.vault_recipient_ready(config, &request.recipient)?;
+        let recipient_owner = request.recipient.clone();
         let recent = self.chain.recent()?;
         let expires_at = v.expires_at.min(v.now + MAX_VALIDITY_SECS);
         let binding = VaultBinding {
@@ -209,7 +253,7 @@ impl Runtime {
 
     /// Before anyone signs a vault payment: in time, on a live blockhash, the vault still at
     /// the nonce, version and creation slot that the payment binds, not paused, with the balance
-    /// for it, and the destination still owned by the recipient that the policy evaluated.
+    /// for it, and the destination still ready and owned by the recipient that the request names.
     pub(crate) fn vault_revalidate(&self, doc: &PreparedDoc, now: u64) -> Result<()> {
         if now >= doc.expires_at || self.chain.bank()?.height > doc.last_valid_block_height {
             return Err(Error::usage("The prepared payment expired"));
@@ -232,11 +276,12 @@ impl Runtime {
                 "The vault's balance no longer covers the payment",
             ));
         }
-        if self.vault_recipient(&doc.config, &doc.request.recipient)? != binding.recipient_owner {
-            return Err(Error::uncertain(
-                "The destination token account changed its owner before signing",
+        if binding.recipient_owner != doc.request.recipient {
+            return Err(Error::config(
+                "The prepared payment binds another recipient than its request",
             ));
         }
+        self.vault_recipient_ready(&doc.config, &doc.request.recipient)?;
         Ok(())
     }
 }

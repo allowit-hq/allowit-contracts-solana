@@ -64,7 +64,8 @@ pub struct Request {
 
 /// What a vault payment binds of the vault, as the server read it before preparing: the
 /// state's nonce, version and creation slot, the time from which the vault refuses it, and the
-/// owner of the destination token account, which is the recipient that the policy evaluates.
+/// payee that the request names: the owner of the destination token account, which is the
+/// recipient that the policy evaluates.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VaultBinding {
@@ -254,7 +255,10 @@ pub fn payment_message(
         .map_err(|_| bad("the recipient is not an address"))?;
     if let Some(vault) = config.vault()? {
         let binding = binding.ok_or_else(|| bad("a vault payment names what it binds"))?;
-        if recipient == vault.token_account() || recipient == vault.state() {
+        // A vault payment names the payee's wallet address. Its destination is that address's
+        // associated token account of the wallet's mint, and the policy evaluates the address.
+        let destination = crate::vault::associated_token_account(&recipient, &wallet.mint);
+        if destination == vault.token_account() || recipient == vault.state() {
             return Err(Error::usage(
                 "A payment goes to another account than the wallet's own",
             ));
@@ -262,10 +266,9 @@ pub fn payment_message(
         if request.units == 0 {
             return Err(Error::usage("A payment moves a positive amount"));
         }
-        binding
-            .recipient_owner
-            .parse::<Address>()
-            .map_err(|_| bad("the recipient's owner is not an address"))?;
+        if binding.recipient_owner != request.recipient {
+            return Err(bad("the payment binds another recipient than its request"));
+        }
         let expires_at =
             i64::try_from(binding.expires_at).map_err(|_| bad("the vault's expiry"))?;
         let budget = VAULT_PAYMENT_BUDGET;
@@ -275,7 +278,7 @@ pub fn payment_message(
             vault.execute(
                 &wallet.agent,
                 &wallet.server,
-                &recipient,
+                &destination,
                 request.units,
                 binding.bound(),
                 expires_at,
@@ -311,7 +314,7 @@ pub fn check_request(wallet: &Wallet, config: &WalletConfig, request: &Request) 
         version: 0,
         created_slot: 0,
         expires_at: 0,
-        recipient_owner: config.owner.clone(),
+        recipient_owner: request.recipient.clone(),
     });
     payment_message(
         wallet,
@@ -489,7 +492,8 @@ impl PacketProvider for Packets {
             transaction_hash: prepared.transaction_hash,
             debit_units: i128::from(prepared.request.units),
             request_hash: prepared.request_hash,
-            // The recipient that the policy evaluated: a vault's is the destination's owner.
+            // The recipient that the policy evaluated: a vault's is the payee's wallet address,
+            // the owner of the destination, which is also what its request names.
             debit: debit(
                 &prepared.config,
                 prepared

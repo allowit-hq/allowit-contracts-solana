@@ -103,7 +103,8 @@ fn vault_fixture(balance: u64) -> VaultFixture {
     )
     .unwrap();
     let payee_owner = Address::new_from_array([7; 32]);
-    let payee = Address::new_from_array([8; 32]);
+    // The payee's token account is its associated one: a payment names the payee's address.
+    let payee = vault::associated_token_account(&payee_owner, &mint);
     let account = token_account(&svm, &mint, &payee_owner);
     svm.set_account(payee, account).unwrap();
     let source = STANDARD_SOURCE;
@@ -228,7 +229,7 @@ impl VaultFixture {
     fn signed(&self, i: &Installation, id: u8, units: u64) -> (Prepared, Signed) {
         let accounting = Accounting::default();
         let action = Action::Transfer {
-            recipient: self.payee.to_string(),
+            recipient: self.payee_owner.to_string(),
             units: i128::from(units),
         };
         let request = self
@@ -269,14 +270,44 @@ fn a_vault_payment_passes_every_step_and_settles_what_the_vault_moved() {
     let snapshot = f.runtime.snapshot(&i, Some(&accounting)).unwrap();
     assert!(!snapshot.paused);
 
-    // The policy evaluates the owner of the destination, as the vault's rules read it.
+    // A request that names the token account in place of the payee's address is refused before
+    // anything is prepared, by name.
+    let refused = f
+        .runtime
+        .request(
+            &i,
+            [3; 32],
+            Action::Transfer {
+                recipient: f.payee.to_string(),
+                units: i128::from(2 * TOKEN),
+            },
+            Some(&accounting),
+        )
+        .and_then(|request| {
+            f.runtime.prepare(
+                &i,
+                &request,
+                &Terms::default(),
+                Some(&accounting),
+                f.validity(),
+            )
+        })
+        .unwrap_err();
+    assert!(
+        refused.message.contains("is a token account"),
+        "{}",
+        refused.message
+    );
+
+    // The request names the payee's address. The policy evaluates that address, the owner of
+    // the destination that the vault's rules read, and the action needs no ledger read.
     let request = f
         .runtime
         .request(
             &i,
             [4; 32],
             Action::Transfer {
-                recipient: f.payee.to_string(),
+                recipient: f.payee_owner.to_string(),
                 units: i128::from(2 * TOKEN),
             },
             Some(&accounting),
@@ -353,7 +384,7 @@ fn the_vault_takes_one_payment_per_nonce_and_enforces_its_rules_again() {
             &i,
             [2; 32],
             Action::Transfer {
-                recipient: f.payee.to_string(),
+                recipient: f.payee_owner.to_string(),
                 units: i128::from(TOKEN),
             },
             Some(&accounting),
@@ -399,7 +430,7 @@ fn the_vault_takes_one_payment_per_nonce_and_enforces_its_rules_again() {
             &i,
             [5; 32],
             Action::Transfer {
-                recipient: f.payee.to_string(),
+                recipient: f.payee_owner.to_string(),
                 units: i128::from(10 * TOKEN),
             },
             Some(&accounting),
@@ -417,6 +448,54 @@ fn the_vault_takes_one_payment_per_nonce_and_enforces_its_rules_again() {
             .is_err()
     );
 
+    // The payee's token account gets another owner after a payment is prepared: the payment is
+    // refused at signing, and so is a new one, while the policy evaluated the payee alone.
+    let (pending, _) = f.signed(&i, 8, TOKEN);
+    let kept = {
+        let mut state = f.chain.0.lock().unwrap();
+        let kept = state.svm.get_account(&f.payee).unwrap();
+        let mut moved = kept.clone();
+        moved.data[32..64].copy_from_slice(&[9; 32]);
+        state.svm.set_account(f.payee, moved).unwrap();
+        kept
+    };
+    let error = f.runtime.revalidate(&i, &pending, NOW).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("does not own its associated token account"),
+        "{}",
+        error.message
+    );
+    let again = f.runtime.request(
+        &i,
+        [9; 32],
+        Action::Transfer {
+            recipient: f.payee_owner.to_string(),
+            units: i128::from(TOKEN),
+        },
+        Some(&accounting),
+    );
+    assert!(
+        again
+            .and_then(|request| f.runtime.prepare(
+                &i,
+                &request,
+                &Terms::default(),
+                Some(&accounting),
+                f.validity()
+            ))
+            .is_err()
+    );
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .set_account(f.payee, kept)
+        .unwrap();
+    f.runtime.revalidate(&i, &pending, NOW).unwrap();
+
     // The owner pauses: nothing is prepared, and a payment prepared before is refused at signing.
     let (pending, _) = f.signed(&i, 6, TOKEN);
     let version = f.state().version;
@@ -427,7 +506,7 @@ fn the_vault_takes_one_payment_per_nonce_and_enforces_its_rules_again() {
         &i,
         [7; 32],
         Action::Transfer {
-            recipient: f.payee.to_string(),
+            recipient: f.payee_owner.to_string(),
             units: i128::from(TOKEN),
         },
         Some(&accounting),

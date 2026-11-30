@@ -121,7 +121,8 @@ fn owner_step(runtime: &Runtime, owner: &KeySigner, packet: &OwnerPacket, what: 
     panic!("{what} was not finalized within two minutes");
 }
 
-/// The agent and the server pay `units` to `to` through the runtime; the receipt's status.
+/// The agent and the server pay `units` to the wallet address `to` through the runtime, into
+/// its associated token account; the receipt's status.
 fn pay(
     runtime: &Runtime,
     installed: &Installation,
@@ -357,7 +358,7 @@ fn a_standard_vault_lives_its_whole_life_on_devnet() {
         &imported,
         &agent,
         &server,
-        &owner_ata,
+        &key(&owner),
         USDC / 20,
         &format!("pay-{run}"),
     );
@@ -370,7 +371,7 @@ fn a_standard_vault_lives_its_whole_life_on_devnet() {
         &imported,
         &agent,
         &server,
-        &owner_ata,
+        &key(&owner),
         USDC * 3 / 20,
         &format!("over-{run}"),
     );
@@ -398,7 +399,7 @@ fn a_standard_vault_lives_its_whole_life_on_devnet() {
                 &imported,
                 Sha256::digest(format!("paused-{run}")).into(),
                 Action::Transfer {
-                    recipient: owner_ata.to_string(),
+                    recipient: key(&owner).to_string(),
                     units: 1,
                 },
                 Some(&Accounting::default()),

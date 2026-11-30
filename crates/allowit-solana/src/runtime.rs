@@ -399,10 +399,15 @@ impl Runtime {
         let moved = match transfer {
             Some((wallet, config, request)) if !finalized.failed => {
                 let keys = payment::account_keys(message)?;
-                let recipient: Address = request
-                    .recipient
-                    .parse()
-                    .map_err(|_| differs("the recipient"))?;
+                // A vault payment credits the associated token account of the payee it names.
+                let recipient: Address = match config.route {
+                    Route::Native => request
+                        .recipient
+                        .parse()
+                        .map_err(|_| differs("the recipient"))?,
+                    Route::Vault => Self::vault_destination(config, &request.recipient)
+                        .map_err(|_| differs("the recipient"))?,
+                };
                 let change = |account: &Address| {
                     let index = keys.iter().position(|key| key == account)?;
                     finalized
@@ -605,13 +610,11 @@ impl RuntimeProvider for Runtime {
         if request.policy_instance != config.policy_instance {
             return Err(Error::usage("The request belongs to another installation"));
         }
-        // A vault's rules read the owner of the destination token account: so does the policy.
-        let recipient = match config.route {
-            Route::Native => request.recipient,
-            Route::Vault => self.vault_recipient(&config, &request.recipient)?,
-        };
+        // The policy evaluates the recipient that the request names, with no ledger read: a
+        // Native wallet's is the token account that it credits, a vault's the payee's wallet
+        // address, the owner of the destination that the vault's rules read.
         Ok(Action::Transfer {
-            recipient,
+            recipient: request.recipient,
             units: i128::from(request.units),
         })
     }
