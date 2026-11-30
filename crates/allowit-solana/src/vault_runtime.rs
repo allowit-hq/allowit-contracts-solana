@@ -149,44 +149,47 @@ impl Runtime {
         ))
     }
 
-    /// Before a vault payment to the wallet address `recipient` is prepared or signed: its
-    /// destination is a ready token account of the mint and `recipient` owns it, which is what
-    /// the vault's rules read on chain. A token account in place of the wallet address is
-    /// refused by name.
-    pub(crate) fn vault_recipient_ready(
+    /// Whether the wallet address `recipient` owns its destination, which is what the vault's
+    /// rules read on chain. The destination must be a ready token account of the mint: any
+    /// other state is refused. The payee's own account is read only when its destination is
+    /// not ready, to name a token account that stands in place of the wallet address.
+    pub(crate) fn vault_recipient_owns(
         &self,
         config: &WalletConfig,
         recipient: &str,
-    ) -> Result<Address> {
+    ) -> Result<bool> {
         let wallet = config.roles()?;
         let destination = Self::vault_destination(config, recipient)?;
-        let refused = |what: &str| {
-            Error::coded(
-                OPERATION_REFUSED,
-                format!("The recipient {recipient} {what}. Nothing was signed."),
-            )
-            .with_details(serde_json::json!({
-                "reason": "recipient_token_account",
-                "recipient": recipient,
-                "destination": destination.to_string(),
-            }))
-        };
         let payee: Address = recipient.parse().expect("parsed above");
-        if self
-            .chain
-            .account(&payee)?
-            .is_some_and(|account| account.owner == TOKEN_PROGRAM)
-        {
-            return Err(refused(
-                "is a token account. A payment from this wallet names the payee's wallet address and goes to that address's associated token account",
-            ));
+        match self.recipient_ready(&wallet, &destination.to_string()) {
+            Ok(owner) => Ok(owner == payee),
+            Err(error) => {
+                let token_account = self.chain.account(&payee).ok().flatten().is_some_and(|a| {
+                    a.owner == TOKEN_PROGRAM && a.data.len() == TOKEN_ACCOUNT_LEN as usize
+                });
+                Err(if token_account {
+                    Self::vault_recipient_refused(
+                        recipient,
+                        &destination,
+                        "is a token account. A payment from this wallet names the payee's wallet address and goes to that address's associated token account",
+                    )
+                } else {
+                    error
+                })
+            }
         }
-        if self.recipient_ready(&wallet, &destination.to_string())? != payee {
-            return Err(refused(
-                "does not own its associated token account: the account has another owner",
-            ));
-        }
-        Ok(destination)
+    }
+
+    fn vault_recipient_refused(recipient: &str, destination: &Address, what: &str) -> Error {
+        Error::coded(
+            OPERATION_REFUSED,
+            format!("The recipient {recipient} {what}. Nothing was signed."),
+        )
+        .with_details(serde_json::json!({
+            "reason": "recipient_token_account",
+            "recipient": recipient,
+            "destination": destination.to_string(),
+        }))
     }
 
     /// A vault is present while its state is; its code is the program, immutable.
@@ -224,7 +227,13 @@ impl Runtime {
                 held.balance
             )));
         }
-        self.vault_recipient_ready(config, &request.recipient)?;
+        if !self.vault_recipient_owns(config, &request.recipient)? {
+            return Err(Self::vault_recipient_refused(
+                &request.recipient,
+                &Self::vault_destination(config, &request.recipient)?,
+                "does not own its associated token account: the account has another owner",
+            ));
+        }
         let recipient_owner = request.recipient.clone();
         let recent = self.chain.recent()?;
         let expires_at = v.expires_at.min(v.now + MAX_VALIDITY_SECS);
@@ -281,7 +290,11 @@ impl Runtime {
                 "The prepared payment binds another recipient than its request",
             ));
         }
-        self.vault_recipient_ready(&doc.config, &doc.request.recipient)?;
+        if !self.vault_recipient_owns(&doc.config, &doc.request.recipient)? {
+            return Err(Error::uncertain(
+                "The payee's token account changed its owner before signing",
+            ));
+        }
         Ok(())
     }
 }

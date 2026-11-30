@@ -258,7 +258,10 @@ pub fn payment_message(
         // A vault payment names the payee's wallet address. Its destination is that address's
         // associated token account of the wallet's mint, and the policy evaluates the address.
         let destination = crate::vault::associated_token_account(&recipient, &wallet.mint);
-        if destination == vault.token_account() || recipient == vault.state() {
+        if destination == vault.token_account()
+            || recipient == vault.state()
+            || recipient == vault.token_account()
+        {
             return Err(Error::usage(
                 "A payment goes to another account than the wallet's own",
             ));

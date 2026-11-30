@@ -460,10 +460,9 @@ fn the_vault_takes_one_payment_per_nonce_and_enforces_its_rules_again() {
         kept
     };
     let error = f.runtime.revalidate(&i, &pending, NOW).unwrap_err();
+    assert_eq!(error.code, 5, "uncertain: {}", error.message);
     assert!(
-        error
-            .message
-            .contains("does not own its associated token account"),
+        error.message.contains("changed its owner before signing"),
         "{}",
         error.message
     );
@@ -476,17 +475,35 @@ fn the_vault_takes_one_payment_per_nonce_and_enforces_its_rules_again() {
         },
         Some(&accounting),
     );
-    assert!(
-        again
-            .and_then(|request| f.runtime.prepare(
+    let error = again
+        .and_then(|request| {
+            f.runtime.prepare(
                 &i,
                 &request,
                 &Terms::default(),
                 Some(&accounting),
-                f.validity()
-            ))
-            .is_err()
+                f.validity(),
+            )
+        })
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("does not own its associated token account"),
+        "{}",
+        error.message
     );
+    // The vault's token account is no payee: refused as the request is made.
+    let own = f.runtime.request(
+        &i,
+        [10; 32],
+        Action::Transfer {
+            recipient: f.vault.token_account().to_string(),
+            units: i128::from(TOKEN),
+        },
+        Some(&accounting),
+    );
+    assert!(own.is_err());
     f.chain
         .0
         .lock()

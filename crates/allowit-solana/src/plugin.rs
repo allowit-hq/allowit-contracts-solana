@@ -196,7 +196,10 @@ pub static FORMATS: Formats = Formats {
     account: (signer_address, "a base58 Solana address of a key"),
     wallet: (any_address, "a base58 Solana address"),
     wallet_error,
-    recipient: (any_address, "a base58 Solana token account address"),
+    recipient: (
+        any_address,
+        "a base58 Solana address: the payee's token account for a Native wallet, the payee's wallet address for a vault",
+    ),
     token: (any_address, "a base58 Solana mint address"),
     // A Solana wallet signs the bytes of a text, not a digest of it: see `MESSAGES`. This is the
     // 32-byte name of a text for hosts that key a statement by one.
