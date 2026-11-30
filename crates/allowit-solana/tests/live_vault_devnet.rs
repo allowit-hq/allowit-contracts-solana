@@ -159,9 +159,10 @@ fn pay(
         )
     });
     retry(|| runtime.revalidate(installed, &prepared, t));
+    // Signing reads the vault first: a read that the public RPC refuses is asked again.
     let signatures = [
-        runtime.sign(installed, &prepared, agent, t).unwrap(),
-        runtime.sign(installed, &prepared, server, t).unwrap(),
+        retry(|| runtime.sign(installed, &prepared, agent, t)),
+        retry(|| runtime.sign(installed, &prepared, server, t)),
     ];
     let signed = runtime
         .authorize(installed, &prepared, &signatures, t)
@@ -298,6 +299,7 @@ fn a_standard_vault_lives_its_whole_life_on_devnet() {
         .unwrap();
     let config = WalletConfig::decode(installed.native_document()).unwrap();
     let v = config.vault().unwrap().unwrap();
+    println!("run    {run}");
     println!("owner  {}", owner.identity());
     println!("agent  {}", agent.identity());
     println!("server {}", server.identity());
@@ -418,17 +420,14 @@ fn a_standard_vault_lives_its_whole_life_on_devnet() {
     assert_eq!(tokens(&ledger, &owner_ata), before + USDC / 5);
 }
 
-/// Close the vault that an interrupted run left: `ALLOWIT_LIVE_VAULT_RUN` names the run, as its
-/// payment ids print it (`pay-<run>`). Its balance and lamports return to the owner.
+/// Close the vault that an interrupted run left: `ALLOWIT_LIVE_VAULT_RUN` names the run, as the
+/// run prints it, or `ALLOWIT_LIVE_VAULT` names the vault's address, and the run of the last day
+/// that made it is found. Its balance and lamports return to the owner.
 #[test]
-#[ignore = "live: needs ALLOWIT_LIVE_RPC, ALLOWIT_LIVE_OWNER_SEED and ALLOWIT_LIVE_VAULT_RUN"]
+#[ignore = "live: needs ALLOWIT_LIVE_RPC, ALLOWIT_LIVE_OWNER_SEED and ALLOWIT_LIVE_VAULT_RUN or ALLOWIT_LIVE_VAULT"]
 fn the_vault_of_an_interrupted_run_closes() {
     let endpoint = std::env::var("ALLOWIT_LIVE_RPC").expect("ALLOWIT_LIVE_RPC");
     let seed_file = std::env::var("ALLOWIT_LIVE_OWNER_SEED").expect("ALLOWIT_LIVE_OWNER_SEED");
-    let run: u64 = std::env::var("ALLOWIT_LIVE_VAULT_RUN")
-        .expect("ALLOWIT_LIVE_VAULT_RUN")
-        .parse()
-        .unwrap();
     let text = std::fs::read_to_string(seed_file).unwrap();
     let seed: [u8; 32] = (0..32)
         .map(|i| u8::from_str_radix(&text.trim()[2 * i..2 * i + 2], 16).unwrap())
@@ -445,9 +444,27 @@ fn the_vault_of_an_interrupted_run_closes() {
         Arc::new(Rpc(PLUGIN.connect(DEVNET, &endpoint).unwrap())),
     )
     .unwrap();
-    let installed = PLUGIN
-        .install(installation(&owner, &agent, &server, run))
-        .unwrap();
+    let install = |run: u64| {
+        PLUGIN
+            .install(installation(&owner, &agent, &server, run))
+            .unwrap()
+    };
+    let run: u64 = match std::env::var("ALLOWIT_LIVE_VAULT_RUN") {
+        Ok(run) => run.parse().unwrap(),
+        Err(_) => {
+            let vault = std::env::var("ALLOWIT_LIVE_VAULT")
+                .expect("ALLOWIT_LIVE_VAULT_RUN or ALLOWIT_LIVE_VAULT");
+            let end = now();
+            (end - 86_400..=end)
+                .rev()
+                .find(|run| {
+                    let config = WalletConfig::decode(install(*run).native_document()).unwrap();
+                    config.vault().unwrap().unwrap().state().to_string() == vault
+                })
+                .expect("no run of the last day made this vault")
+        }
+    };
+    let installed = install(run);
     if retry(|| runtime.wallet_closed(&installed)) {
         println!("the vault of run {run} is closed already");
         return;
