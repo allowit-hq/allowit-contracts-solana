@@ -1128,12 +1128,29 @@ impl RuntimeProvider for Runtime {
         })
     }
 
-    /// The lapse of a signed owner step: no status at a finalized height past its blockhash.
+    /// The lapse of a signed owner step: no status at a finalized height past its blockhash,
+    /// and the owner's own finalized history proves that the step never ran. The hosts discard
+    /// a lapsed step and may prepare it again, and a refill or a withdrawal would then take
+    /// effect twice: a node that keeps a short history answers no status for a step that ran.
+    /// Every owner step names the owner as its fee payer, so the owner's history lists it. A
+    /// history that proves nothing, or that the node refuses, is no lapse: the step stays.
     fn owner_step_lapsed(&self, p: &OwnerSigned, _: u64) -> Result<bool> {
         let (doc, _, signature) = self.owner_doc(p)?;
         let seen = self.chain.observe(&signature)?;
-        Ok(seen.status == Seen::Unknown
-            && seen.finalized_height > doc.original.last_valid_block_height)
+        if seen.status != Seen::Unknown
+            || seen.finalized_height <= doc.original.last_valid_block_height
+        {
+            return Ok(false);
+        }
+        let owner: Address = doc
+            .original
+            .owner
+            .parse()
+            .map_err(|_| Error::config("Invalid owner step"))?;
+        Ok(self
+            .chain
+            .never_ran(&signature, &owner, doc.original.last_valid_block_height)
+            .unwrap_or(false))
     }
 
     fn wallet_closed(&self, i: &Installation) -> Result<bool> {

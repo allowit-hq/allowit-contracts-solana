@@ -162,6 +162,14 @@ impl Ledger for Svm {
             finalized_height: state.height,
         })
     }
+    /// The account's history proves an absence when it lists a transaction and not this one.
+    fn never_ran(&self, signature: &[u8; 64], account: &Address, _: u64) -> Result<bool> {
+        let state = self.0.lock().unwrap();
+        Ok(state
+            .named
+            .get(account)
+            .is_some_and(|listed| !listed.is_empty() && !listed.contains(signature)))
+    }
 }
 impl Receipts for Svm {
     fn transaction(&self, signature: &[u8; 64]) -> Result<Option<Finalized>> {
