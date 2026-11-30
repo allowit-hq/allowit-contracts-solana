@@ -123,13 +123,21 @@ export declare function vaultStepHolds(facts: VaultStepFacts, action: string, in
 } | null, expected?: {
     sourceHash?: unknown;
     recipient?: unknown;
+    rules?: unknown;
+    mint?: unknown;
 } | null): boolean;
 /**
- * Whether the vault of a step is live in the finalized bank: its state account exists and the vault program owns it.
- * A deposit names only the vault's token account, which anyone can open before the vault exists or after it closed,
- * so a funding step is signed only for a live vault. An unreadable node throws: nothing is signed then.
+ * Why a step on an existing vault must not be signed, or null: read from the vault's state in the finalized bank right
+ * before the wallet signs. The state must be an ABI 3 state that the vault program holds, of the step's owner and
+ * token; a deposit names only the vault's token account, which anyone can open while no vault exists, and a deposit
+ * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
+ * installation's, which the owner reads, unless the step is the update that writes them. A Simple vault takes no
+ * rules. A creation needs no state and is not checked. An unreadable node throws: nothing is signed then.
  */
-export declare function vaultLive(network: string, facts: VaultIds, send?: Send): Promise<boolean>;
+export declare function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {
+    agent: string;
+    server: string;
+}, send?: Send): Promise<string | null>;
 /** The rules that a policy stores, one line each: the standard param and its value as the vault will read it. */
 export declare function policyLines(policy: StoredPolicy, symbol: string): string[];
 /**

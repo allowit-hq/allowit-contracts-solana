@@ -169,7 +169,11 @@ function policyFits(kind, policy) {
         return false;
     if (kind === 'simple' && policy.rules.length !== 0)
         return false;
-    return new Set(policy.rules).size === policy.rules.length && policy.rules.every((rule, i) => RULE_TYPES[rule] === policy.params[i].type);
+    // A negative limit or time is one that the vault refuses after the fee is paid, as is an operation without a name.
+    const sane = (param) => param.type === 'amount' || param.type === 'expiry' ? param.value >= 0n
+        : param.type !== 'operations' || param.value === '*' || param.value.every(name => name.length > 0);
+    return new Set(policy.rules).size === policy.rules.length
+        && policy.rules.every((rule, i) => RULE_TYPES[rule] === policy.params[i].type && sane(policy.params[i]));
 }
 /** The owner's transfer of `amount` from the owner's token account into the vault: SPL Token `TransferChecked`. */
 function depositInstruction(ids, amount) {
@@ -312,8 +316,17 @@ export function vaultStepOf(messageBytesIn, parsed, network, wallet, mint) {
 export function vaultStepHolds(facts, action, installation, expected) {
     if (!installation || installation.wallet !== facts.wallet || facts.step.kind !== action)
         return false;
+    // The token that the host states for the wallet is the token of the step: a step in another token holds nothing.
+    if (expected?.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint)
+        return false;
     const step = facts.step;
     if (step.kind === 'create_wallet' || step.kind === 'update_params') {
+        // The source hash names the reviewed source, not the rules that the vault stores. When the host states the
+        // standard rules of the reviewed policy, the step stores exactly those, in their order; the owner reads the values.
+        const rules = expected?.rules;
+        if (rules !== undefined && rules !== null
+            && !(Array.isArray(rules) && rules.length === step.policy.rules.length && rules.every((name, i) => name === STANDARD_PARAMS[step.policy.rules[i]])))
+            return false;
         return step.agent === installation.agent && step.server === installation.server
             && typeof expected?.sourceHash === 'string' && expected.sourceHash === step.policy.sourceHash;
     }
@@ -322,13 +335,30 @@ export function vaultStepHolds(facts, action, installation, expected) {
     return true;
 }
 /**
- * Whether the vault of a step is live in the finalized bank: its state account exists and the vault program owns it.
- * A deposit names only the vault's token account, which anyone can open before the vault exists or after it closed,
- * so a funding step is signed only for a live vault. An unreadable node throws: nothing is signed then.
+ * Why a step on an existing vault must not be signed, or null: read from the vault's state in the finalized bank right
+ * before the wallet signs. The state must be an ABI 3 state that the vault program holds, of the step's owner and
+ * token; a deposit names only the vault's token account, which anyone can open while no vault exists, and a deposit
+ * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
+ * installation's, which the owner reads, unless the step is the update that writes them. A Simple vault takes no
+ * rules. A creation needs no state and is not checked. An unreadable node throws: nothing is signed then.
  */
-export async function vaultLive(network, facts, send) {
+export async function vaultStepRefusal(network, facts, installation, send) {
+    if (facts.step.kind === 'create_wallet')
+        return null;
     const state = await account(network, facts.wallet, send);
-    return state !== null && state.owner === facts.program && state.data.length > 0;
+    // The state's fixed head: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
+    if (!state || state.owner !== facts.program || state.data.length < 136 || state.data[0] !== 3)
+        return 'This wallet does not exist on the network.';
+    const at = (offset) => base58(state.data.subarray(offset, offset + 32));
+    if (at(8) !== facts.owner)
+        return 'This wallet belongs to another owner.';
+    if (at(104) !== facts.mint)
+        return 'This wallet holds another token than this step names.';
+    if (facts.step.kind !== 'update_params' && (at(40) !== installation.agent || at(72) !== installation.server))
+        return 'The agent or the server of this wallet on the network differs from the ones shown.';
+    if (facts.step.kind === 'update_params' && state.data[2] === KIND_BYTES.simple && facts.step.policy.rules.length !== 0)
+        return 'A Simple wallet stores no rules.';
+    return null;
 }
 /** Decimal text of base units of a 6-decimal token, with its sign. */
 function tokens(value) {
@@ -381,6 +411,7 @@ export function describeVaultStep(facts, network) {
             'If your token account is not open, this step opens it first and you pay its deposit.'];
         case 'update_params': return [
             `Replace the rules of the wallet ${facts.wallet}. After this step its agent is ${step.agent} and its server is ${step.server}; what it recorded of earlier payments stays.`,
+            'A payment that was prepared before this step is refused by the wallet.',
             ...stored(step.policy),
         ];
     }

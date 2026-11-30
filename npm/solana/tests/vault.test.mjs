@@ -5,7 +5,7 @@ import {node, v} from './helpers.mjs';
 const {base64, unbase64, utf8} = await import('../dist/bytes.js');
 const {address, compile, instructionsOf, messageBytes, readMessage} =await import('../dist/message.js');
 const {MEMO_PROGRAM} = await import('../dist/native-wallet.js');
-const {associatedTokenAccount, policyLines, programAddress, vaultLive, vaultProgram, vaultState, vaultStepHolds, vaultStepMessage, vaultStepOf} = await import('../dist/vault.js');
+const {associatedTokenAccount, policyLines, programAddress, vaultStepRefusal, vaultProgram, vaultState, vaultStepHolds, vaultStepMessage, vaultStepOf} = await import('../dist/vault.js');
 
 const vault = v.vault;
 const ids = {program: vault.program, wallet: vault.wallet, owner: v.owner, mint: v.mint};
@@ -135,19 +135,56 @@ test('a policy that the vault would refuse, or that names a check program, is no
   assert.equal(made('update_params', 0, s => {s.policy.rules = [2, 2]; s.policy.params = [s.policy.params[0], s.policy.params[0]];}), null);
   assert.equal(made('update_params', 0, s => {s.policy.rules = [9]; s.policy.params = [s.policy.params[0]];}), null);
   assert.equal(made('update_params', 0, s => {s.policy.params.pop();}), null);
+  // A negative limit or time, and an operation without a name: the vault refuses them after the fee is paid.
+  assert.equal(made('update_params', 0, s => {s.policy.params[0] = {type: 'amount', value: -1n};}), null);
+  assert.equal(made('create_wallet', 0, s => {s.policy.params[3] = {type: 'expiry', value: -1n};}), null);
+  assert.equal(made('create_wallet', 0, s => {s.policy.params[4] = {type: 'operations', value: ['']};}), null);
   // A long operation name and a time beyond what a date holds are read and shown.
   const name = `custom:${v.recipient}.${'f'.repeat(32)}`;
   const long = made('update_params', 0, s => {s.policy.rules = [7, 8]; s.policy.params = [{type: 'expiry', value: 9_000_000_000_000_000n}, {type: 'operations', value: [name]}];});
   assert.deepEqual(policyLines(long.step.policy, 'USDC'), ['expires_at: 9000000000000000 seconds of Unix time', `operations: ${name}`]);
 });
 
-test('a funding step is for a live vault only', async () => {
-  const state = owner => ({value: {lamports: 2_000_000, owner, data: [base64(new Uint8Array(200)), 'base64']}});
-  assert.equal(await vaultLive(v.network, ids, node({getAccountInfo: state(vault.program)})), true);
-  // No account, an account of another program, and a node that cannot be read.
-  assert.equal(await vaultLive(v.network, ids, node({getAccountInfo: {value: null}})), false);
-  assert.equal(await vaultLive(v.network, ids, node({getAccountInfo: state('11111111111111111111111111111111')})), false);
-  await assert.rejects(vaultLive(v.network, ids, node({})));
+test('a step on an existing vault is signed only for the vault that the network holds', async () => {
+  // The head of a state: ABI 3, bump, kind, paused, version, then owner, agent, server and mint.
+  const state = ({abi = 3, kind = 2, owner = v.owner, agent = v.agent, server = v.server, mint = v.mint, program = vault.program} = {}) => {
+    const data = new Uint8Array(200);
+    data.set([abi, vault.bump, kind, 0, 1, 0, 0, 0]);
+    [owner, agent, server, mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
+    return node({getAccountInfo: {value: {lamports: 2_000_000, owner: program, data: [base64(data), 'base64']}}});
+  };
+  const facts = action => read(step(action).message);
+  const refusal = (action, send) => vaultStepRefusal(v.network, facts(action), installation, send);
+  for (const action of ['fund', 'pause', 'resume', 'withdraw', 'close', 'update_params']) assert.equal(await refusal(action, state()), null, action);
+  // No account, an account of another program, another ABI, and a node that cannot be read.
+  assert.match(await refusal('fund', node({getAccountInfo: {value: null}})), /does not exist/);
+  assert.match(await refusal('fund', state({program: '11111111111111111111111111111111'})), /does not exist/);
+  assert.match(await refusal('fund', state({abi: 2})), /does not exist/);
+  await assert.rejects(refusal('fund', node({})));
+  // Another owner's vault, a vault of another token, and a vault whose agent or server is not the one shown.
+  assert.match(await refusal('fund', state({owner: v.recipient})), /another owner/);
+  assert.match(await refusal('fund', state({mint: v.recipient})), /another token/);
+  assert.match(await refusal('update_params', state({mint: v.recipient})), /another token/);
+  assert.match(await refusal('resume', state({agent: v.recipient})), /differs from the ones shown/);
+  assert.match(await refusal('resume', state({server: v.recipient})), /differs from the ones shown/);
+  // The update writes the roles, so it is not held to the stored ones; a Simple vault takes no rules.
+  assert.equal(await refusal('update_params', state({agent: v.recipient})), null);
+  assert.match(await refusal('update_params', state({kind: 1})), /stores no rules/);
+  // A creation needs no state: the node is not asked.
+  assert.equal(await refusal('create_wallet', node({})), null);
+});
+
+test('a step holds only for the token and the standard rules that the host states', () => {
+  const create = read(step('create_wallet').message), fund = read(step('fund').message);
+  assert.ok(vaultStepHolds(fund, 'fund', installation, {mint: v.mint}));
+  assert.ok(!vaultStepHolds(fund, 'fund', installation, {mint: v.recipient}));
+  const rules = ['payment_limit', 'call_limit', 'destinations', 'expires_at', 'operations'];
+  assert.ok(vaultStepHolds(create, 'create_wallet', installation, {...reviewed, rules}));
+  // A rule less, a rule more and another order than the reviewed policy.
+  assert.ok(!vaultStepHolds(create, 'create_wallet', installation, {...reviewed, rules: [...rules, 'tokens']}));
+  assert.ok(!vaultStepHolds(create, 'create_wallet', installation, {...reviewed, rules: rules.slice(1)}));
+  assert.ok(!vaultStepHolds(create, 'create_wallet', installation, {...reviewed, rules: [...rules].reverse()}));
+  assert.ok(!vaultStepHolds(create, 'create_wallet', installation, {...reviewed, rules: 'payment_limit'}));
 });
 
 test('a program address is searched as Solana searches it', () => {

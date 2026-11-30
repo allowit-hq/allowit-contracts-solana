@@ -4,7 +4,7 @@ import { assets, canonicalNetwork } from '../networks.js';
 import { APPROVE_POLICY, SET_UP_WALLET, approvalMessage, installationOf, messageHash, ownerStepsOf, plainDecimal, policyApproval, setupOf, stepsHold } from '../native-wallet.js';
 import { reviewAnswer } from '../review-answer.js';
 import { remember } from '../signatures.js';
-import { describeVaultStep, vaultLive, vaultStepHolds, vaultStepOf } from '../vault.js';
+import { describeVaultStep, vaultStepHolds, vaultStepOf, vaultStepRefusal } from '../vault.js';
 import { base, emit, expiry, h } from './base.js';
 import { formatUnits, link } from './display.js';
 const failure = (error, code) => ({ code: String(error?.code ?? code), message: error instanceof Error ? error.message : String(error) });
@@ -215,14 +215,15 @@ export function ownerSignElement() {
                     rows.push(h('dt', {}, 'You pay'), h('dd', {}, vault.step.kind === 'create_wallet'
                         ? `The deposits that the network locks in the wallet's two accounts, and the network fee of ${sol(5000n)}. Closing the wallet returns the deposits.`
                         : vault.step.kind === 'update_params'
-                            ? `The network fee of ${sol(5000n)}. A longer list of rules also adds to the deposit of the wallet's account, and a shorter one returns part of it.`
+                            ? `The network fee of ${sol(5000n)}. Rules and values that take more room than the stored ones also add to the deposit of the wallet's account, and ones that take less return part of it.`
                             : `The network fee of ${sol(5000n)}.`));
-                    // A deposit names only the vault's token account: it is signed only while the vault itself exists.
-                    if (vault.step.kind === 'fund')
-                        before = async () => {
-                            if (!await vaultLive(id, vault))
-                                throw Object.assign(new Error('This wallet does not exist on the network, so a deposit could not be returned. Nothing was signed.'), { code: 'wallet_missing' });
-                        };
+                    // A step on an existing vault is signed only for the vault that the network holds: of this owner and
+                    // token, with the agent and the server that are shown.
+                    before = async () => {
+                        const refusal = await vaultStepRefusal(id, vault, stated);
+                        if (refusal)
+                            throw Object.assign(new Error(`${refusal} Nothing was signed.`), { code: 'wallet_mismatch' });
+                    };
                 }
                 else {
                     invalid();

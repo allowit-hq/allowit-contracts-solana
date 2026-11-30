@@ -99,9 +99,15 @@ owner signs and pays it alone. `owner-sign` shows such a step only when all of t
   Simple wallet, and each rule a standard param, named once, with a value of its type;
 - a withdrawal goes to `data.expected.recipient` when the host states one.
 
-A funding step names only the vault's token account, which anyone can open while no vault exists. Right before the
-wallet signs one, the element reads the vault's state from the finalized bank and refuses with `wallet_missing` when
-the vault program does not hold it, and with the node's error when the node cannot be read.
+- the step is in the token `data.expected.mint` and, for a creation or an update, stores exactly the standard rules
+  `data.expected.rules`, when the host states them. The source hash names the reviewed source, not the stored rules or
+  their values: the owner reads the values in the element.
+
+Right before the wallet signs a step on an existing vault, the element reads the vault's state from the finalized bank
+(`vaultStepRefusal`). It refuses with `wallet_mismatch` unless the vault program holds an ABI 3 state there of the
+step's owner and token, whose agent and server are the ones shown (an update writes them and is not held to the
+stored ones), and it refuses rules for a Simple vault. A node that cannot be read is an error, and nothing is signed.
+A funding step needs this most: it names only the vault's token account, which anyone can open while no vault exists.
 
 The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
 each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple` or
@@ -123,6 +129,12 @@ pnpm run test:browser    # node --test tests/*.test.mjs, against dist
 ```
 
 ## Not covered
+
+- A funding step is one SPL Token transfer, so the network cannot refuse it for a vault that closed after the element
+  read its state: the owner who closes a vault while a deposit is pending can leave that deposit in a token account
+  without a vault.
+- The element compares a vault's stored values with no reviewed values; it shows them, and binds the rule names only
+  when the host states them.
 
 - No transaction of this package has been sent to a network, and no browser wallet has signed one: the tests use a fake
   RPC node and a fake Wallet Standard wallet.

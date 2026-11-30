@@ -404,7 +404,7 @@ test('a vault step is shown in the words of its owner, only as the action and fo
   assert.match(shown(close), /Close the wallet .* whole balance moves to your token account/);
   const updated = shown(update);
   for (const line of ['Replace the rules of the wallet', 'daily_spending_limit: 8 USDC', 'operations: any operation', `Policy source hash${v.vault.sourceHash}`,
-    'A longer list of rules also adds to the deposit']) assert.ok(updated.includes(line), line);
+    'take more room than the stored ones also add to the deposit', 'prepared before this step is refused']) assert.ok(updated.includes(line), line);
   assert.ok(created.includes(`Policy source hash${v.vault.sourceHash}`));
   // A creation or an update is shown only for the reviewed policy source; a withdrawal only to the stated recipient.
   assert.equal(shown(standard, 'create_wallet', {...stated, sourceHash: 'ab'.repeat(32)}), invalid);
