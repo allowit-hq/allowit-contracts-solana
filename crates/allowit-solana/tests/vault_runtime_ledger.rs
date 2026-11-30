@@ -992,6 +992,32 @@ fn a_custom_vault_pays_through_its_check_program_which_refuses_on_chain() {
         .unwrap();
     assert_eq!(owner_step(&f, &pause), Status::Confirmed);
     assert!(f.state().paused);
+    // The values of a Custom wallet are in its check program's code: no update is prepared.
+    let update = allowit_core::vendor::runtime::ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: None,
+        changes: f.config.params.clone(),
+    };
+    let error = f
+        .runtime
+        .prepare_params_update(&i, &update, 5_000, NOW)
+        .unwrap_err();
+    assert!(error.message.contains("cannot change"), "{}", error.message);
+    // The close moves the balance to the owner's token account, which exists here.
+    let owner_ata = f.vault.owner_token_account();
+    {
+        let mut state = f.chain.0.lock().unwrap();
+        let account = token_account(&state.svm, &f.vault.mint, &address(&f.owner));
+        state.svm.set_account(owner_ata, account).unwrap();
+        // The vault refuses a close in the slot of its creation: the ledger moves on.
+        let mut clock = state.svm.get_sysvar::<solana_clock::Clock>();
+        clock.slot += 1;
+        state.svm.set_sysvar(&clock);
+    }
+    let close = f.runtime.prepare_close(&i, 5_000, NOW).unwrap();
+    assert_eq!(owner_step(&f, &close), Status::Confirmed);
+    assert!(f.runtime.wallet_closed(&i).unwrap());
+    assert_eq!(f.balance(&owner_ata), 15 * TOKEN);
 }
 
 /// The owner's one creation transaction of a Custom wallet: it makes the program account at
@@ -1084,6 +1110,34 @@ fn the_owner_deploys_the_check_program_and_creates_the_custom_vault_in_one_trans
     *other.last_mut().unwrap() ^= 1;
     set_buffer(Some(address(&f.owner)), &other);
     refused("does not hold the code");
+    // Lamports that someone sent to the program's address, or to the address of its code,
+    // would make the creation fail on the ledger: it is not prepared.
+    set_buffer(Some(address(&f.owner)), &code);
+    for at in [program, allowit_solana::loader::program_data(&program)] {
+        let funded = Account {
+            lamports: 1_000_000,
+            data: vec![],
+            owner: Address::default(),
+            executable: false,
+            rent_epoch: 0,
+        };
+        f.chain
+            .0
+            .lock()
+            .unwrap()
+            .svm
+            .set_account(at, funded)
+            .unwrap();
+        refused("holds another account already");
+        let gone = Account {
+            lamports: 0,
+            data: vec![],
+            owner: Address::default(),
+            executable: false,
+            rent_epoch: 0,
+        };
+        f.chain.0.lock().unwrap().svm.set_account(at, gone).unwrap();
+    }
 
     set_buffer(Some(address(&f.owner)), &code);
     let step = create().unwrap();

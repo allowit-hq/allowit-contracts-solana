@@ -21,6 +21,9 @@ pub const BUFFER_HEAD: usize = 37;
 /// The bytes of a program data account before its code: the state tag, the slot of its
 /// deployment and the optional upgrade authority.
 pub const PROGRAM_DATA_HEAD: usize = 45;
+/// The most code bytes of a check program that the rail deploys: the rail reads the whole
+/// program data account, head and code, to compare its hash before every payment.
+pub const MAX_CODE_LEN: u64 = 390_000;
 const RENT_SYSVAR: Address = address!("SysvarRent111111111111111111111111111111111");
 const CLOCK_SYSVAR: Address = address!("SysvarC1ock11111111111111111111111111111111");
 
@@ -120,7 +123,10 @@ pub fn program_data_of(data: &[u8]) -> Option<Address> {
 }
 
 /// Whether the program data account of `data` has no upgrade authority, and the SHA-256 of its
-/// code; `None` for any other state.
+/// code; `None` for any other state. The code is every byte after the head: the creation of
+/// this rail deploys with room for exactly the code, so the hash is the hash of the code that
+/// the owner built. A program that was deployed with more room hashes its padding too and is
+/// then not the code of any installation.
 pub fn program_code(data: &[u8]) -> Option<(bool, [u8; 32])> {
     if data.len() < PROGRAM_DATA_HEAD || data[..4] != [3, 0, 0, 0] || data[12] > 1 {
         return None;

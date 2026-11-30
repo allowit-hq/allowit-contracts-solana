@@ -233,6 +233,19 @@ impl Runtime {
             self.check_program_ready(config)?;
             return Ok(Vec::new());
         }
+        // The creation makes the program account and the loader makes its data account: an
+        // account that sits at either address already, such as lamports that someone sent
+        // there, makes the transaction fail after the owner paid its fee.
+        for (address, what) in [
+            (program, "check program"),
+            (loader::program_data(&program), "check program's code"),
+        ] {
+            if self.chain.account(&address)?.is_some() {
+                return Err(Error::config(format!(
+                    "The address of the wallet's {what} holds another account already, so the program cannot be deployed there: install the policy again for a new wallet"
+                )));
+            }
+        }
         let roles = config.roles()?;
         let buffer_at = vault.check_buffer(&roles.server);
         let buffer = self.chain.buffer(&buffer_at)?.ok_or_else(|| {
@@ -247,6 +260,13 @@ impl Runtime {
             return Err(Error::config(
                 "The buffer of the wallet's check program does not hold the code that the installation names",
             ));
+        }
+        if buffer.code_len == 0 || buffer.code_len > loader::MAX_CODE_LEN {
+            return Err(Error::usage(format!(
+                "The wallet's check program has {} bytes of code; the rail deploys at most {}",
+                buffer.code_len,
+                loader::MAX_CODE_LEN
+            )));
         }
         Ok(vec![
             loader::create_program_account(
@@ -534,6 +554,13 @@ impl Runtime {
         if fee_limit < MIN_FEE_LAMPORTS {
             return Err(Error::usage(
                 "The fee limit is below the fee of one owner signature",
+            ));
+        }
+        // A Custom vault stores no values: its check program holds them in its immutable code.
+        // An update would change what the server evaluates and leave the chain as it was.
+        if config.kind() == WalletKind::Custom {
+            return Err(Error::unsupported(
+                "A Custom wallet's values are part of its check program, which cannot change: install the policy with the new values as a new wallet",
             ));
         }
         let held = self

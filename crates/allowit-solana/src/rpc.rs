@@ -29,6 +29,10 @@ use std::sync::Arc;
 const MAX_ACCOUNT_BYTES: usize = 1_024;
 /// The most bytes of a program's data account that the rail reads to hash its code.
 const MAX_PROGRAM_BYTES: usize = 400_000;
+const _: () = assert!(
+    loader::MAX_CODE_LEN as usize + loader::PROGRAM_DATA_HEAD <= MAX_PROGRAM_BYTES,
+    "the rail reads every program that it deploys"
+);
 
 /// A Solana RPC endpoint as the rail's ledger.
 pub struct Rpc(pub Arc<dyn Transport>);
@@ -53,9 +57,11 @@ impl Rpc {
             json!([address.to_string(), {"encoding":"base64","commitment":"finalized"}]),
         )?;
         let value = reply.get("value").ok_or_else(bad)?;
-        if value.is_null()
-            || value["owner"].as_str() != Some(UPGRADEABLE_LOADER.to_string().as_str())
-        {
+        if value.is_null() {
+            return Ok(None);
+        }
+        // An answer without an owner is no answer: it is never read as an absent account.
+        if value["owner"].as_str().ok_or_else(bad)? != UPGRADEABLE_LOADER.to_string() {
             return Ok(None);
         }
         let encoded = value["data"]
