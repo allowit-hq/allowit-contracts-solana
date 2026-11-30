@@ -30,6 +30,10 @@ pub mod proof;
 pub mod rpc;
 pub mod runtime;
 pub mod server;
+pub mod settlement_service;
+pub mod vault;
+pub mod vault_client;
+pub mod vault_runtime;
 pub mod x402;
 
 pub use keys::{KEY_TYPE, KEYS, KeySigner, signer_identity};

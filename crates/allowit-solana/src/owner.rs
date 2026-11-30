@@ -7,6 +7,12 @@
 //! - A replacement is prepared only after a lapse: a finalized block height past the blockhash's
 //!   last valid block height, with no status for the signature at that height or later. A
 //!   timeout, a refused submission or a missing status alone proves nothing.
+//! - A step that a second transaction would repeat (a setup, an approval, a refill, a recovery)
+//!   is replaced only with proof that the retained transaction never ran: a node that keeps a
+//!   short history answers no status for a transaction that did run. The proof is a finalized
+//!   history that the transaction would be in: the wallet's, or the owner's for a setup, whose
+//!   wallet may not exist. Without it the request stays unresolved, its retained transaction is
+//!   kept, and nothing is signed.
 //! - A finalized result is final, a failure too: the request id then names that transaction.
 //!
 //! The [`Ledger`] and the [`Journal`] keep RPC and storage out of this layer; the rail plugin
@@ -68,7 +74,24 @@ pub trait Ledger {
     fn submit(&self, wire: &[u8]) -> Result<()>;
     /// The status of the 64-byte `signature`, read as [`Observation`] states.
     fn observe(&self, signature: &[u8; 64]) -> Result<Observation>;
+    /// Whether the finalized history of `account` proves that no transaction of `signature`
+    /// ran: read at a finalized bank past `last_valid_height`, it lists no such signature back
+    /// to a transaction in a block that is no later than the block of the transaction's
+    /// blockhash. A history that ends before such a transaction, or that the node does not
+    /// keep, proves nothing: `false`. So does a history that lists the signature: the
+    /// transaction ran. A ledger that cannot read a history proves nothing.
+    fn never_ran(
+        &self,
+        _signature: &[u8; 64],
+        _account: &Address,
+        _last_valid_height: u64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
+
+/// How many blocks after the block of its blockhash a transaction can run.
+pub const BLOCKHASH_LIFE_BLOCKS: u64 = 150;
 
 /// The signed transaction that a request id retains.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,8 +133,60 @@ pub enum Outcome {
     Settled { signature: [u8; 64] },
     /// Finalized with an error: nothing of the request took effect, and the fee was paid.
     Failed { signature: [u8; 64] },
-    /// Sent, or sent again, and not finalized yet. Ask again with the same request id.
+    /// The ledger holds it, or the RPC accepted its submission, and it is not finalized yet. Ask
+    /// again with the same request id.
     Pending { signature: [u8; 64] },
+    /// Sent, or sent again, and neither the ledger shows it nor did the RPC accept it: it can
+    /// still settle, and nothing proves that it was submitted. Ask again with the same request id.
+    Unconfirmed { signature: [u8; 64] },
+    /// Its blockhash lapsed with no status, and the wallet's history does not prove that it
+    /// never ran. The step would take effect twice if it did, so nothing is signed and the
+    /// retained transaction stays the one that the request id names.
+    Unresolved { signature: [u8; 64] },
+}
+
+impl Request {
+    /// Whether a second transaction of the request leaves the wallet as one does: only a stop
+    /// and a close. A refill adds to the allowance that it reads and a recovery moves its
+    /// amount again; a setup and an approval state an allowance, which a second transaction
+    /// restores after payments spent from it.
+    fn repeats_safely(&self) -> bool {
+        match self {
+            Request::Steps(steps) => steps
+                .iter()
+                .all(|step| matches!(step, OwnerStep::Stop | OwnerStep::Close)),
+            Request::Setup { .. } | Request::Refill { .. } => false,
+        }
+    }
+}
+
+/// Whether the ledger proves that the lapsed transaction of `retained` never ran: a finalized
+/// history that would list it does not. Every step writes the wallet's token account, so the
+/// wallet's history lists it. A setup is read in the owner's history, its fee payer: its
+/// wallet may not exist, and a missing wallet proves nothing, since the owner may have closed
+/// one that the setup opened. A history that cannot be read proves nothing.
+fn proven_absent(
+    ledger: &dyn Ledger,
+    wallet: &Wallet,
+    request: &Request,
+    retained: &Retained,
+) -> bool {
+    let account = match request {
+        Request::Setup { .. } => wallet.owner,
+        _ => wallet.token_account(),
+    };
+    ledger
+        .never_ran(&retained.signature, &account, retained.last_valid_height)
+        .unwrap_or(false)
+}
+
+/// The outcome of a submission of `signature`: pending once the RPC accepted it, unconfirmed
+/// otherwise. A refusal proves nothing: the retained bytes may still settle.
+fn submitted(ledger: &dyn Ledger, wire: &[u8], signature: [u8; 64]) -> Outcome {
+    match ledger.submit(wire) {
+        Ok(()) => Outcome::Pending { signature },
+        Err(_) => Outcome::Unconfirmed { signature },
+    }
 }
 
 /// The identity of a request: a repeat of `request_id` must ask for the same thing.
@@ -248,6 +323,24 @@ fn prepare(
     }
 }
 
+/// The network fee of every owner transaction: one signature, the owner's, and no
+/// compute-budget price. The owner's transactions name no compute-budget instruction, so the fee
+/// is known before the owner signs, and a replacement after a lapse costs the same.
+pub const OWNER_FEE_LAMPORTS: u64 = crate::native::LAMPORTS_PER_SIGNATURE;
+
+/// Refuse an owner transaction whose fee is above `limit`, in lamports, before anything is signed.
+pub fn check_fee_limit(limit: &str) -> Result<()> {
+    let limit: u64 = limit
+        .parse()
+        .map_err(|_| Error::usage("The fee limit is a whole number of lamports"))?;
+    if OWNER_FEE_LAMPORTS > limit {
+        return Err(Error::usage(format!(
+            "The owner's transaction costs {OWNER_FEE_LAMPORTS} lamports in network fees, above the fee limit of {limit}: nothing was signed. Raise the fee limit to at least {OWNER_FEE_LAMPORTS}."
+        )));
+    }
+    Ok(())
+}
+
 /// Where a retained transaction stands on the ledger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resolution {
@@ -313,13 +406,15 @@ pub fn send(
             Resolution::Settled => return Ok(Outcome::Settled { signature }),
             Resolution::Failed => return Ok(Outcome::Failed { signature }),
             Resolution::Pending => return Ok(Outcome::Pending { signature }),
-            Resolution::Unsent => {
-                // The identical bytes may still settle. A refusal here proves nothing.
-                let _ = ledger.submit(&retained.wire);
-                return Ok(Outcome::Pending { signature });
+            // The identical bytes may still settle. A refusal here proves nothing.
+            Resolution::Unsent => return Ok(submitted(ledger, &retained.wire, signature)),
+            // The retained bytes can no longer run. A step that would take effect twice is
+            // prepared again only when the wallet's history proves that they never ran.
+            Resolution::Lapsed => {
+                if !request.repeats_safely() && !proven_absent(ledger, wallet, request, &retained) {
+                    return Ok(Outcome::Unresolved { signature });
+                }
             }
-            // The retained bytes never ran and can no longer run.
-            Resolution::Lapsed => {}
         }
     }
     let recent = ledger.recent()?;
@@ -337,8 +432,7 @@ pub fn send(
         },
     )?;
     // The bytes are retained: whatever the submission answers, the id resolves them later.
-    let _ = ledger.submit(&wire);
-    Ok(Outcome::Pending { signature })
+    Ok(submitted(ledger, &wire, signature))
 }
 
 #[cfg(test)]
@@ -388,6 +482,10 @@ mod tests {
         height: Cell<u64>,
         status: Cell<Status>,
         refuse: Cell<bool>,
+        /// Whether the wallet's history proves that a lapsed transaction never ran.
+        absent: Cell<bool>,
+        /// A node that keeps no history refuses the read.
+        unreadable: Cell<bool>,
         sent: RefCell<Vec<(Vec<u8>, bool)>>,
     }
     impl<'a> Chain<'a> {
@@ -398,6 +496,8 @@ mod tests {
                 height: Cell::new(100),
                 status: Cell::new(Status::Unknown),
                 refuse: Cell::new(false),
+                absent: Cell::new(false),
+                unreadable: Cell::new(false),
                 sent: RefCell::default(),
             }
         }
@@ -434,11 +534,26 @@ mod tests {
                 finalized_height: self.height.get(),
             })
         }
+        fn never_ran(&self, _: &[u8; 64], account: &Address, _: u64) -> Result<bool> {
+            // A setup is read in the owner's history, every other step in the wallet's.
+            let wallet = wallet(&signer(1));
+            assert!([wallet.owner, wallet.token_account()].contains(account));
+            if self.unreadable.get() {
+                return Err(Error::config("Transaction history is not available"));
+            }
+            Ok(self.absent.get())
+        }
     }
     fn pending(outcome: Outcome) -> [u8; 64] {
         match outcome {
             Outcome::Pending { signature } => signature,
             other => panic!("not pending: {other:?}"),
+        }
+    }
+    fn unconfirmed(outcome: Outcome) -> [u8; 64] {
+        match outcome {
+            Outcome::Unconfirmed { signature } => signature,
+            other => panic!("not unconfirmed: {other:?}"),
         }
     }
 
@@ -459,20 +574,60 @@ mod tests {
         assert_eq!(retained.wire[1..65], signature);
     }
 
+    /// Each owner transaction costs what the fee limit is checked against: the owner's one
+    /// signature, with no compute-budget instruction that would add a priority fee.
+    #[test]
+    fn an_owner_transaction_costs_one_signature_and_no_priority_fee() {
+        let budget: Address = "ComputeBudget111111111111111111111111111111"
+            .parse()
+            .unwrap();
+        // A refill is the transaction of one `Approve` step, which this ledger needs no account
+        // to build.
+        let refill = Request::Steps(vec![OwnerStep::Approve {
+            allowance: 1,
+            decimals: 6,
+        }]);
+        let steps = Request::Steps(vec![OwnerStep::Stop]);
+        for (id, request) in [("setup", &SETUP), ("refill", &refill), ("stop", &steps)] {
+            let (book, owner) = (Book::default(), signer(1));
+            let chain = Chain::new(&book);
+            pending(send(&chain, &book, &owner, &wallet(&owner), id, request).unwrap());
+            let wire = book.load(id).unwrap().unwrap().wire;
+            assert_eq!(wire[0], 1, "{id}: one signature");
+            assert!(
+                !wire.windows(32).any(|w| w == budget.to_bytes()),
+                "{id}: no compute-budget instruction"
+            );
+        }
+        assert_eq!(OWNER_FEE_LAMPORTS, 5_000);
+        check_fee_limit("5000").unwrap();
+        assert!(check_fee_limit("4999").is_err());
+        assert!(check_fee_limit("-1").is_err());
+        assert!(check_fee_limit("1.5").is_err());
+    }
+
     #[test]
     fn a_refused_submission_keeps_the_bytes_and_the_identical_bytes_go_again() {
         let (book, owner) = (Book::default(), signer(1));
         let chain = Chain::new(&book);
         chain.refuse.set(true);
-        let first = pending(send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
+        // The RPC refused it and the ledger does not show it: unconfirmed, never pending.
+        let first = unconfirmed(send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
         // A newer blockhash is on offer; the retained bytes are still valid, so it is not used.
         chain.blockhash.set(2);
         chain.height.set(250);
-        let again = pending(send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
+        let again = unconfirmed(send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
         assert_eq!(first, again);
+        // Once the RPC accepts the identical bytes, they are pending.
+        chain.refuse.set(false);
+        assert_eq!(
+            pending(send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap()),
+            first
+        );
+        // Three submissions of the identical bytes.
         let sent = chain.sent.borrow();
-        assert_eq!(sent.len(), 2);
-        assert_eq!(sent[0].0, sent[1].0);
+        assert_eq!(sent.len(), 3);
+        assert!(sent.iter().all(|(wire, _)| *wire == sent[0].0));
     }
 
     #[test]
@@ -517,6 +672,13 @@ mod tests {
             first
         );
         chain.height.set(251);
+        // Past it, a setup is prepared again only with the proof of the owner's history that
+        // the first one never ran: a second setup would restore an allowance that was spent.
+        assert_eq!(
+            send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap(),
+            Outcome::Unresolved { signature: first }
+        );
+        chain.absent.set(true);
         let second = pending(send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
         assert_ne!(first, second);
         let retained = book.load("a").unwrap().unwrap();
@@ -526,6 +688,52 @@ mod tests {
         assert_eq!(sent.len(), 3);
         assert_ne!(sent[2].0, sent[0].0);
         assert!(sent[2].1);
+    }
+
+    /// A recovery moves its amount again when it runs twice. After a lapse with no status, it is
+    /// prepared again only when the wallet's history proves that the first one never ran.
+    #[test]
+    fn a_step_that_would_act_twice_is_replaced_only_with_proof_that_it_never_ran() {
+        let (book, owner) = (Book::default(), signer(1));
+        let chain = Chain::new(&book);
+        let recover = Request::Steps(vec![OwnerStep::Recover {
+            to: Address::new_from_array([8; 32]),
+            amount: 2_500_000,
+            decimals: 6,
+        }]);
+        let go = || send(&chain, &book, &owner, &wallet(&owner), "a", &recover).unwrap();
+        let first = pending(go());
+        let kept = book.load("a").unwrap().unwrap();
+        // The blockhash lapsed and the node answers no status. Its history proves nothing:
+        // the request is unresolved, nothing is signed or sent, and the journal keeps the
+        // transaction that the owner signed.
+        chain.height.set(251);
+        chain.blockhash.set(2);
+        for _ in 0..2 {
+            assert_eq!(go(), Outcome::Unresolved { signature: first });
+        }
+        assert_eq!(chain.sent.borrow().len(), 1);
+        assert_eq!(book.load("a").unwrap().unwrap(), kept);
+        // A node that refuses the history proves nothing either, and the request keeps its
+        // transaction: no error replaces the unresolved answer.
+        chain.unreadable.set(true);
+        chain.absent.set(true);
+        assert_eq!(go(), Outcome::Unresolved { signature: first });
+        chain.unreadable.set(false);
+        // The history proves that it never ran: a replacement is signed and retained.
+        let second = pending(go());
+        assert_ne!(second, first);
+        assert_eq!(chain.sent.borrow().len(), 2);
+        assert_eq!(book.load("a").unwrap().unwrap().signature, second);
+        // A stop leaves the wallet as one stop does: its lapse needs no such proof.
+        chain.absent.set(false);
+        let stop = Request::Steps(vec![OwnerStep::Stop]);
+        chain.height.set(300);
+        let stopped = pending(send(&chain, &book, &owner, &wallet(&owner), "b", &stop).unwrap());
+        chain.height.set(451);
+        chain.blockhash.set(3);
+        let again = pending(send(&chain, &book, &owner, &wallet(&owner), "b", &stop).unwrap());
+        assert_ne!(again, stopped);
     }
 
     #[test]

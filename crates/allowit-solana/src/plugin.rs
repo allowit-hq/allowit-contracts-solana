@@ -77,6 +77,22 @@ fn not_yet(what: &str) -> Error {
     ))
 }
 
+/// The verbs of the rail, in the order of the hosts' list.
+const VERBS: &[&str] = &[
+    "wallet setup",
+    "policy deploy",
+    "wallet import",
+    "policy fund",
+    "policy activate",
+    "policy export",
+    "policy owner-status",
+    "wallet show",
+    "policy show",
+    "policy generate",
+    "exec",
+    "status",
+];
+
 static TEST_SUPPORT: TestSupport = TestSupport {
     network: DEVNET,
     skips: &[
@@ -180,7 +196,10 @@ pub static FORMATS: Formats = Formats {
     account: (signer_address, "a base58 Solana address of a key"),
     wallet: (any_address, "a base58 Solana address"),
     wallet_error,
-    recipient: (any_address, "a base58 Solana token account address"),
+    recipient: (
+        any_address,
+        "a base58 Solana address: the payee's token account for a Native wallet, the payee's wallet address for a vault",
+    ),
     token: (any_address, "a base58 Solana mint address"),
     // A Solana wallet signs the bytes of a text, not a digest of it: see `MESSAGES`. This is the
     // 32-byte name of a text for hosts that key a statement by one.
@@ -266,7 +285,7 @@ impl ProfileBinding for Bundle {
         Ok(())
     }
     fn wallet_kind(&self) -> Option<WalletKind> {
-        Some(WalletKind::Native)
+        Some(self.config.kind())
     }
 }
 
@@ -277,21 +296,16 @@ impl RailPlugin for Plugin {
     fn networks(&self) -> &'static [RailInfo] {
         networks::NETWORKS
     }
-    /// What a host may ask of this rail today: the read of an imported wallet. The verbs of the
-    /// client workflow join with it.
+    /// What a host may ask of this rail: every verb that its client workflow serves. A Native
+    /// wallet has no code, so `policy deploy` is not one; the Devnet faucet takes no RPC
+    /// request, so `keys fund` is not one either.
     fn capabilities(&self, _: &str) -> Capabilities {
         Capabilities {
             curve: keys::KEY_TYPE,
             address_is_key: true,
             operations: &["transfer"],
             build_only: false,
-            verbs: &[
-                "wallet import",
-                "wallet show",
-                "policy show",
-                "exec",
-                "status",
-            ],
+            verbs: VERBS,
         }
     }
     fn test_support(&self) -> &'static TestSupport {
@@ -398,12 +412,26 @@ impl RailPlugin for Plugin {
     ) -> Result<Box<dyn RuntimeProvider>> {
         Ok(Box::new(Runtime::new(network, Arc::new(Rpc(transport)))?))
     }
-    /// A Native wallet is installed by its owner's setup, whose document the server registers:
-    /// there is no policy wallet to bind an installation to.
-    fn install(&self, _: PolicyInstallation) -> Result<Installation> {
-        Err(Error::unsupported(
-            "The Solana rail installs Native wallets only, through the owner's setup",
-        ))
+    /// A vault (Simple, Standard) of the server's portable installation. A Native wallet is
+    /// installed by its owner's setup instead, whose document the server registers.
+    fn install(&self, i: PolicyInstallation) -> Result<Installation> {
+        let config = crate::config::vault_installation(&i)?;
+        let raw = serde_json::to_string(&config)
+            .ok()
+            .and_then(|text| RawValue::from_string(text).ok())
+            .ok_or_else(|| Error::config("Cannot encode the installation"))?;
+        let mut description = i.description;
+        description.wallet = config.wallet.clone();
+        description.asset = config.mint.clone();
+        description.asset_symbol = config.asset_symbol.clone();
+        description.source_hash = crate::config::hex32::encode(&config.source_hash);
+        description.module_digest = crate::config::hex32::encode(&config.module_digest);
+        Ok(Installation {
+            description,
+            config: raw,
+            export: None,
+            authority: None,
+        })
     }
     fn restore(&self, kind: Kind, raw: Box<RawValue>) -> Result<Packet> {
         packets::restore(kind, raw)
@@ -435,10 +463,14 @@ impl RailPlugin for Plugin {
     fn paid_service(&self) -> Option<&'static dyn PaidServiceProvider> {
         Some(&PAID_SERVICE)
     }
-    // No settlement service yet. The facilitator of this crate pays the fee of a transaction
-    // that fails after its simulation, at a priority fee that its caller chooses, and settles
-    // an offer past its `expiresAt` (review notes on its pull request). The plugin offers the
-    // service once those are closed and a ledger read gives a blockhash's last valid height.
+    /// The Allowit facilitator for x402 `exact` on Solana Devnet. A fee within the host's
+    /// ceiling and the hourly budget bounds a transaction that fails after its simulation; an
+    /// offer past its `expiresAt` is refused; the ledger bounds a blockhash's last valid height.
+    fn settlement_service(
+        &self,
+    ) -> Option<&'static dyn allowit_core::vendor::settlement_service::SettlementProvider> {
+        Some(&crate::settlement_service::SERVICE)
+    }
 }
 
 /// The agent's key as the signer of the rail's own documents: its identity is its address, and
@@ -479,10 +511,17 @@ fn transfer(bundle: &Bundle, request: &Request) -> Result<(String, u64)> {
     use allowit_core::vendor::input::asset::Asset;
     if request.op != "transfer" || request.token_out.is_some() || request.args.is_some() {
         return Err(Error::unsupported(
-            "A Native wallet of the Solana rail makes plain transfers only",
+            "A wallet of the Solana rail makes plain transfers only",
         ));
     }
     if request.paid_service.is_some() {
+        // A vault pays a seller that takes a settled payment as proof; an x402 `exact` offer
+        // is settled by the seller's facilitator from the payer's own token account.
+        if bundle.config.route == crate::config::Route::Vault {
+            return Err(Error::unsupported(
+                "A Simple or Standard wallet pays only sellers that accept a settled payment as proof; this seller's x402 `exact` offer needs a Native wallet",
+            ));
+        }
         return Err(not_yet("pay a seller's challenge from the client"));
     }
     if request
@@ -743,10 +782,10 @@ impl ExecutionProvider for Execution {
 }
 
 impl OwnerProvider for Owner {
-    fn deploy(&self, _: &owner::Context<'_>, _: owner::Deploy<'_>) -> Result<Value> {
-        Err(Error::unsupported(
-            "A Native wallet of the Solana rail has no code to deploy",
-        ))
+    /// The deployment of a vault draft: one owner transaction creates and funds the vault. A
+    /// Native wallet is set up instead (`wallet setup`).
+    fn deploy(&self, cx: &owner::Context<'_>, r: owner::Deploy<'_>) -> Result<Value> {
+        crate::vault_client::deploy(cx, r)
     }
     fn fund(
         &self,
@@ -754,9 +793,9 @@ impl OwnerProvider for Owner {
         document: &[u8],
         id: &str,
         amount: &str,
-        _fee: &str,
+        fee_limit: &str,
     ) -> Result<Value> {
-        crate::owner_client::fund(cx, document, id, amount)
+        crate::owner_client::fund(cx, document, id, amount, fee_limit)
     }
     fn activate(&self, cx: &owner::Context<'_>, r: owner::Activate<'_>) -> Result<Value> {
         crate::owner_client::activate(
@@ -777,6 +816,9 @@ impl OwnerProvider for Owner {
     }
     fn native_wallet_asset(&self, cx: &owner::Context<'_>) -> Result<owner::NativeWalletAsset> {
         crate::owner_client::native_wallet_asset(cx)
+    }
+    fn question(&self, network: &str, step: owner::Question<'_>) -> Option<String> {
+        crate::owner_client::question(network, step)
     }
     fn status(
         &self,
@@ -801,6 +843,8 @@ fn fixture_bundle() -> Bundle {
         agent: key(2).identity().into(),
         server: key(3).identity().into(),
         route: Route::Native,
+        tier: None,
+        rules: Vec::new(),
         mint: USDC_DEVNET.into(),
         asset_symbol: "USDC".into(),
         decimals: 6,
@@ -927,10 +971,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_plugin_serves_devnet_with_the_native_wallet_only() {
+    fn the_plugin_serves_devnet_with_the_native_wallet_and_two_vaults() {
         assert_eq!(PLUGIN.id(), "solana");
         assert_eq!(PLUGIN.networks().len(), 1);
-        assert_eq!(PLUGIN.wallet_kinds(DEVNET), [WalletKind::Native]);
+        assert_eq!(
+            PLUGIN.wallet_kinds(DEVNET),
+            [WalletKind::Native, WalletKind::Simple, WalletKind::Standard]
+        );
         assert_eq!(PLUGIN.native_asset(DEVNET).unwrap().symbol, "SOL");
         assert_eq!(PLUGIN.asset_display(DEVNET, "USDC").unwrap().decimals, 6);
         assert_eq!(
@@ -939,7 +986,76 @@ mod tests {
         );
         assert!(PLUGIN.native_asset("solana:devnet").is_err());
         assert_eq!(PLUGIN.capabilities(DEVNET).operations, ["transfer"]);
+        // Every verb of the owner's and the agent's workflow but the two that a Native wallet on
+        // Devnet cannot serve.
+        let verbs = PLUGIN.capabilities(DEVNET).verbs;
+        for verb in [
+            "wallet setup",
+            "policy fund",
+            "policy activate",
+            "policy export",
+            "policy owner-status",
+            "policy generate",
+            "policy deploy",
+            "wallet import",
+            "exec",
+            "status",
+        ] {
+            assert!(verbs.contains(&verb), "{verb}");
+        }
+        assert!(!verbs.contains(&"keys fund"));
         assert!(PLUGIN.fund_key(DEVNET, USDC_DEVNET, None).is_err());
+    }
+
+    #[test]
+    fn a_native_consent_signed_without_a_tier_stays_valid() {
+        let mut bundle = fixture_bundle();
+        bundle
+            .consent
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .remove("tier");
+        let message = consent_message(&bundle.consent.payload).unwrap();
+        let owner = KeySigner(KEYS.derive(&[1; 32]).unwrap());
+        bundle.consent.signature =
+            bs58::encode(owner.sign_bytes(message.as_bytes()).unwrap()).into_string();
+        bundle.validate().unwrap();
+        // A vault's consent names its tier.
+        let mut vault = bundle.clone();
+        vault.config =
+            crate::config::tests::vault_sample(allowit_core::vendor::runtime::Tier::Simple);
+        assert!(vault.validate().is_err());
+    }
+
+    #[test]
+    fn a_vault_profile_is_its_kind_and_sends_exact_offers_to_a_native_wallet() {
+        use allowit_core::vendor::runtime::Tier;
+        let mut bundle = fixture_bundle();
+        bundle.config = crate::config::tests::vault_sample(Tier::Standard);
+        assert_eq!(bundle.wallet_kind(), Some(WalletKind::Standard));
+        bundle.config = crate::config::tests::vault_sample(Tier::Simple);
+        assert_eq!(bundle.wallet_kind(), Some(WalletKind::Simple));
+        let mut request = ask(units(
+            allowit_core::vendor::input::asset::Asset::Installed,
+            1_000,
+        ));
+        request.paid_service = Some(
+            serde_json::from_value(json!({
+                "resource": "https://seller.example/report",
+                "payTo": solana_address::Address::new_from_array([8; 32]).to_string(),
+                "amount": "1000",
+                "asset": USDC_DEVNET,
+                "settledBy": "seller",
+            }))
+            .unwrap(),
+        );
+        let refused = transfer(&bundle, &request).unwrap_err();
+        assert!(
+            refused.message.contains("Native wallet"),
+            "{}",
+            refused.message
+        );
     }
 
     #[test]
@@ -1031,11 +1147,11 @@ mod tests {
     }
 
     #[test]
-    fn the_plugin_reads_x402_challenges_and_offers_no_settlement_service() {
+    fn the_plugin_reads_x402_challenges_and_offers_its_settlement_service() {
         use allowit_core::vendor::paid_service::SellerReply;
         let hook = PLUGIN.paid_service().unwrap();
         assert!(PLUGIN.test_support().skip(Feature::PaidService).is_none());
-        assert!(PLUGIN.settlement_service().is_none());
+        assert!(PLUGIN.settlement_service().is_some());
         // A reply that offers no payment that the rail can settle is refused, not guessed.
         let reply = SellerReply {
             status: 402,
@@ -1226,6 +1342,23 @@ mod tests {
             "USDC"
         );
         assert!(PLUGIN.draft_params(DEVNET, &json!({})).is_err());
+        // An installation, alone as a refill reads it or in the document that the setup prints,
+        // holds its params and its token: a fresh setup's are none, in USDC.
+        let installed = serde_json::to_value(&fixture_bundle().config).unwrap();
+        let alone = PLUGIN.draft_params(DEVNET, &installed).unwrap();
+        assert_eq!(alone.asset.symbol, "USDC");
+        assert_eq!(alone.params.len(), fixture_bundle().config.params.len());
+        let setup = json!({"action": "native_setup", "configuration": installed});
+        assert_eq!(PLUGIN.draft_params(DEVNET, &setup).unwrap(), alone);
+        let mut fresh = installed.clone();
+        fresh["params"] = json!({});
+        assert!(
+            PLUGIN
+                .draft_params(DEVNET, &fresh)
+                .unwrap()
+                .params
+                .is_empty()
+        );
         assert!(
             PLUGIN
                 .draft_params("unknown:none", &fx.owner_generation)

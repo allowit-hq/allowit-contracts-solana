@@ -26,13 +26,17 @@ const record = (value: unknown): Record<string, unknown> | null =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
 /**
  * The wallet kind that a policy, draft, wallet profile or installation binds, or null when it binds none yet.
- * It reads the route of `runtime.instanceBinding`, of `config` or of the document itself. A Native wallet has no tier.
+ * It reads the route of `runtime.instanceBinding`, of `config` or of the document itself. A Native wallet has no tier;
+ * a vault is Simple (`simple`) or Standard (`common`), as the rail crate writes its documents. `walletKinds` lists what
+ * a host may offer for a new wallet, which is less: a document of a vault is still read as what it is.
  */
 export function walletKind(document: unknown): WalletKindId | null {
   const top = record(document);
   const binding = record(record(top?.runtime)?.instanceBinding) ?? record(top?.config) ?? top;
   const route = binding?.route ?? top?.route, tier = binding?.tier;
-  return route === 'native' && (tier === undefined || tier === null) ? 'native' : null;
+  if (route === 'native') return tier === undefined || tier === null ? 'native' : null;
+  if (route === 'vault') return tier === 'simple' ? 'simple' : tier === 'common' ? 'standard' : null;
+  return null;
 }
 
 const display = (asset: AssetInfo): AssetDisplay => ({symbol: asset.symbol, decimals: asset.decimals, name: asset.label, native: asset.symbol === 'SOL'});

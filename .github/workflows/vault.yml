@@ -17,6 +17,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@5059963b1731bf1580991b5f3b1eecfb5da406c0 # 1.98.0
         with:
           components: rustfmt, clippy
+      - name: The committed lockfile resolves every package of the workspace
+        # Before the build: the build would write a missing entry into Cargo.lock and hide it.
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - name: Build the programs in the verifiable-build image
         run: scripts/build-sbf.sh
       - name: The vault program is the one deployed on Devnet
