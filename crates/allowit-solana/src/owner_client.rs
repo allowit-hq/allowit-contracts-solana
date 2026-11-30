@@ -1104,4 +1104,63 @@ mod tests {
         assert!(installation_of(&serde_json::to_vec(&other).unwrap()).is_err());
         assert!(installation_of(b"not json").is_err());
     }
+
+    /// A refill approves an allowance of the delegate that the document's server key is part
+    /// of. A document that names another server than the configured authority is refused
+    /// before the journal is opened, the ledger is asked or the owner signs.
+    #[test]
+    fn a_refill_for_another_server_than_the_configured_one_is_refused_before_the_owner_signs() {
+        use allowit_core::vendor::config::ServerAuthority;
+        struct Owner(crate::KeySigner);
+        impl allowit_core::vendor::wallet::Signer for Owner {
+            fn network(&self) -> &str {
+                DEVNET
+            }
+            fn address(&self) -> &str {
+                self.0.identity()
+            }
+            fn sign_hash(&self, _: &[u8]) -> Result<Vec<u8>> {
+                panic!("nothing is signed")
+            }
+        }
+        let (owner, configured, named) = (Owner(key(1)), key(3), key(9));
+        let found = read_template(&reply(named.identity()), DEVNET, named.identity()).unwrap();
+        let wallet = Wallet {
+            owner: owner.0.identity().parse().unwrap(),
+            mint: USDC_DEVNET.parse().unwrap(),
+            agent: key(2).identity().parse().unwrap(),
+            server: named.identity().parse().unwrap(),
+        };
+        let config = installation(DEVNET, &wallet, &found).unwrap();
+        let bare = serde_json::to_vec(&config).unwrap();
+        let printed = serde_json::to_vec(&json!({"action": SETUP, "wallet": config.wallet,
+            "configuration": config, "registered": true}))
+        .unwrap();
+        let store = || panic!("no journal is opened");
+        let clock = || panic!("the owner is not signed in");
+        let authority =
+            ServerAuthority::validated(DEVNET, "http://localhost:8080", configured.identity())
+                .unwrap();
+        let cx = Context {
+            network: DEVNET,
+            backend: "http://localhost:8080",
+            authority: &authority,
+            origin: "http://localhost:5173",
+            rpc_url: "http://localhost:8899",
+            store: &store,
+            signer: &owner,
+            clock: &clock,
+        };
+        // The installation alone and the document that the setup prints are refused alike.
+        for document in [&bare, &printed] {
+            let error = fund(&cx, document, "fund-001", "1", "20000").unwrap_err();
+            assert_eq!(error.code, 2, "a usage error: {}", error.message);
+            assert!(
+                error.message.contains("configured server authority"),
+                "{}",
+                error.message
+            );
+            assert!(error.message.contains("nothing was signed"));
+        }
+    }
 }
