@@ -11,6 +11,7 @@ import {ed25519} from '@noble/curves/ed25519';
 import {Reader, base58, concat, equal, hex, sha256, u32, u64, utf8} from './bytes.js';
 import {address, compile, instructionsOf, messageBytes, type AccountMeta, type Instruction, type Message} from './message.js';
 import {DEVNET, assets, canonicalNetwork} from './networks.js';
+import {account, type Send} from './rpc.js';
 import {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} from './native-wallet.js';
 
 export const ASSOCIATED_TOKEN_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
@@ -30,8 +31,11 @@ export const VAULT_ACTIONS = Object.freeze(['create_wallet', 'fund', 'pause', 'r
 export type VaultAction = typeof VAULT_ACTIONS[number];
 /** The memo of an owner step: a tag that tells two preparations of one step apart. */
 const OWNER_TAG = /^allowit:owner:[0-9a-f]{64}$/;
-/** The most that a vault stores of one list, and of one name: bounds of this reader, far above any real policy. */
+/** The most entries of one stored list and the most bytes of one operation name: bounds of this reader, above any real policy. */
 const MAX_ENTRIES = 64;
+const MAX_NAME_BYTES = 256;
+/** The check program of a Simple or Standard vault: none, the all-zero address. */
+const NO_CHECK_PROGRAM = '11111111111111111111111111111111';
 
 /** True when 32 bytes are a point of the curve: such bytes are no program address. */
 function onCurve(bytes: Uint8Array): boolean {
@@ -42,11 +46,14 @@ function onCurve(bytes: Uint8Array): boolean {
     return false;
   }
 }
-/** The program address of `seeds` under `program`, with its bump: the first bump from 255 down that is off the curve. */
+/**
+ * The program address of `seeds` under `program`, with its bump: the first bump from 255 down to 1 that is off the
+ * curve, as Solana's `find_program_address` searches. The bump is one of the 16 seeds that an address may have.
+ */
 export function programAddress(seeds: readonly Uint8Array[], program: string): {address: string; bump: number} {
   const owner = address(program);
-  if (!owner || seeds.length > 16 || seeds.some(seed => seed.length > 32)) throw new Error('The program address is invalid.');
-  for (let bump = 255; bump >= 0; bump--) {
+  if (!owner || seeds.length > 15 || seeds.some(seed => seed.length > 32)) throw new Error('The program address is invalid.');
+  for (let bump = 255; bump >= 1; bump--) {
     const candidate = sha256(concat(...seeds, [bump], owner, utf8('ProgramDerivedAddress')));
     if (!onCurve(candidate)) return {address: base58(candidate), bump};
   }
@@ -143,10 +150,10 @@ function writePolicy(policy: StoredPolicy): Uint8Array {
   return concat(hash32(policy.sourceHash), key(policy.checkProgram), u32(policy.rules.length), policy.rules,
     u32(policy.params.length), ...policy.params.map(writeParam));
 }
-function readLength(reader: Reader): number {
+function readLength(reader: Reader, most = MAX_ENTRIES): number {
   const bytes = reader.take(4);
   const length = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
-  if (length > MAX_ENTRIES) throw new Error('The list is too long.');
+  if (length > most) throw new Error('The list is too long.');
   return length;
 }
 function readParam(reader: Reader): VaultParam {
@@ -160,7 +167,7 @@ function readParam(reader: Reader): VaultParam {
       if (all === 0) return {type: 'operations', value: '*'};
       if (all !== 1) throw new Error('The operations are unreadable.');
       return {type: 'operations', value: Array.from({length: readLength(reader)},
-        () => new TextDecoder('utf-8', {fatal: true}).decode(reader.take(readLength(reader))))};
+        () => new TextDecoder('utf-8', {fatal: true}).decode(reader.take(readLength(reader, MAX_NAME_BYTES))))};
     }
     default: throw new Error('The value has an unknown type.');
   }
@@ -170,6 +177,19 @@ function readPolicy(reader: Reader): StoredPolicy {
   const rules = Array.from(reader.take(readLength(reader)));
   const params = Array.from({length: readLength(reader)}, () => readParam(reader));
   return {sourceHash, checkProgram, rules, params};
+}
+
+/** The type of the value that the vault stores for the rule of each index. */
+const RULE_TYPES: readonly VaultParam['type'][] = ['amount', 'amount', 'amount', 'amount', 'count', 'addresses', 'addresses', 'expiry', 'operations'];
+/**
+ * Whether the vault takes `policy` for a wallet of `kind` (null: an update, whose kind the bytes do not name). The
+ * rail serves no Custom wallet, so a check program is refused: the vault would call it on every payment. A Simple
+ * vault stores no rules. Each rule is a standard param, named once, with a value of its type.
+ */
+function policyFits(kind: VaultKind | null, policy: StoredPolicy): boolean {
+  if (kind === 'custom' || policy.checkProgram !== NO_CHECK_PROGRAM || policy.rules.length !== policy.params.length) return false;
+  if (kind === 'simple' && policy.rules.length !== 0) return false;
+  return new Set(policy.rules).size === policy.rules.length && policy.rules.every((rule, i) => RULE_TYPES[rule] === policy.params[i].type);
 }
 
 /** The owner's transfer of `amount` from the owner's token account into the vault: SPL Token `TransferChecked`. */
@@ -246,7 +266,7 @@ function readStep(body: Instruction[], program: string): {step: VaultStep; mint:
     case 0: {
       const instance = hex(reader.take(32)), walletKind = kindOf(reader.byte());
       const agent = base58(reader.take(32)), server = base58(reader.take(32)), policy = readPolicy(reader);
-      if (!walletKind || first.accounts.length !== 7 || (body.length === 2 && !isDeposit(second))) return null;
+      if (!walletKind || !policyFits(walletKind, policy) || first.accounts.length !== 7 || (body.length === 2 && !isDeposit(second))) return null;
       read = {step: {kind: 'create_wallet', walletKind, instance, agent, server, policy, deposit: body.length === 2 ? amountOf(second) : 0n},
         mint: first.accounts[2].address};
       break;
@@ -261,9 +281,12 @@ function readStep(body: Instruction[], program: string): {step: VaultStep; mint:
       if (first.accounts.length !== 6) return null;
       read = {step: {kind: 'withdraw', amount: BigInt.asUintN(64, readSigned(reader.take(8))), to: first.accounts[4].address}, mint: first.accounts[2].address};
       break;
-    case 5:
-      read = {step: {kind: 'update_params', version: u32At(), agent: base58(reader.take(32)), server: base58(reader.take(32)), policy: readPolicy(reader)}, mint: null};
+    case 5: {
+      const at = u32At(), agent = base58(reader.take(32)), server = base58(reader.take(32)), policy = readPolicy(reader);
+      if (!policyFits(null, policy)) return null;
+      read = {step: {kind: 'update_params', version: at, agent, server, policy}, mint: null};
       break;
+    }
     default: return null;
   }
   // Only a creation carries a second instruction, its deposit.
@@ -298,13 +321,32 @@ export function vaultStepOf(messageBytesIn: Uint8Array, parsed: Message, network
 }
 
 /**
- * Whether the step is the one that the request asked for: its action, and for a step that writes the roles, the agent
- * and the server of the installation. The wallet is the installation's already: `vaultStepOf` read the step for it.
+ * Whether the step is the one that the request asked for: its action, and what the host states of the request in
+ * `expected`. A step that writes the roles and the policy must write the agent and the server of the installation and
+ * the source hash of the reviewed policy, `expected.sourceHash`: without that hash no such step holds. A withdrawal
+ * goes to `expected.recipient` when the host states one. The wallet is the installation's already: `vaultStepOf` read
+ * the step for it.
  */
-export function vaultStepHolds(facts: VaultStepFacts, action: string, installation: {wallet: string; agent: string; server: string} | null): boolean {
+export function vaultStepHolds(facts: VaultStepFacts, action: string, installation: {wallet: string; agent: string; server: string} | null,
+  expected?: {sourceHash?: unknown; recipient?: unknown} | null): boolean {
   if (!installation || installation.wallet !== facts.wallet || facts.step.kind !== action) return false;
   const step = facts.step;
-  return step.kind === 'create_wallet' || step.kind === 'update_params' ? step.agent === installation.agent && step.server === installation.server : true;
+  if (step.kind === 'create_wallet' || step.kind === 'update_params') {
+    return step.agent === installation.agent && step.server === installation.server
+      && typeof expected?.sourceHash === 'string' && expected.sourceHash === step.policy.sourceHash;
+  }
+  if (step.kind === 'withdraw') return expected?.recipient === undefined || expected.recipient === null || expected.recipient === step.to;
+  return true;
+}
+
+/**
+ * Whether the vault of a step is live in the finalized bank: its state account exists and the vault program owns it.
+ * A deposit names only the vault's token account, which anyone can open before the vault exists or after it closed,
+ * so a funding step is signed only for a live vault. An unreadable node throws: nothing is signed then.
+ */
+export async function vaultLive(network: string, facts: VaultIds, send?: Send): Promise<boolean> {
+  const state = await account(network, facts.wallet, send);
+  return state !== null && state.owner === facts.program && state.data.length > 0;
 }
 
 /** Decimal text of base units of a 6-decimal token, with its sign. */
@@ -321,7 +363,11 @@ export function policyLines(policy: StoredPolicy, symbol: string): string[] {
     switch (param.type) {
       case 'amount': return `${name}: ${tokens(param.value)} ${symbol}`;
       case 'count': return `${name}: ${param.value}`;
-      case 'expiry': return `${name}: ${param.value} (${new Date(Number(param.value) * 1000).toISOString()})`;
+      case 'expiry': {
+        // A time that a date cannot hold is shown as its seconds alone.
+        const at = new Date(Number(param.value) * 1000);
+        return `${name}: ${param.value}${Number.isNaN(at.getTime()) ? ' seconds of Unix time' : ` (${at.toISOString()})`}`;
+      }
       case 'addresses': return `${name}: ${param.value.length ? param.value.join(', ') : 'none'}`;
       case 'operations': return `${name}: ${param.value === '*' ? 'any operation' : param.value.join(', ') || 'none'}`;
     }
@@ -352,7 +398,7 @@ export function describeVaultStep(facts: VaultStepFacts, network: string): strin
     case 'close': return [`Close the wallet ${facts.wallet}: its whole balance moves to your token account ${facts.ownerTokenAccount}, and the deposits of its accounts return to you.`,
       'If your token account is not open, this step opens it first and you pay its deposit.'];
     case 'update_params': return [
-      `Replace the rules of the wallet ${facts.wallet}. Its agent stays ${step.agent} and its server ${step.server}; what it recorded of earlier payments stays.`,
+      `Replace the rules of the wallet ${facts.wallet}. After this step its agent is ${step.agent} and its server is ${step.server}; what it recorded of earlier payments stays.`,
       ...stored(step.policy),
     ];
   }

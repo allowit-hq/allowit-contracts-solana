@@ -1,4 +1,5 @@
 import { type Message } from './message.js';
+import { type Send } from './rpc.js';
 export declare const ASSOCIATED_TOKEN_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 /** The vault program of a network, or null when the rail serves none there. */
 export declare const vaultProgram: (network: string) => string | null;
@@ -9,7 +10,10 @@ export declare const STANDARD_PARAMS: readonly ["payment_limit", "lifetime_spend
 /** The actions of a vault's owner steps, as the rail's runtime names them. */
 export declare const VAULT_ACTIONS: readonly ["create_wallet", "fund", "pause", "resume", "withdraw", "close", "update_params"];
 export type VaultAction = typeof VAULT_ACTIONS[number];
-/** The program address of `seeds` under `program`, with its bump: the first bump from 255 down that is off the curve. */
+/**
+ * The program address of `seeds` under `program`, with its bump: the first bump from 255 down to 1 that is off the
+ * curve, as Solana's `find_program_address` searches. The bump is one of the 16 seeds that an address may have.
+ */
 export declare function programAddress(seeds: readonly Uint8Array[], program: string): {
     address: string;
     bump: number;
@@ -106,14 +110,26 @@ export interface VaultStepFacts extends VaultIds {
  */
 export declare function vaultStepOf(messageBytesIn: Uint8Array, parsed: Message, network: string, wallet: string, mint?: string | null): VaultStepFacts | null;
 /**
- * Whether the step is the one that the request asked for: its action, and for a step that writes the roles, the agent
- * and the server of the installation. The wallet is the installation's already: `vaultStepOf` read the step for it.
+ * Whether the step is the one that the request asked for: its action, and what the host states of the request in
+ * `expected`. A step that writes the roles and the policy must write the agent and the server of the installation and
+ * the source hash of the reviewed policy, `expected.sourceHash`: without that hash no such step holds. A withdrawal
+ * goes to `expected.recipient` when the host states one. The wallet is the installation's already: `vaultStepOf` read
+ * the step for it.
  */
 export declare function vaultStepHolds(facts: VaultStepFacts, action: string, installation: {
     wallet: string;
     agent: string;
     server: string;
+} | null, expected?: {
+    sourceHash?: unknown;
+    recipient?: unknown;
 } | null): boolean;
+/**
+ * Whether the vault of a step is live in the finalized bank: its state account exists and the vault program owns it.
+ * A deposit names only the vault's token account, which anyone can open before the vault exists or after it closed,
+ * so a funding step is signed only for a live vault. An unreadable node throws: nothing is signed then.
+ */
+export declare function vaultLive(network: string, facts: VaultIds, send?: Send): Promise<boolean>;
 /** The rules that a policy stores, one line each: the standard param and its value as the vault will read it. */
 export declare function policyLines(policy: StoredPolicy, symbol: string): string[];
 /**

@@ -93,7 +93,15 @@ owner signs and pays it alone. `owner-sign` shows such a step only when all of t
   request: the vault's state address, its token account and the owner's own are then the only accounts beside the
   programs, and the message holds the step and its memo and nothing else;
 - the step is the action of the request (`step.action`), so a pause is never signed as a resume;
-- a creation or an update writes the agent and the server of `data.expected`.
+- a creation or an update writes the agent and the server of `data.expected` and the source hash of the reviewed
+  policy, `data.expected.sourceHash`: without that hash neither is shown;
+- its policy is one that the vault takes: no check program and no Custom kind (the rail serves none), no rules on a
+  Simple wallet, and each rule a standard param, named once, with a value of its type;
+- a withdrawal goes to `data.expected.recipient` when the host states one.
+
+A funding step names only the vault's token account, which anyone can open while no vault exists. Right before the
+wallet signs one, the element reads the vault's state from the finalized bank and refuses with `wallet_missing` when
+the vault program does not hold it, and with the node's error when the node cannot be read.
 
 The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
 each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple` or

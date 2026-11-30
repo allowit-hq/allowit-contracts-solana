@@ -384,7 +384,7 @@ test('the binding review reports whether an installation is of this network', as
 
 test('a vault step is shown in the words of its owner, only as the action and for the installation of the request', () => {
   const later = Math.floor(Date.now() / 1000) + 60;
-  const stated = {wallet: v.vault.wallet, agent: v.agent, server: v.server};
+  const stated = {wallet: v.vault.wallet, agent: v.agent, server: v.server, sourceHash: v.vault.sourceHash};
   const shown = (made, action = made.action, expected = stated) =>
     element('owner-sign', {network, step: {action, payload: made.message, hash: made.hash, expiresAt: later}, summary: [], owner: v.owner, expected}).textContent;
   const invalid = 'This owner step is invalid.';
@@ -403,7 +403,14 @@ test('a vault step is shown in the words of its owner, only as the action and fo
   assert.ok(shown(withdraw).includes(`Move 2.5 USDC from the wallet ${v.vault.wallet} to the token account ${v.recipient}`));
   assert.match(shown(close), /Close the wallet .* whole balance moves to your token account/);
   const updated = shown(update);
-  for (const line of ['Replace the rules of the wallet', 'daily_spending_limit: 8 USDC', 'operations: any operation']) assert.ok(updated.includes(line), line);
+  for (const line of ['Replace the rules of the wallet', 'daily_spending_limit: 8 USDC', 'operations: any operation', `Policy source hash${v.vault.sourceHash}`,
+    'A longer list of rules also adds to the deposit']) assert.ok(updated.includes(line), line);
+  assert.ok(created.includes(`Policy source hash${v.vault.sourceHash}`));
+  // A creation or an update is shown only for the reviewed policy source; a withdrawal only to the stated recipient.
+  assert.equal(shown(standard, 'create_wallet', {...stated, sourceHash: 'ab'.repeat(32)}), invalid);
+  assert.equal(shown(update, 'update_params', {...stated, sourceHash: undefined}), invalid);
+  assert.equal(shown(withdraw, 'withdraw', {...stated, recipient: v.agent}), invalid);
+  assert.ok(shown(withdraw, 'withdraw', {...stated, recipient: v.recipient}).includes('Move 2.5 USDC'));
   // The step must be the action of the request: a pause is never signed as a resume, nor a withdrawal as a funding.
   assert.equal(shown(pause, 'resume'), invalid);
   assert.equal(shown(withdraw, 'fund'), invalid);
