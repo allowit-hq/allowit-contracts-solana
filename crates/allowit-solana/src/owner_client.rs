@@ -23,7 +23,7 @@ use allowit_core::{
     vendor::{
         error::{Error, Result},
         input::asset::decimal_units,
-        owner::{Context, NativeWalletAsset, Setup},
+        owner::{Context, NativeWalletAsset, Setup, SetupAsset},
         owner_session,
         plugin::LinkKind,
         runtime::Signer,
@@ -198,16 +198,24 @@ pub fn native_wallet_asset(cx: &Context<'_>) -> Result<NativeWalletAsset> {
         cx.authority.public_key(),
         (cx.clock)()?,
     )?;
-    Ok(NativeWalletAsset {
-        symbol: found.symbol,
-        issuer: Some(found.mint),
-    })
+    Ok(template_asset(&found))
 }
 
-/// The check of the template's asset against the asset that the owner confirmed for the setup.
+/// A template's asset in Core's terms: its code, and its mint as the issuer.
+fn template_asset(found: &Template) -> NativeWalletAsset {
+    NativeWalletAsset {
+        symbol: found.symbol.clone(),
+        issuer: Some(found.mint.clone()),
+    }
+}
+
+/// The setup approves an allowance only in the asset that the owner confirmed: Core's rule
+/// refuses a template whose code or mint differs, with the code `asset_mismatch`. The setup
+/// calls this after it reads the template and before the owner signs a transaction. The mint
+/// is part of the wallet, and the wallet is part of a request's identity, so a transaction
+/// that an earlier run retained under the same id for another mint is refused there.
 fn confirm_asset(r: &Setup<'_>, found: &Template) -> Result<()> {
-    let _ = (r, found);
-    Ok(())
+    r.check_asset(SetupAsset::Template(&template_asset(found)))
 }
 
 /// The installation that the setup registers: the wallet of these roles with no policy yet.
@@ -253,7 +261,9 @@ pub fn setup(cx: &Context<'_>, r: Setup<'_>) -> Result<Value> {
             "Setup server differs from independently configured authority",
         ));
     }
-    // The caller's own values are checked before the owner is asked for any signature.
+    // The caller's own values are checked before the owner is asked for any signature. An
+    // allowance without the asset that the owner confirmed is refused among them.
+    r.confirmed_asset()?;
     let address = |text: &str, what: &str| -> Result<Address> {
         keys::signer_identity(&keys::public_key(text)?)
             .map_err(|_| Error::usage(format!("The {what} is not a key that can sign")))?;
