@@ -147,29 +147,45 @@ test('a policy that the vault would refuse, or that names a check program, is no
 
 test('a step on an existing vault is signed only for the vault that the network holds', async () => {
   // The head of a state: ABI 3, bump, kind, paused, version, then owner, agent, server and mint.
-  const state = ({abi = 3, kind = 2, owner = v.owner, agent = v.agent, server = v.server, mint = v.mint, program = vault.program} = {}) => {
+  // The stored version is one below the version of the step that is asked, and a resume finds the vault paused.
+  const versions = {pause: 1, resume: 2, close: 3, update_params: 4};
+  let asked = 'fund';
+  const state = ({abi = 3, kind = 2, owner = v.owner, agent = v.agent, server = v.server, mint = v.mint, program = vault.program,
+    version = versions[asked] ?? 1, paused = asked === 'resume'} = {}) => {
     const data = new Uint8Array(200);
-    data.set([abi, vault.bump, kind, 0, 1, 0, 0, 0]);
+    data.set([abi, vault.bump, kind, paused ? 1 : 0, version, 0, 0, 0]);
     [owner, agent, server, mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
     return node({getAccountInfo: {value: {lamports: 2_000_000, owner: program, data: [base64(data), 'base64']}}});
   };
   const facts = action => read(step(action).message);
-  const refusal = (action, send) => vaultStepRefusal(v.network, facts(action), installation, send);
-  for (const action of ['fund', 'pause', 'resume', 'withdraw', 'close', 'update_params']) assert.equal(await refusal(action, state()), null, action);
+  const refusal = (action, make) => {
+    asked = action;
+    return vaultStepRefusal(v.network, facts(action), installation, typeof make === 'function' && make.length === 0 ? make() : make);
+  };
+  for (const action of ['fund', 'pause', 'resume', 'withdraw', 'close', 'update_params']) assert.equal(await refusal(action, () => state()), null, action);
+  // A step for another version than the vault's next one, a pause of a paused vault and a resume of an active one.
+  for (const action of ['pause', 'resume', 'close', 'update_params']) {
+    assert.match(await refusal(action, () => state({version: versions[action] + 1})), /another state of the wallet/, action);
+    assert.match(await refusal(action, () => state({version: versions[action] - 1})), /another state of the wallet/, action);
+  }
+  assert.match(await refusal('pause', () => state({paused: true})), /paused already/);
+  assert.match(await refusal('resume', () => state({paused: false})), /not paused/);
+  // A Custom vault calls a check program that no step shows: no step on it is signed.
+  for (const action of ['fund', 'resume', 'update_params']) assert.match(await refusal(action, () => state({kind: 3})), /kind that this page does not show/, action);
   // No account, an account of another program, another ABI, and a node that cannot be read.
   assert.match(await refusal('fund', node({getAccountInfo: {value: null}})), /does not exist/);
-  assert.match(await refusal('fund', state({program: '11111111111111111111111111111111'})), /does not exist/);
-  assert.match(await refusal('fund', state({abi: 2})), /does not exist/);
+  assert.match(await refusal('fund', () => state({program: '11111111111111111111111111111111'})), /does not exist/);
+  assert.match(await refusal('fund', () => state({abi: 2})), /does not exist/);
   await assert.rejects(refusal('fund', node({})));
   // Another owner's vault, a vault of another token, and a vault whose agent or server is not the one shown.
-  assert.match(await refusal('fund', state({owner: v.recipient})), /another owner/);
-  assert.match(await refusal('fund', state({mint: v.recipient})), /another token/);
-  assert.match(await refusal('update_params', state({mint: v.recipient})), /another token/);
-  assert.match(await refusal('resume', state({agent: v.recipient})), /differs from the ones shown/);
-  assert.match(await refusal('resume', state({server: v.recipient})), /differs from the ones shown/);
+  assert.match(await refusal('fund', () => state({owner: v.recipient})), /another owner/);
+  assert.match(await refusal('fund', () => state({mint: v.recipient})), /another token/);
+  assert.match(await refusal('update_params', () => state({mint: v.recipient})), /another token/);
+  assert.match(await refusal('resume', () => state({agent: v.recipient})), /differs from the ones shown/);
+  assert.match(await refusal('resume', () => state({server: v.recipient})), /differs from the ones shown/);
   // The update writes the roles, so it is not held to the stored ones; a Simple vault takes no rules.
-  assert.equal(await refusal('update_params', state({agent: v.recipient})), null);
-  assert.match(await refusal('update_params', state({kind: 1})), /stores no rules/);
+  assert.equal(await refusal('update_params', () => state({agent: v.recipient})), null);
+  assert.match(await refusal('update_params', () => state({kind: 1})), /stores no rules/);
   // A creation needs no state: the node is not asked.
   assert.equal(await refusal('create_wallet', node({})), null);
 });
@@ -185,6 +201,11 @@ test('a step holds only for the token and the standard rules that the host state
   assert.ok(!vaultStepHolds(create, 'create_wallet', installation, {...reviewed, rules: rules.slice(1)}));
   assert.ok(!vaultStepHolds(create, 'create_wallet', installation, {...reviewed, rules: [...rules].reverse()}));
   assert.ok(!vaultStepHolds(create, 'create_wallet', installation, {...reviewed, rules: 'payment_limit'}));
+  // The vault refuses an owner that is also its agent or its server, and one key in both roles.
+  assert.ok(!vaultStepHolds(create, 'create_wallet', {...installation, agent: v.owner}, reviewed));
+  const doubled = structuredClone(create);
+  doubled.step.server = doubled.step.agent;
+  assert.ok(!vaultStepHolds(doubled, 'create_wallet', {...installation, server: v.agent}, reviewed));
 });
 
 test('a program address is searched as Solana searches it', () => {

@@ -338,6 +338,8 @@ export function vaultStepHolds(facts: VaultStepFacts, action: string, installati
   if (expected?.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint) return false;
   const step = facts.step;
   if (step.kind === 'create_wallet' || step.kind === 'update_params') {
+    // The vault refuses an owner that is also its agent or its server, and one key in both roles.
+    if (step.agent === facts.owner || step.server === facts.owner || step.agent === step.server) return false;
     // The source hash names the reviewed source, not the rules that the vault stores. When the host states the
     // standard rules of the reviewed policy, the step stores exactly those, in their order; the owner reads the values.
     const rules = expected?.rules;
@@ -364,10 +366,22 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
   // The state's fixed head: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
   if (!state || state.owner !== facts.program || state.data.length < 136 || state.data[0] !== 3) return 'This wallet does not exist on the network.';
   const at = (offset: number) => base58(state.data.subarray(offset, offset + 32));
+  // The rail serves no Custom wallet: such a vault calls its check program on every payment, which no step here shows.
+  if (state.data[2] !== KIND_BYTES.simple && state.data[2] !== KIND_BYTES.standard) return 'This wallet is of a kind that this page does not show.';
   if (at(8) !== facts.owner) return 'This wallet belongs to another owner.';
   if (at(104) !== facts.mint) return 'This wallet holds another token than this step names.';
   if (facts.step.kind !== 'update_params' && (at(40) !== installation.agent || at(72) !== installation.server)) return 'The agent or the server of this wallet on the network differs from the ones shown.';
   if (facts.step.kind === 'update_params' && state.data[2] === KIND_BYTES.simple && facts.step.policy.rules.length !== 0) return 'A Simple wallet stores no rules.';
+  // A step that names a version is for the vault as it is now: the vault takes it at its next version only, and a
+  // step for a later version could run after other steps changed the wallet's agent, server or rules.
+  const step = facts.step;
+  if (step.kind === 'pause' || step.kind === 'resume' || step.kind === 'close' || step.kind === 'update_params') {
+    const stored = new DataView(state.data.buffer, state.data.byteOffset, state.data.byteLength).getUint32(4, true);
+    if (step.version !== stored + 1) return 'This step was prepared for another state of the wallet than the network holds now.';
+  }
+  const paused = state.data[3] === 1;
+  if (step.kind === 'pause' && paused) return 'This wallet is paused already.';
+  if (step.kind === 'resume' && !paused) return 'This wallet is not paused.';
   return null;
 }
 
@@ -409,12 +423,15 @@ export function describeVaultStep(facts: VaultStepFacts, network: string): strin
   switch (step.kind) {
     case 'create_wallet': return [
       `Create the ${KIND_LABELS[step.walletKind]} wallet ${facts.wallet} for your agent ${step.agent}. It pays only when the agent and the server ${step.server} sign together.`,
+      `The wallet holds ${symbol} (mint ${facts.mint}) and no other token; this cannot be changed later.`,
       ...stored(step.policy),
       ...(step.deposit > 0n ? [`Move ${tokens(step.deposit)} ${symbol} from your token account ${facts.ownerTokenAccount} into the wallet.`] : []),
     ];
     case 'fund': return [`Move ${tokens(step.amount)} ${symbol} from your token account ${facts.ownerTokenAccount} into the wallet ${facts.wallet}.`];
-    case 'pause': return [`Pause the wallet ${facts.wallet}: the agent and the server can pay nothing until you resume it.`];
-    case 'resume': return [`Resume the wallet ${facts.wallet}: the agent and the server can pay again.`];
+    case 'pause': return [`Pause the wallet ${facts.wallet}: the agent and the server can pay nothing until you resume it.`,
+      'A payment that was prepared before this step is refused by the wallet.'];
+    case 'resume': return [`Resume the wallet ${facts.wallet}: the agent and the server can pay again.`,
+      'A payment that was prepared before this step is refused by the wallet.'];
     // The vault moves tokens only to a token account that its owner owns; this page cannot read whose account it is.
     case 'withdraw': return [`Move ${tokens(step.amount)} ${symbol} from the wallet ${facts.wallet} to the token account ${step.to}. The wallet refuses an account that you do not own.`];
     case 'close': return [`Close the wallet ${facts.wallet}: its whole balance moves to your token account ${facts.ownerTokenAccount}, and the deposits of its accounts return to you.`,

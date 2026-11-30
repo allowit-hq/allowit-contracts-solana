@@ -397,6 +397,9 @@ test('a vault step is shown in the words of its owner, only as the action and fo
     'expires_at: 1900000000 (2030-03-17T17:46:40.000Z)', 'operations: transfer', `Move 0.2 USDC from your token account ${v.vault.ownerTokenAccount}`]) assert.ok(created.includes(line), line);
   assert.match(created, /The deposits that the network locks/);
   assert.match(shown(simple), /Create the Simple wallet .* stores no rules/);
+  // A creation names the token that the wallet holds, also without a deposit.
+  for (const text of [created, shown(simple)]) assert.ok(text.includes(`The wallet holds USDC (mint ${v.mint}) and no other token`), text);
+  for (const made of [pause, resume]) assert.match(shown(made), /prepared before this step is refused/);
   assert.match(shown(fund), /Move 1\.5 USDC from your token account/);
   assert.match(shown(pause), /Pause the wallet/);
   assert.match(shown(resume), /Resume the wallet/);

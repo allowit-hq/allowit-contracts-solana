@@ -105,8 +105,9 @@ owner signs and pays it alone. `owner-sign` shows such a step only when all of t
 
 Right before the wallet signs a step on an existing vault, the element reads the vault's state from the finalized bank
 (`vaultStepRefusal`). It refuses with `wallet_mismatch` unless the vault program holds an ABI 3 state there of the
-step's owner and token, whose agent and server are the ones shown (an update writes them and is not held to the
-stored ones), and it refuses rules for a Simple vault. A node that cannot be read is an error, and nothing is signed.
+step's owner and token, of the Simple or Standard kind, whose agent and server are the ones shown (an update writes
+them and is not held to the stored ones). A step that names a version must be for the vault's next version, a pause
+finds the vault active and a resume finds it paused, and a Simple vault takes no rules. A node that cannot be read is an error, and nothing is signed.
 A funding step needs this most: it names only the vault's token account, which anyone can open while no vault exists.
 
 The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
