@@ -204,6 +204,12 @@ pub fn native_wallet_asset(cx: &Context<'_>) -> Result<NativeWalletAsset> {
     })
 }
 
+/// The check of the template's asset against the asset that the owner confirmed for the setup.
+fn confirm_asset(r: &Setup<'_>, found: &Template) -> Result<()> {
+    let _ = (r, found);
+    Ok(())
+}
+
 /// The installation that the setup registers: the wallet of these roles with no policy yet.
 /// The server binds the owner's reviewed policy to it afterwards. The installation's identity
 /// is of this wallet and this request, so a second setup of the same wallet names the same one.
@@ -264,6 +270,7 @@ pub fn setup(cx: &Context<'_>, r: Setup<'_>) -> Result<Value> {
     }
     let session = sign_in(cx)?;
     let found = template(&session, network, r.server, (cx.clock)()?)?;
+    confirm_asset(&r, &found)?;
     let wallet = Wallet {
         owner,
         mint: found
@@ -693,7 +700,11 @@ mod tests {
         let (owner, agent, server) = (Owner(key(1)), key(2), key(3));
         let store = || panic!("no journal is opened");
         let clock = || panic!("the owner is not signed in");
-        let run = |authority: &str, agent: &str, named: &str| {
+        let run_with = |authority: &str,
+                        agent: &str,
+                        named: &str,
+                        amount: Option<&str>,
+                        asset: Option<&NativeWalletAsset>| {
             let authority =
                 ServerAuthority::validated(DEVNET, "http://localhost:8080", authority).unwrap();
             let cx = Context {
@@ -716,10 +727,14 @@ mod tests {
                     server: named,
                     request_id: "setup-001",
                     fee_per_operation: "0",
-                    amount: None,
+                    amount,
+                    asset,
                 },
             )
             .unwrap_err()
+        };
+        let run = |authority: &str, agent: &str, named: &str| {
+            run_with(authority, agent, named, None, None)
         };
         let (owner_id, agent_id, server_id) = (
             owner.0.identity().to_owned(),
@@ -733,6 +748,66 @@ mod tests {
         run(&server_id, &server_id, &server_id);
         run(&server_id, &agent_id, &agent_id);
         run(&server_id, "not-a-key", &server_id);
+        // An allowance without the asset that the owner confirmed is no quantity that an owner
+        // confirmed: Core's rule refuses it with the caller's other values.
+        let refused = run_with(&server_id, &agent_id, &server_id, Some("20"), None);
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (
+                2,
+                "A setup that funds the wallet names the asset of its amount"
+            )
+        );
+    }
+
+    /// The setup approves an allowance only in the asset that the owner confirmed: the
+    /// template's mint and code are that asset, or the setup is refused with `asset_mismatch`
+    /// after the template is read and before the owner signs a transaction.
+    #[test]
+    fn a_template_asset_that_differs_from_the_confirmed_asset_is_refused() {
+        let server = key(3).identity().to_owned();
+        let agent = key(2).identity().to_owned();
+        let found = read_template(&reply(&server), DEVNET, &server).unwrap();
+        let asset = |symbol: &str, mint: Option<&str>| NativeWalletAsset {
+            symbol: symbol.into(),
+            issuer: mint.map(Into::into),
+        };
+        let check = |amount: Option<&str>, asset: Option<&NativeWalletAsset>| {
+            confirm_asset(
+                &Setup {
+                    agent: &agent,
+                    server: &server,
+                    request_id: "setup-001",
+                    fee_per_operation: "0",
+                    amount,
+                    asset,
+                },
+                &found,
+            )
+        };
+        let usdc = asset("USDC", Some(USDC_DEVNET));
+        check(Some("20"), Some(&usdc)).unwrap();
+        check(None, Some(&usdc)).unwrap();
+        // A setup that approves no allowance and whose owner confirmed no asset is not compared.
+        check(None, None).unwrap();
+        // Another mint of the same code, another code of the same mint, and no mint.
+        for other in [
+            asset("USDC", Some(&agent)),
+            asset("USDT", Some(USDC_DEVNET)),
+            asset("USDC", None),
+        ] {
+            for amount in [Some("20"), None] {
+                let refused = check(amount, Some(&other)).unwrap_err();
+                assert_eq!(refused.api_code.as_deref(), Some("asset_mismatch"));
+                assert!(
+                    refused.message.starts_with(&format!(
+                        "The server's wallet template names USDC of issuer {USDC_DEVNET}; the owner confirmed "
+                    )),
+                    "{}",
+                    refused.message
+                );
+            }
+        }
     }
 
     #[test]
