@@ -204,9 +204,11 @@ impl Ledger for Rpc {
             listed.push(row["slot"].as_u64().ok_or_else(bad)?);
         }
         // The signature is in no row of the page. The page proves the absence when one of its
-        // rows is in a block at or below the floor; each slot's block is read once.
+        // rows is in a block at or below the floor. The oldest row decides: when its block is
+        // above the floor, so is every other row's. A block whose height the node does not
+        // state decides nothing, and the next older slot is read, each slot once.
         let mut read: Vec<u64> = Vec::new();
-        for at in listed {
+        for at in listed.into_iter().rev() {
             if at > candidates_from || read.contains(&at) {
                 continue;
             }
@@ -219,8 +221,8 @@ impl Ledger for Rpc {
                 json!([at, {"commitment":"finalized","transactionDetails":"none",
                     "rewards":false,"maxSupportedTransactionVersion":0}]),
             )?;
-            if block["blockHeight"].as_u64().is_some_and(|h| h <= floor) {
-                return Ok(true);
+            if let Some(height) = block["blockHeight"].as_u64() {
+                return Ok(height <= floor);
             }
         }
         Ok(false)
@@ -868,8 +870,11 @@ mod tests {
             block(json!(480)),
         ]);
         assert!(ledger.never_ran(&wanted, &address, 650).unwrap());
-        // Slot 790 once (the table answers every block alike, so the first read proves).
-        assert_eq!(node.asked.lock().unwrap().len(), 3);
+        // The oldest row decides with one block read, however many newer rows precede it.
+        let asked = node.asked.lock().unwrap();
+        assert_eq!(asked.len(), 3);
+        assert_eq!(asked[2].1[0], 700);
+        drop(asked);
         // The signature after an older row is still the signature: the transaction ran.
         let late = json!([{"signature":text(2),"slot":1_200},{"signature":text(7),"slot":700}]);
         assert!(!proven(late, json!(480)).0);

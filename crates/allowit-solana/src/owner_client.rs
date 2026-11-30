@@ -373,7 +373,7 @@ pub fn setup(cx: &Context<'_>, r: Setup<'_>) -> Result<Value> {
         // request ID that names a transaction by now took its template from another run of
         // this setup, which the lock let in between: its template is never written over.
         if offered {
-            if owner::Journal::load(&journal, r.request_id)?.is_some() {
+            if !retained && owner::Journal::load(&journal, r.request_id)?.is_some() {
                 return Err(Error::uncertain(
                     "Another run of this setup started with the same request ID. Run the setup again with the same request ID: nothing was signed by this run.",
                 ));
@@ -638,7 +638,7 @@ fn unresolved(
         details["added"] = units.to_string().into();
     }
     Error::uncertain(format!(
-        "The transaction {} of this request can no longer run, and the Solana RPC does not keep enough of the wallet's history to tell whether it ran. Nothing was signed again: a second approval could grant its allowance twice. Run the same request again with the same request ID on an RPC endpoint that keeps the wallet's history.",
+        "The transaction {} of this request can no longer run, and one page of history from the Solana RPC does not tell whether it ran: the node keeps too little history, or many later transactions follow it. Nothing was signed again: a second approval could grant its allowance twice. Run the same request again with the same request ID on an RPC endpoint that keeps the full history; if that changes nothing, look the transaction up in an explorer before any new request.",
         signature_text(signature)
     ))
     .with_details(details)

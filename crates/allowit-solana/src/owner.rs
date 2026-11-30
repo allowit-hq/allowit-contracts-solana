@@ -9,9 +9,10 @@
 //!   timeout, a refused submission or a missing status alone proves nothing.
 //! - A step that a second transaction would repeat (a setup, an approval, a refill, a recovery)
 //!   is replaced only with proof that the retained transaction never ran: a node that keeps a
-//!   short history answers no status for a transaction that did run. The proof is the wallet's
-//!   own finalized history or, for a setup, a wallet that does not exist. Without it the
-//!   request stays unresolved, its retained transaction is kept, and nothing is signed.
+//!   short history answers no status for a transaction that did run. The proof is a finalized
+//!   history that the transaction would be in: the wallet's, or the owner's for a setup, whose
+//!   wallet may not exist. Without it the request stays unresolved, its retained transaction is
+//!   kept, and nothing is signed.
 //! - A finalized result is final, a failure too: the request id then names that transaction.
 //!
 //! The [`Ledger`] and the [`Journal`] keep RPC and storage out of this layer; the rail plugin
@@ -159,22 +160,24 @@ impl Request {
     }
 }
 
-/// Whether the ledger proves that the lapsed transaction of `retained` never ran. A wallet
-/// whose token account does not exist was never set up by it. Otherwise the wallet's history
-/// decides; a history that cannot be read proves nothing.
+/// Whether the ledger proves that the lapsed transaction of `retained` never ran: a finalized
+/// history that would list it does not. Every step writes the wallet's token account, so the
+/// wallet's history lists it. A setup is read in the owner's history, its fee payer: its
+/// wallet may not exist, and a missing wallet proves nothing, since the owner may have closed
+/// one that the setup opened. A history that cannot be read proves nothing.
 fn proven_absent(
     ledger: &dyn Ledger,
     wallet: &Wallet,
     request: &Request,
     retained: &Retained,
-) -> Result<bool> {
-    let account = wallet.token_account();
-    if matches!(request, Request::Setup { .. }) && ledger.account(&account)?.is_none() {
-        return Ok(true);
-    }
-    Ok(ledger
+) -> bool {
+    let account = match request {
+        Request::Setup { .. } => wallet.owner,
+        _ => wallet.token_account(),
+    };
+    ledger
         .never_ran(&retained.signature, &account, retained.last_valid_height)
-        .unwrap_or(false))
+        .unwrap_or(false)
 }
 
 /// The outcome of a submission of `signature`: pending once the RPC accepted it, unconfirmed
@@ -408,8 +411,7 @@ pub fn send(
             // The retained bytes can no longer run. A step that would take effect twice is
             // prepared again only when the wallet's history proves that they never ran.
             Resolution::Lapsed => {
-                if !request.repeats_safely() && !proven_absent(ledger, wallet, request, &retained)?
-                {
+                if !request.repeats_safely() && !proven_absent(ledger, wallet, request, &retained) {
                     return Ok(Outcome::Unresolved { signature });
                 }
             }
@@ -533,7 +535,9 @@ mod tests {
             })
         }
         fn never_ran(&self, _: &[u8; 64], account: &Address, _: u64) -> Result<bool> {
-            assert_eq!(*account, wallet(&signer(1)).token_account());
+            // A setup is read in the owner's history, every other step in the wallet's.
+            let wallet = wallet(&signer(1));
+            assert!([wallet.owner, wallet.token_account()].contains(account));
             if self.unreadable.get() {
                 return Err(Error::config("Transaction history is not available"));
             }
@@ -668,6 +672,13 @@ mod tests {
             first
         );
         chain.height.set(251);
+        // Past it, a setup is prepared again only with the proof of the owner's history that
+        // the first one never ran: a second setup would restore an allowance that was spent.
+        assert_eq!(
+            send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap(),
+            Outcome::Unresolved { signature: first }
+        );
+        chain.absent.set(true);
         let second = pending(send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
         assert_ne!(first, second);
         let retained = book.load("a").unwrap().unwrap();

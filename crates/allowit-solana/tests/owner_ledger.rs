@@ -233,6 +233,12 @@ fn a_lapsed_setup_is_prepared_again_and_the_old_bytes_cannot_run() {
     f.ledger.lose.set(false);
     f.ledger.svm.borrow_mut().expire_blockhash();
     f.ledger.height.set(1_151);
+    // The owner's history proves that the lost setup never ran.
+    assert_eq!(
+        f.send("setup", &SETUP),
+        Outcome::Unresolved { signature: first }
+    );
+    f.ledger.absent.set(true);
     let Outcome::Pending { signature: second } = f.send("setup", &SETUP) else {
         panic!("the replacement is pending");
     };

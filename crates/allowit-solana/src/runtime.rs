@@ -429,10 +429,15 @@ impl Runtime {
             return Ok(Status::Submitted);
         }
         // A refusal proves nothing by itself: the ledger says whether it holds the transaction.
-        Ok(match self.chain.observe(signature)?.status {
-            Seen::Finalized { .. } | Seen::Pending => Status::Submitted,
-            Seen::Unknown => Status::SubmissionUnknown,
-        })
+        // A read that fails after it proves nothing either: the node may have taken the
+        // transaction and lost its answer. The submission is unknown then, never an error that
+        // a host could read as a rejection and answer with a second signature.
+        Ok(
+            match self.chain.observe(signature).map(|seen| seen.status) {
+                Ok(Seen::Finalized { .. } | Seen::Pending) => Status::Submitted,
+                Ok(Seen::Unknown) | Err(_) => Status::SubmissionUnknown,
+            },
+        )
     }
 
     fn owner_doc(&self, p: &OwnerSigned) -> Result<(OwnerSignedDoc, Vec<u8>, [u8; 64])> {
