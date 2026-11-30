@@ -206,6 +206,25 @@ export interface Installation {
 }
 /** The installation in `value`, or null for anything else: a wallet address and two different keys that can sign. */
 export declare function installationOf(value: unknown): Installation | null;
+/**
+ * Whether `value` states an installation, valid or not: a host that names a wallet, an agent or a server states one,
+ * also with an empty value. Such a value is then held to `installationOf` and never left to the network.
+ */
+export declare function statesInstallation(value: unknown): boolean;
+/** An installation as the network holds it, with the owner and the mint of its token account. */
+export interface HeldInstallation extends Installation {
+    owner: string;
+    mint: string;
+}
+/**
+ * The installation of `wallet` as the finalized bank holds it, or null when the bank does not establish one. The
+ * wallet is a token account that names its delegate; the delegate is a two-of-two SPL Token multisig, whose signers
+ * are the agent and the server. They are the wallet's roles only when the rail's own addresses of the account's owner
+ * and mint with that agent and server are this wallet and this delegate: any other delegate is not the wallet's.
+ * A wallet without a delegate (never approved, or stopped) names no server, and the bank establishes nothing for it.
+ * An unreadable node throws.
+ */
+export declare function installationOnChain(network: string, wallet: string, send?: Send): Promise<HeldInstallation | null>;
 /** Whether owner steps act on the wallet of `installation`, with its agent and server: their delegate is then its delegate. */
 export declare function stepsHold(facts: OwnerStepsFacts, installation: unknown): boolean;
 /**
