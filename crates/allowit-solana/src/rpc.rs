@@ -5,6 +5,7 @@
 //! lapse come from two calls, so [`Rpc::observe`] refuses a status answered by a node that is
 //! behind the bank whose height it read: an older node cannot report "no status" for a
 //! transaction that the newer bank holds.
+use crate::loader;
 use crate::owner::{
     Account, BLOCKHASH_LIFE_BLOCKS, Journal, Ledger, Observation, Recent, Retained, Status,
 };
@@ -20,7 +21,6 @@ use allowit_core::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use solana_address::Address;
 use solana_hash::Hash;
 use std::sync::Arc;
@@ -29,9 +29,6 @@ use std::sync::Arc;
 const MAX_ACCOUNT_BYTES: usize = 1_024;
 /// The most bytes of a program's data account that the rail reads to hash its code.
 const MAX_PROGRAM_BYTES: usize = 400_000;
-/// The bytes of a program data account before its code: the state tag, the slot of its
-/// deployment and the optional upgrade authority.
-const PROGRAM_DATA_HEAD: usize = 45;
 
 /// A Solana RPC endpoint as the rail's ledger.
 pub struct Rpc(pub Arc<dyn Transport>);
@@ -45,6 +42,30 @@ fn malformed(method: &str) -> Error {
 impl Rpc {
     fn call(&self, method: &str, params: Value) -> Result<Value> {
         self.0.call(method, params)
+    }
+
+    /// The data of the account at `address` when the upgradeable loader owns it, from the
+    /// finalized bank: a program's code or a code buffer, far larger than a wallet's accounts.
+    fn loader_account(&self, address: &Address) -> Result<Option<Vec<u8>>> {
+        let bad = || malformed("getAccountInfo");
+        let reply = self.call(
+            "getAccountInfo",
+            json!([address.to_string(), {"encoding":"base64","commitment":"finalized"}]),
+        )?;
+        let value = reply.get("value").ok_or_else(bad)?;
+        if value.is_null()
+            || value["owner"].as_str() != Some(UPGRADEABLE_LOADER.to_string().as_str())
+        {
+            return Ok(None);
+        }
+        let encoded = value["data"]
+            .as_array()
+            .filter(|data| data.get(1).and_then(Value::as_str) == Some("base64"))
+            .and_then(|data| data.first())
+            .and_then(Value::as_str)
+            .filter(|text| text.len() <= MAX_PROGRAM_BYTES.div_ceil(3) * 4)
+            .ok_or_else(bad)?;
+        STANDARD.decode(encoded).map(Some).map_err(|_| bad())
     }
 }
 
@@ -327,40 +348,22 @@ impl Chain for Rpc {
         let Some(program) = self.account(address)? else {
             return Ok(None);
         };
-        if program.owner != UPGRADEABLE_LOADER
-            || program.data.len() != 36
-            || program.data[..4] != [2, 0, 0, 0]
-        {
+        let Some(data_account) = (program.owner == UPGRADEABLE_LOADER)
+            .then(|| loader::program_data_of(&program.data))
+            .flatten()
+        else {
             return Ok(None);
-        }
-        let data_account = Address::new_from_array(program.data[4..36].try_into().expect("32"));
-        let bad = || malformed("getAccountInfo");
-        let reply = self.call(
-            "getAccountInfo",
-            json!([data_account.to_string(), {"encoding":"base64","commitment":"finalized"}]),
-        )?;
-        let value = reply.get("value").ok_or_else(bad)?;
-        if value.is_null() {
-            return Ok(None);
-        }
-        if value["owner"].as_str() != Some(UPGRADEABLE_LOADER.to_string().as_str()) {
-            return Ok(None);
-        }
-        let encoded = value["data"]
-            .as_array()
-            .filter(|data| data.get(1).and_then(Value::as_str) == Some("base64"))
-            .and_then(|data| data.first())
-            .and_then(Value::as_str)
-            .filter(|text| text.len() <= MAX_PROGRAM_BYTES.div_ceil(3) * 4)
-            .ok_or_else(bad)?;
-        let data = STANDARD.decode(encoded).map_err(|_| bad())?;
-        if data.len() < PROGRAM_DATA_HEAD || data[..4] != [3, 0, 0, 0] || data[12] > 1 {
-            return Ok(None);
-        }
-        Ok(Some(Program {
-            immutable: data[12] == 0,
-            digest: Sha256::digest(&data[PROGRAM_DATA_HEAD..]).into(),
-        }))
+        };
+        Ok(self
+            .loader_account(&data_account)?
+            .and_then(|data| loader::program_code(&data))
+            .map(|(immutable, digest)| Program { immutable, digest }))
+    }
+
+    fn buffer(&self, address: &Address) -> Result<Option<loader::CodeBuffer>> {
+        Ok(self
+            .loader_account(address)?
+            .and_then(|data| loader::buffer(&data)))
     }
 
     /// The finalized bank's block height, and the time of its slot's block where the node
@@ -498,6 +501,7 @@ impl Journal for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest as _, Sha256};
     use std::sync::Mutex;
 
     /// A transport that answers each method from a table and records what it was asked.

@@ -17,6 +17,7 @@ pub mod config;
 pub mod facilitator;
 pub mod generation;
 pub mod keys;
+pub mod loader;
 pub mod native;
 pub mod networks;
 pub mod owner;

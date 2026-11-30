@@ -13,6 +13,7 @@
 //! payment prepared against the same state fails on chain as stale; it is refused before signing
 //! when the state already moved.
 use crate::config::{self, MIN_FEE_LAMPORTS, WalletConfig, hex32};
+use crate::loader;
 use crate::native::{
     Address, MEMO_PROGRAM, Prepared as NativePrepared, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM,
 };
@@ -216,6 +217,49 @@ impl Runtime {
         }
     }
 
+    /// The instructions that deploy a Custom vault's check program before its vault is created:
+    /// none for another kind, and none where the ledger already holds the program as the
+    /// installation names it. The code comes from the buffer of the wallet's server and
+    /// instance. The owner signs for exactly the code that the installation names and that
+    /// nobody but the owner can still change: the buffer's authority is the owner, and its
+    /// bytes hash to the installation's code hash. The owner pays both deposits.
+    fn check_program_deployment(&self, config: &WalletConfig) -> Result<Vec<Instruction>> {
+        if config.kind() != WalletKind::Custom {
+            return Ok(Vec::new());
+        }
+        let vault = config.vault()?.expect("a vault document");
+        let program = vault.check_program();
+        if self.chain.program(&program)?.is_some() {
+            self.check_program_ready(config)?;
+            return Ok(Vec::new());
+        }
+        let roles = config.roles()?;
+        let buffer_at = vault.check_buffer(&roles.server);
+        let buffer = self.chain.buffer(&buffer_at)?.ok_or_else(|| {
+            Error::usage("The server has not written the wallet's check program to its buffer yet")
+        })?;
+        if buffer.authority != Some(roles.owner) {
+            return Err(Error::config(
+                "The buffer of the wallet's check program is not handed to the owner: its code could still change before the owner deploys it",
+            ));
+        }
+        if buffer.digest != config.module_digest {
+            return Err(Error::config(
+                "The buffer of the wallet's check program does not hold the code that the installation names",
+            ));
+        }
+        Ok(vec![
+            loader::create_program_account(
+                &roles.owner,
+                &program,
+                &vault.check_program_seed(),
+                self.chain.deposit(loader::PROGRAM_LEN)?,
+            ),
+            loader::deploy(&roles.owner, &program, &buffer_at, buffer.code_len),
+            loader::make_immutable(&roles.owner, &program),
+        ])
+    }
+
     /// A vault is present while its state is; its code is the program, immutable, and for a
     /// Custom vault also its check program.
     pub(crate) fn vault_resources(&self, config: &WalletConfig) -> Result<Resources> {
@@ -389,9 +433,11 @@ impl Runtime {
             if self.vault_held(config)?.is_some() {
                 return Err(Error::usage("The vault exists already"));
             }
-            // A Custom vault is created for a check program that the ledger already holds as
-            // the installation names it: the vault pins that address for good.
-            self.check_program_ready(config)?;
+            // A Custom vault pins its check program's address for good. Where the ledger holds
+            // the program, it must be the code that the installation names. Where it does not,
+            // this step deploys it first, from the buffer that the server wrote and handed
+            // over, and removes its upgrade authority, all in the owner's one transaction.
+            let deployment = self.check_program_deployment(config)?;
             if !wasm.is_empty() && <[u8; 32]>::from(Sha256::digest(wasm)) != config.module_digest {
                 return Err(Error::usage(
                     "The reviewed code is not the vault program that the installation names",
@@ -403,12 +449,13 @@ impl Runtime {
                 ));
             }
             let roles = config.roles()?;
-            let mut ixs = vec![vault.initialize(
+            let mut ixs = deployment;
+            ixs.push(vault.initialize(
                 config.kind(),
                 &roles.agent,
                 &roles.server,
                 &config.stored_policy()?,
-            )?];
+            )?);
             if *units != 0 {
                 ixs.push(vault.deposit(positive(*units)?));
             }

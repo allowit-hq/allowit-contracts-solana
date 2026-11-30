@@ -64,6 +64,11 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     fn program(&self, _address: &Address) -> Result<Option<Program>> {
         Ok(None)
     }
+    /// The code buffer at `address` under the upgradeable loader, or `None` when the finalized
+    /// bank holds no buffer there.
+    fn buffer(&self, _address: &Address) -> Result<Option<crate::loader::CodeBuffer>> {
+        Ok(None)
+    }
     /// The finalized bank now.
     fn bank(&self) -> Result<Bank>;
     /// The signatures of every finalized transaction that names `address` and whose block time

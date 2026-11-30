@@ -394,8 +394,10 @@ pub fn vault_installation(
     use allowit_core::vendor::input::asset::Asset;
     let d = &i.description;
     let network = networks::network(&d.network)?.id;
-    // The code that the server's template names is the network's vault program, or nothing.
-    if !d.module_digest.is_empty()
+    // The code that the server's template names for a Simple or Standard vault is the
+    // network's vault program, or nothing. A Custom vault's code is its own check program.
+    if i.tier != Tier::Custom
+        && !d.module_digest.is_empty()
         && d.module_digest != hex32::encode(&vault::program_digest(network)?)
     {
         return Err(Error::config(

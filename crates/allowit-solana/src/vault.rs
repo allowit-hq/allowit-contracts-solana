@@ -263,6 +263,22 @@ impl Vault {
         Address::create_with_seed(&self.owner, &self.check_program_seed(), &UPGRADEABLE_LOADER)
             .expect("a 32-character seed and the loader are valid")
     }
+    /// The buffer that holds the check program's code before the owner deploys it: an account
+    /// of the server's key and the policy instance under the upgradeable loader. The server
+    /// creates and writes it, then hands its authority to the owner.
+    pub fn check_buffer(&self, server: &Address) -> Address {
+        use sha2::{Digest as _, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"allowit-check-buffer-v1\0");
+        hash.update(self.owner);
+        hash.update(self.instance);
+        let seed: String = hash.finalize()[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Address::create_with_seed(server, &seed, &UPGRADEABLE_LOADER)
+            .expect("a 32-character seed and the loader are valid")
+    }
     /// The owner's associated token account of the mint: where owner steps move tokens.
     pub fn owner_token_account(&self) -> Address {
         associated_token_account(&self.owner, &self.mint)
