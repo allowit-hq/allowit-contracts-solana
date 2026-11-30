@@ -32,12 +32,7 @@ pub fn request(profile: &Bundle, request_id: &str, recipient: &str, units: u64) 
         units,
     };
     // A request that cannot become a payment of this wallet is refused before it leaves.
-    crate::packets::payment_message(
-        &wallet,
-        &profile.config,
-        &request,
-        solana_hash::Hash::default(),
-    )?;
+    crate::packets::check_request(&wallet, &profile.config, &request)?;
     Ok(request)
 }
 
@@ -113,6 +108,7 @@ mod tests {
             &profile.config,
             request,
             Hash::new_from_array([3; 32]),
+            None,
         )
         .unwrap();
         PreparedDoc {
@@ -126,6 +122,7 @@ mod tests {
             observed_height: 100,
             created_at: 1_800_000_000,
             expires_at: 1_800_000_060,
+            vault: None,
         }
     }
     fn bytes(doc: &PreparedDoc) -> Vec<u8> {

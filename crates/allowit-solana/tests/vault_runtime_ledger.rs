@@ -1,0 +1,841 @@
+//! The rail's runtime with a vault wallet on a ledger: LiteSVM runs the vault program (built by
+//! `scripts/build-sbf.sh`) with SPL Token, Compute Budget and Memo behind the runtime's `Chain`.
+//! A server and an agent take a payment of a Standard vault through every step of
+//! `RuntimeProvider`; the vault enforces its rules again on chain.
+mod common;
+use allowit_core::{
+    AllowitValue,
+    vendor::{kinds::WalletKind, runtime::Tier},
+};
+use allowit_solana::vault::{self, StoredPolicy, Vault, VaultState};
+use common::*;
+use std::path::PathBuf;
+
+fn program_file() -> PathBuf {
+    [
+        std::env::var_os("SBF_OUT_DIR").map(PathBuf::from),
+        std::env::var_os("CARGO_TARGET_DIR").map(|dir| PathBuf::from(dir).join("deploy")),
+        Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/deploy")),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|dir| dir.join("allowit_vault.so"))
+    .find(|file| file.exists())
+    .expect("the vault program: run scripts/build-sbf.sh, or set SBF_OUT_DIR to its folder")
+}
+
+fn token_account(svm: &LiteSVM, mint: &Address, holder: &Address) -> Account {
+    let mut data = vec![0u8; 165];
+    data[0..32].copy_from_slice(mint.as_ref());
+    data[32..64].copy_from_slice(holder.as_ref());
+    data[108] = 1;
+    Account {
+        lamports: svm.minimum_balance_for_rent_exemption(165),
+        data,
+        owner: TOKEN_PROGRAM,
+        executable: false,
+        rent_epoch: 0,
+    }
+}
+
+/// Send `ixs` as `payer`, outside the runtime: the owner's steps that a later slice prepares.
+fn send(chain: &Svm, ixs: &[Instruction], payer: &KeySigner) {
+    let mut state = chain.0.lock().unwrap();
+    state.svm.expire_blockhash();
+    let message =
+        Message::new_with_blockhash(ixs, Some(&address(payer)), &state.svm.latest_blockhash());
+    let signature: [u8; 64] = payer
+        .sign_bytes(&message.serialize())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    state
+        .svm
+        .send_transaction(Transaction {
+            signatures: vec![Signature::from(signature)],
+            message,
+        })
+        .unwrap();
+}
+
+struct VaultFixture {
+    chain: Arc<Svm>,
+    runtime: Runtime,
+    owner: KeySigner,
+    agent: KeySigner,
+    server: KeySigner,
+    vault: Vault,
+    config: WalletConfig,
+    authority: ServerAuthority,
+    payee: Address,
+    payee_owner: Address,
+}
+
+/// A Devnet USDC Standard vault with a payment limit of 5 tokens that holds `balance`.
+fn vault_fixture(balance: u64) -> VaultFixture {
+    let mut svm = LiteSVM::new();
+    svm.add_program_from_file(vault::DEVNET_PROGRAM, program_file())
+        .unwrap();
+    let mut clock = svm.get_sysvar::<solana_clock::Clock>();
+    clock.unix_timestamp = NOW as i64;
+    clock.slot = 500;
+    svm.set_sysvar(&clock);
+    let (owner, agent, server) = (signer(1), signer(2), signer(3));
+    for s in [&owner, &server] {
+        svm.airdrop(&address(s), 10_000_000_000).unwrap();
+    }
+    let mint: Address = USDC_DEVNET.parse().unwrap();
+    let mut data = vec![0u8; 82];
+    data[0..4].copy_from_slice(&1u32.to_le_bytes());
+    data[4..36].copy_from_slice(address(&owner).as_ref());
+    data[44] = DECIMALS;
+    data[45] = 1;
+    let lamports = svm.minimum_balance_for_rent_exemption(82);
+    svm.set_account(
+        mint,
+        Account {
+            lamports,
+            data,
+            owner: TOKEN_PROGRAM,
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
+    .unwrap();
+    let payee_owner = Address::new_from_array([7; 32]);
+    // The payee's token account is its associated one: a payment names the payee's address.
+    let payee = vault::associated_token_account(&payee_owner, &mint);
+    let account = token_account(&svm, &mint, &payee_owner);
+    svm.set_account(payee, account).unwrap();
+    let source = STANDARD_SOURCE;
+    let mut config = WalletConfig {
+        network: DEVNET.into(),
+        policy_instance: [5; 32],
+        wallet: String::new(),
+        owner: address(&owner).to_string(),
+        agent: address(&agent).to_string(),
+        server: address(&server).to_string(),
+        route: Route::Vault,
+        tier: Some(Tier::Standard),
+        rules: vec!["payment_limit".into()],
+        mint: USDC_DEVNET.into(),
+        asset_symbol: "USDC".into(),
+        decimals: DECIMALS,
+        policy_source: source.into(),
+        source_hash: source_hash(source),
+        module_digest: vault::DEVNET_PROGRAM_SHA256,
+        params: BTreeMap::from([(
+            "payment_limit".to_string(),
+            allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(5 * TOKEN))),
+        )]),
+        max_fee_lamports: 20_000,
+    };
+    let vault = config.vault().unwrap().unwrap();
+    config.wallet = vault.state().to_string();
+    config.validate().unwrap();
+    let chain = Arc::new(Svm(Mutex::new(State {
+        svm,
+        height: 1_000,
+        lose: false,
+        submissions: 0,
+        finalized: BTreeMap::new(),
+        named: BTreeMap::new(),
+    })));
+    let policy: StoredPolicy = config.stored_policy().unwrap();
+    let create = vault
+        .initialize(
+            WalletKind::Standard,
+            &address(&agent),
+            &address(&server),
+            &policy,
+        )
+        .unwrap();
+    send(&chain, &[create], &owner);
+    // Fixture: the mint authority mints the balance to the vault's token account.
+    let mut data = vec![7u8];
+    data.extend_from_slice(&balance.to_le_bytes());
+    let mint_to = Instruction::new_with_bytes(
+        TOKEN_PROGRAM,
+        &data,
+        vec![
+            AccountMeta::new(mint, false),
+            AccountMeta::new(vault.token_account(), false),
+            AccountMeta::new_readonly(address(&owner), true),
+        ],
+    );
+    send(&chain, &[mint_to], &owner);
+    let authority =
+        ServerAuthority::validated(DEVNET, "https://allowit.example", &config.server).unwrap();
+    VaultFixture {
+        runtime: Runtime::new(DEVNET, chain.clone()).unwrap(),
+        chain,
+        owner,
+        agent,
+        server,
+        vault,
+        config,
+        authority,
+        payee,
+        payee_owner,
+    }
+}
+
+impl VaultFixture {
+    fn bundle(&self) -> Vec<u8> {
+        let payload = consent_payload(
+            &self.config,
+            "policy-1",
+            1,
+            "ir",
+            "portable",
+            &["payment_limit".into()],
+            &serde_json::json!({}),
+            "params",
+        );
+        let signature = self
+            .owner
+            .sign_bytes(consent_message(&payload).unwrap().as_bytes())
+            .unwrap();
+        serde_json::to_vec(&Bundle {
+            version: 1,
+            policy_id: "policy-1".into(),
+            config: self.config.clone(),
+            consent: Consent {
+                payload,
+                signature: bs58::encode(signature).into_string(),
+            },
+        })
+        .unwrap()
+    }
+    fn installed(&self) -> Installation {
+        self.runtime
+            .import(&self.authority, &self.bundle())
+            .unwrap()
+    }
+    fn balance(&self, at: &Address) -> u64 {
+        amount_of(&self.chain.0.lock().unwrap().svm, at).unwrap().1
+    }
+    fn state(&self) -> VaultState {
+        let state = self.chain.0.lock().unwrap();
+        VaultState::decode(&state.svm.get_account(&self.vault.state()).unwrap().data).unwrap()
+    }
+    fn validity(&self) -> Validity {
+        Validity {
+            now: NOW,
+            expires_at: NOW + 600,
+        }
+    }
+    /// A payment of `units` to the payee, prepared, signed by agent and server and authorized.
+    fn signed(&self, i: &Installation, id: u8, units: u64) -> (Prepared, Signed) {
+        let accounting = Accounting::default();
+        let action = Action::Transfer {
+            recipient: self.payee_owner.to_string(),
+            units: i128::from(units),
+        };
+        let request = self
+            .runtime
+            .request(i, [id; 32], action, Some(&accounting))
+            .unwrap();
+        let prepared = self
+            .runtime
+            .prepare(
+                i,
+                &request,
+                &Terms::default(),
+                Some(&accounting),
+                self.validity(),
+            )
+            .unwrap();
+        let by_agent = self.runtime.sign(i, &prepared, &self.agent, NOW).unwrap();
+        let by_server = self.runtime.sign(i, &prepared, &self.server, NOW).unwrap();
+        let signed = self
+            .runtime
+            .authorize(i, &prepared, &[by_agent, by_server], NOW)
+            .unwrap();
+        (prepared, signed)
+    }
+}
+
+use allowit_core::vendor::plugin::OwnerRuntime as _;
+use allowit_core::vendor::runtime::{OwnerAction, OwnerPacket, Prepared, Signed};
+
+#[test]
+fn a_vault_payment_passes_every_step_and_settles_what_the_vault_moved() {
+    let f = vault_fixture(10 * TOKEN);
+    let i = f.installed();
+    assert!(!f.runtime.wallet_closed(&i).unwrap());
+    let resources = f.runtime.resources(&i).unwrap();
+    assert!(resources.code_present && resources.wallet_present);
+    let accounting = Accounting::default();
+    let snapshot = f.runtime.snapshot(&i, Some(&accounting)).unwrap();
+    assert!(!snapshot.paused);
+
+    // A request that names the token account in place of the payee's address is refused before
+    // anything is prepared, by name.
+    let refused = f
+        .runtime
+        .request(
+            &i,
+            [3; 32],
+            Action::Transfer {
+                recipient: f.payee.to_string(),
+                units: i128::from(2 * TOKEN),
+            },
+            Some(&accounting),
+        )
+        .and_then(|request| {
+            f.runtime.prepare(
+                &i,
+                &request,
+                &Terms::default(),
+                Some(&accounting),
+                f.validity(),
+            )
+        })
+        .unwrap_err();
+    assert!(
+        refused.message.contains("is a token account"),
+        "{}",
+        refused.message
+    );
+
+    // The request names the payee's address. The policy evaluates that address, the owner of
+    // the destination that the vault's rules read, and the action needs no ledger read.
+    let request = f
+        .runtime
+        .request(
+            &i,
+            [4; 32],
+            Action::Transfer {
+                recipient: f.payee_owner.to_string(),
+                units: i128::from(2 * TOKEN),
+            },
+            Some(&accounting),
+        )
+        .unwrap();
+    let Action::Transfer { recipient, .. } = f.runtime.action(&i, &request).unwrap() else {
+        panic!("a transfer");
+    };
+    assert_eq!(recipient, f.payee_owner.to_string());
+
+    let prepared = f
+        .runtime
+        .prepare(
+            &i,
+            &request,
+            &Terms::default(),
+            Some(&accounting),
+            f.validity(),
+        )
+        .unwrap();
+    let metadata = prepared
+        .0
+        .provider()
+        .prepared_metadata(&prepared.0)
+        .unwrap();
+    assert_eq!(metadata.expires_at, NOW + 60);
+    assert_eq!(metadata.debit.recipient, f.payee_owner.to_string());
+    f.runtime.revalidate(&i, &prepared, NOW).unwrap();
+    let by_agent = f.runtime.sign(&i, &prepared, &f.agent, NOW).unwrap();
+    let by_server = f.runtime.sign(&i, &prepared, &f.server, NOW).unwrap();
+    assert!(f.runtime.sign(&i, &prepared, &f.owner, NOW).is_err());
+    let signed = f
+        .runtime
+        .authorize(&i, &prepared, &[by_agent, by_server], NOW)
+        .unwrap();
+    f.runtime.validate_signed(&signed, NOW).unwrap();
+    assert_eq!(
+        f.runtime.broadcast(&signed, NOW).unwrap(),
+        Status::Submitted
+    );
+    assert_eq!(f.runtime.status(&signed).unwrap(), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), 2 * TOKEN);
+    assert_eq!(f.balance(&f.vault.token_account()), 8 * TOKEN);
+    assert_eq!(f.state().nonce, 1);
+
+    let receipt = f.runtime.observe(&signed).unwrap().unwrap();
+    let provider = receipt.0.provider();
+    provider.verify_receipt(&receipt.0, &signed.0).unwrap();
+    let info = provider.receipt_info(&receipt.0).unwrap();
+    assert_eq!(info.status, Status::Confirmed);
+    // Two signatures and one lamport of priority fee, as a Native payment.
+    assert_eq!(info.fee.native_units, 10_001);
+    assert_eq!(info.debits[0].units, i128::from(2 * TOKEN));
+    let settlement = f
+        .runtime
+        .settle_receipt(&prepared, &signed, &receipt, Some(&accounting), 0)
+        .unwrap();
+    assert_eq!(settlement.outcome, OperationOutcome::Executed);
+    f.chain.0.lock().unwrap().height = 9_000;
+    assert!(!f.runtime.lapsed(&prepared).unwrap());
+}
+
+#[test]
+fn the_vault_takes_one_payment_per_nonce_and_enforces_its_rules_again() {
+    let f = vault_fixture(10 * TOKEN);
+    let i = f.installed();
+    // Two payments prepared against the same state: the first moves the nonce, and the second
+    // is refused before anyone signs it again.
+    let (_, first) = f.signed(&i, 1, TOKEN);
+    let accounting = Accounting::default();
+    let request = f
+        .runtime
+        .request(
+            &i,
+            [2; 32],
+            Action::Transfer {
+                recipient: f.payee_owner.to_string(),
+                units: i128::from(TOKEN),
+            },
+            Some(&accounting),
+        )
+        .unwrap();
+    let second = f
+        .runtime
+        .prepare(
+            &i,
+            &request,
+            &Terms::default(),
+            Some(&accounting),
+            f.validity(),
+        )
+        .unwrap();
+    f.runtime.broadcast(&first, NOW).unwrap();
+    assert_eq!(f.runtime.status(&first).unwrap(), Status::Confirmed);
+    assert!(f.runtime.revalidate(&i, &second, NOW).is_err());
+    // Neither key signs it either: signing reads the vault's state too.
+    assert!(f.runtime.sign(&i, &second, &f.server, NOW).is_err());
+    assert!(f.runtime.sign(&i, &second, &f.agent, NOW).is_err());
+
+    // Over the stored payment limit: the server did not stop it here, the vault does.
+    let (_, over) = f.signed(&i, 3, 6 * TOKEN);
+    f.runtime.broadcast(&over, NOW).unwrap();
+    assert_eq!(f.runtime.status(&over).unwrap(), Status::Failed);
+    assert_eq!(f.balance(&f.vault.token_account()), 9 * TOKEN);
+    let receipt = f.runtime.observe(&over).unwrap().unwrap();
+    assert_eq!(
+        receipt
+            .0
+            .provider()
+            .receipt_info(&receipt.0)
+            .unwrap()
+            .status,
+        Status::Failed
+    );
+
+    // A payment above the balance is refused before it is prepared.
+    let request = f
+        .runtime
+        .request(
+            &i,
+            [5; 32],
+            Action::Transfer {
+                recipient: f.payee_owner.to_string(),
+                units: i128::from(10 * TOKEN),
+            },
+            Some(&accounting),
+        )
+        .unwrap();
+    assert!(
+        f.runtime
+            .prepare(
+                &i,
+                &request,
+                &Terms::default(),
+                Some(&accounting),
+                f.validity()
+            )
+            .is_err()
+    );
+
+    // The payee's token account gets another owner after a payment is prepared: the payment is
+    // refused at signing, and so is a new one, while the policy evaluated the payee alone.
+    let (pending, _) = f.signed(&i, 8, TOKEN);
+    let kept = {
+        let mut state = f.chain.0.lock().unwrap();
+        let kept = state.svm.get_account(&f.payee).unwrap();
+        let mut moved = kept.clone();
+        moved.data[32..64].copy_from_slice(&[9; 32]);
+        state.svm.set_account(f.payee, moved).unwrap();
+        kept
+    };
+    let error = f.runtime.revalidate(&i, &pending, NOW).unwrap_err();
+    assert_eq!(error.code, 5, "uncertain: {}", error.message);
+    assert!(
+        error.message.contains("changed its owner before signing"),
+        "{}",
+        error.message
+    );
+    let again = f.runtime.request(
+        &i,
+        [9; 32],
+        Action::Transfer {
+            recipient: f.payee_owner.to_string(),
+            units: i128::from(TOKEN),
+        },
+        Some(&accounting),
+    );
+    let error = again
+        .and_then(|request| {
+            f.runtime.prepare(
+                &i,
+                &request,
+                &Terms::default(),
+                Some(&accounting),
+                f.validity(),
+            )
+        })
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("does not own its associated token account"),
+        "{}",
+        error.message
+    );
+    // The vault's token account is no payee: refused as the request is made.
+    let own = f.runtime.request(
+        &i,
+        [10; 32],
+        Action::Transfer {
+            recipient: f.vault.token_account().to_string(),
+            units: i128::from(TOKEN),
+        },
+        Some(&accounting),
+    );
+    assert!(own.is_err());
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .set_account(f.payee, kept)
+        .unwrap();
+    f.runtime.revalidate(&i, &pending, NOW).unwrap();
+
+    // The owner pauses: nothing is prepared, and a payment prepared before is refused at signing.
+    let (pending, _) = f.signed(&i, 6, TOKEN);
+    let version = f.state().version;
+    send(&f.chain, &[f.vault.set_pause(true, version + 1)], &f.owner);
+    assert!(f.runtime.snapshot(&i, Some(&accounting)).unwrap().paused);
+    assert!(f.runtime.revalidate(&i, &pending, NOW).is_err());
+    let request = f.runtime.request(
+        &i,
+        [7; 32],
+        Action::Transfer {
+            recipient: f.payee_owner.to_string(),
+            units: i128::from(TOKEN),
+        },
+        Some(&accounting),
+    );
+    assert!(request.is_err());
+    // An unsent payment lapses with its blockhash.
+    f.chain.0.lock().unwrap().height = 9_000;
+    assert!(f.runtime.lapsed(&pending).unwrap());
+}
+
+#[test]
+fn a_vault_is_imported_only_as_the_ledger_holds_it() {
+    let f = vault_fixture(TOKEN);
+    f.installed();
+    // Another payment limit than the vault stores is another installation.
+    let mut other = vault_fixture(TOKEN);
+    other.config.params.insert(
+        "payment_limit".into(),
+        allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+    );
+    assert!(
+        other
+            .runtime
+            .import(&other.authority, &other.bundle())
+            .is_err()
+    );
+    // A vault that was never created is closed.
+    let mut absent = vault_fixture(TOKEN);
+    absent.config.policy_instance = [6; 32];
+    absent.config.wallet = absent.config.vault().unwrap().unwrap().state().to_string();
+    assert!(
+        absent
+            .runtime
+            .import(&absent.authority, &absent.bundle())
+            .is_err()
+    );
+}
+
+/// The owner signs an owner step alone: the signed transaction travels as base64 text.
+fn owner_signs(
+    f: &VaultFixture,
+    packet: &OwnerPacket,
+) -> allowit_core::vendor::runtime::OwnerSigned {
+    let info = packet.0.provider().owner_info(&packet.0).unwrap();
+    let message = STANDARD
+        .decode(String::from_utf8(info.signing_payload).unwrap())
+        .unwrap();
+    let signature = f.owner.sign_bytes(&message).unwrap();
+    let mut wire = vec![1u8];
+    wire.extend_from_slice(&signature);
+    wire.extend_from_slice(&message);
+    f.runtime
+        .read_owner_signed(packet, STANDARD.encode(wire).as_bytes())
+        .unwrap()
+}
+
+/// Send a signed owner step and read its receipt: whether the ledger ran it.
+fn owner_step(f: &VaultFixture, packet: &OwnerPacket) -> Status {
+    let signed = owner_signs(f, packet);
+    f.runtime.validate_owner_signed(&signed, None, NOW).unwrap();
+    f.runtime.broadcast_owner(&signed, None, NOW).unwrap();
+    let receipt = f.runtime.observe_owner(&signed).unwrap().unwrap();
+    receipt
+        .0
+        .provider()
+        .receipt_info(&receipt.0)
+        .unwrap()
+        .status
+}
+
+const STANDARD_SOURCE: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])?;
+    Ok(())
+}
+";
+
+#[test]
+fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
+    use allowit_core::vendor::{
+        input::asset::Asset,
+        plugin::RailPlugin as _,
+        profiles::Description,
+        runtime::{ParamsUpdate, PolicyInstallation},
+    };
+    let f = vault_fixture(0);
+    // The owner's own token account, with 30 tokens.
+    let owner_ata = f.vault.owner_token_account();
+    {
+        let mut state = f.chain.0.lock().unwrap();
+        let account = token_account(&state.svm, &f.vault.mint, &address(&f.owner));
+        state.svm.set_account(owner_ata, account).unwrap();
+    }
+    let mut data = vec![7u8];
+    data.extend_from_slice(&(30 * TOKEN).to_le_bytes());
+    let mint_to = Instruction::new_with_bytes(
+        TOKEN_PROGRAM,
+        &data,
+        vec![
+            AccountMeta::new(f.vault.mint, false),
+            AccountMeta::new(owner_ata, false),
+            AccountMeta::new_readonly(address(&f.owner), true),
+        ],
+    );
+    send(&f.chain, &[mint_to], &f.owner);
+
+    // The server installs a Standard vault of a new instance from its portable installation.
+    let limit = allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(5 * TOKEN)));
+    let installation = PolicyInstallation {
+        description: Description {
+            network: DEVNET.into(),
+            wallet: String::new(),
+            agent: f.config.agent.clone(),
+            policy_id: "policy-2".into(),
+            owner: f.config.owner.clone(),
+            server: f.config.server.clone(),
+            asset: USDC_DEVNET.into(),
+            asset_symbol: "USDC".into(),
+            source: STANDARD_SOURCE.into(),
+            source_hash: String::new(),
+            module_digest: String::new(),
+            params: BTreeMap::from([("payment_limit".to_string(), limit)]),
+        },
+        policy_instance: [9; 32],
+        tier: Tier::Standard,
+        asset: Asset::Token {
+            code: "USDC".into(),
+            issuer: Some(USDC_DEVNET.into()),
+        },
+        max_fee_units: 20_000,
+    };
+    let i = allowit_solana::PLUGIN.install(installation).unwrap();
+    let config = WalletConfig::decode(i.native_document()).unwrap();
+    assert_eq!(config.rules, ["payment_limit"]);
+    let vault = config.vault().unwrap().unwrap();
+    assert_eq!(i.description.wallet, vault.state().to_string());
+    assert!(f.runtime.wallet_closed(&i).unwrap());
+    assert_eq!(
+        f.runtime
+            .prepare_code_within(&i, &[], 1, NOW)
+            .unwrap()
+            .map(|_| ()),
+        None
+    );
+
+    // Create with a first deposit of 10, in one transaction of the owner.
+    let create = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Create {
+                wasm: vec![],
+                units: i128::from(10 * TOKEN),
+                fee_asset_units: 0,
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    // The owner's client signs only the creation that it builds from the draft itself.
+    {
+        let info = create.0.provider().owner_info(&create.0).unwrap();
+        let message = STANDARD
+            .decode(String::from_utf8(info.signing_payload).unwrap())
+            .unwrap();
+        use allowit_solana::vault_client::check_creation;
+        check_creation(&config, 10 * TOKEN, &message).unwrap();
+        assert!(check_creation(&config, 9 * TOKEN, &message).is_err());
+        assert!(check_creation(&config, 0, &message).is_err());
+        let mut other = config.clone();
+        other.agent = address(&signer(9)).to_string();
+        assert!(check_creation(&other, 10 * TOKEN, &message).is_err());
+        let mut simple = config.clone();
+        simple.tier = Some(Tier::Simple);
+        simple.rules.clear();
+        assert!(check_creation(&simple, 10 * TOKEN, &message).is_err());
+    }
+    assert_eq!(owner_step(&f, &create), Status::Confirmed);
+    assert!(!f.runtime.wallet_closed(&i).unwrap());
+    assert_eq!(f.balance(&vault.token_account()), 10 * TOKEN);
+    // A second creation is refused before it is built.
+    assert!(
+        f.runtime
+            .prepare_owner(
+                &i,
+                OwnerAction::Create {
+                    wasm: vec![],
+                    units: 0,
+                    fee_asset_units: 0
+                },
+                10_000,
+                NOW
+            )
+            .is_err()
+    );
+    let version = |f: &VaultFixture| {
+        let state = f.chain.0.lock().unwrap();
+        VaultState::decode(&state.svm.get_account(&vault.state()).unwrap().data)
+            .unwrap()
+            .version
+    };
+
+    let fund = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Fund {
+                units: i128::from(5 * TOKEN),
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(owner_step(&f, &fund), Status::Confirmed);
+    assert_eq!(f.balance(&vault.token_account()), 15 * TOKEN);
+
+    let pause = f
+        .runtime
+        .prepare_owner(&i, OwnerAction::SetPause { paused: true }, 10_000, NOW)
+        .unwrap();
+    assert_eq!(owner_step(&f, &pause), Status::Confirmed);
+    assert_eq!(version(&f), 1);
+    assert!(
+        f.runtime
+            .prepare_owner(&i, OwnerAction::SetPause { paused: true }, 10_000, NOW)
+            .is_err()
+    );
+    let resume = f
+        .runtime
+        .prepare_owner(&i, OwnerAction::SetPause { paused: false }, 10_000, NOW)
+        .unwrap();
+    assert_eq!(owner_step(&f, &resume), Status::Confirmed);
+
+    // A new payment limit at the next version; the installation follows the confirmed step.
+    let update = ParamsUpdate {
+        policy_id: "policy-2".into(),
+        expected_revision: Some(2),
+        changes: BTreeMap::from([(
+            "payment_limit".to_string(),
+            allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(8 * TOKEN))),
+        )]),
+    };
+    let stale = ParamsUpdate {
+        expected_revision: Some(1),
+        ..update.clone()
+    };
+    assert!(
+        f.runtime
+            .prepare_params_update(&i, &stale, 10_000, NOW)
+            .is_err()
+    );
+    let step = f
+        .runtime
+        .prepare_params_update(&i, &update, 10_000, NOW)
+        .unwrap();
+    assert_eq!(owner_step(&f, &step), Status::Confirmed);
+    assert_eq!(version(&f), 3);
+    let configuration = allowit_solana::owner_runtime::OWNER_RUNTIME
+        .configuration(DEVNET, i.native_document())
+        .unwrap();
+    let next = allowit_solana::owner_runtime::OWNER_RUNTIME
+        .with_params(&configuration, &update)
+        .unwrap();
+    let next_config = WalletConfig::decode(next.bytes()).unwrap();
+    assert_eq!(next_config.wallet, config.wallet);
+    // The ledger now holds the new limit: the old installation no longer matches it.
+    assert!(
+        f.runtime
+            .prepare_owner(&i, OwnerAction::Fund { units: 1 }, 10_000, NOW)
+            .is_err()
+    );
+    let i = Installation {
+        config: serde_json::value::RawValue::from_string(
+            String::from_utf8(next.bytes().to_vec()).unwrap(),
+        )
+        .unwrap(),
+        ..i
+    };
+
+    let withdraw = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Recover {
+                units: Some(i128::from(TOKEN)),
+                recipient: Some(owner_ata.to_string()),
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(owner_step(&f, &withdraw), Status::Confirmed);
+    assert_eq!(f.balance(&owner_ata), 16 * TOKEN);
+    // Not to another holder's account: the vault refuses it on chain.
+    let elsewhere = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Recover {
+                units: Some(i128::from(TOKEN)),
+                recipient: Some(f.payee.to_string()),
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(owner_step(&f, &elsewhere), Status::Failed);
+
+    // Close: the balance returns to the owner and the vault leaves the ledger.
+    f.chain.0.lock().unwrap().svm.warp_to_slot(600);
+    let close = f.runtime.prepare_close(&i, 10_000, NOW).unwrap();
+    assert_eq!(owner_step(&f, &close), Status::Confirmed);
+    assert_eq!(f.balance(&owner_ata), 30 * TOKEN);
+    assert!(f.runtime.wallet_closed(&i).unwrap());
+}

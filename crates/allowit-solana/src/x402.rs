@@ -790,6 +790,20 @@ impl Wire<'_> {
     }
 }
 
+/// The program and data of the last instruction of a legacy `message` that one key signs.
+pub(crate) fn last_instruction(message: &[u8]) -> Result<(Address, Vec<u8>)> {
+    let mut wire = Vec::with_capacity(65 + message.len());
+    wire.push(1);
+    wire.extend_from_slice(&[0; 64]);
+    wire.extend_from_slice(message);
+    let tx = parse(&wire)?;
+    let last = tx
+        .instructions
+        .last()
+        .ok_or_else(|| invalid("it holds no instruction"))?;
+    Ok((last.program, last.data.to_vec()))
+}
+
 /// The wire format of a legacy transaction, parsed by hand and with bounds, so that no
 /// deserializer decides what is checked.
 fn parse(wire: &[u8]) -> Result<Wire<'_>> {

@@ -44,6 +44,29 @@ signature. A wallet that changes the transaction, for example by adding its own 
 `wallet_signed_other_transaction` and nothing is reported as signed. The signed payload is the base64 text of the whole
 signed transaction, which is what the server's `native/owner/submit` reads.
 
+#### The installation of a step
+
+A Native wallet's address binds its owner, its token and its agent and leaves the server out, so an owner step or a
+policy approval is held to an installation: the wallet with its agent and its server. `owner-sign` takes it from one of
+two places.
+
+- The host states it in `data.expected` (`{wallet, agent, server}`). A step or an approval that names another wallet,
+  agent or server is not shown. An `expected` that names only part of an installation is refused.
+- The host states none. The element shows the agent and the server that the step names and, right before the wallet
+  signs, reads the wallet from the finalized bank (`installationOnChain`): the wallet's token account names its
+  delegate, and that delegate must be the rail's two-of-two multisig of exactly that agent and that server. A step
+  that names another server is then refused with `wallet_mismatch`, and nothing reaches the wallet. So is a step on a
+  wallet that names no delegate, never approved or stopped: the network then says nothing of its server, and the host
+  must state the installation. A node that cannot be read is an error. The account that signs must be the owner of
+  that token account, and an approval must name its token.
+
+A setup shows its server too. It is held to a stated installation, and on a wallet that the network already holds with
+a delegate it must name that delegate's agent and server: a setup never moves a wallet's allowance to another server.
+
+The network is read before the signature, and the ledger takes the transaction after it. An approval states the
+delegate that it approves and no condition on the one before, so a stop or a change of the delegate that lands in
+between is not seen: the element narrows that window and does not close it.
+
 `wallet-sign-in` signs only a CAIP-122 message whose first line names the current site and whose second line is the
 wallet account. The signature is the wallet's Ed25519 signature over the message bytes, as base64 text.
 
@@ -83,11 +106,43 @@ exact text that the server writes, a title line and one line of JSON. `holds` ch
 that the owner reviewed and the wallet. `signedBy` verifies the signature over the message itself, which the rail
 keeps by the step's hash while the page lives.
 
+### Vault wallet
+
+`vault.ts` reads the owner's steps of a Simple or Standard vault (the vault program ABI 3, `docs/vault-abi3.md`): create
+with its first deposit, fund, pause, resume, withdraw, close and update params. The server prepares each step; the
+owner signs and pays it alone. `owner-sign` shows such a step only when all of this holds:
+
+- `vaultStepOf` makes exactly the step's bytes again for the wallet of `data.expected`, the installation of the
+  request: the vault's state address, its token account and the owner's own are then the only accounts beside the
+  programs, and the message holds the step and its memo and nothing else;
+- the step is the action of the request (`step.action`), so a pause is never signed as a resume;
+- a creation or an update writes the agent and the server of `data.expected` and the source hash of the reviewed
+  policy, `data.expected.sourceHash`: without that hash neither is shown;
+- its policy is one that the vault takes: no check program and no Custom kind (the rail serves none), no rules on a
+  Simple wallet, and each rule a standard param, named once, with a value of its type;
+- a withdrawal goes to `data.expected.recipient` when the host states one.
+
+- the step is in the token `data.expected.mint` and, for a creation or an update, stores exactly the standard rules
+  `data.expected.rules`, when the host states them. The source hash names the reviewed source, not the stored rules or
+  their values: the owner reads the values in the element.
+
+Right before the wallet signs a step on an existing vault, the element reads the vault's state from the finalized bank
+(`vaultStepRefusal`). It refuses with `wallet_mismatch` unless the vault program holds an ABI 3 state there of the
+step's owner and token, of the Simple or Standard kind, whose agent and server are the ones shown (an update writes
+them and is not held to the stored ones). A step that names a version must be for the vault's next version, a pause
+finds the vault active and a resume finds it paused, and a Simple vault takes no rules. A node that cannot be read is an error, and nothing is signed.
+A funding step needs this most: it names only the vault's token account, which anyone can open while no vault exists.
+
+The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
+each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple` or
+`standard`. `walletKinds` still lists `native` only: a host offers a vault on Solana once the hosts serve one.
+
 ## Agreement with the rail crate
 
 `tests/vectors.json` is written by the crate's test `tests/npm_vectors.rs`, which fails when the crate no longer makes
 the file. The package's tests compare with it byte for byte: the seeds and addresses of a wallet, the setup message for
-every state of the two accounts, the refill step, the installation document and the approval text with its signature.
+every state of the two accounts, the refill step, the installation document and the approval text with its signature,
+and the addresses of a vault with each of its owner steps.
 
 ## Build and test
 
@@ -98,6 +153,12 @@ pnpm run test:browser    # node --test tests/*.test.mjs, against dist
 ```
 
 ## Not covered
+
+- A funding step is one SPL Token transfer, so the network cannot refuse it for a vault that closed after the element
+  read its state: the owner who closes a vault while a deposit is pending can leave that deposit in a token account
+  without a vault.
+- The element compares a vault's stored values with no reviewed values; it shows them, and binds the rule names only
+  when the host states them.
 
 - No transaction of this package has been sent to a network, and no browser wallet has signed one: the tests use a fake
   RPC node and a fake Wallet Standard wallet.
