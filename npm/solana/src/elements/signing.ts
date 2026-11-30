@@ -4,6 +4,7 @@ import {assets, canonicalNetwork} from '../networks.js';
 import {APPROVE_POLICY, SET_UP_WALLET, approvalMessage, installationOf, messageHash, ownerStepsOf, plainDecimal, policyApproval, setupOf, stepsHold, type OwnerStepsFacts} from '../native-wallet.js';
 import {reviewAnswer} from '../review-answer.js';
 import {remember} from '../signatures.js';
+import {describeVaultStep, vaultStepHolds, vaultStepOf} from '../vault.js';
 import {base, emit, expiry, h, type Data} from './base.js';
 import {formatUnits, link} from './display.js';
 
@@ -176,12 +177,25 @@ export function ownerSignElement() {
         // agent and its server must be the installation of the request, `data.expected`: the memo's own roles prove
         // nothing, since the wallet's address leaves the server out.
         const steps = ownerStepsOf(tx.bytes, tx.parsed, id);
-        if (!steps || !stepsHold(steps, data.expected)) {invalid(); return;}
-        rows.push(h('dt', {}, 'Wallet'), h('dd', {}, link(id, 'address', steps.wallet, steps.wallet)));
-        rows.push(h('dt', {}, 'Agent'), h('dd', {}, link(id, 'address', steps.agent, steps.agent)));
-        rows.push(h('dt', {}, 'Server'), h('dd', {}, link(id, 'address', steps.server, steps.server)));
-        rows.push(h('dt', {}, 'What you sign'), h('dd', {}, h('ul', {}, ...describe(steps, id).map(line => h('li', {}, line)))));
-        rows.push(h('dt', {}, 'You pay'), h('dd', {}, `The network fee of ${sol(5_000n)}.`));
+        // A vault's step is read for the wallet of the request only, and must be the action of the request: the
+        // creation and the update also write the agent and the server, which must be the installation's.
+        const stated = installationOf(data.expected);
+        const vault = steps || !stated ? null : vaultStepOf(tx.bytes, tx.parsed, id, stated.wallet);
+        if (steps && stepsHold(steps, data.expected)) {
+          rows.push(h('dt', {}, 'Wallet'), h('dd', {}, link(id, 'address', steps.wallet, steps.wallet)));
+          rows.push(h('dt', {}, 'Agent'), h('dd', {}, link(id, 'address', steps.agent, steps.agent)));
+          rows.push(h('dt', {}, 'Server'), h('dd', {}, link(id, 'address', steps.server, steps.server)));
+          rows.push(h('dt', {}, 'What you sign'), h('dd', {}, h('ul', {}, ...describe(steps, id).map(line => h('li', {}, line)))));
+          rows.push(h('dt', {}, 'You pay'), h('dd', {}, `The network fee of ${sol(5_000n)}.`));
+        } else if (vault && stated && vaultStepHolds(vault, step.action, stated)) {
+          rows.push(h('dt', {}, 'Wallet'), h('dd', {}, link(id, 'address', vault.wallet, vault.wallet)));
+          rows.push(h('dt', {}, 'Agent'), h('dd', {}, link(id, 'address', stated.agent, stated.agent)));
+          rows.push(h('dt', {}, 'Server'), h('dd', {}, link(id, 'address', stated.server, stated.server)));
+          rows.push(h('dt', {}, 'What you sign'), h('dd', {}, h('ul', {}, ...[...describeVaultStep(vault, id), 'A note that names this request.'].map(line => h('li', {}, line)))));
+          rows.push(h('dt', {}, 'You pay'), h('dd', {}, vault.step.kind === 'create_wallet'
+            ? `The deposits that the network locks in the wallet's two accounts, and the network fee of ${sol(5_000n)}. Closing the wallet returns the deposits.`
+            : `The network fee of ${sol(5_000n)}.`));
+        } else {invalid(); return;}
       }
       rows.push(h('dt', {}, 'Expires'), h('dd', {}, expiry(step.expiresAt)));
       const sign = signer('Sign in wallet', async () => {

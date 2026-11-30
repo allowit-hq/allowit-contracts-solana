@@ -1,0 +1,340 @@
+/**
+ * The owner's steps of a vault wallet (Simple, Standard) on Solana: the vault program ABI 3 as the rail crate speaks
+ * it (`crates/allowit-solana/src/vault.rs`, `docs/vault-abi3.md`).
+ *
+ * The server prepares each owner step as one transaction that the owner signs and pays alone. This module reads such a
+ * transaction back and tells what it does. Bytes are an owner step only when `vaultStepMessage` makes exactly them
+ * from what was read, for the wallet of the request: nothing else is ever described or signed. `tests/vectors.json`
+ * holds what the crate makes, and the tests compare every byte.
+ */
+import { ed25519 } from '@noble/curves/ed25519';
+import { Reader, base58, concat, equal, hex, sha256, u32, u64, utf8 } from './bytes.js';
+import { address, compile, instructionsOf, messageBytes } from './message.js';
+import { DEVNET, assets, canonicalNetwork } from './networks.js';
+import { MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM } from './native-wallet.js';
+export const ASSOCIATED_TOKEN_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
+/** The immutable vault program of each network that serves one (`docs/vault-abi3.md`, "Devnet deployment"). */
+const PROGRAMS = { [DEVNET]: '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc' };
+/** The vault program of a network, or null when the rail serves none there. */
+export const vaultProgram = (network) => PROGRAMS[canonicalNetwork(network) ?? ''] ?? null;
+/** The first seed of a state address. */
+const VAULT_SEED = utf8('allowit-vault-v3');
+/** The decimals of every mint that a vault holds. */
+export const VAULT_DECIMALS = 6;
+/** The standard params that a Standard vault stores, in the order of their rule indices: Core's `STANDARD_PARAMS`. */
+export const STANDARD_PARAMS = Object.freeze(['payment_limit', 'lifetime_spending_limit', 'daily_spending_limit', 'daily_volume_limit',
+    'call_limit', 'destinations', 'tokens', 'expires_at', 'operations']);
+/** The actions of a vault's owner steps, as the rail's runtime names them. */
+export const VAULT_ACTIONS = Object.freeze(['create_wallet', 'fund', 'pause', 'resume', 'withdraw', 'close', 'update_params']);
+/** The memo of an owner step: a tag that tells two preparations of one step apart. */
+const OWNER_TAG = /^allowit:owner:[0-9a-f]{64}$/;
+/** The most that a vault stores of one list, and of one name: bounds of this reader, far above any real policy. */
+const MAX_ENTRIES = 64;
+/** True when 32 bytes are a point of the curve: such bytes are no program address. */
+function onCurve(bytes) {
+    try {
+        ed25519.ExtendedPoint.fromHex(bytes, true);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/** The program address of `seeds` under `program`, with its bump: the first bump from 255 down that is off the curve. */
+export function programAddress(seeds, program) {
+    const owner = address(program);
+    if (!owner || seeds.length > 16 || seeds.some(seed => seed.length > 32))
+        throw new Error('The program address is invalid.');
+    for (let bump = 255; bump >= 0; bump--) {
+        const candidate = sha256(concat(...seeds, [bump], owner, utf8('ProgramDerivedAddress')));
+        if (!onCurve(candidate))
+            return { address: base58(candidate), bump };
+    }
+    throw new Error('The seeds have no program address.');
+}
+/** The associated token account of `holder` for `mint` under SPL Token. */
+export function associatedTokenAccount(holder, mint) {
+    const [of, token, to] = [address(holder), address(TOKEN_PROGRAM), address(mint)];
+    if (!of || !token || !to)
+        throw new Error('The token account is invalid.');
+    return programAddress([of, token, to], ASSOCIATED_TOKEN_PROGRAM).address;
+}
+/** The state address of the vault of `owner` and `instance`, 32 bytes: the wallet's address. */
+export function vaultState(program, owner, instance) {
+    const of = address(owner);
+    if (!of || instance.length !== 32)
+        throw new Error('The vault is invalid.');
+    return programAddress([VAULT_SEED, of, instance], program).address;
+}
+const KIND_BYTES = { simple: 1, standard: 2, custom: 3 };
+const kindOf = (byte) => Object.keys(KIND_BYTES).find(kind => KIND_BYTES[kind] === byte) ?? null;
+const w = (at) => ({ address: at, signer: false, writable: true });
+const r = (at) => ({ address: at, signer: false, writable: false });
+const ws = (at) => ({ address: at, signer: true, writable: true });
+const rs = (at) => ({ address: at, signer: true, writable: false });
+const key = (text) => {
+    const bytes = address(text);
+    if (!bytes)
+        throw new Error('The step names an invalid address.');
+    return bytes;
+};
+const hash32 = (text) => {
+    if (!/^[0-9a-f]{64}$/.test(text))
+        throw new Error('The step names an invalid hash.');
+    return Uint8Array.from(text.match(/../g), byte => parseInt(byte, 16));
+};
+/** A signed integer of `bytes` bytes, little-endian, as borsh writes it. */
+function signed(value, bytes) {
+    const bits = BigInt(8 * bytes);
+    if (value < -(1n << (bits - 1n)) || value >= 1n << (bits - 1n))
+        throw new Error('The value is out of range.');
+    let rest = BigInt.asUintN(8 * bytes, value);
+    const out = new Uint8Array(bytes);
+    for (let i = 0; i < bytes; i++, rest >>= 8n)
+        out[i] = Number(rest & 0xffn);
+    return out;
+}
+function readSigned(bytes) {
+    let value = 0n;
+    for (let i = bytes.length - 1; i >= 0; i--)
+        value = (value << 8n) | BigInt(bytes[i]);
+    return BigInt.asIntN(8 * bytes.length, value);
+}
+const version = (value) => {
+    if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff)
+        throw new Error('The version is out of range.');
+    return u32(value);
+};
+function writeParam(param) {
+    switch (param.type) {
+        case 'amount': return concat([0], signed(param.value, 16));
+        case 'count': return concat([1], u64(param.value));
+        case 'expiry': return concat([2], signed(param.value, 8));
+        case 'addresses': return concat([3], u32(param.value.length), ...param.value.map(key));
+        case 'operations': return param.value === '*' ? concat([4], [0])
+            : concat([4], [1], u32(param.value.length), ...param.value.flatMap(name => [u32(utf8(name).length), utf8(name)]));
+    }
+}
+function writePolicy(policy) {
+    if (policy.rules.some(rule => !Number.isInteger(rule) || rule < 0 || rule > 255))
+        throw new Error('A rule index is out of range.');
+    return concat(hash32(policy.sourceHash), key(policy.checkProgram), u32(policy.rules.length), policy.rules, u32(policy.params.length), ...policy.params.map(writeParam));
+}
+function readLength(reader) {
+    const bytes = reader.take(4);
+    const length = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
+    if (length > MAX_ENTRIES)
+        throw new Error('The list is too long.');
+    return length;
+}
+function readParam(reader) {
+    switch (reader.byte()) {
+        case 0: return { type: 'amount', value: readSigned(reader.take(16)) };
+        case 1: return { type: 'count', value: BigInt.asUintN(64, readSigned(reader.take(8))) };
+        case 2: return { type: 'expiry', value: readSigned(reader.take(8)) };
+        case 3: return { type: 'addresses', value: Array.from({ length: readLength(reader) }, () => base58(reader.take(32))) };
+        case 4: {
+            const all = reader.byte();
+            if (all === 0)
+                return { type: 'operations', value: '*' };
+            if (all !== 1)
+                throw new Error('The operations are unreadable.');
+            return { type: 'operations', value: Array.from({ length: readLength(reader) }, () => new TextDecoder('utf-8', { fatal: true }).decode(reader.take(readLength(reader)))) };
+        }
+        default: throw new Error('The value has an unknown type.');
+    }
+}
+function readPolicy(reader) {
+    const sourceHash = hex(reader.take(32)), checkProgram = base58(reader.take(32));
+    const rules = Array.from(reader.take(readLength(reader)));
+    const params = Array.from({ length: readLength(reader) }, () => readParam(reader));
+    return { sourceHash, checkProgram, rules, params };
+}
+/** The owner's transfer of `amount` from the owner's token account into the vault: SPL Token `TransferChecked`. */
+function depositInstruction(ids, amount) {
+    if (amount <= 0n)
+        throw new Error('A deposit moves a positive amount.');
+    return { program: TOKEN_PROGRAM, data: concat([12], u64(amount), [VAULT_DECIMALS]),
+        accounts: [w(associatedTokenAccount(ids.owner, ids.mint)), r(ids.mint), w(associatedTokenAccount(ids.wallet, ids.mint)), rs(ids.owner)] };
+}
+/** The instructions of `step` on the vault of `ids`, as the crate's `Vault` and its runtime make them. */
+function stepInstructions(ids, step) {
+    const tokenAccount = associatedTokenAccount(ids.wallet, ids.mint), ownerTokenAccount = associatedTokenAccount(ids.owner, ids.mint);
+    const vault = (data, accounts) => ({ program: ids.program, accounts, data });
+    const ownerTransfer = (to) => [w(ids.wallet), ws(ids.owner), r(ids.mint), w(tokenAccount), w(to), r(TOKEN_PROGRAM)];
+    switch (step.kind) {
+        case 'create_wallet': {
+            const instance = hash32(step.instance);
+            if (vaultState(ids.program, ids.owner, instance) !== ids.wallet)
+                throw new Error('The vault is not the one of its owner and instance.');
+            const create = vault(concat([0], instance, [KIND_BYTES[step.walletKind]], key(step.agent), key(step.server), writePolicy(step.policy)), [w(ids.wallet), ws(ids.owner), r(ids.mint), w(tokenAccount), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM), r(ASSOCIATED_TOKEN_PROGRAM)]);
+            return step.deposit === 0n ? [create] : [create, depositInstruction(ids, step.deposit)];
+        }
+        case 'fund': return [depositInstruction(ids, step.amount)];
+        case 'pause':
+        case 'resume': return [vault(concat([2], [step.kind === 'pause' ? 1 : 0], version(step.version)), [w(ids.wallet), rs(ids.owner)])];
+        case 'withdraw':
+            if (step.amount <= 0n)
+                throw new Error('A withdrawal moves a positive amount.');
+            if (step.to === tokenAccount)
+                throw new Error("A withdrawal goes to another account than the wallet's own.");
+            key(step.to);
+            return [vault(concat([4], u64(step.amount)), ownerTransfer(step.to))];
+        case 'close': return [
+            // Open the owner's associated token account when it is not open: the idempotent creation.
+            { program: ASSOCIATED_TOKEN_PROGRAM, data: Uint8Array.of(1),
+                accounts: [ws(ids.owner), w(ownerTokenAccount), r(ids.owner), r(ids.mint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)] },
+            vault(concat([6], version(step.version)), ownerTransfer(ownerTokenAccount)),
+        ];
+        case 'update_params': return [vault(concat([5], version(step.version), key(step.agent), key(step.server), writePolicy(step.policy)), [w(ids.wallet), ws(ids.owner), r(SYSTEM_PROGRAM)])];
+    }
+}
+/** The message of one owner step: its instructions, then the memo `tag`. Only the owner signs, and the owner pays the fee. */
+export function vaultStepMessage(ids, step, tag, blockhash) {
+    if (!OWNER_TAG.test(tag))
+        throw new Error('The step has no owner tag.');
+    return compile([...stepInstructions(ids, step), { program: MEMO_PROGRAM, accounts: [], data: utf8(tag) }], ids.owner, blockhash);
+}
+/** The step that the instructions before the memo state for a vault of `program`, or null. The caller rebuilds and compares. */
+function readStep(body, program) {
+    const [first, second] = body;
+    const isDeposit = (ix) => !!ix && ix.program === TOKEN_PROGRAM && ix.data.length === 10 && ix.data[0] === 12
+        && ix.data[9] === VAULT_DECIMALS && ix.accounts.length === 4;
+    const amountOf = (ix) => BigInt.asUintN(64, readSigned(ix.data.subarray(1, 9)));
+    if (body.length === 1 && isDeposit(first))
+        return { step: { kind: 'fund', amount: amountOf(first) }, mint: first.accounts[1].address };
+    if (body.length === 2 && first.program === ASSOCIATED_TOKEN_PROGRAM && second.program === program) {
+        const reader = new Reader(second.data);
+        if (reader.byte() !== 6 || first.accounts.length !== 6)
+            return null;
+        const at = readSigned(reader.take(4));
+        return reader.done ? { step: { kind: 'close', version: Number(BigInt.asUintN(32, at)) }, mint: first.accounts[3].address } : null;
+    }
+    if (first.program !== program || body.length > 2)
+        return null;
+    const reader = new Reader(first.data);
+    const variant = reader.byte();
+    const u32At = () => Number(BigInt.asUintN(32, readSigned(reader.take(4))));
+    let read;
+    switch (variant) {
+        case 0: {
+            const instance = hex(reader.take(32)), walletKind = kindOf(reader.byte());
+            const agent = base58(reader.take(32)), server = base58(reader.take(32)), policy = readPolicy(reader);
+            if (!walletKind || first.accounts.length !== 7 || (body.length === 2 && !isDeposit(second)))
+                return null;
+            read = { step: { kind: 'create_wallet', walletKind, instance, agent, server, policy, deposit: body.length === 2 ? amountOf(second) : 0n },
+                mint: first.accounts[2].address };
+            break;
+        }
+        case 2: {
+            const paused = reader.byte();
+            if (paused > 1)
+                return null;
+            read = { step: { kind: paused === 1 ? 'pause' : 'resume', version: u32At() }, mint: null };
+            break;
+        }
+        case 4:
+            if (first.accounts.length !== 6)
+                return null;
+            read = { step: { kind: 'withdraw', amount: BigInt.asUintN(64, readSigned(reader.take(8))), to: first.accounts[4].address }, mint: first.accounts[2].address };
+            break;
+        case 5:
+            read = { step: { kind: 'update_params', version: u32At(), agent: base58(reader.take(32)), server: base58(reader.take(32)), policy: readPolicy(reader) }, mint: null };
+            break;
+        default: return null;
+    }
+    // Only a creation carries a second instruction, its deposit.
+    return reader.done && (body.length === 1 || read.step.kind === 'create_wallet') ? read : null;
+}
+/**
+ * Reads the owner step of the vault `wallet` on `network`: the state address of the installation of the request. The
+ * fee payer is the owner. A step that names no mint acts on the vault whatever it holds; `mint` is then the listed
+ * token that the caller states, or the first listed token. The bytes are an owner step only when `vaultStepMessage`
+ * makes exactly them from what was read: every account is then the vault's own, its token account or the owner's.
+ */
+export function vaultStepOf(messageBytesIn, parsed, network, wallet, mint) {
+    try {
+        const program = vaultProgram(network);
+        const ixs = instructionsOf(parsed);
+        const memo = ixs.at(-1), body = ixs.slice(0, -1);
+        if (!program || !address(wallet) || parsed.signers !== 1 || !memo || memo.program !== MEMO_PROGRAM || memo.accounts.length !== 0
+            || body.length === 0 || body.length > 2)
+            return null;
+        const tag = new TextDecoder('utf-8', { fatal: true }).decode(memo.data);
+        const read = readStep(body, program);
+        if (!read)
+            return null;
+        const tokens = assets(network).filter(asset => asset.symbol !== 'SOL' && asset.decimals === VAULT_DECIMALS);
+        const named = read.mint ?? mint ?? tokens[0]?.id;
+        if (!named || !tokens.some(asset => asset.id === named))
+            return null;
+        const ids = { program, wallet, owner: parsed.keys[0], mint: named };
+        if (!equal(messageBytes(vaultStepMessage(ids, read.step, tag, parsed.blockhash)), messageBytesIn))
+            return null;
+        return { ...ids, tokenAccount: associatedTokenAccount(wallet, named), ownerTokenAccount: associatedTokenAccount(ids.owner, named), step: read.step };
+    }
+    catch {
+        return null;
+    }
+}
+/**
+ * Whether the step is the one that the request asked for: its action, and for a step that writes the roles, the agent
+ * and the server of the installation. The wallet is the installation's already: `vaultStepOf` read the step for it.
+ */
+export function vaultStepHolds(facts, action, installation) {
+    if (!installation || installation.wallet !== facts.wallet || facts.step.kind !== action)
+        return false;
+    const step = facts.step;
+    return step.kind === 'create_wallet' || step.kind === 'update_params' ? step.agent === installation.agent && step.server === installation.server : true;
+}
+/** Decimal text of base units of a 6-decimal token, with its sign. */
+function tokens(value) {
+    const scale = 10n ** BigInt(VAULT_DECIMALS), size = value < 0n ? -value : value;
+    const fraction = (size % scale).toString().padStart(VAULT_DECIMALS, '0').replace(/0+$/, '');
+    return `${value < 0n ? '-' : ''}${size / scale}${fraction ? `.${fraction}` : ''}`;
+}
+/** The rules that a policy stores, one line each: the standard param and its value as the vault will read it. */
+export function policyLines(policy, symbol) {
+    if (policy.rules.length !== policy.params.length)
+        return ['The rules and their values do not match: the vault refuses this policy.'];
+    return policy.rules.map((rule, i) => {
+        const name = STANDARD_PARAMS[rule] ?? `rule ${rule}`, param = policy.params[i];
+        switch (param.type) {
+            case 'amount': return `${name}: ${tokens(param.value)} ${symbol}`;
+            case 'count': return `${name}: ${param.value}`;
+            case 'expiry': return `${name}: ${param.value} (${new Date(Number(param.value) * 1000).toISOString()})`;
+            case 'addresses': return `${name}: ${param.value.length ? param.value.join(', ') : 'none'}`;
+            case 'operations': return `${name}: ${param.value === '*' ? 'any operation' : param.value.join(', ') || 'none'}`;
+        }
+    });
+}
+const KIND_LABELS = { simple: 'Simple', standard: 'Standard', custom: 'Custom' };
+/**
+ * What an owner step does, in the owner's words, for a step that `vaultStepOf` read. A creation and an update list
+ * every rule that the vault will enforce on chain; a rule that the list lacks is not enforced by the vault.
+ */
+export function describeVaultStep(facts, network) {
+    const symbol = assets(network).find(asset => asset.id === facts.mint)?.symbol ?? `base units of the token ${facts.mint}`;
+    const step = facts.step;
+    const stored = (policy) => policy.rules.length
+        ? ['The wallet enforces these rules on every payment:', ...policyLines(policy, symbol)]
+        : ['The wallet stores no rules: the server checks every payment against your policy, and the wallet checks only its signatures, its pause and its balance.'];
+    switch (step.kind) {
+        case 'create_wallet': return [
+            `Create the ${KIND_LABELS[step.walletKind]} wallet ${facts.wallet} for your agent ${step.agent}. It pays only when the agent and the server ${step.server} sign together.`,
+            ...stored(step.policy),
+            ...(step.deposit > 0n ? [`Move ${tokens(step.deposit)} ${symbol} from your token account ${facts.ownerTokenAccount} into the wallet.`] : []),
+        ];
+        case 'fund': return [`Move ${tokens(step.amount)} ${symbol} from your token account ${facts.ownerTokenAccount} into the wallet ${facts.wallet}.`];
+        case 'pause': return [`Pause the wallet ${facts.wallet}: the agent and the server can pay nothing until you resume it.`];
+        case 'resume': return [`Resume the wallet ${facts.wallet}: the agent and the server can pay again.`];
+        // The vault moves tokens only to a token account that its owner owns; this page cannot read whose account it is.
+        case 'withdraw': return [`Move ${tokens(step.amount)} ${symbol} from the wallet ${facts.wallet} to the token account ${step.to}. The wallet refuses an account that you do not own.`];
+        case 'close': return [`Close the wallet ${facts.wallet}: its whole balance moves to your token account ${facts.ownerTokenAccount}, and the deposits of its accounts return to you.`,
+            'If your token account is not open, this step opens it first and you pay its deposit.'];
+        case 'update_params': return [
+            `Replace the rules of the wallet ${facts.wallet}. Its agent stays ${step.agent} and its server ${step.server}; what it recorded of earlier payments stays.`,
+            ...stored(step.policy),
+        ];
+    }
+}

@@ -83,11 +83,28 @@ exact text that the server writes, a title line and one line of JSON. `holds` ch
 that the owner reviewed and the wallet. `signedBy` verifies the signature over the message itself, which the rail
 keeps by the step's hash while the page lives.
 
+### Vault wallet
+
+`vault.ts` reads the owner's steps of a Simple or Standard vault (the vault program ABI 3, `docs/vault-abi3.md`): create
+with its first deposit, fund, pause, resume, withdraw, close and update params. The server prepares each step; the
+owner signs and pays it alone. `owner-sign` shows such a step only when all of this holds:
+
+- `vaultStepOf` makes exactly the step's bytes again for the wallet of `data.expected`, the installation of the
+  request: the vault's state address, its token account and the owner's own are then the only accounts beside the
+  programs, and the message holds the step and its memo and nothing else;
+- the step is the action of the request (`step.action`), so a pause is never signed as a resume;
+- a creation or an update writes the agent and the server of `data.expected`.
+
+The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
+each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple` or
+`standard`. `walletKinds` still lists `native` only: a host offers a vault on Solana once the hosts serve one.
+
 ## Agreement with the rail crate
 
 `tests/vectors.json` is written by the crate's test `tests/npm_vectors.rs`, which fails when the crate no longer makes
 the file. The package's tests compare with it byte for byte: the seeds and addresses of a wallet, the setup message for
-every state of the two accounts, the refill step, the installation document and the approval text with its signature.
+every state of the two accounts, the refill step, the installation document and the approval text with its signature,
+and the addresses of a vault with each of its owner steps.
 
 ## Build and test
 

@@ -126,6 +126,11 @@ test('assets, units and wallet kinds', () => {
   assert.equal(plugin.walletKind({runtime: {instanceBinding: {route: 'native'}}}), 'native');
   assert.equal(plugin.walletKind({config: {route: 'native', tier: 'simple'}}), null);
   assert.equal(plugin.walletKind({route: 'policyWallet', tier: 'common'}), null);
+  // A vault's document is read as its kind, though the rail offers only Native for a new wallet here.
+  assert.equal(plugin.walletKind({route: 'vault', tier: 'simple'}), 'simple');
+  assert.equal(plugin.walletKind({config: {route: 'vault', tier: 'common'}}), 'standard');
+  assert.equal(plugin.walletKind({route: 'vault'}), null);
+  assert.equal(plugin.walletKind({route: 'vault', tier: 'custom'}), null);
   assert.equal(plugin.walletKind({}), null);
   assert.equal(plugin.walletKind(null), null);
 });
@@ -375,4 +380,39 @@ test('the binding review reports whether an installation is of this network', as
   assert.deepEqual(await report({...installed, network: 'other:testnet'}), {ok: false, detail: 'mismatch'});
   assert.deepEqual(await report({...installed, owner: v.tokenAccount}), {ok: false, detail: 'mismatch'});
   assert.deepEqual(await report({...installed, state: 'draft'}), {ok: false, detail: 'mismatch'});
+});
+
+test('a vault step is shown in the words of its owner, only as the action and for the installation of the request', () => {
+  const later = Math.floor(Date.now() / 1000) + 60;
+  const stated = {wallet: v.vault.wallet, agent: v.agent, server: v.server};
+  const shown = (made, action = made.action, expected = stated) =>
+    element('owner-sign', {network, step: {action, payload: made.message, hash: made.hash, expiresAt: later}, summary: [], owner: v.owner, expected}).textContent;
+  const invalid = 'This owner step is invalid.';
+  const [standard, simple, fund, pause, resume, withdraw, close, update] = v.vault.steps;
+  const created = shown(standard);
+  assert.match(created, /Create the Standard wallet/);
+  assert.ok(created.includes(v.vault.wallet) && created.includes(v.agent) && created.includes(v.server), created);
+  // Every stored rule is shown with its value, and the deposit with the account that it leaves.
+  for (const line of ['payment_limit: 0.1 USDC', 'call_limit: 25', `destinations: ${v.recipient}, ${v.agent}`,
+    'expires_at: 1900000000 (2030-03-17T17:46:40.000Z)', 'operations: transfer', `Move 0.2 USDC from your token account ${v.vault.ownerTokenAccount}`]) assert.ok(created.includes(line), line);
+  assert.match(created, /The deposits that the network locks/);
+  assert.match(shown(simple), /Create the Simple wallet .* stores no rules/);
+  assert.match(shown(fund), /Move 1\.5 USDC from your token account/);
+  assert.match(shown(pause), /Pause the wallet/);
+  assert.match(shown(resume), /Resume the wallet/);
+  assert.ok(shown(withdraw).includes(`Move 2.5 USDC from the wallet ${v.vault.wallet} to the token account ${v.recipient}`));
+  assert.match(shown(close), /Close the wallet .* whole balance moves to your token account/);
+  const updated = shown(update);
+  for (const line of ['Replace the rules of the wallet', 'daily_spending_limit: 8 USDC', 'operations: any operation']) assert.ok(updated.includes(line), line);
+  // The step must be the action of the request: a pause is never signed as a resume, nor a withdrawal as a funding.
+  assert.equal(shown(pause, 'resume'), invalid);
+  assert.equal(shown(withdraw, 'fund'), invalid);
+  assert.equal(shown(close, 'withdraw'), invalid);
+  // It must act on the wallet of the installation, and a creation or an update must write its agent and server.
+  assert.equal(shown(pause, 'pause', {...stated, wallet: v.tokenAccount}), invalid);
+  assert.equal(shown(pause, 'pause', null), invalid);
+  assert.equal(shown(standard, 'create_wallet', {...stated, agent: v.recipient}), invalid);
+  assert.equal(shown(update, 'update_params', {...stated, server: v.recipient}), invalid);
+  // Another account than the owner of the step is refused.
+  assert.equal(element('owner-sign', {network, step: {action: 'pause', payload: pause.message, hash: pause.hash, expiresAt: later}, summary: [], owner: v.agent, expected: stated}).textContent, invalid);
 });

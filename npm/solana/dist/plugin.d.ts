@@ -16,7 +16,9 @@ export { NETWORKS, assets, canonicalNetwork };
 export declare function walletKinds(network: string): readonly WalletKindId[];
 /**
  * The wallet kind that a policy, draft, wallet profile or installation binds, or null when it binds none yet.
- * It reads the route of `runtime.instanceBinding`, of `config` or of the document itself. A Native wallet has no tier.
+ * It reads the route of `runtime.instanceBinding`, of `config` or of the document itself. A Native wallet has no tier;
+ * a vault is Simple (`simple`) or Standard (`common`), as the rail crate writes its documents. `walletKinds` lists what
+ * a host may offer for a new wallet, which is less: a document of a vault is still read as what it is.
  */
 export declare function walletKind(document: unknown): WalletKindId | null;
 /** SOL: the native asset and the fee asset of every Solana network. */

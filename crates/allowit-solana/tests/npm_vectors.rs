@@ -2,17 +2,20 @@
 //! wallet, the exact bytes of its owner transactions, its installation document and the text of
 //! a policy approval, as this crate makes them. The file is committed; this test fails when the
 //! crate no longer makes it, and writes it anew with `ALLOWIT_WRITE_VECTORS=1`.
+use allowit_core::vendor::kinds::WalletKind;
 use allowit_core::vendor::{KeyProvider, runtime::Signer};
 use allowit_solana::{
     DEVNET, KEYS, KeySigner, USDC_DEVNET,
-    native::{Address, Found, OwnerStep, Wallet},
+    native::{Address, Found, MEMO_PROGRAM, OwnerStep, Prepared, Wallet},
     owner_client::{self, Template},
     packets::message_hash,
     runtime::{consent_message, consent_payload},
+    vault::{self, Operations, Param, StoredPolicy, Vault},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use solana_hash::Hash;
+use solana_instruction::Instruction;
 
 fn key(seed: u8) -> KeySigner {
     KeySigner(KEYS.derive(&[seed; 32]).unwrap())
@@ -127,6 +130,76 @@ fn vectors() -> Value {
         &"cd".repeat(32),
     );
     let consent = consent_message(&payload).unwrap();
+    // The owner's steps of a vault, as the runtime prepares them: the step's instructions, then
+    // the memo of its tag. The stored policies hold every type of value.
+    let held = Vault {
+        program: vault::DEVNET_PROGRAM,
+        owner: address(&owner),
+        instance: [9; 32],
+        mint: USDC_DEVNET.parse().unwrap(),
+    };
+    let owner_tag = format!("allowit:owner:{}", "5a".repeat(32));
+    let step = |action: &str, mut ixs: Vec<Instruction>| {
+        ixs.push(Instruction::new_with_bytes(
+            MEMO_PROGRAM,
+            owner_tag.as_bytes(),
+            vec![],
+        ));
+        let prepared = Prepared::new(&ixs, &held.owner, blockhash).unwrap();
+        let mut vector = message(prepared.message_bytes());
+        vector["action"] = json!(action);
+        vector
+    };
+    let standard = StoredPolicy {
+        source_hash: [6; 32],
+        check_program: [0; 32],
+        rules: vec![0, 4, 5, 7, 8],
+        params: vec![
+            Param::Amount(100_000),
+            Param::Count(25),
+            Param::Addresses(vec![recipient.to_bytes(), address(&agent).to_bytes()]),
+            Param::Expiry(1_900_000_000),
+            Param::Operations(Operations::Names(vec!["transfer".into()])),
+        ],
+    };
+    let updated = StoredPolicy {
+        source_hash: [6; 32],
+        check_program: [0; 32],
+        rules: vec![2, 8],
+        params: vec![Param::Amount(8_000_000), Param::Operations(Operations::Any)],
+    };
+    let simple = StoredPolicy {
+        source_hash: [6; 32],
+        check_program: [0; 32],
+        rules: vec![],
+        params: vec![],
+    };
+    let create = |kind, policy: &StoredPolicy| {
+        held.initialize(kind, &address(&agent), &address(&server), policy)
+            .unwrap()
+    };
+    let vault_steps = vec![
+        step(
+            "create_wallet",
+            vec![
+                create(WalletKind::Standard, &standard),
+                held.deposit(200_000),
+            ],
+        ),
+        step("create_wallet", vec![create(WalletKind::Simple, &simple)]),
+        step("fund", vec![held.deposit(1_500_000)]),
+        step("pause", vec![held.set_pause(true, 2)]),
+        step("resume", vec![held.set_pause(false, 3)]),
+        step("withdraw", vec![held.recover(2_500_000, &recipient)]),
+        step(
+            "close",
+            vec![held.open_owner_token_account(), held.close(4)],
+        ),
+        step(
+            "update_params",
+            vec![held.update_policy(5, &address(&agent), &address(&server), &updated)],
+        ),
+    ];
     json!({
         "network": DEVNET,
         "owner": owner.identity(),
@@ -150,6 +223,17 @@ fn vectors() -> Value {
         "consent": {
             "message": consent,
             "signature": STANDARD.encode(owner.sign_bytes(consent.as_bytes()).unwrap()),
+        },
+        "vault": {
+            "program": held.program.to_string(),
+            "instance": hex(&held.instance),
+            "wallet": held.state().to_string(),
+            "bump": held.state_and_bump().1,
+            "tokenAccount": held.token_account().to_string(),
+            "ownerTokenAccount": held.owner_token_account().to_string(),
+            "tag": owner_tag,
+            "sourceHash": hex(&[6; 32]),
+            "steps": vault_steps,
         },
     })
 }
