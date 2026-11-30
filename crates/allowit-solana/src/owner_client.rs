@@ -188,6 +188,79 @@ pub fn read_template(reply: &Value, network: &str, server: &str) -> Result<Templ
     })
 }
 
+/// The journal's name of the template that the setup of `request_id` was prepared with.
+fn template_record(request_id: &str) -> String {
+    format!("setup-template:{:x}", Sha256::digest(request_id.as_bytes()))
+}
+
+/// The template as the journal keeps it beside the setup's transaction.
+fn template_value(found: &Template) -> Value {
+    json!({
+        "version": 1,
+        "mint": found.mint,
+        "symbol": found.symbol,
+        "decimals": found.decimals,
+        "maxFeeLamports": found.max_fee_lamports,
+    })
+}
+
+/// The template that the journal keeps for a setup of `network`: exactly what
+/// [`template_value`] wrote, of a token that the rail still lists with those units.
+fn kept_template(network: &str, record: &Value) -> Result<Template> {
+    let bad = || {
+        Error::config("The owner journal holds a setup template that the Solana rail did not write")
+    };
+    let object = record
+        .as_object()
+        .filter(|o| o.len() == 5 && o.get("version") == Some(&json!(1)))
+        .ok_or_else(bad)?;
+    let text = |key: &str| object.get(key).and_then(Value::as_str).ok_or_else(bad);
+    let (mint, symbol) = (text("mint")?, text("symbol")?);
+    let decimals = object
+        .get("decimals")
+        .and_then(Value::as_u64)
+        .and_then(|decimals| u8::try_from(decimals).ok())
+        .ok_or_else(bad)?;
+    let max_fee_lamports = object
+        .get("maxFeeLamports")
+        .and_then(Value::as_u64)
+        .ok_or_else(bad)?;
+    networks::tokens(network)
+        .iter()
+        .find(|token| {
+            token.issuer == Some(mint) && token.code == symbol && token.decimals == decimals
+        })
+        .ok_or_else(bad)?;
+    Ok(Template {
+        mint: mint.into(),
+        symbol: symbol.into(),
+        decimals,
+        max_fee_lamports,
+    })
+}
+
+/// The template of a setup, and whether the journal must keep it now. A request ID whose
+/// transaction the ledger holds, or can still take, stays with the template that it was
+/// prepared with: the wallet, its allowance and the installation that the server registers are
+/// of that transaction, whatever the server offers today, and also when it offers nothing. A
+/// new request, a lapsed one and one of an older journal without a kept template read the
+/// server's template.
+fn setup_template(
+    kept: Option<Template>,
+    standing: Option<Resolution>,
+    offered: impl FnOnce() -> Result<Template>,
+) -> Result<(Template, bool)> {
+    match (kept, standing) {
+        (
+            Some(kept),
+            Some(
+                Resolution::Settled | Resolution::Failed | Resolution::Pending | Resolution::Unsent,
+            ),
+        ) => Ok((kept, false)),
+        _ => Ok((offered()?, true)),
+    }
+}
+
 /// The asset of a new Native wallet, read as the setup reads it. The owner signs in to read it
 /// and signs nothing else.
 pub fn native_wallet_asset(cx: &Context<'_>) -> Result<NativeWalletAsset> {
@@ -263,7 +336,23 @@ pub fn setup(cx: &Context<'_>, r: Setup<'_>) -> Result<Value> {
         ));
     }
     let session = sign_in(cx)?;
-    let found = template(&session, network, r.server, (cx.clock)()?)?;
+    let chain = Rpc(transport(network, cx.rpc_url)?);
+    // The journal is read and closed before the server is asked for a template.
+    let (kept, standing) = {
+        let journal = (cx.store)()?;
+        let kept = journal
+            .load::<Value>(&template_record(r.request_id))?
+            .map(|record| kept_template(network, &record))
+            .transpose()?;
+        let standing = match (&kept, owner::Journal::load(&journal, r.request_id)?) {
+            (Some(_), Some(retained)) => Some(owner::resolve(&chain, &retained)?),
+            _ => None,
+        };
+        (kept, standing)
+    };
+    let (found, keep) = setup_template(kept, standing, || {
+        template(&session, network, r.server, (cx.clock)()?)
+    })?;
     let wallet = Wallet {
         owner,
         mint: found
@@ -280,10 +369,14 @@ pub fn setup(cx: &Context<'_>, r: Setup<'_>) -> Result<Value> {
             .map_err(|_| Error::usage("The setup allowance is out of range"))?,
     };
     let config = installation(network, &wallet, &found)?;
-    let chain = Rpc(transport(network, cx.rpc_url)?);
     // The journal is closed, and its lock released, before the server is asked.
     let outcome = {
         let journal = (cx.store)()?;
+        // The template is kept before the transaction: a repeat of the request ID then reads
+        // the configuration of the transaction that it names.
+        if keep {
+            journal.save(&template_record(r.request_id), &template_value(&found))?;
+        }
         owner::send(
             &chain,
             &journal,
@@ -318,6 +411,10 @@ pub fn setup(cx: &Context<'_>, r: Setup<'_>) -> Result<Value> {
                 &outcome,
                 "The setup is sent and not finalized yet. Run the setup again with the same request ID: the owner signs in again, and the setup transaction is not signed again while it can still settle.",
             ));
+        }
+        // A setup is prepared again after any lapse: it never stays unresolved.
+        Outcome::Unresolved { .. } => {
+            return Err(Error::config("A setup does not stay unresolved"));
         }
         Outcome::Failed { signature } => {
             return Err(failed(
@@ -454,6 +551,9 @@ pub fn fund(
                 "The refill is sent and not finalized yet. Run it again with the same request ID: the refill transaction is not signed again while it can still settle.",
             ));
         }
+        Outcome::Unresolved { signature } => {
+            return Err(unresolved(network, request_id, REFILL, &signature, units));
+        }
         Outcome::Failed { signature } => {
             return Err(failed(
                 network,
@@ -464,14 +564,70 @@ pub fn fund(
             ));
         }
     };
-    Ok(json!({
+    Ok(refilled(
+        network,
+        request_id,
+        &config.wallet,
+        units,
+        &signature,
+        owner::remaining(&chain, &wallet),
+    ))
+}
+
+/// The document of a refill that the ledger finalized. The refill is confirmed whatever the
+/// read of the allowance afterwards answers: a read that fails leaves the allowance out and
+/// says so, and the confirmed transaction and its status stay.
+fn refilled(
+    network: &str,
+    request_id: &str,
+    wallet: &str,
+    units: u64,
+    signature: &[u8; 64],
+    allowance: Result<u64>,
+) -> Value {
+    let mut document = json!({
         "requestId": request_id,
         "network": network,
         "action": REFILL,
-        "wallet": config.wallet,
+        "wallet": wallet,
         "added": units.to_string(),
-        "allowance": owner::remaining(&chain, &wallet)?.to_string(),
-        "transactions": [transaction(network, REFILL, &signature, Status::Confirmed)],
+        "allowance": Value::Null,
+        "transactions": [transaction(network, REFILL, signature, Status::Confirmed)],
+    });
+    match allowance {
+        Ok(allowance) => document["allowance"] = allowance.to_string().into(),
+        Err(error) => {
+            document["allowanceUnavailable"] = format!(
+                "The refill is confirmed, and the Solana RPC did not answer the wallet's allowance afterwards: {}",
+                error.message
+            )
+            .into()
+        }
+    }
+    document
+}
+
+/// A refill whose transaction lapsed while the wallet's history cannot tell whether it ran:
+/// uncertain. Nothing was signed again, since a second approval would add the amount to an
+/// allowance that may hold it already. The journal keeps the transaction that the owner signed
+/// for this request ID, and the details name it and the amount that the owner approved.
+fn unresolved(
+    network: &str,
+    request_id: &str,
+    action: &str,
+    signature: &[u8; 64],
+    units: u64,
+) -> Error {
+    Error::uncertain(format!(
+        "The refill's transaction {} can no longer run, and the Solana RPC keeps too little of the wallet's history to tell whether it ran. Nothing was signed again: a second approval could add the amount twice. Run the refill again with the same request ID on an RPC endpoint that keeps the wallet's history, or read the wallet's allowance and refill what is missing with a new request ID.",
+        signature_text(signature)
+    ))
+    .with_details(json!({
+        "requestId": request_id,
+        "network": network,
+        "reason": "outcome_not_established",
+        "added": units.to_string(),
+        "transactions": [transaction(network, action, signature, Status::SubmissionUnknown)],
     }))
 }
 
@@ -578,6 +734,7 @@ fn unfinished(
     let (signature, status) = match outcome {
         Outcome::Pending { signature } => (signature, Status::Submitted),
         Outcome::Unconfirmed { signature }
+        | Outcome::Unresolved { signature }
         | Outcome::Settled { signature }
         | Outcome::Failed { signature } => (signature, Status::SubmissionUnknown),
     };
@@ -1103,6 +1260,122 @@ mod tests {
         let other = json!({"action": REFILL, "configuration": config});
         assert!(installation_of(&serde_json::to_vec(&other).unwrap()).is_err());
         assert!(installation_of(b"not json").is_err());
+    }
+
+    /// A finalized setup is recovered by its request ID with the template that it was prepared
+    /// with, whatever the server offers now, and also when it offers nothing.
+    #[test]
+    fn a_setup_that_the_ledger_holds_keeps_the_template_that_it_was_prepared_with() {
+        let server = key(3).identity().to_owned();
+        let prepared = read_template(&reply(&server), DEVNET, &server).unwrap();
+        let changed = Template {
+            max_fee_lamports: 5_000,
+            ..prepared.clone()
+        };
+        let gone = || -> Result<Template> { Err(Error::api(503, "no templates")) };
+        // Finalized, failed, pending and not seen while it can still run: the kept template,
+        // and the server is not asked.
+        for standing in [
+            Resolution::Settled,
+            Resolution::Failed,
+            Resolution::Pending,
+            Resolution::Unsent,
+        ] {
+            let asked = std::cell::Cell::new(false);
+            let (found, keep) = setup_template(Some(prepared.clone()), Some(standing), || {
+                asked.set(true);
+                Ok(changed.clone())
+            })
+            .unwrap();
+            assert_eq!((found, keep), (prepared.clone(), false), "{standing:?}");
+            assert!(!asked.get());
+            setup_template(Some(prepared.clone()), Some(standing), gone).unwrap();
+        }
+        // The registration that follows names the installation of the kept template.
+        let wallet = Wallet {
+            owner: key(1).identity().parse().unwrap(),
+            mint: USDC_DEVNET.parse().unwrap(),
+            agent: key(2).identity().parse().unwrap(),
+            server: server.parse().unwrap(),
+        };
+        let (found, _) =
+            setup_template(Some(prepared.clone()), Some(Resolution::Settled), gone).unwrap();
+        assert_eq!(
+            installation(DEVNET, &wallet, &found).unwrap(),
+            installation(DEVNET, &wallet, &prepared).unwrap()
+        );
+        // A new request, a lapsed one and one without a kept template read the server's, which
+        // the journal then keeps; an unavailable template is then an error.
+        for (kept, standing) in [
+            (None, None),
+            (Some(prepared.clone()), None),
+            (Some(prepared.clone()), Some(Resolution::Lapsed)),
+        ] {
+            let (found, keep) =
+                setup_template(kept.clone(), standing, || Ok(changed.clone())).unwrap();
+            assert_eq!((found, keep), (changed.clone(), true));
+            assert!(setup_template(kept, standing, gone).is_err());
+        }
+        // The journal keeps exactly the template, and refuses what the rail did not write.
+        let record = template_value(&prepared);
+        assert_eq!(kept_template(DEVNET, &record).unwrap(), prepared);
+        assert_ne!(template_record("setup-1"), template_record("setup-2"));
+        assert!(template_record(&"r".repeat(128)).len() <= 100);
+        let change = |key: &str, value: Value| {
+            let mut record = record.clone();
+            record[key] = value;
+            record
+        };
+        for bad in [
+            json!(null),
+            change("version", json!(2)),
+            change("extra", json!(1)),
+            change("mint", json!(key(9).identity())),
+            change("symbol", json!("USDT")),
+            change("decimals", json!(9)),
+            change("maxFeeLamports", json!("20000")),
+        ] {
+            assert!(kept_template(DEVNET, &bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A confirmed refill reports its transaction also when the allowance cannot be read
+    /// afterwards, and an unresolved one names the amount that the owner approved.
+    #[test]
+    fn a_confirmed_refill_keeps_its_transaction_when_the_allowance_read_fails() {
+        let read = refilled(DEVNET, "fund-1", "W", 7_000_000, &[7; 64], Ok(12_000_000));
+        assert_eq!(read["allowance"], "12000000");
+        assert!(read.get("allowanceUnavailable").is_none());
+        let unread = refilled(
+            DEVNET,
+            "fund-1",
+            "W",
+            7_000_000,
+            &[7; 64],
+            Err(Error::uncertain("timed out")),
+        );
+        assert!(unread["allowance"].is_null());
+        assert!(
+            unread["allowanceUnavailable"]
+                .as_str()
+                .unwrap()
+                .contains("timed out")
+        );
+        for document in [&read, &unread] {
+            assert_eq!(document["added"], "7000000");
+            assert_eq!(document["transactions"][0]["status"], "confirmed");
+            assert_eq!(
+                document["transactions"][0]["transactionHash"],
+                bs58::encode([7u8; 64]).into_string()
+            );
+        }
+        let error = unresolved(DEVNET, "fund-1", REFILL, &[7; 64], 7_000_000);
+        assert_eq!(error.code, 5, "uncertain");
+        assert!(error.message.contains("Nothing was signed again"));
+        let details = error.details.unwrap();
+        assert_eq!(details["added"], "7000000");
+        assert_eq!(details["reason"], "outcome_not_established");
+        assert_eq!(details["transactions"][0]["status"], "submissionUnknown");
     }
 
     /// A refill approves an allowance of the delegate that the document's server key is part

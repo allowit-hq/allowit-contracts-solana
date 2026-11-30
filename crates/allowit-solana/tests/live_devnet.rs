@@ -86,6 +86,12 @@ fn settle(
             Outcome::Pending { .. } | Outcome::Unconfirmed { .. } => {
                 std::thread::sleep(Duration::from_secs(2))
             }
+            Outcome::Unresolved { signature } => {
+                panic!(
+                    "{id} lapsed and its outcome is not established: {}",
+                    tx_link(&signature)
+                )
+            }
         }
     }
     panic!("{id} was not finalized within two minutes");

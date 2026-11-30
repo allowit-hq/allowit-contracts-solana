@@ -5,7 +5,9 @@
 //! lapse come from two calls, so [`Rpc::observe`] refuses a status answered by a node that is
 //! behind the bank whose height it read: an older node cannot report "no status" for a
 //! transaction that the newer bank holds.
-use crate::owner::{Account, Journal, Ledger, Observation, Recent, Retained, Status};
+use crate::owner::{
+    Account, BLOCKHASH_LIFE_BLOCKS, Journal, Ledger, Observation, Recent, Retained, Status,
+};
 use crate::payment::{Finalized, Receipts, TokenBalance};
 use crate::runtime::{Bank, Chain};
 use allowit_core::{
@@ -155,6 +157,77 @@ impl Ledger for Rpc {
             finalized_height,
         })
     }
+
+    /// The account's finalized history, newest first, from a node that has finalized a bank
+    /// past `last_valid_height`. The proof is a listed transaction in a block no later than the
+    /// block of the blockhash, reached with no row of `signature` before it: the history then
+    /// covers every block in which the transaction could run. The block height of a row is
+    /// read from its block, since a row names only its slot. A history that ends before such a
+    /// row, a node that keeps none, and a block without a height prove nothing.
+    fn never_ran(
+        &self,
+        signature: &[u8; 64],
+        account: &Address,
+        last_valid_height: u64,
+    ) -> Result<bool> {
+        let bad = || malformed("getSignaturesForAddress");
+        let bank = self.call("getEpochInfo", json!([{"commitment":"finalized"}]))?;
+        let height = bank["blockHeight"]
+            .as_u64()
+            .ok_or_else(|| malformed("getEpochInfo"))?;
+        let slot = bank["absoluteSlot"]
+            .as_u64()
+            .ok_or_else(|| malformed("getEpochInfo"))?;
+        if height <= last_valid_height || slot < height {
+            return Ok(false);
+        }
+        let floor = last_valid_height.saturating_sub(BLOCKHASH_LIFE_BLOCKS);
+        // A block's height is at most its slot, and no more below it than the finalized bank's
+        // is: a row above this slot is in a block after the floor, and its block is not read.
+        let candidates_from = floor.saturating_add(slot - height);
+        let wanted = bs58::encode(signature).into_string();
+        let mut before: Option<String> = None;
+        let mut blocks_read = 0;
+        for _ in 0..HISTORY_PAGES {
+            let mut config =
+                json!({"limit":HISTORY_PAGE,"commitment":"finalized","minContextSlot":slot});
+            if let Some(before) = &before {
+                config["before"] = json!(before);
+            }
+            let reply = self.call(
+                "getSignaturesForAddress",
+                json!([account.to_string(), config]),
+            )?;
+            let rows = reply.as_array().ok_or_else(bad)?;
+            for row in rows {
+                let text = row["signature"].as_str().ok_or_else(bad)?;
+                let at = row["slot"].as_u64().ok_or_else(bad)?;
+                // The ledger holds a transaction of the signature: it ran.
+                if text == wanted {
+                    return Ok(false);
+                }
+                if at <= candidates_from {
+                    if blocks_read == FLOOR_BLOCKS {
+                        return Ok(false);
+                    }
+                    blocks_read += 1;
+                    let block = self.call(
+                        "getBlock",
+                        json!([at, {"commitment":"finalized","transactionDetails":"none",
+                            "rewards":false,"maxSupportedTransactionVersion":0}]),
+                    )?;
+                    if block["blockHeight"].as_u64().is_some_and(|h| h <= floor) {
+                        return Ok(true);
+                    }
+                }
+                before = Some(text.into());
+            }
+            if rows.len() < HISTORY_PAGE {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// The token balances of a finalized transaction: every account that `before` or `after` lists,
@@ -303,6 +376,8 @@ impl Chain for Rpc {
 /// The rows of one page of an address's history, and the most pages that one read takes.
 const HISTORY_PAGE: usize = 1_000;
 const HISTORY_PAGES: usize = 4;
+/// The most blocks that one proof of absence reads to find a row's block height.
+const FLOOR_BLOCKS: usize = 8;
 
 /// The retained transaction as its journal record.
 fn record(retained: &Retained) -> Value {
@@ -719,6 +794,74 @@ mod tests {
         ] {
             let (ledger, _) = rpc(vec![epoch.clone(), ("getSignaturesForAddress", bad)]);
             assert!(ledger.history(&address, 1_000).is_err());
+        }
+    }
+
+    /// A lapsed transaction is proven absent only by a history that reaches a transaction no
+    /// later than the block of its blockhash and lists no row of its signature on the way.
+    #[test]
+    fn an_absence_is_proven_only_by_a_history_that_reaches_below_the_blockhash() {
+        let address = Address::new_from_array([4; 32]);
+        let wanted = [7u8; 64];
+        let text = |byte: u8| bs58::encode([byte; 64]).into_string();
+        // The finalized bank: height 1_000 at slot 1_300, so 300 slots were skipped so far. The
+        // transaction was valid up to height 650: its blockhash is of the block of height 500.
+        let epoch = |height: u64| {
+            (
+                "getEpochInfo",
+                json!({"blockHeight":height,"absoluteSlot":height + 300}),
+            )
+        };
+        let block = |height: Value| ("getBlock", json!({"blockHeight":height}));
+        let proven = |rows: Value, height: Value| {
+            let (ledger, node) = rpc(vec![
+                epoch(1_000),
+                ("getSignaturesForAddress", rows),
+                block(height),
+            ]);
+            let answer = ledger.never_ran(&wanted, &address, 650).unwrap();
+            (answer, node)
+        };
+        // A newer row, then a row in a block of height 480: the history covers the whole life.
+        let rows = json!([{"signature":text(1),"slot":1_200},{"signature":text(2),"slot":700}]);
+        let (answer, node) = proven(rows.clone(), json!(480));
+        assert!(answer);
+        let asked = node.asked.lock().unwrap();
+        assert_eq!(asked[1].1[1]["minContextSlot"], 1_300);
+        assert_eq!(asked[1].1[1]["commitment"], "finalized");
+        // Only the row that can be at or below the floor has its block read: slot 700 is no
+        // more than the floor's height, 500, plus the 300 skipped slots.
+        assert_eq!(asked.len(), 3);
+        assert_eq!(asked[2].1[0], 700);
+        drop(asked);
+        // The block of the blockhash itself is the floor; a block after it proves nothing, and
+        // neither does a block whose height the node does not state.
+        assert!(proven(rows.clone(), json!(500)).0);
+        assert!(!proven(rows.clone(), json!(501)).0);
+        assert!(!proven(rows.clone(), Value::Null).0);
+        // The signature is in the history: the transaction ran.
+        let ran = json!([{"signature":text(7),"slot":1_200},{"signature":text(2),"slot":700}]);
+        assert!(!proven(ran, json!(480)).0);
+        // A history that ends before an older transaction, and an empty one, prove nothing.
+        assert!(!proven(json!([{"signature":text(1),"slot":1_200}]), json!(480)).0);
+        assert!(!proven(json!([]), json!(480)).0);
+        // The bank is not past the last valid block height: no lapse, and no history is read.
+        let (ledger, node) = rpc(vec![epoch(650), ("getSignaturesForAddress", rows.clone())]);
+        assert!(!ledger.never_ran(&wanted, &address, 650).unwrap());
+        assert_eq!(node.asked.lock().unwrap().len(), 1);
+        // A node that keeps no history refuses the read: an error, never an absence.
+        let (ledger, _) = rpc(vec![epoch(1_000)]);
+        assert!(ledger.never_ran(&wanted, &address, 650).is_err());
+        // Full pages of newer rows are no proof, and the read stops at its bound.
+        let full: Vec<Value> = (0..HISTORY_PAGE)
+            .map(|_| json!({"signature":text(1),"slot":1_200}))
+            .collect();
+        let (answer, node) = proven(json!(full), json!(480));
+        assert!(!answer);
+        assert_eq!(node.asked.lock().unwrap().len(), 1 + HISTORY_PAGES);
+        for bad in [json!(null), json!([{"slot":1}]), json!([{"signature":"x"}])] {
+            let (ledger, _) = rpc(vec![epoch(1_000), ("getSignaturesForAddress", bad)]);
+            assert!(ledger.never_ran(&wanted, &address, 650).is_err());
         }
     }
 
