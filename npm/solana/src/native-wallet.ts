@@ -407,10 +407,15 @@ export function installationOf(value: unknown): Installation | null {
   return typeof wallet === 'string' && address(wallet) && canSign(agent) && canSign(server) && agent !== server
     ? {wallet, agent: agent as string, server: server as string} : null;
 }
-/** Whether `value` states an installation, valid or not: a host that names a wallet, an agent or a server states one. */
+/**
+ * Whether `value` states an installation, valid or not: a host that names a wallet, an agent or a server states one,
+ * also with an empty value. Such a value is then held to `installationOf` and never left to the network.
+ */
 export function statesInstallation(value: unknown): boolean {
-  return object(value) && ['wallet', 'agent', 'server'].some(key => value[key] !== undefined && value[key] !== null);
+  return object(value) && ['wallet', 'agent', 'server'].some(key => key in value);
 }
+/** An installation as the network holds it, with the owner and the mint of its token account. */
+export interface HeldInstallation extends Installation {owner: string; mint: string}
 
 /**
  * The installation of `wallet` as the finalized bank holds it, or null when the bank does not establish one. The
@@ -420,19 +425,21 @@ export function statesInstallation(value: unknown): boolean {
  * A wallet without a delegate (never approved, or stopped) names no server, and the bank establishes nothing for it.
  * An unreadable node throws.
  */
-export async function installationOnChain(network: string, wallet: string, send?: Send): Promise<Installation | null> {
+export async function installationOnChain(network: string, wallet: string, send?: Send): Promise<HeldInstallation | null> {
   if (!address(wallet)) return null;
   const held = await account(network, wallet, send);
-  if (!held || held.owner !== TOKEN_PROGRAM || held.data.length !== TOKEN_ACCOUNT_LEN || held.data[108] !== 1
+  if (!held || held.owner !== TOKEN_PROGRAM || held.data.length !== TOKEN_ACCOUNT_LEN
     || !equal(held.data.subarray(72, 76), Uint8Array.of(1, 0, 0, 0))) return null;
   const [mint, owner, delegate] = [base58(held.data.subarray(0, 32)), base58(held.data.subarray(32, 64)), base58(held.data.subarray(76, 108))];
+  // The wallet's token account as the rail knows it: initialized, not frozen, and closable by its owner alone.
+  if (!isTokenAccount(held.data, mint, owner)) return null;
   const signers = await account(network, delegate, send);
   if (!signers || signers.owner !== TOKEN_PROGRAM || signers.data.length !== MULTISIG_LEN
     || signers.data[0] !== 2 || signers.data[1] !== 2 || signers.data[2] !== 1) return null;
   const [agent, server] = [base58(signers.data.subarray(3, 35)), base58(signers.data.subarray(35, 67))];
   if (!canSign(agent) || !canSign(server) || agent === server) return null;
   const own = walletOf({owner, mint, agent, server});
-  return own.tokenAccount === wallet && own.delegate === delegate ? {wallet, agent, server} : null;
+  return own.tokenAccount === wallet && own.delegate === delegate ? {wallet, agent, server, owner, mint} : null;
 }
 
 /** Whether owner steps act on the wallet of `installation`, with its agent and server: their delegate is then its delegate. */

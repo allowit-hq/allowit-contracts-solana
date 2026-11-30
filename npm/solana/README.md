@@ -57,7 +57,15 @@ two places.
   delegate, and that delegate must be the rail's two-of-two multisig of exactly that agent and that server. A step
   that names another server is then refused with `wallet_mismatch`, and nothing reaches the wallet. So is a step on a
   wallet that names no delegate, never approved or stopped: the network then says nothing of its server, and the host
-  must state the installation. A node that cannot be read is an error.
+  must state the installation. A node that cannot be read is an error. The account that signs must be the owner of
+  that token account, and an approval must name its token.
+
+A setup shows its server too. It is held to a stated installation, and on a wallet that the network already holds with
+a delegate it must name that delegate's agent and server: a setup never moves a wallet's allowance to another server.
+
+The network is read before the signature, and the ledger takes the transaction after it. An approval states the
+delegate that it approves and no condition on the one before, so a stop or a change of the delegate that lands in
+between is not seen: the element narrows that window and does not close it.
 
 `wallet-sign-in` signs only a CAIP-122 message whose first line names the current site and whose second line is the
 wallet account. The signature is the wallet's Ed25519 signature over the message bytes, as base64 text.
