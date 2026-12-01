@@ -22,9 +22,15 @@ impl SettlementLedger for Svm {
         Ok("EtWTRABZaYq6iMfeYKouRu166VU2xqa1xxxxxxxxxxxx".into())
     }
     /// LiteSVM accepts its latest blockhash only; it is valid for 150 blocks from the height.
-    fn blockhash_bound(&self, blockhash: &Hash) -> Result<Option<u64>> {
+    fn blockhash_heights(&self, blockhash: &Hash) -> Result<Option<x402::Recent>> {
         let state = self.0.lock().unwrap();
-        Ok((state.svm.latest_blockhash() == *blockhash).then_some(state.height + 150))
+        Ok(
+            (state.svm.latest_blockhash() == *blockhash).then_some(x402::Recent {
+                blockhash: *blockhash,
+                last_valid_block_height: state.height + 150,
+                block_height: state.height,
+            }),
+        )
     }
     fn simulate(&self, wire: &[u8]) -> Result<Option<String>> {
         let tx: Transaction = wincode::deserialize(wire).unwrap();
@@ -87,7 +93,7 @@ impl Seller {
     fn requirements(&self, units: u64) -> Value {
         json!({
             "scheme": "exact", "network": DEVNET, "amount": units.to_string(), "asset": USDC_DEVNET,
-            "payTo": self.seller.to_string(), "maxTimeoutSeconds": 60,
+            "payTo": self.seller.to_string(), "maxTimeoutSeconds": 75,
             "extra": {"feePayer": address(&self.facilitator).to_string()},
         })
     }
@@ -171,19 +177,14 @@ fn a_native_payment_settles_once_with_three_signatures() {
         &<[u8; 64]>::try_from(bs58::decode(&signature).into_vec().unwrap()).unwrap()
     ));
 
-    // The same payment again: a duplicate, refused before the ledger is asked.
+    // The same payment again: nothing is signed or sent, and the answer is the outcome of the
+    // first settlement with its transaction.
     let submissions = s.f.chain.0.lock().unwrap().submissions;
     let again = s.settle(&service, &request);
-    assert_eq!(
-        (again.outcome, reason(&again)),
-        (Outcome::Refused, service::DUPLICATE)
-    );
-    assert!(
-        again.reply["errorMessage"]
-            .as_str()
-            .unwrap()
-            .contains(&signature)
-    );
+    assert_eq!(again.outcome, Outcome::Settled, "{}", again.reply);
+    assert_eq!(again.reply["transaction"], signature.as_str());
+    assert_eq!(again.transaction, settled.transaction);
+    assert_eq!(again.fee_paid, Some(15_001));
     assert_eq!(s.f.chain.0.lock().unwrap().submissions, submissions);
     assert_eq!(s.paid(), 2 * TOKEN);
     // Observing the settled transaction reads the same outcome.
@@ -203,8 +204,15 @@ fn a_lost_answer_is_read_by_its_signature_and_only_the_same_bytes_are_sent_again
     assert_eq!(pending.outcome, Outcome::Pending, "{}", pending.reply);
     assert_eq!(reason(&pending), service::PENDING);
     let id = pending.transaction.unwrap();
-    // A retry of the seller is a duplicate: no second transaction is built.
-    assert_eq!(reason(&s.settle(&service, &request)), service::DUPLICATE);
+    // A retry of the seller builds no second transaction: it answers the first one, still
+    // pending, by the same signature.
+    let retried = s.settle(&service, &request);
+    assert_eq!(
+        (retried.outcome, reason(&retried)),
+        (Outcome::Pending, service::PENDING)
+    );
+    assert_eq!(retried.reply["transaction"], pending.reply["transaction"]);
+    assert_eq!(retried.transaction, pending.transaction);
     s.f.chain.0.lock().unwrap().lose = false;
     // The first read finds no status and sends the identical bytes again; the next reads them.
     let resent = service
@@ -224,6 +232,85 @@ fn a_lost_answer_is_read_by_its_signature_and_only_the_same_bytes_are_sent_again
             .observe_on(&*s.f.chain, DEVNET, &request, &[0; 32])
             .is_err()
     );
+    // A retry after the settlement answers it, and pays nothing twice.
+    let after = s.settle(&service, &request);
+    assert_eq!(after.outcome, Outcome::Settled, "{}", after.reply);
+    assert_eq!(after.reply["transaction"], pending.reply["transaction"]);
+    assert_eq!(s.paid(), TOKEN);
+}
+
+#[test]
+fn a_payment_that_outlives_the_sellers_settlement_time_is_refused_before_it_is_signed() {
+    let s = seller();
+    let service = Service::new(service::HOURLY_FEE_LAMPORTS);
+    // The fixture's blockhash is valid for 150 more blocks, 75 seconds of blocks. A seller that
+    // allows 60 seconds allows 120 blocks: the payment could land after the seller gave up.
+    let mut request = s.request(TOKEN, "order 8");
+    for at in ["/paymentRequirements", "/paymentPayload/accepted"] {
+        request.pointer_mut(at).unwrap()["maxTimeoutSeconds"] = json!(60);
+    }
+    let identity = address(&s.facilitator).to_string();
+    let verified = service
+        .verify_on(&*s.f.chain, DEVNET, &identity, &request, &LIMITS, NOW)
+        .unwrap();
+    assert_eq!(verified.reply["isValid"], false);
+    assert_eq!(verified.reply["invalidReason"], service::SETTLEMENT_TIME);
+    let settled = s.settle(&service, &request);
+    assert_eq!(
+        (settled.outcome, reason(&settled)),
+        (Outcome::Refused, service::SETTLEMENT_TIME)
+    );
+    assert!(
+        settled.reply["errorMessage"]
+            .as_str()
+            .unwrap()
+            .contains("the seller allows 120"),
+        "{}",
+        settled.reply
+    );
+    // A timeout that is no count of seconds is refused too.
+    for at in ["/paymentRequirements", "/paymentPayload/accepted"] {
+        request.pointer_mut(at).unwrap()["maxTimeoutSeconds"] = json!(0);
+    }
+    assert_eq!(
+        reason(&s.settle(&service, &request)),
+        service::INVALID_REQUEST
+    );
+    assert_eq!(s.f.chain.0.lock().unwrap().submissions, 0);
+    assert_eq!(s.paid(), 0);
+}
+
+#[test]
+fn the_hours_budget_does_not_empty_when_a_request_carries_an_earlier_time() {
+    let s = seller();
+    // A budget of one payment's fee.
+    let service = Service::new(15_001);
+    let settle_at = |request: &Value, now: u64| {
+        service
+            .settle_on(
+                &*s.f.chain,
+                DEVNET,
+                &s.facilitator,
+                request,
+                &LIMITS,
+                now,
+                Duration::ZERO,
+            )
+            .unwrap()
+    };
+    let first = settle_at(&s.request(TOKEN, "order 9"), NOW + 3_600);
+    assert_eq!(first.outcome, Outcome::Settled, "{}", first.reply);
+    // A request whose time was taken in the hour before arrives after it: it counts in the
+    // hour that the budget has reached, which is spent.
+    let late = settle_at(&s.request(TOKEN, "order 10"), NOW);
+    assert_eq!(reason(&late), service::BUDGET_EXHAUSTED);
+    // And it did not move the budget back: the later hour is still spent.
+    let again = settle_at(&s.request(TOKEN, "order 11"), NOW + 3_600);
+    assert_eq!(reason(&again), service::BUDGET_EXHAUSTED);
+    // The next hour has its own budget.
+    let next = settle_at(&s.request(TOKEN, "order 12"), NOW + 7_200);
+    assert_eq!(next.outcome, Outcome::Settled, "{}", next.reply);
+    assert_eq!(s.paid(), 2 * TOKEN);
 }
 
 #[test]

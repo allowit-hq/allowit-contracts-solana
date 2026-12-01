@@ -24,7 +24,8 @@ export function walletKind(document) {
     const route = binding?.route ?? top?.route, tier = binding?.tier;
     if (route === 'native')
         return tier === undefined || tier === null ? 'native' : null;
-    if (route === 'vault')
+    // `vault` is the route of a vault's document; `policyWallet` is the route of the draft that creates one.
+    if (route === 'vault' || route === 'policyWallet')
         return tier === 'simple' ? 'simple' : tier === 'common' ? 'standard' : null;
     return null;
 }

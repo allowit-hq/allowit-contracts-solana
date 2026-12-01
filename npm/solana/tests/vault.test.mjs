@@ -10,7 +10,14 @@ const {associatedTokenAccount, policyLines, programAddress, vaultStepRefusal, va
 const vault = v.vault;
 const ids = {program: vault.program, wallet: vault.wallet, owner: v.owner, mint: v.mint};
 const installation = {wallet: vault.wallet, agent: v.agent, server: v.server};
-const reviewed = {sourceHash: vault.sourceHash};
+// What the host states of the reviewed request for each step of the vectors, in their order: the kind, the rules by
+// their canonical names with their values, and the amount that moves in.
+const reviewed = {sourceHash: vault.sourceHash, kind: 'standard', amount: '200000',
+  rules: ['payment_limit', 'call_limit', 'destinations', 'expires_at', 'operations'],
+  params: {payment_limit: '100000', call_limit: '25', destinations: [v.recipient, v.agent], expires_at: '1900000000', operations: ['transfer']}};
+const reviewedSimple = {sourceHash: vault.sourceHash, kind: 'simple', amount: '0', rules: [], params: {}};
+const reviewedUpdate = {sourceHash: vault.sourceHash, rules: ['daily_spending_limit', 'operations'], params: {daily_spending_limit: '8000000', operations: '*'}};
+const reviews = [reviewed, reviewedSimple, {amount: '1500000'}, null, null, null, null, reviewedUpdate];
 const hexBytes = text => Uint8Array.from(text.match(/../g), byte => parseInt(byte, 16));
 const read = (message, wallet = vault.wallet) => {
   const bytes = unbase64(message);
@@ -54,7 +61,7 @@ test('every owner step of the crate is read back and made again byte for byte', 
     assert.deepEqual([facts.wallet, facts.owner, facts.mint, facts.tokenAccount, facts.ownerTokenAccount],
       [vault.wallet, v.owner, v.mint, vault.tokenAccount, vault.ownerTokenAccount]);
     assert.equal(base64(messageBytes(vaultStepMessage(ids, expected[i], vault.tag, v.blockhash))), made.message);
-    assert.ok(vaultStepHolds(facts, made.action, installation, reviewed));
+    assert.ok(vaultStepHolds(facts, made.action, installation, reviews[i]), `${made.action} holds for its review`);
   });
 });
 
@@ -67,7 +74,7 @@ test('a step holds only for its action, its wallet and the roles of the installa
   assert.ok(!vaultStepHolds(create, 'create_wallet', {...installation, agent: v.recipient}, reviewed));
   assert.ok(!vaultStepHolds(create, 'create_wallet', {...installation, server: v.recipient}, reviewed));
   const update = read(step('update_params').message);
-  assert.ok(!vaultStepHolds(update, 'update_params', {...installation, server: v.recipient}, reviewed));
+  assert.ok(!vaultStepHolds(update, 'update_params', {...installation, server: v.recipient}, reviewedUpdate));
   // A creation or an update holds only with the source hash of the reviewed policy: none, or another, holds nothing.
   for (const facts of [create, update]) {
     assert.ok(!vaultStepHolds(facts, facts.step.kind, installation));
@@ -91,7 +98,13 @@ test('bytes that are not exactly a step of the wallet of the request are no step
     return base64(messageBytes(compile(ixs, parsed.keys[0], parsed.blockhash)));
   };
   // A funding step whose destination is another token account than the vault's.
-  assert.equal(read(forge(step('fund').message, ixs => {ixs[0].accounts[2] = meta(v.tokenAccount, true);})), null);
+  assert.equal(read(forge(step('fund').message, ixs => {ixs[1].accounts[2] = meta(v.tokenAccount, true);})), null);
+  // A deposit without the vault's check of its state, with a check that returns an amount, and with the check of
+  // another state: none is a funding step.
+  assert.equal(read(forge(step('fund').message, ixs => {ixs.shift();})), null);
+  assert.equal(read(forge(step('fund').message, ixs => {ixs[0].data = Uint8Array.of(4, 1, 0, 0, 0, 0, 0, 0, 0);})), null);
+  assert.equal(read(forge(step('fund').message, ixs => {ixs[0].accounts[0] = meta(v.tokenAccount, true);})), null);
+  assert.equal(read(forge(step('fund').message, ixs => {ixs.reverse(); ixs.push(ixs.shift());})), null);
   // A withdrawal from another state account, and one to the vault's own token account.
   assert.equal(read(forge(step('withdraw').message, ixs => {ixs[0].accounts[0] = meta(v.tokenAccount, true);})), null);
   assert.equal(read(forge(step('withdraw').message, ixs => {ixs[0].accounts[4] = meta(vault.tokenAccount, true);})), null);
@@ -106,7 +119,7 @@ test('bytes that are not exactly a step of the wallet of the request are no step
   assert.equal(read(forge(step('pause').message, ixs => {ixs[0].data = Uint8Array.of(1, ...new Uint8Array(36));})), null);
   // A creation for another instance than the wallet's, and a deposit of a token with other decimals.
   assert.equal(read(forge(step('create_wallet').message, ixs => {ixs[0].data = Uint8Array.of(...ixs[0].data.slice(0, 1), 8, ...ixs[0].data.slice(2));})), null);
-  assert.equal(read(forge(step('fund').message, ixs => {ixs[0].data = Uint8Array.of(...ixs[0].data.slice(0, 9), 9);})), null);
+  assert.equal(read(forge(step('fund').message, ixs => {ixs[1].data = Uint8Array.of(...ixs[1].data.slice(0, 9), 9);})), null);
   // A step that a second signer would sign with the owner.
   assert.equal(read(forge(step('pause').message, ixs => {ixs[0].accounts[0] = meta(vault.wallet, true, true);})), null);
 });
@@ -192,10 +205,36 @@ test('a step on an existing vault is signed only for the vault that the network 
 
 test('a step holds only for the token and the standard rules that the host states', () => {
   const create = read(step('create_wallet').message), fund = read(step('fund').message);
-  assert.ok(vaultStepHolds(fund, 'fund', installation, {mint: v.mint}));
-  assert.ok(!vaultStepHolds(fund, 'fund', installation, {mint: v.recipient}));
-  const rules = ['payment_limit', 'call_limit', 'destinations', 'expires_at', 'operations'];
-  assert.ok(vaultStepHolds(create, 'create_wallet', installation, {...reviewed, rules}));
+  assert.ok(vaultStepHolds(fund, 'fund', installation, {amount: '1500000', mint: v.mint}));
+  assert.ok(!vaultStepHolds(fund, 'fund', installation, {amount: '1500000', mint: v.recipient}));
+  // A deposit holds only for the reviewed amount: none stated, another one, and text that is no count.
+  assert.ok(!vaultStepHolds(fund, 'fund', installation, {mint: v.mint}));
+  assert.ok(!vaultStepHolds(fund, 'fund', installation, {amount: '1500001'}));
+  assert.ok(!vaultStepHolds(fund, 'fund', installation, {amount: '1.5'}));
+  assert.ok(vaultStepHolds(fund, 'fund', installation, {amount: 1_500_000}));
+  const rules = reviewed.rules;
+  assert.ok(vaultStepHolds(create, 'create_wallet', installation, reviewed));
+  // A creation holds only for the reviewed kind, first deposit and values: each of them stated, and each the stored one.
+  const simple = read(step('create_wallet', 1).message), update = read(step('update_params').message);
+  assert.ok(vaultStepHolds(simple, 'create_wallet', installation, reviewedSimple));
+  assert.ok(vaultStepHolds(update, 'update_params', installation, reviewedUpdate));
+  for (const key of ['kind', 'amount', 'rules', 'params', 'sourceHash']) {
+    assert.ok(!vaultStepHolds(create, 'create_wallet', installation, {...reviewed, [key]: undefined}), `a creation without ${key}`);
+    assert.ok(!vaultStepHolds(simple, 'create_wallet', installation, {...reviewedSimple, [key]: undefined}), `a Simple creation without ${key}`);
+  }
+  for (const key of ['rules', 'params', 'sourceHash']) assert.ok(!vaultStepHolds(update, 'update_params', installation, {...reviewedUpdate, [key]: undefined}), `an update without ${key}`);
+  assert.ok(!vaultStepHolds(create, 'create_wallet', installation, {...reviewed, kind: 'simple'}));
+  assert.ok(!vaultStepHolds(simple, 'create_wallet', installation, {...reviewedSimple, kind: 'standard'}));
+  assert.ok(!vaultStepHolds(create, 'create_wallet', installation, {...reviewed, amount: '0'}));
+  assert.ok(!vaultStepHolds(simple, 'create_wallet', installation, {...reviewedSimple, amount: '1'}));
+  const valued = (name, value) => ({...reviewed, params: {...reviewed.params, [name]: value}});
+  assert.ok(!vaultStepHolds(create, 'create_wallet', installation, valued('payment_limit', '100001')));
+  assert.ok(!vaultStepHolds(create, 'create_wallet', installation, valued('destinations', [v.agent, v.recipient])));
+  assert.ok(!vaultStepHolds(create, 'create_wallet', installation, valued('destinations', [v.recipient])));
+  assert.ok(!vaultStepHolds(create, 'create_wallet', installation, valued('operations', '*')));
+  assert.ok(!vaultStepHolds(create, 'create_wallet', installation, valued('tokens', [v.mint])));
+  assert.ok(!vaultStepHolds(update, 'update_params', installation, {...reviewedUpdate, params: {...reviewedUpdate.params, operations: ['transfer']}}));
+  assert.ok(!vaultStepHolds(update, 'update_params', installation, {...reviewedUpdate, params: {...reviewedUpdate.params, daily_spending_limit: '9000000'}}));
   // A rule less, a rule more and another order than the reviewed policy.
   assert.ok(!vaultStepHolds(create, 'create_wallet', installation, {...reviewed, rules: [...rules, 'tokens']}));
   assert.ok(!vaultStepHolds(create, 'create_wallet', installation, {...reviewed, rules: rules.slice(1)}));
