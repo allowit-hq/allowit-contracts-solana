@@ -1,7 +1,7 @@
 import { base64, unbase64 } from '../bytes.js';
 import { address, canSign, readMessage, readWire } from '../message.js';
 import { assets, canonicalNetwork } from '../networks.js';
-import { APPROVE_POLICY, SET_UP_WALLET, approvalMessage, installationOf, installationOnChain, messageHash, ownerStepsOf, plainDecimal, policyApproval, setupOf, statesInstallation, stepsHold } from '../native-wallet.js';
+import { APPROVE_POLICY, SET_UP_WALLET, approvalMessage, installationOf, installationOnChain, messageHash, walletOnChain, ownerStepsOf, plainDecimal, policyApproval, setupOf, statesInstallation, stepsHold } from '../native-wallet.js';
 import { reviewAnswer } from '../review-answer.js';
 import { remember } from '../signatures.js';
 import { describeVaultStep, vaultStepHolds, vaultStepOf, vaultStepRefusal } from '../vault.js';
@@ -154,6 +154,29 @@ export function ownerSignElement() {
                     throw mismatch('This wallet holds another token than the one that is named.');
             };
             const unstated = 'Checked on the network right before you sign: the wallet\'s delegate must be this agent and this server.';
+            /**
+             * The check of a step whose host states the installation: the host names the roles, the network names the
+             * holder. Right before the wallet signs, the wallet's token account in the finalized bank must belong to the
+             * account that signs and hold the named token, and a delegate that it names must be the stated agent's and
+             * server's. A wallet without a delegate (stopped, or not approved yet) passes on the host's word, which is all
+             * that names its server. A transaction acts on an account that exists; only an approval message may come first.
+             */
+            const ownedBy = (wallet, agent, server, mint, mayBeAbsent) => async (signer) => {
+                const held = await walletOnChain(id, wallet);
+                if (held === 'absent') {
+                    if (mayBeAbsent)
+                        return;
+                    throw mismatch('This wallet does not exist on the network.');
+                }
+                if (held === 'foreign')
+                    throw mismatch('The wallet\'s address holds an account that is not this wallet\'s token account.');
+                if (held.owner !== signer)
+                    throw mismatch('This wallet belongs to another owner than the account that signs.');
+                if (mint !== undefined && mint !== null && held.mint !== mint)
+                    throw mismatch('This wallet holds another token than the one that is named.');
+                if (held.delegated && (!held.installation || held.installation.agent !== agent || held.installation.server !== server))
+                    throw mismatch('The agent or the server of this wallet on the network differs from the ones shown.');
+            };
             if (step.action === APPROVE_POLICY) {
                 // This step signs a message, never a transaction: the owner's approval of the exact source and values of
                 // one policy on one wallet. Only an approval message of this network is signed, and the owner reads what it
@@ -167,17 +190,22 @@ export function ownerSignElement() {
                 const stepNames = fields && !statesInstallation(expected) && typeof fields.fields.agent === 'string' && typeof fields.fields.server === 'string'
                     ? { wallet: fields.wallet, agent: fields.fields.agent, server: fields.fields.server } : null;
                 const roles = stated ?? stepNames;
+                // The approval is held to the review on both paths: the host states the hashes of the reviewed source and
+                // values, and the approval must name exactly them. Without them the element would show hashes that nothing
+                // ties to what the owner read.
                 const differs = (key) => expected?.[key] !== undefined && expected[key] !== fields?.[key];
-                if (message === null || !fields || !roles || differs('policyId') || differs('sourceHash') || differs('paramsHash')
+                const reviewed = typeof expected?.sourceHash === 'string' && typeof expected.paramsHash === 'string';
+                if (message === null || !fields || !roles || !reviewed || differs('policyId') || differs('sourceHash') || differs('paramsHash')
                     || fields.wallet !== roles.wallet || fields.fields.agent !== roles.agent || fields.fields.server !== roles.server) {
                     invalid();
                     return;
                 }
-                const check = stated ? null : heldBy(roles.wallet, roles.agent, roles.server, fields.fields.mint ?? null);
+                const check = stated ? ownedBy(roles.wallet, roles.agent, roles.server, fields.fields.mint ?? null, true)
+                    : heldBy(roles.wallet, roles.agent, roles.server, fields.fields.mint ?? null);
                 rows.push(h('dt', {}, 'Wallet'), h('dd', {}, link(id, 'address', fields.wallet, fields.wallet)));
                 rows.push(h('dt', {}, 'Agent'), h('dd', {}, link(id, 'address', roles.agent, roles.agent)));
                 rows.push(h('dt', {}, 'Server'), h('dd', {}, link(id, 'address', roles.server, roles.server)));
-                if (check)
+                if (!stated)
                     rows.push(h('dt', {}, 'Wallet check'), h('dd', {}, unstated));
                 rows.push(h('dt', {}, 'Policy source hash'), h('dd', { class: 'mono' }, fields.sourceHash));
                 rows.push(h('dt', {}, 'Values hash'), h('dd', { class: 'mono' }, fields.paramsHash));
@@ -185,8 +213,7 @@ export function ownerSignElement() {
                 const sign = signer('Sign the approval', async () => {
                     const { connectWallet, signWalletMessage } = await import('../wallet.js');
                     const account = named ?? await connectWallet(id);
-                    if (check)
-                        await check(account);
+                    await check(account);
                     return signWalletMessage(message, account, id);
                 });
                 this.replaceChildren(h('dl', { class: 'owner-step' }, ...rows), h('div', { class: 'actions' }, sign, cancel), status);
@@ -214,10 +241,20 @@ export function ownerSignElement() {
                     invalid();
                     return;
                 }
-                before = async () => {
-                    const held = await installationOnChain(id, setup.wallet);
-                    if (held && (held.agent !== setup.agent || held.server !== setup.server))
+                before = async (signer) => {
+                    const held = await walletOnChain(id, setup.wallet);
+                    if (held === 'absent')
+                        return;
+                    if (held === 'foreign')
+                        throw mismatch('The wallet\'s address holds an account that is not this wallet\'s token account.');
+                    if (held.owner !== signer || held.mint !== setup.mint)
+                        throw mismatch('The account at the wallet\'s address has another owner or another token than this setup names.');
+                    if (held.installation && (held.installation.agent !== setup.agent || held.installation.server !== setup.server))
                         throw mismatch('This wallet exists on the network with another server than the one shown: a setup would hand its allowance to that other server.');
+                    // An account that exists and names no agent and server (it is stopped, or its delegate is not the rail's)
+                    // gives the network no word on its server. The setup's own roles prove nothing, so the host must hold them.
+                    if (!held.installation && !stated)
+                        throw mismatch('This wallet exists on the network and names no agent and server there: it is stopped, or its delegate is not this wallet\'s. The page that asks for this step must state the wallet\'s installation.');
                 };
                 rows.push(h('dt', {}, 'Wallet'), h('dd', {}, link(id, 'address', setup.wallet, setup.wallet)));
                 rows.push(h('dt', {}, 'Agent'), h('dd', {}, link(id, 'address', setup.agent, setup.agent)));
@@ -243,8 +280,7 @@ export function ownerSignElement() {
                 const expected = data.expected && typeof data.expected === 'object' ? data.expected : null;
                 const vault = steps || !stated ? null : vaultStepOf(tx.bytes, tx.parsed, id, stated.wallet, typeof expected?.mint === 'string' ? expected.mint : null);
                 if (steps && (!given || stepsHold(steps, data.expected))) {
-                    if (!given)
-                        before = heldBy(steps.wallet, steps.agent, steps.server, steps.mint);
+                    before = given ? ownedBy(steps.wallet, steps.agent, steps.server, steps.mint, false) : heldBy(steps.wallet, steps.agent, steps.server, steps.mint);
                     rows.push(h('dt', {}, 'Wallet'), h('dd', {}, link(id, 'address', steps.wallet, steps.wallet)));
                     rows.push(h('dt', {}, 'Agent'), h('dd', {}, link(id, 'address', steps.agent, steps.agent)));
                     rows.push(h('dt', {}, 'Server'), h('dd', {}, link(id, 'address', steps.server, steps.server)));
@@ -268,7 +304,7 @@ export function ownerSignElement() {
                     // A step on an existing vault is signed only for the vault that the network holds: of this owner and
                     // token, with the agent and the server that are shown.
                     before = async () => {
-                        const refusal = await vaultStepRefusal(id, vault, stated);
+                        const refusal = await vaultStepRefusal(id, vault, stated, undefined, expected?.kind);
                         if (refusal)
                             throw Object.assign(new Error(`${refusal} Nothing was signed.`), { code: 'wallet_mismatch' });
                     };
