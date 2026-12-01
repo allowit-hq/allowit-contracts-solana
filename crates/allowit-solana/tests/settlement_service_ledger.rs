@@ -348,9 +348,72 @@ fn a_lapsed_blockhash_gives_a_lapse_proof_and_returns_the_reserved_fee() {
     assert_eq!(lapsed.reply["lapse"]["lastValidBlockHeight"], 1_150);
     assert_eq!(lapsed.reply["lapse"]["finalizedBlockHeight"], 1_151);
     assert_eq!(s.paid(), 0);
-    // The fee came back: the next payment fits the budget.
+    // A retry of the lapsed payment reads the same proof with the same transaction: it is
+    // not signed again, and its fee does not come back twice.
+    let retried = s.settle(&service, &request);
+    assert_eq!(
+        (retried.outcome, reason(&retried)),
+        (Outcome::Refused, service::LAPSED)
+    );
+    assert_eq!(retried.reply["lapse"], lapsed.reply["lapse"]);
+    assert_eq!(retried.reply["transaction"], pending.reply["transaction"]);
+    // The fee came back, once: one next payment fits the budget, and no second one.
     let next = s.settle(&service, &s.request(TOKEN, "order 5"));
     assert_eq!(next.outcome, Outcome::Settled, "{}", next.reply);
+    assert_eq!(
+        reason(&s.settle(&service, &s.request(TOKEN, "order 5b"))),
+        service::BUDGET_EXHAUSTED
+    );
+}
+
+#[test]
+fn a_retry_under_other_requirements_gets_no_answer_of_the_first_settlement() {
+    let s = seller();
+    let service = Service::new(service::HOURLY_FEE_LAMPORTS);
+    let request = s.request(TOKEN, "order 13");
+    let settled = s.settle(&service, &request);
+    assert_eq!(settled.outcome, Outcome::Settled, "{}", settled.reply);
+    // The same signed payment under requirements that pay another seller: the service checks
+    // it as any request and refuses it. It gives that seller no success of this payment.
+    let mut other = request.clone();
+    for at in ["/paymentRequirements", "/paymentPayload/accepted"] {
+        other.pointer_mut(at).unwrap()["payTo"] = json!(address(&signer(9)).to_string());
+    }
+    let answered = s.settle(&service, &other);
+    assert_eq!(answered.outcome, Outcome::Refused, "{}", answered.reply);
+    assert_eq!(answered.reply["success"], false);
+    assert_ne!(answered.reply["transaction"], settled.reply["transaction"]);
+    assert_eq!(s.paid(), TOKEN);
+}
+
+#[test]
+fn an_open_payment_is_kept_however_long_its_outcome_takes() {
+    let s = seller();
+    let service = Service::new(service::HOURLY_FEE_LAMPORTS);
+    let settle_at = |request: &Value, now: u64| {
+        service
+            .settle_on(
+                &*s.f.chain,
+                DEVNET,
+                &s.facilitator,
+                request,
+                &LIMITS,
+                now,
+                Duration::ZERO,
+            )
+            .unwrap()
+    };
+    let request = s.request(TOKEN, "order 14");
+    s.f.chain.0.lock().unwrap().lose = true;
+    let pending = settle_at(&request, NOW);
+    assert_eq!(pending.outcome, Outcome::Pending);
+    // Two hours pass on the host's clock while the ledger stands still, and another payment
+    // is reserved: the open one is not forgotten, so its retry signs nothing new.
+    let other = settle_at(&s.request(TOKEN, "order 15"), NOW + 7_200);
+    assert_eq!(other.outcome, Outcome::Pending);
+    let retried = settle_at(&request, NOW + 7_200);
+    assert_eq!(retried.outcome, Outcome::Pending, "{}", retried.reply);
+    assert_eq!(retried.reply["transaction"], pending.reply["transaction"]);
 }
 
 #[test]
