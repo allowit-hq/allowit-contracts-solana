@@ -13,8 +13,9 @@
 //! required `TransferChecked` to the payee's associated token account. Then its own bounds: at
 //! most three required signatures (a Native payment has the agent's, the server's and the
 //! facilitator's), the compute budget of [`Policy::allowit`], the host's fee ceiling
-//! ([`Limits::max_fee`]) and an hourly fee budget. The ledger must still accept the blockhash
-//! and simulate the transaction.
+//! ([`Limits::max_fee`]). The ledger must still accept the blockhash and simulate the
+//! transaction. What all settlements of a period may cost is the host's bound, not this
+//! module's.
 //!
 //! The seller's settlement time holds as in the baseline facilitator: the payment's blockhash
 //! must lapse within `maxTimeoutSeconds` of blocks ([`x402::check_expiry`]), read from the
@@ -33,16 +34,14 @@
 //! builds a new transaction for the payment. The fee payer's signature is deterministic for its
 //! message, so identical bytes are the only form the payment can take. The payment lapses when
 //! a finalized block height is above the last valid block height of its blockhash and the
-//! signature has no status: the reply then carries that lapse proof and the budget gets the
-//! reserved fee back. After the submission no read failure is an error: the answer is pending
+//! signature has no status: the reply then carries that lapse proof. After the submission no read failure is an error: the answer is pending
 //! and names the transaction, until the ledger shows the outcome or the lapse.
 //!
-//! What this module keeps, it keeps in the process: the payments that it signed and the hour's
-//! fee count are lost when the host restarts, and two hosts with one key do not share them. The
-//! lasting record of what was admitted, reserved and settled is the host's
-//! (`allowit_core::vendor::settlement_service`): it holds the answer of [`Service::settle_on`]
-//! with its transaction, and bounds what its callers ask. This module is the rail's adapter
-//! under that record.
+//! What this module keeps, it keeps in the process: the payments that it signed are lost when
+//! the host restarts, and two hosts with one key do not share them. The lasting record of what
+//! was admitted, reserved and settled is the host's
+//! (`allowit_core::vendor::settlement_service`), and so are the fee budget and the bounds of
+//! what callers ask. This module is the rail's adapter under that record.
 use crate::{
     facilitator::{self, Policy},
     native::{Address, MAX_TRANSACTION_BYTES},
@@ -72,9 +71,6 @@ use std::{
 
 /// The x402 protocol version that this service reads.
 pub const VERSION: u64 = 2;
-/// The network fee that all settlements of one hour pay at most, in lamports: the default of
-/// the host facilitator's hourly budget, 5,000,000, about 330 Native payments.
-pub const HOURLY_FEE_LAMPORTS: u128 = 5_000_000;
 /// How long the service keeps a payment that it signed. A blockhash lapses after 150 blocks,
 /// about 90 seconds, so a duplicate after this time can no longer land either.
 pub const KEEP_SECONDS: u64 = 3_600;
@@ -97,8 +93,6 @@ pub const SIMULATION_FAILED: &str = "transaction_simulation_failed";
 /// The reason of a payment that this service already signed (x402 duplicate settlement
 /// mitigation).
 pub const DUPLICATE: &str = "duplicate_settlement";
-/// The reason of a settlement that the hourly fee budget cannot hold; the host's name for it.
-pub const BUDGET_EXHAUSTED: &str = "facilitator_fee_budget_exhausted";
 /// The reason of a transaction that the ledger finalized as failed.
 pub const FAILED: &str = "settle_exact_svm_transaction_failed";
 /// The reason of a transaction that landed without the required transfer.
@@ -214,9 +208,6 @@ struct Kept {
     signature: [u8; 64],
     /// The upper bound of the last valid block height of its blockhash.
     bound: u64,
-    fee: u64,
-    /// The hour whose budget holds its fee.
-    hour: u64,
     signed_at: u64,
     authorization: Authorization,
     destination: Address,
@@ -232,35 +223,26 @@ struct Kept {
 enum Closed {
     /// The ledger finalized it, paid or failed: every read gives the same answer again.
     Finalized,
-    /// It lapsed, proven at this finalized block height; its fee went back to the budget once.
+    /// It lapsed, proven at this finalized block height.
     Lapsed(u64),
 }
 
 #[derive(Default)]
 struct Book {
     kept: HashMap<[u8; 32], Kept>,
-    hour: u64,
-    spent: u128,
 }
 
 /// The settlement service. [`SERVICE`] is the plugin's.
 pub struct Service {
-    hourly_fee: u128,
     book: Mutex<Option<Book>>,
 }
 
-/// The rail's settlement service, with the default hourly budget.
-pub static SERVICE: Service = Service::new(HOURLY_FEE_LAMPORTS);
+/// The rail's settlement service.
+pub static SERVICE: Service = Service::new();
 
 /// A refusal: its reason, a message that names the cause and the next step, and the payer when
 /// the request names one.
 struct Refusal(&'static str, String, Option<String>);
-
-/// Why a payment got no reservation: the service keeps it already, or it is refused.
-enum Reserved {
-    Kept(Box<Kept>),
-    Refused(Refusal),
-}
 
 /// A request that passed every check before signing.
 struct Admitted {
@@ -471,10 +453,10 @@ fn refused(refusal: Refusal) -> Settled {
 }
 
 impl Service {
-    /// A service whose settlements of one hour pay at most `hourly_fee` lamports.
-    pub const fn new(hourly_fee: u128) -> Self {
+    /// A service that keeps no payment yet.
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Self {
         Self {
-            hourly_fee,
             book: Mutex::new(None),
         }
     }
@@ -487,10 +469,9 @@ impl Service {
         Ok(f(guard.get_or_insert_with(Book::default)))
     }
 
-    /// Keep `admitted` and reserve its fee in the budget of the hour of `now`, before anything is
-    /// signed. A refusal when the payment is already kept or the budget cannot hold the fee.
-    fn reserve(&self, admitted: &Admitted, now: u64) -> Result<std::result::Result<(), Reserved>> {
-        let hourly_fee = self.hourly_fee;
+    /// Keep `admitted` before anything is signed. The kept payment when the service keeps it
+    /// already: it is not kept again.
+    fn reserve(&self, admitted: &Admitted, now: u64) -> Result<Option<Box<Kept>>> {
         self.book(|book| {
             // Only a payment that ended is forgotten, an hour after it was signed. One that is
             // being signed, or whose outcome the ledger has not shown, stays: forgetting it
@@ -498,33 +479,15 @@ impl Service {
             book.kept.retain(|_, kept| {
                 kept.closed.is_none() || now.saturating_sub(kept.signed_at) < KEEP_SECONDS
             });
-            let payer = Some(admitted.authorization.payer.clone());
             if let Some(kept) = book.kept.get(&admitted.check.id) {
-                return Err(Reserved::Kept(Box::new(kept.clone())));
+                return Some(Box::new(kept.clone()));
             }
-            // The hour of the budget never goes back: a request that carries an earlier time than
-            // one before it counts in the later hour, and does not empty that hour's count.
-            let hour = (now / 3_600).max(book.hour);
-            if hour > book.hour {
-                (book.hour, book.spent) = (hour, 0);
-            }
-            let fee = u128::from(admitted.check.fee);
-            if book.spent.saturating_add(fee) > hourly_fee {
-                return Err(Reserved::Refused(Refusal(
-                    BUDGET_EXHAUSTED,
-                    "The Allowit facilitator's network-fee budget of this hour is spent; settle again in the next hour.".into(),
-                    payer,
-                )));
-            }
-            book.spent += fee;
             book.kept.insert(
                 admitted.check.id,
                 Kept {
                     wire: Vec::new(),
                     signature: [0; 64],
                     bound: admitted.bound,
-                    fee: admitted.check.fee,
-                    hour,
                     signed_at: now,
                     authorization: admitted.authorization.clone(),
                     destination: admitted.check.destination,
@@ -533,7 +496,7 @@ impl Service {
                     closed: None,
                 },
             );
-            Ok(())
+            None
         })
     }
 
@@ -550,28 +513,19 @@ impl Service {
         }
     }
 
-    /// Record the end of `id`. A lapse gives its fee back to the hour's budget, once.
+    /// Record the end of `id`, once.
     fn close(&self, id: &[u8; 32], end: Closed) -> Result<()> {
         self.book(|book| {
-            let hour = book.hour;
-            let Some(kept) = book.kept.get_mut(id).filter(|kept| kept.closed.is_none()) else {
-                return;
-            };
-            kept.closed = Some(end);
-            if matches!(end, Closed::Lapsed(_)) && kept.hour == hour {
-                book.spent = book.spent.saturating_sub(u128::from(kept.fee));
+            if let Some(kept) = book.kept.get_mut(id).filter(|kept| kept.closed.is_none()) {
+                kept.closed = Some(end);
             }
         })
     }
 
-    /// Give back the fee of `id` and forget it: nothing of it was signed.
+    /// Forget `id`: nothing of it was signed.
     fn release(&self, id: &[u8; 32]) -> Result<()> {
         self.book(|book| {
-            if let Some(kept) = book.kept.remove(id)
-                && kept.hour == book.hour
-            {
-                book.spent = book.spent.saturating_sub(u128::from(kept.fee));
-            }
+            book.kept.remove(id);
         })
     }
 
@@ -635,13 +589,11 @@ impl Service {
             Ok(admitted) => admitted,
             Err(refusal) => return Ok(refused(refusal)),
         };
-        if let Err(refusal) = self.reserve(&admitted, now)? {
-            return Ok(match refusal {
-                Reserved::Kept(kept) if kept.requirements == admitted.requirements => {
-                    self.known(ledger, &kept)
-                }
-                Reserved::Kept(kept) => refused(duplicate(&kept)),
-                Reserved::Refused(refusal) => refused(refusal),
+        if let Some(kept) = self.reserve(&admitted, now)? {
+            return Ok(if kept.requirements == admitted.requirements {
+                self.known(ledger, &kept)
+            } else {
+                refused(duplicate(&kept))
             });
         }
         let id = admitted.check.id;
