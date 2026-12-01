@@ -353,6 +353,33 @@ fn the_ledger_reads_parse_what_a_real_devnet_node_answers() {
             Status::Finalized { .. }
         ));
     }
+    // The settlement service's reading of a blockhash, against what the node itself says of
+    // it: the finalized latest blockhash is still in the list of recent ones, its bound is the
+    // node's own last valid height or a few blocks above (never below), and it has at most
+    // 150 blocks to go.
+    {
+        use allowit_solana::settlement_service::{FORK_MARGIN_BLOCKS, SettlementLedger as _};
+        let heights = ledger
+            .blockhash_heights(&recent.blockhash)
+            .unwrap()
+            .expect("the finalized blockhash is a recent one");
+        let to_go = heights.last_valid_block_height - heights.block_height;
+        println!(
+            "blockhash bound {} (node: {}), {to_go} blocks to go",
+            heights.last_valid_block_height, recent.last_valid_height
+        );
+        assert!(heights.last_valid_block_height >= recent.last_valid_height);
+        assert!(
+            heights.last_valid_block_height <= recent.last_valid_height + FORK_MARGIN_BLOCKS + 8
+        );
+        assert!((1..=150).contains(&to_go));
+        assert_eq!(
+            ledger
+                .blockhash_heights(&solana_hash::Hash::new_from_array([9; 32]))
+                .unwrap(),
+            None
+        );
+    }
     println!(
         "height {} time {time} last valid {} history {}",
         bank.height,
