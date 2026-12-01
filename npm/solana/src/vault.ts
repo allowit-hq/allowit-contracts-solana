@@ -7,6 +7,7 @@
  * from what was read, for the wallet of the request: nothing else is ever described or signed. `tests/vectors.json`
  * holds what the crate makes, and the tests compare every byte.
  */
+import {canonicalFunctions, type CanonicalFunctionName} from '@allowit/core';
 import {ed25519} from '@noble/curves/ed25519';
 import {Reader, base58, concat, equal, hex, sha256, u32, u64, utf8} from './bytes.js';
 import {address, compile, instructionsOf, messageBytes, type AccountMeta, type Instruction, type Message} from './message.js';
@@ -23,9 +24,11 @@ export const vaultProgram = (network: string): string | null => PROGRAMS[canonic
 const VAULT_SEED = utf8('allowit-vault-v3');
 /** The decimals of every mint that a vault holds. */
 export const VAULT_DECIMALS = 6;
-/** The standard params that a Standard vault stores, in the order of their rule indices: Core's `STANDARD_PARAMS`. */
-export const STANDARD_PARAMS = Object.freeze(['payment_limit', 'lifetime_spending_limit', 'daily_spending_limit', 'daily_volume_limit',
-  'call_limit', 'destinations', 'tokens', 'expires_at', 'operations'] as const);
+/**
+ * The standard params that a Standard vault stores, in the order of their rule indices. The names and their order are
+ * Core's canonical functions: this module states none of its own.
+ */
+export const STANDARD_PARAMS: readonly CanonicalFunctionName[] = Object.freeze(canonicalFunctions.map(fn => fn.name));
 /** The actions of a vault's owner steps, as the rail's runtime names them. */
 export const VAULT_ACTIONS = Object.freeze(['create_wallet', 'fund', 'pause', 'resume', 'withdraw', 'close', 'update_params'] as const);
 export type VaultAction = typeof VAULT_ACTIONS[number];
@@ -89,7 +92,10 @@ const kindOf = (byte: number): VaultKind | null => (Object.keys(KIND_BYTES) as V
 export type VaultStep =
   /** Create the vault and its token account, then move `deposit` in from the owner's token account when it is positive. */
   | {kind: 'create_wallet'; walletKind: VaultKind; instance: string; agent: string; server: string; policy: StoredPolicy; deposit: bigint}
-  /** Move `amount` from the owner's token account into the vault. */
+  /**
+   * Move `amount` from the owner's token account into the vault. The transaction first has the vault's program read
+   * the vault's state (a return of nothing to the owner), so the deposit fails when the vault is closed.
+   */
   | {kind: 'fund'; amount: bigint}
   | {kind: 'pause' | 'resume'; version: number}
   /** Move `amount` from the vault to the token account `to`, which the vault requires the owner to own. */
@@ -216,7 +222,9 @@ function stepInstructions(ids: VaultIds, step: VaultStep): Instruction[] {
         [w(ids.wallet), ws(ids.owner), r(ids.mint), w(tokenAccount), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM), r(ASSOCIATED_TOKEN_PROGRAM)]);
       return step.deposit === 0n ? [create] : [create, depositInstruction(ids, step.deposit)];
     }
-    case 'fund': return [depositInstruction(ids, step.amount)];
+    // The vault's program sees no token transfer. Its return of nothing to the owner's token account loads the state
+    // of this owner and instance and moves nothing: with it the deposit fails when the vault closed before it runs.
+    case 'fund': return [vault(concat([4], u64(0n)), ownerTransfer(ownerTokenAccount)), depositInstruction(ids, step.amount)];
     case 'pause': case 'resume': return [vault(concat([2], [step.kind === 'pause' ? 1 : 0], version(step.version)), [w(ids.wallet), rs(ids.owner)])];
     case 'withdraw':
       if (step.amount <= 0n) throw new Error('A withdrawal moves a positive amount.');
@@ -254,7 +262,10 @@ function readStep(body: Instruction[], program: string): {step: VaultStep; mint:
   const isDeposit = (ix: Instruction | undefined) => !!ix && ix.program === TOKEN_PROGRAM && ix.data.length === 10 && ix.data[0] === 12
     && ix.data[9] === VAULT_DECIMALS && ix.accounts.length === 4;
   const amountOf = (ix: Instruction) => BigInt.asUintN(64, readSigned(ix.data.subarray(1, 9)));
-  if (body.length === 1 && isDeposit(first)) return {step: {kind: 'fund', amount: amountOf(first)}, mint: first.accounts[1].address};
+  // A deposit alone is no step: it would land in the token account of a vault that closed. A funding step is the
+  // vault's return of nothing, then the deposit.
+  if (body.length === 2 && first.program === program && first.data.length === 9 && first.data[0] === 4 && first.data.subarray(1).every(byte => byte === 0)
+    && first.accounts.length === 6 && isDeposit(second)) return {step: {kind: 'fund', amount: amountOf(second)}, mint: second.accounts[1].address};
   if (body.length === 2 && first.program === ASSOCIATED_TOKEN_PROGRAM && second.program === program) {
     const reader = new Reader(second.data);
     if (reader.byte() !== 6 || first.accounts.length !== 6) return null;
@@ -324,31 +335,77 @@ export function vaultStepOf(messageBytesIn: Uint8Array, parsed: Message, network
   }
 }
 
+/** A count of base units as the host states it: decimal text or a safe integer. */
+function statedUnits(value: unknown): bigint | null {
+  if (typeof value === 'bigint') return value >= 0n ? value : null;
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+  return typeof value === 'string' && /^(0|[1-9][0-9]{0,38})$/.test(value) ? BigInt(value) : null;
+}
+/** Whether a stored value is the reviewed one: integers as decimal text, lists in their order, `*` for any operation. */
+function sameValue(stored: VaultParam, reviewed: unknown): boolean {
+  if (stored.type === 'amount' || stored.type === 'count' || stored.type === 'expiry') return statedUnits(reviewed) === stored.value;
+  if (stored.value === '*') return reviewed === '*';
+  return Array.isArray(reviewed) && reviewed.length === stored.value.length && reviewed.every((item, i) => item === stored.value[i]);
+}
+/**
+ * Whether the policy that a step stores is the reviewed one: exactly the rules `rules`, by their canonical names and
+ * in their order, each with its value of `params`, and no value that names no stored rule.
+ */
+function policyIsReviewed(policy: StoredPolicy, rules: unknown, params: unknown): boolean {
+  if (!Array.isArray(rules) || rules.length !== policy.rules.length || policy.params.length !== policy.rules.length
+    || !params || typeof params !== 'object' || Array.isArray(params)) return false;
+  const values = params as Record<string, unknown>;
+  return Object.keys(values).length === rules.length
+    && policy.rules.every((rule, i) => rules[i] === STANDARD_PARAMS[rule] && Object.hasOwn(values, rules[i]) && sameValue(policy.params[i], values[rules[i]]));
+}
+/** What the host states of the request beside the installation: the review that the step is held to. */
+export interface VaultExpected {
+  sourceHash?: unknown;
+  /** The reviewed kind, `simple` or `standard`. */
+  kind?: unknown;
+  /** The reviewed standard rules, by their canonical names and in the policy's order; none for a Simple wallet. */
+  rules?: unknown;
+  /** The reviewed value of each rule, by its name: base units and counts as decimal text, lists as arrays. */
+  params?: unknown;
+  /** The reviewed amount in base units: a creation's first deposit (0 for none), a deposit, a withdrawal. */
+  amount?: unknown;
+  recipient?: unknown;
+  mint?: unknown;
+}
 /**
  * Whether the step is the one that the request asked for: its action, and what the host states of the request in
- * `expected`. A step that writes the roles and the policy must write the agent and the server of the installation and
- * the source hash of the reviewed policy, `expected.sourceHash`: without that hash no such step holds. A withdrawal
- * goes to `expected.recipient` when the host states one. The wallet is the installation's already: `vaultStepOf` read
- * the step for it.
+ * `expected`. Nothing here is optional for a step that writes a policy or moves the owner's tokens in:
+ *
+ * - a creation writes the agent and the server of the installation, the source hash `expected.sourceHash`, the kind
+ *   `expected.kind`, exactly the rules `expected.rules` with the values `expected.params`, and deposits
+ *   `expected.amount`;
+ * - an update writes the same roles, source hash, rules and values (the kind is the vault's own, which
+ *   `vaultStepRefusal` reads);
+ * - a deposit moves `expected.amount`.
+ *
+ * A withdrawal moves `expected.amount` to `expected.recipient` when the host states them. The wallet is the
+ * installation's already: `vaultStepOf` read the step for it.
  */
 export function vaultStepHolds(facts: VaultStepFacts, action: string, installation: {wallet: string; agent: string; server: string} | null,
-  expected?: {sourceHash?: unknown; recipient?: unknown; rules?: unknown; mint?: unknown} | null): boolean {
+  expected?: VaultExpected | null): boolean {
   if (!installation || installation.wallet !== facts.wallet || facts.step.kind !== action) return false;
   // The token that the host states for the wallet is the token of the step: a step in another token holds nothing.
   if (expected?.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint) return false;
   const step = facts.step;
+  const stated = (value: unknown) => value !== undefined && value !== null;
   if (step.kind === 'create_wallet' || step.kind === 'update_params') {
     // The vault refuses an owner that is also its agent or its server, and one key in both roles.
     if (step.agent === facts.owner || step.server === facts.owner || step.agent === step.server) return false;
-    // The source hash names the reviewed source, not the rules that the vault stores. When the host states the
-    // standard rules of the reviewed policy, the step stores exactly those, in their order; the owner reads the values.
-    const rules = expected?.rules;
-    if (rules !== undefined && rules !== null
-      && !(Array.isArray(rules) && rules.length === step.policy.rules.length && rules.every((name, i) => name === STANDARD_PARAMS[step.policy.rules[i]]))) return false;
+    // The source hash names the reviewed source, not what the vault stores of it. The stored rules and values are
+    // therefore held to the reviewed ones too, and a creation to the reviewed kind and first deposit.
+    if (step.kind === 'create_wallet' && (expected?.kind !== step.walletKind || statedUnits(expected?.amount) !== step.deposit)) return false;
     return step.agent === installation.agent && step.server === installation.server
-      && typeof expected?.sourceHash === 'string' && expected.sourceHash === step.policy.sourceHash;
+      && typeof expected?.sourceHash === 'string' && expected.sourceHash === step.policy.sourceHash
+      && policyIsReviewed(step.policy, expected.rules, expected.params);
   }
-  if (step.kind === 'withdraw') return expected?.recipient === undefined || expected.recipient === null || expected.recipient === step.to;
+  if (step.kind === 'fund') return statedUnits(expected?.amount) === step.amount;
+  if (step.kind === 'withdraw') return (!stated(expected?.recipient) || expected?.recipient === step.to)
+    && (!stated(expected?.amount) || statedUnits(expected?.amount) === step.amount);
   return true;
 }
 
@@ -358,9 +415,9 @@ export function vaultStepHolds(facts: VaultStepFacts, action: string, installati
  * token; a deposit names only the vault's token account, which anyone can open while no vault exists, and a deposit
  * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
  * installation's, which the owner reads, unless the step is the update that writes them. A Simple vault takes no
- * rules. A creation needs no state and is not checked. An unreadable node throws: nothing is signed then.
+ * rules, and the vault is of the reviewed `kind` when the host states one. A creation needs no state and is not checked. An unreadable node throws: nothing is signed then.
  */
-export async function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {agent: string; server: string}, send?: Send): Promise<string | null> {
+export async function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {agent: string; server: string}, send?: Send, kind?: unknown): Promise<string | null> {
   if (facts.step.kind === 'create_wallet') return null;
   const state = await account(network, facts.wallet, send);
   // The state's fixed head: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
@@ -368,6 +425,8 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
   const at = (offset: number) => base58(state.data.subarray(offset, offset + 32));
   // The rail serves no Custom wallet: such a vault calls its check program on every payment, which no step here shows.
   if (state.data[2] !== KIND_BYTES.simple && state.data[2] !== KIND_BYTES.standard) return 'This wallet is of a kind that this page does not show.';
+  // The kind that the host reviewed is the kind of the vault: an update names none, the state does.
+  if (kind !== undefined && kind !== null && KIND_BYTES[kind as VaultKind] !== state.data[2]) return 'This wallet is of another kind than the one that was reviewed.';
   if (at(8) !== facts.owner) return 'This wallet belongs to another owner.';
   if (at(104) !== facts.mint) return 'This wallet holds another token than this step names.';
   if (facts.step.kind !== 'update_params' && (at(40) !== installation.agent || at(72) !== installation.server)) return 'The agent or the server of this wallet on the network differs from the ones shown.';

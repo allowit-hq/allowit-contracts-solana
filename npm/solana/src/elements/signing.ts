@@ -1,3 +1,4 @@
+import type {OwnerStep} from '@allowit/core';
 import {base64, unbase64} from '../bytes.js';
 import {address, canSign, readMessage, readWire} from '../message.js';
 import {assets, canonicalNetwork} from '../networks.js';
@@ -13,10 +14,10 @@ const failure = (error: unknown, code: string): Failure => ({code: String((error
 const sol = (lamports: bigint) => `${formatUnits(lamports.toString(), 9)} SOL`;
 
 /**
- * An owner step. For a transaction, `payload` is the base64 text of its message and `hash` the SHA-256 of that
- * message; for a policy approval, `payload` is the base64 text of the approval message.
+ * An owner step is Core's contract. On this rail, for a transaction, `payload` is the base64 text of its message and
+ * `hash` the SHA-256 of that message; for a policy approval, `payload` is the base64 text of the approval message.
  */
-export interface OwnerStep {action: string; payload: string; hash: string; expiresAt: number; explorer?: string | null}
+export type {OwnerStep};
 export function ownerStep(value: unknown): OwnerStep | null {
   if (!value || typeof value !== 'object') return null;
   const v = value as Record<string, unknown>;
@@ -204,7 +205,7 @@ export function ownerSignElement() {
           // A step on an existing vault is signed only for the vault that the network holds: of this owner and
           // token, with the agent and the server that are shown.
           before = async () => {
-            const refusal = await vaultStepRefusal(id, vault, stated);
+            const refusal = await vaultStepRefusal(id, vault, stated, undefined, expected?.kind);
             if (refusal) throw Object.assign(new Error(`${refusal} Nothing was signed.`), {code: 'wallet_mismatch'});
           };
         } else {invalid(); return;}

@@ -1,3 +1,13 @@
+/**
+ * The owner's steps of a vault wallet (Simple, Standard) on Solana: the vault program ABI 3 as the rail crate speaks
+ * it (`crates/allowit-solana/src/vault.rs`, `docs/vault-abi3.md`).
+ *
+ * The server prepares each owner step as one transaction that the owner signs and pays alone. This module reads such a
+ * transaction back and tells what it does. Bytes are an owner step only when `vaultStepMessage` makes exactly them
+ * from what was read, for the wallet of the request: nothing else is ever described or signed. `tests/vectors.json`
+ * holds what the crate makes, and the tests compare every byte.
+ */
+import { type CanonicalFunctionName } from '@allowit/core';
 import { type Message } from './message.js';
 import { type Send } from './rpc.js';
 export declare const ASSOCIATED_TOKEN_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
@@ -5,8 +15,11 @@ export declare const ASSOCIATED_TOKEN_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH2
 export declare const vaultProgram: (network: string) => string | null;
 /** The decimals of every mint that a vault holds. */
 export declare const VAULT_DECIMALS = 6;
-/** The standard params that a Standard vault stores, in the order of their rule indices: Core's `STANDARD_PARAMS`. */
-export declare const STANDARD_PARAMS: readonly ["payment_limit", "lifetime_spending_limit", "daily_spending_limit", "daily_volume_limit", "call_limit", "destinations", "tokens", "expires_at", "operations"];
+/**
+ * The standard params that a Standard vault stores, in the order of their rule indices. The names and their order are
+ * Core's canonical functions: this module states none of its own.
+ */
+export declare const STANDARD_PARAMS: readonly CanonicalFunctionName[];
 /** The actions of a vault's owner steps, as the rail's runtime names them. */
 export declare const VAULT_ACTIONS: readonly ["create_wallet", "fund", "pause", "resume", "withdraw", "close", "update_params"];
 export type VaultAction = typeof VAULT_ACTIONS[number];
@@ -59,7 +72,10 @@ export type VaultStep =
     policy: StoredPolicy;
     deposit: bigint;
 }
-/** Move `amount` from the owner's token account into the vault. */
+/**
+ * Move `amount` from the owner's token account into the vault. The transaction first has the vault's program read
+ * the vault's state (a return of nothing to the owner), so the deposit fails when the vault is closed.
+ */
  | {
     kind: 'fund';
     amount: bigint;
@@ -109,35 +125,51 @@ export interface VaultStepFacts extends VaultIds {
  * makes exactly them from what was read: every account is then the vault's own, its token account or the owner's.
  */
 export declare function vaultStepOf(messageBytesIn: Uint8Array, parsed: Message, network: string, wallet: string, mint?: string | null): VaultStepFacts | null;
+/** What the host states of the request beside the installation: the review that the step is held to. */
+export interface VaultExpected {
+    sourceHash?: unknown;
+    /** The reviewed kind, `simple` or `standard`. */
+    kind?: unknown;
+    /** The reviewed standard rules, by their canonical names and in the policy's order; none for a Simple wallet. */
+    rules?: unknown;
+    /** The reviewed value of each rule, by its name: base units and counts as decimal text, lists as arrays. */
+    params?: unknown;
+    /** The reviewed amount in base units: a creation's first deposit (0 for none), a deposit, a withdrawal. */
+    amount?: unknown;
+    recipient?: unknown;
+    mint?: unknown;
+}
 /**
  * Whether the step is the one that the request asked for: its action, and what the host states of the request in
- * `expected`. A step that writes the roles and the policy must write the agent and the server of the installation and
- * the source hash of the reviewed policy, `expected.sourceHash`: without that hash no such step holds. A withdrawal
- * goes to `expected.recipient` when the host states one. The wallet is the installation's already: `vaultStepOf` read
- * the step for it.
+ * `expected`. Nothing here is optional for a step that writes a policy or moves the owner's tokens in:
+ *
+ * - a creation writes the agent and the server of the installation, the source hash `expected.sourceHash`, the kind
+ *   `expected.kind`, exactly the rules `expected.rules` with the values `expected.params`, and deposits
+ *   `expected.amount`;
+ * - an update writes the same roles, source hash, rules and values (the kind is the vault's own, which
+ *   `vaultStepRefusal` reads);
+ * - a deposit moves `expected.amount`.
+ *
+ * A withdrawal moves `expected.amount` to `expected.recipient` when the host states them. The wallet is the
+ * installation's already: `vaultStepOf` read the step for it.
  */
 export declare function vaultStepHolds(facts: VaultStepFacts, action: string, installation: {
     wallet: string;
     agent: string;
     server: string;
-} | null, expected?: {
-    sourceHash?: unknown;
-    recipient?: unknown;
-    rules?: unknown;
-    mint?: unknown;
-} | null): boolean;
+} | null, expected?: VaultExpected | null): boolean;
 /**
  * Why a step on an existing vault must not be signed, or null: read from the vault's state in the finalized bank right
  * before the wallet signs. The state must be an ABI 3 state that the vault program holds, of the step's owner and
  * token; a deposit names only the vault's token account, which anyone can open while no vault exists, and a deposit
  * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
  * installation's, which the owner reads, unless the step is the update that writes them. A Simple vault takes no
- * rules. A creation needs no state and is not checked. An unreadable node throws: nothing is signed then.
+ * rules, and the vault is of the reviewed `kind` when the host states one. A creation needs no state and is not checked. An unreadable node throws: nothing is signed then.
  */
 export declare function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {
     agent: string;
     server: string;
-}, send?: Send): Promise<string | null>;
+}, send?: Send, kind?: unknown): Promise<string | null>;
 /** The rules that a policy stores, one line each: the standard param and its value as the vault will read it. */
 export declare function policyLines(policy: StoredPolicy, symbol: string): string[];
 /**

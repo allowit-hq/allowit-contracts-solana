@@ -9,7 +9,8 @@
 //! ```
 //!
 //! The agent's and the server's keys derive from the owner's seed. The server installs a
-//! Standard vault with a payment limit of 0.1 USDC; the owner creates it with 0.2 USDC; the agent
+//! Standard vault with a payment limit of 0.1 USDC; the owner creates it with 0.15 USDC and
+//! deposits 0.05 USDC more; the agent
 //! and the server pay 0.05 USDC back to the owner; a payment of 0.15 USDC, which the rail signs
 //! without evaluating the policy, is refused by the vault in the RPC's simulation and lapses;
 //! the owner pauses it, and no payment is prepared; the owner closes it and every token and
@@ -306,13 +307,13 @@ fn a_standard_vault_lives_its_whole_life_on_devnet() {
     println!("vault  {} (token account {})", v.state(), v.token_account());
     assert!(runtime.resources(&installed).unwrap().code_present);
 
-    // The owner creates it with 0.2 USDC in one transaction.
+    // The owner creates it with 0.15 USDC in one transaction.
     let create = runtime
         .prepare_owner(
             &installed,
             OwnerAction::Create {
                 wasm: vec![],
-                units: i128::from(USDC / 5),
+                units: i128::from(USDC * 3 / 20),
                 fee_asset_units: 0,
             },
             10_000,
@@ -321,6 +322,22 @@ fn a_standard_vault_lives_its_whole_life_on_devnet() {
         .unwrap();
     assert_eq!(
         owner_step(&runtime, &owner, &create, "create"),
+        Status::Confirmed
+    );
+    assert_eq!(tokens(&ledger, &v.token_account()), USDC * 3 / 20);
+    // A deposit of 0.05 USDC more: the vault's check of its own state, then the transfer.
+    let fund = runtime
+        .prepare_owner(
+            &installed,
+            OwnerAction::Fund {
+                units: i128::from(USDC / 20),
+            },
+            10_000,
+            now(),
+        )
+        .unwrap();
+    assert_eq!(
+        owner_step(&runtime, &owner, &fund, "fund"),
         Status::Confirmed
     );
     assert_eq!(tokens(&ledger, &v.token_account()), USDC / 5);
