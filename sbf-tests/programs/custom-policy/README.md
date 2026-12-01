@@ -18,6 +18,8 @@ it:
 
 - The generated expression uses Core's thread-local failure latch through
   `.ok()`, which fails to link for SBF. No generated program is built here.
+  `sbf-tests/programs/authored-policy` builds one against the rail's on-chain
+  binding of the rules (`crates/policy`), which stops natively instead.
 - `paper-transfer` takes the transfer rules of the paper's sample and its
   values. ABI 3 only runs transfers, so the sample's swap and redeem branches
   are left out.

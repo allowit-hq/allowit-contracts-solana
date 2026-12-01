@@ -110,18 +110,12 @@ macro_rules! binding {
                 )
             }
 
-            /// The answer of two evaluations in one environment: what a denied run left behind
-            /// must not reach the next one.
-            pub fn run_after_a_denial(denied: &Case, case: &Case) -> std::string::String {
-                let mut ctx = context(denied);
+            /// What is left of a denied run: the state that `post_flight` gives right after it,
+            /// from the same context. A write that the denial did not discard would be in it.
+            pub fn left_by_a_denial(denied: &Case) -> std::string::String {
+                let ctx = context(denied);
                 assert!(allowit::evaluate(&ctx, execute, AllowitTier::Custom).is_err());
-                let env = ctx.env.clone();
-                ctx = context(case);
-                ctx.env = env;
-                format!(
-                    "{:?}",
-                    allowit::evaluate(&ctx, execute, AllowitTier::Custom)
-                )
+                format!("{:?}", allowit::post_flight(&ctx, AllowitTier::Custom))
             }
         }
     };
@@ -172,17 +166,15 @@ fn an_authored_policy_gives_the_hosts_answer_on_every_path() {
 }
 
 #[test]
-fn a_denied_run_leaves_no_write_for_the_next_one() {
+fn a_denied_run_leaves_no_write() {
+    // The policy writes `streak = 4` and then denies. Nothing may keep that write: the state
+    // right after the denial still holds the three of before.
     let denied = case(USDC, 3);
-    let next = case(4 * USDC, 0);
-    assert_eq!(
-        solana::run_after_a_denial(&denied, &next),
-        host::run_after_a_denial(&denied, &next)
-    );
-    let allowed = case(USDC, 1);
-    let here = solana::run_after_a_denial(&denied, &allowed);
-    assert_eq!(here, host::run_after_a_denial(&denied, &allowed));
-    assert!(here.contains("\"streak\": Int(2)"), "{here}");
+    let left = solana::left_by_a_denial(&denied);
+    assert_eq!(left, host::left_by_a_denial(&denied));
+    assert!(left.starts_with("Ok("), "{left}");
+    assert!(left.contains("\"streak\": Int(3)"), "{left}");
+    assert!(!left.contains("Int(4)"), "{left}");
 }
 
 /// The message of the panic that `run` ends with.

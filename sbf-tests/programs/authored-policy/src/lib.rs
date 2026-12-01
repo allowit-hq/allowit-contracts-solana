@@ -6,6 +6,11 @@
 //! source links for SBF. The typed fixtures of `custom-policy` call Core's host binding and
 //! cannot use these reads.
 //!
+//! The program runs Core's whole evaluation (`evaluate`): the request's args, the policy and
+//! the next state from the counters that the vault passes. The next state is not stored: a
+//! Custom wallet has no check state yet, so a policy's own `set_state` has no effect on the
+//! ledger. Core's bound on the call counter applies one call earlier than the vault's own.
+//!
 //! The owner's values are fixed in the program, as in the typed fixtures: binding them to the
 //! deployed code or to authenticated check state is still open for T14.
 use allowit::{

@@ -34,6 +34,8 @@ jobs:
           (cd programs/custom-policy && cargo fmt --all --check)
           (cd programs/authored-policy && cargo fmt --all --check)
           cargo clippy --locked --all-targets -- -D warnings
+      - name: The on-chain policy binding gives the answers of Core's host evaluator
+        run: cargo test --locked -p allowit-solana-policy
       - name: Mollusk tests
         working-directory: sbf-tests
         run: cargo test --locked --test vault -- --test-threads=1
