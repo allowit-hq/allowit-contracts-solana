@@ -118,19 +118,30 @@ owner signs and pays it alone. `owner-sign` shows such a step only when all of t
 - the step is the action of the request (`step.action`), so a pause is never signed as a resume;
 - a creation or an update writes the agent and the server of `data.expected` and the source hash of the reviewed
   policy, `data.expected.sourceHash`: without that hash neither is shown;
+- a creation or an update stores exactly the reviewed rules with the reviewed values: `data.expected.rules` names the
+  standard rules by Core's canonical names, in the policy's order, and `data.expected.params` gives the value of each
+  by its name (base units, counts and times as decimal text, lists as arrays, `*` for any operation). A value that
+  names no stored rule, a missing value and another value each hold nothing. The source hash names the reviewed
+  source, not what the vault stores of it, so the hash alone is not enough;
+- a creation is of the reviewed kind, `data.expected.kind` (`simple` or `standard`), and deposits the reviewed amount,
+  `data.expected.amount` in base units (`0` for none);
+- a deposit moves `data.expected.amount`, and carries the vault's own check of its state (see below);
 - its policy is one that the vault takes: no check program and no Custom kind (the rail serves none), no rules on a
   Simple wallet, and each rule a standard param, named once, with a value of its type;
-- a withdrawal goes to `data.expected.recipient` when the host states one.
+- a withdrawal goes to `data.expected.recipient` and moves `data.expected.amount` when the host states them;
+- the step is in the token `data.expected.mint` when the host states one.
 
-- the step is in the token `data.expected.mint` and, for a creation or an update, stores exactly the standard rules
-  `data.expected.rules`, when the host states them. The source hash names the reviewed source, not the stored rules or
-  their values: the owner reads the values in the element.
+A funding step is two instructions: the vault program's return of nothing to the owner's token account, then the
+SPL Token transfer into the vault's token account. The first one loads the vault's state at the address of this owner
+and instance and fails when no such state exists, so the network refuses the whole deposit for a vault that closed
+after the owner reviewed it. A token transfer alone is not read as a funding step.
 
 Right before the wallet signs a step on an existing vault, the element reads the vault's state from the finalized bank
 (`vaultStepRefusal`). It refuses with `wallet_mismatch` unless the vault program holds an ABI 3 state there of the
 step's owner and token, of the Simple or Standard kind, whose agent and server are the ones shown (an update writes
 them and is not held to the stored ones). A step that names a version must be for the vault's next version, a pause
-finds the vault active and a resume finds it paused, and a Simple vault takes no rules. A node that cannot be read is an error, and nothing is signed.
+finds the vault active and a resume finds it paused, a Simple vault takes no rules, and the vault is of the kind
+`data.expected.kind` when the host states one. A node that cannot be read is an error, and nothing is signed.
 A funding step needs this most: it names only the vault's token account, which anyone can open while no vault exists.
 
 The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
@@ -154,11 +165,8 @@ pnpm run test:browser    # node --test tests/*.test.mjs, against dist
 
 ## Not covered
 
-- A funding step is one SPL Token transfer, so the network cannot refuse it for a vault that closed after the element
-  read its state: the owner who closes a vault while a deposit is pending can leave that deposit in a token account
-  without a vault.
-- The element compares a vault's stored values with no reviewed values; it shows them, and binds the rule names only
-  when the host states them.
+- The reviewed kind, rules, values and amount of a vault's step are what the host states in `data.expected`. The
+  element holds the step to them and shows what the step stores; it does not read the reviewed policy itself.
 
 - No transaction of this package has been sent to a network, and no browser wallet has signed one: the tests use a fake
   RPC node and a fake Wallet Standard wallet.

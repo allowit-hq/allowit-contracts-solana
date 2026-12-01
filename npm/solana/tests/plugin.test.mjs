@@ -128,11 +128,14 @@ test('assets, units and wallet kinds', () => {
   assert.equal(plugin.walletKind(v.configuration), 'native');
   assert.equal(plugin.walletKind({runtime: {instanceBinding: {route: 'native'}}}), 'native');
   assert.equal(plugin.walletKind({config: {route: 'native', tier: 'simple'}}), null);
-  assert.equal(plugin.walletKind({route: 'policyWallet', tier: 'common'}), null);
   // A vault's document is read as its kind, though the rail offers only Native for a new wallet here.
   assert.equal(plugin.walletKind({route: 'vault', tier: 'simple'}), 'simple');
   assert.equal(plugin.walletKind({config: {route: 'vault', tier: 'common'}}), 'standard');
   assert.equal(plugin.walletKind({route: 'vault'}), null);
+  // The draft of a new vault names its route as the crate's client requires it.
+  assert.equal(plugin.walletKind({runtime: {instanceBinding: {route: 'policyWallet', template: true, tier: 'common'}}}), 'standard');
+  assert.equal(plugin.walletKind({route: 'policyWallet', tier: 'simple'}), 'simple');
+  assert.equal(plugin.walletKind({route: 'policyWallet'}), null);
   assert.equal(plugin.walletKind({route: 'vault', tier: 'custom'}), null);
   assert.equal(plugin.walletKind({}), null);
   assert.equal(plugin.walletKind(null), null);
@@ -554,11 +557,22 @@ test('a setup never moves a wallet that exists to another server', async () => {
 
 test('a vault step is shown in the words of its owner, only as the action and for the installation of the request', () => {
   const later = Math.floor(Date.now() / 1000) + 60;
-  const stated = {wallet: v.vault.wallet, agent: v.agent, server: v.server, sourceHash: v.vault.sourceHash};
-  const shown = (made, action = made.action, expected = stated) =>
-    element('owner-sign', {network, step: {action, payload: made.message, hash: made.hash, expiresAt: later}, summary: [], owner: v.owner, expected}).textContent;
-  const invalid = 'This owner step is invalid.';
+  const installed = {wallet: v.vault.wallet, agent: v.agent, server: v.server, sourceHash: v.vault.sourceHash};
   const [standard, simple, fund, pause, resume, withdraw, close, update] = v.vault.steps;
+  // What the host states of each reviewed request beside the installation: the kind, the rules with their values and
+  // the amount that moves in.
+  const reviews = new Map([
+    [standard, {kind: 'standard', amount: '200000', rules: ['payment_limit', 'call_limit', 'destinations', 'expires_at', 'operations'],
+      params: {payment_limit: '100000', call_limit: '25', destinations: [v.recipient, v.agent], expires_at: '1900000000', operations: ['transfer']}}],
+    [simple, {kind: 'simple', amount: '0', rules: [], params: {}}],
+    [fund, {amount: '1500000'}],
+    [update, {rules: ['daily_spending_limit', 'operations'], params: {daily_spending_limit: '8000000', operations: '*'}}],
+  ]);
+  const stated = installed;
+  const shown = (made, action = made.action, expected = stated) =>
+    element('owner-sign', {network, step: {action, payload: made.message, hash: made.hash, expiresAt: later}, summary: [], owner: v.owner,
+      expected: expected && {...reviews.get(made), ...expected}}).textContent;
+  const invalid = 'This owner step is invalid.';
   const created = shown(standard);
   assert.match(created, /Create the Standard wallet/);
   assert.ok(created.includes(v.vault.wallet) && created.includes(v.agent) && created.includes(v.server), created);
@@ -582,6 +596,13 @@ test('a vault step is shown in the words of its owner, only as the action and fo
   // A creation or an update is shown only for the reviewed policy source; a withdrawal only to the stated recipient.
   assert.equal(shown(standard, 'create_wallet', {...stated, sourceHash: 'ab'.repeat(32)}), invalid);
   assert.equal(shown(update, 'update_params', {...stated, sourceHash: undefined}), invalid);
+  // Neither is shown for another kind, first deposit or value than the reviewed one, nor a deposit of another amount.
+  assert.equal(shown(standard, 'create_wallet', {...stated, kind: 'simple'}), invalid);
+  assert.equal(shown(standard, 'create_wallet', {...stated, amount: '0'}), invalid);
+  assert.equal(shown(standard, 'create_wallet', {...stated, params: {...reviews.get(standard).params, payment_limit: '200000'}}), invalid);
+  assert.equal(shown(update, 'update_params', {...stated, params: undefined}), invalid);
+  assert.equal(shown(fund, 'fund', {...stated, amount: '1'}), invalid);
+  assert.equal(shown(fund, 'fund', {...stated, amount: undefined}), invalid);
   assert.equal(shown(withdraw, 'withdraw', {...stated, recipient: v.agent}), invalid);
   assert.ok(shown(withdraw, 'withdraw', {...stated, recipient: v.recipient}).includes('Move 2.5 USDC'));
   // The step must be the action of the request: a pause is never signed as a resume, nor a withdrawal as a funding.
