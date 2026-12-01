@@ -3,17 +3,29 @@
 //!
 //! On this rail the function prices the shares of the Devnet test vault only
 //! (`programs/test-vault`): selling a share is a redeem, and the vault itself names the price.
-//! The function reads the vault's state account from the finalized bank, checks that the account
-//! sits at the address that its program derives for it, and computes what the program's
-//! `PreviewRedeem` returns, with the program's rounding (down). The rail reads no order book and
-//! no pool: any other `from` is refused, so no swap is priced here.
+//! The rail reads no order book and no pool: any other `from` is refused, so no swap is priced
+//! here.
+//!
+//! What an observation rests on:
+//! - **The approved program.** The host names the test vault program that it approved, in its
+//!   own configuration (`testVaultProgram` of its facts). A state account that another program
+//!   owns is refused: an account says nothing true of itself by naming its own program.
+//! - **One finalized bank.** The vault's state, its asset account and the holder's share
+//!   account come from one `getMultipleAccounts` read of the finalized bank. The observation's
+//!   time is the time of that bank's block, and its slot is in the answer.
+//! - **A quote is not depth.** `price` and `paid` are what the program's `PreviewRedeem`
+//!   computes, with the program's rounding (down). `depth` is the amount that the vault can
+//!   redeem in that bank: the asked shares when the price is inside the band, the redeem pays
+//!   more than nothing and the vault's asset account holds what it pays; zero otherwise.
+//!   `vault.executable` says which, and `vault.reserves` what the asset account holds.
 //!
 //! Prices are units of the vault's asset for each share, in display units, scaled by [`SCALE`].
 //! The observation has the shape of the vault observation of the other rails, so a host reads
 //! them all the same way.
 use crate::native::TOKEN_PROGRAM;
 use crate::networks;
-use crate::runtime::Chain;
+use crate::owner::{Account, Ledger as _};
+use crate::rpc::Rpc;
 use crate::x402::associated_token_account;
 use serde_json::{Value, json};
 use solana_address::Address;
@@ -22,6 +34,8 @@ use solana_address::Address;
 pub const FUNCTION: &str = "price";
 /// Prices are scaled by 10^7, as in `AllowitPrice`.
 pub const SCALE: u128 = 10_000_000;
+/// The host's fact that names the test vault program that it approved for the network.
+pub const APPROVED_PROGRAM: &str = "testVaultProgram";
 /// The public RPC of Solana Devnet, read when the host names no RPC of its own.
 pub const PUBLIC_DEVNET_RPC: &str = "https://api.devnet.solana.com";
 
@@ -146,6 +160,10 @@ pub struct Observation {
     pub paid: u64,
     /// Whether the price is inside the host's band; true without one.
     pub inside: bool,
+    /// What the vault's asset account holds in the observed bank, in asset base units.
+    pub reserves: u64,
+    /// The slot of the finalized bank that every account of the observation was read from.
+    pub slot: u64,
     /// The holder's share units and what redeeming them pays now.
     pub held: Option<(u64, u64)>,
     /// The time of the finalized block that the observation read.
@@ -153,12 +171,18 @@ pub struct Observation {
 }
 
 impl Observation {
+    /// Whether the vault can redeem `shares` in the observed bank: the program refuses a redeem
+    /// that pays nothing and one that pays more than its asset account holds.
+    pub fn executable(&self) -> bool {
+        self.inside && self.paid > 0 && self.reserves >= self.paid
+    }
+
     pub fn to_json(&self) -> Value {
         let v = &self.vault;
         let mut out = json!({
             "price": self.price.to_string(),
-            // The vault fills any amount at its one price.
-            "depth": if self.inside { self.shares } else { 0 }.to_string(),
+            // Depth is what the vault can redeem in the observed bank, not the quote alone.
+            "depth": if self.executable() { self.shares } else { 0 }.to_string(),
             "tradeAverage": "0",
             "trades": 0,
             "observedAt": self.observed_at,
@@ -166,9 +190,15 @@ impl Observation {
             "vault": {
                 "asset": v.asset_mint.to_string(),
                 "assetCode": self.asset_code,
+                // The precision of `paid`, `reserves` and `heldValue`: the asset's own decimals.
+                "assetDecimals": v.asset_decimals,
                 "shareDecimals": v.share_decimals,
                 "shares": self.shares.to_string(),
                 "paid": self.paid.to_string(),
+                "reserves": self.reserves.to_string(),
+                "executable": self.executable(),
+                "program": v.program.to_string(),
+                "slot": self.slot,
             },
         });
         if let Some((held, value)) = self.held {
@@ -188,30 +218,72 @@ fn asset_code(network: &str, mint: &Address) -> Option<&'static str> {
         .map(|token| token.code)
 }
 
-/// Observe what redeeming `shares` share units of the test vault at `vault` pays now; without
-/// `shares`, one whole share. `to`, when given, must be the vault's asset, by code or by mint.
-/// With `holder`, the observation adds the shares in the holder's associated token account and
-/// what they pay.
+/// The amount of the token account `account`, when it is an initialized SPL Token account of
+/// `mint` that `holder` owns.
+fn token_amount(account: &Account, mint: &Address, holder: &Address) -> Option<u64> {
+    (account.owner == TOKEN_PROGRAM
+        && account.data.len() == TOKEN_ACCOUNT_LEN
+        && key(&account.data, 0) == *mint
+        && key(&account.data, 32) == *holder
+        && account.data[108] == 1)
+        .then(|| u64::from_le_bytes(account.data[64..72].try_into().expect("8 bytes")))
+}
+
+/// Observe what redeeming `shares` share units of the test vault at `vault` pays; without
+/// `shares`, one whole share. The vault's state must be owned by `program`, the test vault
+/// program that the host approved. `to`, when given, must be the vault's asset, by code or by
+/// mint. With `holder`, the observation adds the shares in the holder's associated token account
+/// and what they pay. Every account is read from one finalized bank.
+#[allow(clippy::too_many_arguments)]
 pub fn observe_vault(
-    chain: &dyn Chain,
+    chain: &Rpc,
     network: &str,
+    program: &Address,
     vault: &Address,
     to: Option<&str>,
     shares: Option<u64>,
     band: Band,
     holder: Option<&Address>,
 ) -> Result<Observation, String> {
-    let read = |address: &Address| {
-        chain
-            .account(address)
-            .map_err(|e| format!("The Solana RPC gave no account {address}: {e}"))
+    let gave = |e: allowit_core::vendor::error::Error| {
+        format!("The Solana RPC gave no finalized account of the test vault {vault}: {e}")
     };
-    let account = read(vault)?.ok_or_else(|| {
+    let decode = |account: &Account| {
+        if account.owner != *program {
+            return Err(format!(
+                "{vault} is owned by {}, not by the test vault program {program} that this host approved",
+                account.owner
+            ));
+        }
+        TestVault::decode(vault, program, &account.data)
+    };
+    // A first read names the asset, whose account the bank read below needs.
+    let first = chain.account(vault).map_err(gave)?.ok_or_else(|| {
         format!(
             "The Solana RPC holds no account at {vault}; name the state address of a deployed test vault"
         )
     })?;
-    let state = TestVault::decode(vault, &account.owner, &account.data)?;
+    let named = decode(&first)?;
+    let asset_account = associated_token_account(vault, &named.asset_mint);
+    let share_account = holder.map(|holder| associated_token_account(holder, &named.share_mint));
+    let mut addresses = vec![*vault, asset_account];
+    addresses.extend(share_account);
+    // One finalized bank for the state, the reserves and the holder's shares.
+    let (slot, accounts) = chain.accounts_of_one_bank(&addresses).map_err(gave)?;
+    let state = decode(accounts[0].as_ref().ok_or_else(|| {
+        format!("The test vault {vault} left the ledger during the read; read it again")
+    })?)?;
+    if (state.asset_mint, state.share_mint) != (named.asset_mint, named.share_mint) {
+        return Err(format!(
+            "The test vault {vault} changed during the read; read it again"
+        ));
+    }
+    let reserves = accounts[1]
+        .as_ref()
+        .and_then(|account| token_amount(account, &state.asset_mint, vault))
+        .ok_or_else(|| {
+            format!("{asset_account} is not the asset account of the test vault {vault}")
+        })?;
     let code = asset_code(network, &state.asset_mint);
     if let Some(to) = to
         && to != state.asset_mint.to_string()
@@ -243,34 +315,26 @@ pub fn observe_vault(
         }
         None => true,
     };
-    let held = match holder {
-        Some(holder) => {
-            let at = associated_token_account(holder, &state.share_mint);
-            let held = match read(&at)? {
+    let held = match (holder, share_account) {
+        (Some(holder), Some(at)) => {
+            let held = match accounts[2].as_ref() {
                 None => 0,
-                Some(account)
-                    if account.owner == TOKEN_PROGRAM
-                        && account.data.len() == TOKEN_ACCOUNT_LEN
-                        && key(&account.data, 0) == state.share_mint
-                        && key(&account.data, 32) == *holder =>
-                {
-                    u64::from_le_bytes(account.data[64..72].try_into().expect("8 bytes"))
-                }
-                Some(_) => {
-                    return Err(format!(
-                        "{at} is not the share account of {holder} in the test vault {vault}"
-                    ));
+                Some(account) => {
+                    token_amount(account, &state.share_mint, holder).ok_or_else(|| {
+                        format!(
+                            "{at} is not the share account of {holder} in the test vault {vault}"
+                        )
+                    })?
                 }
             };
             let worth = state.preview_redeem(held).ok_or_else(overflow)?;
             Some((held, worth))
         }
-        None => None,
+        _ => None,
     };
     let observed_at = chain
-        .bank()
-        .map_err(|e| format!("The Solana RPC gave no finalized bank: {e}"))?
-        .time
+        .block_time(slot)
+        .map_err(|e| format!("The Solana RPC gave no time for the finalized block: {e}"))?
         .ok_or(
             "The Solana RPC gave no time for the finalized block; try again or name another RPC",
         )?;
@@ -281,6 +345,8 @@ pub fn observe_vault(
         shares,
         paid,
         inside,
+        reserves,
+        slot,
         held,
         observed_at,
     })
@@ -288,7 +354,9 @@ pub fn observe_vault(
 
 /// The `price` function of a server policy. `from` is the state address of a test vault;
 /// `amount` (share units), `to`, `holder` and the band (`price`, `slip`) are optional. The host
-/// may name its own Solana RPC as `rpc` in its facts; otherwise the public Devnet RPC is read.
+/// names the test vault program that it approved as `testVaultProgram` in its facts: without it
+/// nothing is observed, and a caller's argument never names it. The host may name its own Solana
+/// RPC as `rpc` in its facts; otherwise the public Devnet RPC is read.
 pub fn price(args: &Value, facts: &Value) -> Result<Value, String> {
     let network = match (facts["network"].as_str(), args["network"].as_str()) {
         (Some(host), Some(asked)) if host != asked => {
@@ -340,6 +408,17 @@ pub fn price(args: &Value, facts: &Value) -> Result<Value, String> {
         ),
         None => None,
     };
+    let program: Address = facts[APPROVED_PROGRAM]
+        .as_str()
+        .ok_or_else(|| {
+            format!(
+                "This host approved no test vault program on {network}: its configuration names none as `{APPROVED_PROGRAM}`, so the Solana rail observes no vault price"
+            )
+        })?
+        .parse()
+        .map_err(|_| {
+            format!("The host's `{APPROVED_PROGRAM}` is not a Solana address; correct the host's configuration")
+        })?;
     let endpoint = facts["rpc"].as_str().unwrap_or(PUBLIC_DEVNET_RPC);
     let transport = allowit_core::vendor::plugin::RailPlugin::connect(
         &crate::plugin::PLUGIN,
@@ -348,8 +427,9 @@ pub fn price(args: &Value, facts: &Value) -> Result<Value, String> {
     )
     .map_err(|e| e.to_string())?;
     let observed = observe_vault(
-        &crate::rpc::Rpc(transport),
+        &Rpc(transport),
         network,
+        &program,
         &vault,
         args["to"].as_str(),
         shares,
@@ -363,7 +443,6 @@ pub fn price(args: &Value, facts: &Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use crate::networks::{DEVNET, USDC_DEVNET};
-    use crate::rpc::Rpc;
     use allowit_core::vendor::{
         error::{Error, Result},
         runtime::Transport,
@@ -409,13 +488,49 @@ mod tests {
             }}}),
         )
     }
-    fn node(mut accounts: Vec<(&'static str, Value)>) -> Rpc {
-        accounts.push((
-            "getEpochInfo",
-            json!({"reply":{"blockHeight":100,"absoluteSlot":120}}),
-        ));
-        accounts.push(("getBlockTime", json!({"reply":1_800_000_000u64})));
-        Rpc(Arc::new(Node(accounts)))
+    /// A node that holds `accounts`: it answers one account, and several of one bank at slot 120.
+    fn node(accounts: Vec<(&'static str, Value)>) -> Rpc {
+        struct Bank(Node);
+        impl Transport for Bank {
+            fn call(&self, method: &str, params: Value) -> Result<Value> {
+                match method {
+                    "getMultipleAccounts" => {
+                        assert_eq!(params[1]["commitment"], "finalized");
+                        let values: Vec<Value> = params[0]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|address| {
+                                self.0
+                                    .call("getAccountInfo", json!([address]))
+                                    .map_or(Value::Null, |reply| reply["value"].clone())
+                            })
+                            .collect();
+                        Ok(json!({"context": {"slot": 120}, "value": values}))
+                    }
+                    "getBlockTime" => {
+                        assert_eq!(params, json!([120]), "the time of the bank that was read");
+                        Ok(json!(1_800_000_000u64))
+                    }
+                    _ => self.0.call(method, params),
+                }
+            }
+        }
+        Rpc(Arc::new(Bank(Node(accounts))))
+    }
+    /// The vault's asset account with `amount` base units of USDC.
+    fn reserves(vault: &Address, amount: u64) -> (&'static str, Value) {
+        let mint: Address = USDC_DEVNET.parse().unwrap();
+        let mut token = vec![0; TOKEN_ACCOUNT_LEN];
+        token[..32].copy_from_slice(mint.as_ref());
+        token[32..64].copy_from_slice(vault.as_ref());
+        token[64..72].copy_from_slice(&amount.to_le_bytes());
+        token[108] = 1;
+        account(
+            &associated_token_account(vault, &mint),
+            &TOKEN_PROGRAM,
+            &token,
+        )
     }
 
     #[test]
@@ -442,32 +557,125 @@ mod tests {
     #[test]
     fn a_price_read_of_recorded_bytes_is_what_preview_redeem_pays() {
         let (address, owner, data) = recorded();
-        let chain = node(vec![account(&address, &owner, &data)]);
-        let seen = observe_vault(&chain, DEVNET, &address, Some("USDC"), None, None, None).unwrap();
+        let chain = node(vec![
+            account(&address, &owner, &data),
+            reserves(&address, 5_000_000),
+        ]);
+        let observe = |to, shares, band| {
+            observe_vault(&chain, DEVNET, &owner, &address, to, shares, band, None)
+        };
+        let seen = observe(Some("USDC"), None, None).unwrap();
         // One share pays 0.94 USDC: 0.94 scaled by 10^7.
         assert_eq!(
             (seen.shares, seen.paid, seen.price),
             (1_000_000, 940_000, 9_400_000)
         );
-        assert_eq!(seen.observed_at, 1_800_000_000);
+        // The time is the time of the bank that held every account, and the answer names it.
+        assert_eq!((seen.observed_at, seen.slot), (1_800_000_000, 120));
         let out = seen.to_json();
         assert_eq!(out["price"], "9400000");
         assert_eq!(out["depth"], "1000000");
         assert_eq!(out["vault"]["asset"], USDC_DEVNET);
         assert_eq!(out["vault"]["assetCode"], "USDC");
         assert_eq!(out["vault"]["paid"], "940000");
+        // The payout's precision is stated: the asset's own six decimals.
+        assert_eq!(out["vault"]["assetDecimals"], 6);
+        assert_eq!(out["vault"]["reserves"], "5000000");
+        assert_eq!(out["vault"]["executable"], true);
+        assert_eq!(out["vault"]["program"], owner.to_string());
+        assert_eq!(out["vault"]["slot"], 120);
         // An amount rounds down, as the program does: 3 share units pay 2.82, so 2.
-        let seen = observe_vault(&chain, DEVNET, &address, None, Some(3), None, None).unwrap();
+        let seen = observe(None, Some(3), None).unwrap();
         assert_eq!((seen.paid, seen.price), (2, 6_666_666));
         // A band around 0.95 with 1.5% slip holds 0.94; with 1% it does not.
         let band = |slip| Some((9_500_000, slip));
-        let at = |band| observe_vault(&chain, DEVNET, &address, None, None, band, None);
-        assert_eq!(at(band(150)).unwrap().to_json()["depth"], "1000000");
-        assert_eq!(at(band(100)).unwrap().to_json()["depth"], "0");
+        assert_eq!(
+            observe(None, None, band(150)).unwrap().to_json()["depth"],
+            "1000000"
+        );
+        assert_eq!(
+            observe(None, None, band(100)).unwrap().to_json()["depth"],
+            "0"
+        );
         // Another asset, no amount and no account are refused.
-        assert!(observe_vault(&chain, DEVNET, &address, Some("SOL"), None, None, None).is_err());
-        assert!(observe_vault(&chain, DEVNET, &address, None, Some(0), None, None).is_err());
-        assert!(observe_vault(&chain, DEVNET, &owner, None, None, None, None).is_err());
+        assert!(observe(Some("SOL"), None, None).is_err());
+        assert!(observe(None, Some(0), None).is_err());
+        assert!(observe_vault(&chain, DEVNET, &owner, &owner, None, None, None, None).is_err());
+    }
+
+    #[test]
+    fn a_quote_that_the_vault_cannot_redeem_reports_no_depth() {
+        let (address, owner, data) = recorded();
+        let with = |amount| {
+            node(vec![
+                account(&address, &owner, &data),
+                reserves(&address, amount),
+            ])
+        };
+        let observe = |chain: &Rpc, shares| {
+            observe_vault(chain, DEVNET, &owner, &address, None, shares, None, None).unwrap()
+        };
+        // The asset account holds less than one share pays: the price is quoted, with no depth.
+        let short = observe(&with(939_999), None);
+        assert_eq!((short.price, short.paid), (9_400_000, 940_000));
+        assert!(!short.executable());
+        let out = short.to_json();
+        assert_eq!(
+            (&out["depth"], &out["vault"]["executable"]),
+            (&json!("0"), &json!(false))
+        );
+        assert_eq!(out["vault"]["reserves"], "939999");
+        // Exactly what it pays is enough.
+        assert!(observe(&with(940_000), None).executable());
+        // One share unit pays 0.94 base units, which rounds down to nothing: the program refuses
+        // a redeem that pays nothing, so it has no depth either.
+        let nothing = observe(&with(5_000_000), Some(1));
+        assert_eq!(nothing.paid, 0);
+        assert_eq!(nothing.to_json()["depth"], "0");
+        // Without the vault's asset account in the bank, nothing is observed.
+        let bare = node(vec![account(&address, &owner, &data)]);
+        let error =
+            observe_vault(&bare, DEVNET, &owner, &address, None, None, None, None).unwrap_err();
+        assert!(error.contains("is not the asset account"), "{error}");
+    }
+
+    #[test]
+    fn a_state_of_another_program_than_the_approved_one_is_refused() {
+        let (address, owner, data) = recorded();
+        let chain = node(vec![
+            account(&address, &owner, &data),
+            reserves(&address, 5_000_000),
+        ]);
+        // The account names its own program truthfully, and the host approved another one.
+        let approved = Address::from([7; 32]);
+        let error =
+            observe_vault(&chain, DEVNET, &approved, &address, None, None, None, None).unwrap_err();
+        assert!(
+            error.contains("not by the test vault program") && error.contains("approved"),
+            "{error}"
+        );
+        // The function reads the approved program from the host's facts alone.
+        let from = address.to_string();
+        let unnamed = price(&json!({"from": from}), &json!({"network": DEVNET})).unwrap_err();
+        assert!(
+            unnamed.contains("approved no test vault program"),
+            "{unnamed}"
+        );
+        let argued = price(
+            &json!({"from": from, "testVaultProgram": owner.to_string()}),
+            &json!({"network": DEVNET}),
+        )
+        .unwrap_err();
+        assert!(
+            argued.contains("approved no test vault program"),
+            "{argued}"
+        );
+        let odd = price(
+            &json!({"from": from}),
+            &json!({"network": DEVNET, "testVaultProgram": "x"}),
+        )
+        .unwrap_err();
+        assert!(odd.contains("correct the host's configuration"), "{odd}");
     }
 
     #[test]
@@ -483,23 +691,31 @@ mod tests {
         token[108] = 1;
         let chain = node(vec![
             account(&address, &owner, &data),
+            reserves(&address, 5_000_000),
             account(&at, &TOKEN_PROGRAM, &token),
         ]);
-        let seen =
-            observe_vault(&chain, DEVNET, &address, None, None, None, Some(&holder)).unwrap();
+        let observe = |chain: &Rpc| {
+            observe_vault(
+                chain,
+                DEVNET,
+                &owner,
+                &address,
+                None,
+                None,
+                None,
+                Some(&holder),
+            )
+            .unwrap()
+        };
+        let seen = observe(&chain);
         assert_eq!(seen.held, Some((6_000_000, 5_640_000)));
         assert_eq!(seen.to_json()["vault"]["heldValue"], "5640000");
         // A holder without a share account holds none.
         let chain = node(vec![
             account(&address, &owner, &data),
-            (
-                "getAccountInfo",
-                json!({"address": at.to_string(), "reply": {"value": null}}),
-            ),
+            reserves(&address, 5_000_000),
         ]);
-        let seen =
-            observe_vault(&chain, DEVNET, &address, None, None, None, Some(&holder)).unwrap();
-        assert_eq!(seen.held, Some((0, 0)));
+        assert_eq!(observe(&chain).held, Some((0, 0)));
     }
 
     #[test]

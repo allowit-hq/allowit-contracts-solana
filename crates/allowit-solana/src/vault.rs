@@ -411,6 +411,40 @@ impl Vault {
         )
     }
 
+    /// The check that ties a payment to the wallet address that its policy evaluated: the
+    /// Associated Token Account program's idempotent creation of `payee`'s account of the mint.
+    /// For an account that exists the program moves nothing and fails unless the account sits
+    /// at the associated address, holds the mint and is owned by `payee`. In one transaction
+    /// with the vault's `Execute` it therefore proves, at execution, that the credited account
+    /// belongs to the payee: a finalized read before signing proves it only for that read.
+    ///
+    /// `funder` would pay the deposit of an account that does not exist. The rail names the
+    /// agent, whose key holds no lamports, so the check never opens an account for the payee at
+    /// the server's cost: the transaction fails instead.
+    pub fn payee_owns(&self, funder: &Address, payee: &Address) -> Instruction {
+        Instruction::new_with_bytes(
+            ASSOCIATED_TOKEN_PROGRAM,
+            &[1],
+            vec![
+                ws(*funder),
+                w(associated_token_account(payee, &self.mint)),
+                r(*payee),
+                r(self.mint),
+                r(SYSTEM_PROGRAM),
+                r(TOKEN_PROGRAM),
+            ],
+        )
+    }
+
+    /// The check that ties a deposit to a vault that exists: the vault's `Recover` of nothing
+    /// to the owner's token account. The program loads the state at this owner's and
+    /// instance's address, takes the owner's signature, reads the vault's token account and
+    /// moves nothing. It fails when the state is closed, so a deposit in the same transaction
+    /// never lands in a token account that no vault controls.
+    pub fn holds_state(&self) -> Instruction {
+        self.recover(0, &self.owner_token_account())
+    }
+
     /// Open the owner's associated token account of the mint if it is not open: the account
     /// that `stop` and `close` move the balance to. The owner pays its deposit.
     pub fn open_owner_token_account(&self) -> Instruction {

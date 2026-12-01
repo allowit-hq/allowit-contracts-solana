@@ -73,6 +73,61 @@ impl Rpc {
             .ok_or_else(bad)?;
         STANDARD.decode(encoded).map(Some).map_err(|_| bad())
     }
+
+    /// The accounts at `addresses` as one finalized bank holds them, with that bank's slot: one
+    /// read, so every account is of the same ledger state.
+    pub fn accounts_of_one_bank(
+        &self,
+        addresses: &[Address],
+    ) -> Result<(u64, Vec<Option<Account>>)> {
+        let method = "getMultipleAccounts";
+        let bad = || malformed(method);
+        let named: Vec<String> = addresses.iter().map(Address::to_string).collect();
+        let reply = self.call(
+            method,
+            json!([named, {"encoding":"base64","commitment":"finalized"}]),
+        )?;
+        let slot = reply["context"]["slot"].as_u64().ok_or_else(bad)?;
+        let values = reply["value"]
+            .as_array()
+            .filter(|values| values.len() == addresses.len())
+            .ok_or_else(bad)?;
+        let accounts = values
+            .iter()
+            .map(|value| account_of(value, method))
+            .collect::<Result<_>>()?;
+        Ok((slot, accounts))
+    }
+
+    /// The time of the block of `slot`, when the node has it.
+    pub fn block_time(&self, slot: u64) -> Result<Option<u64>> {
+        Ok(self.call("getBlockTime", json!([slot]))?.as_u64())
+    }
+}
+
+/// One account of an RPC answer; `None` for a null value.
+fn account_of(value: &Value, method: &str) -> Result<Option<Account>> {
+    let bad = || malformed(method);
+    if value.is_null() {
+        return Ok(None);
+    }
+    let data = value["data"].as_array().ok_or_else(bad)?;
+    let encoded = data
+        .first()
+        .and_then(Value::as_str)
+        .filter(|text| text.len() <= MAX_ACCOUNT_BYTES.div_ceil(3) * 4)
+        .ok_or_else(bad)?;
+    if data.get(1).and_then(Value::as_str) != Some("base64") {
+        return Err(bad());
+    }
+    Ok(Some(Account {
+        lamports: value["lamports"].as_u64().ok_or_else(bad)?,
+        owner: value["owner"]
+            .as_str()
+            .and_then(|owner| owner.parse().ok())
+            .ok_or_else(bad)?,
+        data: STANDARD.decode(encoded).map_err(|_| bad())?,
+    }))
 }
 
 impl Ledger for Rpc {
@@ -82,27 +137,7 @@ impl Ledger for Rpc {
             "getAccountInfo",
             json!([address.to_string(), {"encoding":"base64","commitment":"finalized"}]),
         )?;
-        let value = reply.get("value").ok_or_else(bad)?;
-        if value.is_null() {
-            return Ok(None);
-        }
-        let data = value["data"].as_array().ok_or_else(bad)?;
-        let encoded = data
-            .first()
-            .and_then(Value::as_str)
-            .filter(|text| text.len() <= MAX_ACCOUNT_BYTES.div_ceil(3) * 4)
-            .ok_or_else(bad)?;
-        if data.get(1).and_then(Value::as_str) != Some("base64") {
-            return Err(bad());
-        }
-        Ok(Some(Account {
-            lamports: value["lamports"].as_u64().ok_or_else(bad)?,
-            owner: value["owner"]
-                .as_str()
-                .and_then(|owner| owner.parse().ok())
-                .ok_or_else(bad)?,
-            data: STANDARD.decode(encoded).map_err(|_| bad())?,
-        }))
+        account_of(reply.get("value").ok_or_else(bad)?, "getAccountInfo")
     }
 
     fn deposit(&self, len: u64) -> Result<u64> {

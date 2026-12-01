@@ -494,7 +494,12 @@ impl Runtime {
                 .map_err(|_| Error::usage("The recipient is not a token account address"))
         };
         let (action, ixs) = match a {
-            OwnerAction::Fund { units } => ("fund", vec![vault.deposit(positive(units)?)]),
+            // The deposit is a token transfer, which the vault's program does not see. The
+            // check before it fails when the vault closed after this preparation.
+            OwnerAction::Fund { units } => (
+                "fund",
+                vec![vault.holds_state(), vault.deposit(positive(units)?)],
+            ),
             OwnerAction::SetPause { paused } => {
                 if held.state.paused == paused {
                     return Err(Error::usage(if paused {

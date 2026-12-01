@@ -878,12 +878,121 @@ fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
         .unwrap();
     assert_eq!(owner_step(&f, &elsewhere), Status::Failed);
 
+    // A deposit that the owner reviewed while the vault was open, sent after the close.
+    let late = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Fund {
+                units: i128::from(2 * TOKEN),
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    let late = owner_signs(&f, &late);
+
     // Close: the balance returns to the owner and the vault leaves the ledger.
     f.chain.0.lock().unwrap().svm.warp_to_slot(600);
     let close = f.runtime.prepare_close(&i, 10_000, NOW).unwrap();
     assert_eq!(owner_step(&f, &close), Status::Confirmed);
     assert_eq!(f.balance(&owner_ata), 30 * TOKEN);
     assert!(f.runtime.wallet_closed(&i).unwrap());
+
+    // The deposit carries the vault's own check of its state, so the ledger refuses it whole.
+    // Without that check the transfer would fail here only because the close also removed the
+    // token account; with the account opened again by anyone, it would land where no vault
+    // controls it. The account is opened again to show that the check alone refuses it.
+    {
+        let mut state = f.chain.0.lock().unwrap();
+        let account = token_account(&state.svm, &vault.mint, &vault.state());
+        state
+            .svm
+            .set_account(vault.token_account(), account)
+            .unwrap();
+    }
+    f.runtime.broadcast_owner(&late, None, NOW).unwrap();
+    let receipt = f.runtime.observe_owner(&late).unwrap().unwrap();
+    assert_eq!(
+        receipt
+            .0
+            .provider()
+            .receipt_info(&receipt.0)
+            .unwrap()
+            .status,
+        Status::Failed
+    );
+    assert_eq!(f.balance(&owner_ata), 30 * TOKEN);
+    assert_eq!(f.balance(&vault.token_account()), 0);
+}
+
+#[test]
+fn a_signed_vault_payment_fails_on_the_ledger_when_the_payee_no_longer_owns_its_account() {
+    let f = vault_fixture(10 * TOKEN);
+    let i = f.installed();
+    let held = |f: &VaultFixture| f.chain.0.lock().unwrap().svm.get_account(&f.payee).unwrap();
+    let failed = |f: &VaultFixture, signed: &Signed| {
+        f.runtime.broadcast(signed, NOW).unwrap();
+        assert_eq!(f.runtime.status(signed).unwrap(), Status::Failed);
+        let receipt = f.runtime.observe(signed).unwrap().unwrap();
+        let info = receipt.0.provider().receipt_info(&receipt.0).unwrap();
+        assert_eq!(info.status, Status::Failed);
+        assert!(info.debits.is_empty(), "a failed payment moved nothing");
+    };
+
+    // Both keys signed while the payee owned its account. Then the account gets another
+    // owner: SPL Token lets the holder of a token account hand it over. The vault alone
+    // would pay it, since this payment is within its rules and names the same account.
+    let (_, signed) = f.signed(&i, 1, TOKEN);
+    let kept = held(&f);
+    let mut moved = kept.clone();
+    moved.data[32..64].copy_from_slice(&[9; 32]);
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .set_account(f.payee, moved)
+        .unwrap();
+    failed(&f, &signed);
+    assert_eq!(f.balance(&f.payee), 0);
+    assert_eq!(f.balance(&f.vault.token_account()), 10 * TOKEN);
+    assert_eq!(f.state().nonce, 0, "the vault took no payment");
+
+    // The account is the payee's again and a new payment is signed. Then the account closes:
+    // the check would open it again at its funder's cost. The funder is the agent, whose key
+    // holds no lamports, so the payment fails and the server pays for no account.
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .set_account(f.payee, kept.clone())
+        .unwrap();
+    let (_, signed) = f.signed(&i, 2, TOKEN);
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .set_account(f.payee, Account::default())
+        .unwrap();
+    failed(&f, &signed);
+    assert_eq!(f.balance(&f.vault.token_account()), 10 * TOKEN);
+    assert_eq!(f.state().nonce, 0);
+
+    // Unchanged, the same payee is paid.
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .set_account(f.payee, kept)
+        .unwrap();
+    let (_, signed) = f.signed(&i, 3, TOKEN);
+    f.runtime.broadcast(&signed, NOW).unwrap();
+    assert_eq!(f.runtime.status(&signed).unwrap(), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), TOKEN);
 }
 
 /// A Custom vault calls its check program on every payment. The rail names that program in

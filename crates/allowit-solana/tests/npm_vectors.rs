@@ -187,7 +187,7 @@ fn vectors() -> Value {
             ],
         ),
         step("create_wallet", vec![create(WalletKind::Simple, &simple)]),
-        step("fund", vec![held.deposit(1_500_000)]),
+        step("fund", vec![held.holds_state(), held.deposit(1_500_000)]),
         step("pause", vec![held.set_pause(true, 2)]),
         step("resume", vec![held.set_pause(false, 3)]),
         step("withdraw", vec![held.recover(2_500_000, &recipient)]),

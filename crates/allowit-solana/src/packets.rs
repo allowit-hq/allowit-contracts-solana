@@ -280,6 +280,9 @@ pub fn payment_message(
         let ixs = [
             native::compute_unit_limit(budget.units),
             native::compute_unit_price(budget.micro_lamports_per_unit),
+            // The policy evaluated the payee's wallet address. This instruction fails, and the
+            // payment with it, unless that address owns the credited account at execution.
+            vault.payee_owns(&wallet.agent, &recipient),
             vault.execute(
                 &wallet.agent,
                 &wallet.server,

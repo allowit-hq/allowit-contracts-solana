@@ -16,9 +16,15 @@
 //! ([`Limits::max_fee`]) and an hourly fee budget. The ledger must still accept the blockhash
 //! and simulate the transaction.
 //!
+//! The seller's settlement time holds as in the baseline facilitator: the payment's blockhash
+//! must lapse within `maxTimeoutSeconds` of blocks ([`x402::check_expiry`]), read from the
+//! ledger's own list of recent blockhashes, and the offer's `expiresAt` is checked again right
+//! before the key signs.
+//!
 //! One payment settles once. The service keeps each payment that it signed, by the SHA-256 of
 //! its message, with the signed bytes and their signature, before it sends them. A second
-//! request for the same payment is refused as a duplicate. There is no one-at-a-time rule: a
+//! request for the same payment signs nothing: it answers the outcome of the first one as the
+//! ledger shows it now, with the same transaction. There is no one-at-a-time rule: a
 //! Solana message carries a blockhash, not an account sequence, so settlements of different
 //! payments run side by side.
 //!
@@ -28,7 +34,15 @@
 //! message, so identical bytes are the only form the payment can take. The payment lapses when
 //! a finalized block height is above the last valid block height of its blockhash and the
 //! signature has no status: the reply then carries that lapse proof and the budget gets the
-//! reserved fee back.
+//! reserved fee back. After the submission no read failure is an error: the answer is pending
+//! and names the transaction, until the ledger shows the outcome or the lapse.
+//!
+//! What this module keeps, it keeps in the process: the payments that it signed and the hour's
+//! fee count are lost when the host restarts, and two hosts with one key do not share them. The
+//! lasting record of what was admitted, reserved and settled is the host's
+//! (`allowit_core::vendor::settlement_service`): it holds the answer of [`Service::settle_on`]
+//! with its transaction, and bounds what its callers ask. This module is the rail's adapter
+//! under that record.
 use crate::{
     facilitator::{self, Policy},
     native::{Address, MAX_TRANSACTION_BYTES},
@@ -75,6 +89,9 @@ pub const INVALID_TRANSACTION: &str = "invalid_exact_svm_payload_transaction";
 pub const OFFER_EXPIRED: &str = "invalid_exact_svm_payload_offer_expired";
 /// The reason of a transaction whose blockhash the ledger no longer accepts.
 pub const BLOCKHASH_EXPIRED: &str = "invalid_exact_svm_payload_blockhash_expired";
+/// The reason of a payment whose blockhash is valid for longer than the seller's settlement
+/// time.
+pub const SETTLEMENT_TIME: &str = "invalid_exact_svm_payload_settlement_time";
 /// The reason of a transaction whose simulation fails.
 pub const SIMULATION_FAILED: &str = "transaction_simulation_failed";
 /// The reason of a payment that this service already signed (x402 duplicate settlement
@@ -97,10 +114,10 @@ pub const PENDING: &str = "settlement_pending";
 pub trait SettlementLedger: owner::Ledger + Receipts {
     /// The genesis hash of the ledger's network, base58.
     fn genesis_hash(&self) -> Result<String>;
-    /// `None` when the ledger no longer accepts `blockhash`. Otherwise an upper bound of the last
-    /// block height at which a transaction with it is valid: the last valid block height of the
-    /// ledger's latest blockhash, read after it accepted `blockhash`.
-    fn blockhash_bound(&self, blockhash: &Hash) -> Result<Option<u64>>;
+    /// `None` when the ledger no longer accepts `blockhash`. Otherwise the ledger's block height
+    /// and the last block height at which a transaction with `blockhash` is valid, or an upper
+    /// bound of it that is at most a few blocks above.
+    fn blockhash_heights(&self, blockhash: &Hash) -> Result<Option<x402::Recent>>;
     /// Simulate `wire` without signature checks (the fee payer's place is empty). `Some` holds
     /// the reason when the simulation fails.
     fn simulate(&self, wire: &[u8]) -> Result<Option<String>>;
@@ -115,26 +132,43 @@ impl SettlementLedger for Rpc {
             .ok_or_else(|| malformed("getGenesisHash"))
     }
 
-    fn blockhash_bound(&self, blockhash: &Hash) -> Result<Option<u64>> {
-        let valid = self.0.call(
-            "isBlockhashValid",
-            json!([blockhash.to_string(), {"commitment":"processed"}]),
+    /// The ledger lists its recent blockhashes, newest first, in the recent-blockhashes sysvar:
+    /// the entry at index `i` is valid for `MAX_VALID_BLOCKS - i` more blocks. The block height
+    /// is read at or after the bank of that list, so the last valid height is an upper bound.
+    /// A blockhash that the list lacks is no longer accepted.
+    fn blockhash_heights(&self, blockhash: &Hash) -> Result<Option<x402::Recent>> {
+        let listed = self.0.call(
+            "getAccountInfo",
+            json!([RECENT_BLOCKHASHES, {"encoding":"jsonParsed","commitment":"processed"}]),
         )?;
-        let bad = || malformed("isBlockhashValid");
-        let slot = valid["context"]["slot"].as_u64().ok_or_else(bad)?;
-        if !valid["value"].as_bool().ok_or_else(bad)? {
+        let bad = || malformed("getAccountInfo of the recent blockhashes");
+        let slot = listed["context"]["slot"].as_u64().ok_or_else(bad)?;
+        let entries = listed["value"]["data"]["parsed"]["info"]
+            .as_array()
+            .ok_or_else(bad)?;
+        let wanted = blockhash.to_string();
+        let Some(age) = entries
+            .iter()
+            .position(|entry| entry["blockhash"].as_str() == Some(wanted.as_str()))
+        else {
             return Ok(None);
-        }
-        // A bank at or after the one that accepted the blockhash: its latest blockhash is valid
-        // at least as long.
-        let latest = self.0.call(
-            "getLatestBlockhash",
-            json!([{"commitment":"processed","minContextSlot":slot}]),
-        )?;
-        latest["value"]["lastValidBlockHeight"]
+        };
+        let Some(left) = x402::MAX_VALID_BLOCKS.checked_sub(age as u64) else {
+            return Ok(None);
+        };
+        let block_height = self
+            .0
+            .call(
+                "getBlockHeight",
+                json!([{"commitment":"processed","minContextSlot":slot}]),
+            )?
             .as_u64()
-            .map(Some)
-            .ok_or_else(|| malformed("getLatestBlockhash"))
+            .ok_or_else(|| malformed("getBlockHeight"))?;
+        Ok(Some(x402::Recent {
+            blockhash: *blockhash,
+            last_valid_block_height: block_height + left,
+            block_height,
+        }))
     }
 
     fn simulate(&self, wire: &[u8]) -> Result<Option<String>> {
@@ -154,6 +188,9 @@ impl SettlementLedger for Rpc {
         }))
     }
 }
+
+/// The sysvar account that lists the ledger's recent blockhashes, newest first.
+const RECENT_BLOCKHASHES: &str = "SysvarRecentB1ockHashes11111111111111111111";
 
 fn malformed(method: &str) -> Error {
     Error::config(format!(
@@ -197,9 +234,16 @@ pub static SERVICE: Service = Service::new(HOURLY_FEE_LAMPORTS);
 /// the request names one.
 struct Refusal(&'static str, String, Option<String>);
 
+/// Why a payment got no reservation: the service keeps it already, or it is refused.
+enum Reserved {
+    Kept(Box<Kept>),
+    Refused(Refusal),
+}
+
 /// A request that passed every check before signing.
 struct Admitted {
     wire: Vec<u8>,
+    requirements: Value,
     check: PaymentCheck,
     bound: u64,
     authorization: Authorization,
@@ -282,19 +326,14 @@ fn admit(
             Some(payer.clone()),
         )))
     };
-    match &requirements["extra"]["expiresAt"] {
-        Value::Null => {}
-        at => match at.as_u64() {
-            Some(at) if at > now => {}
-            Some(_) => {
-                return refused(
-                    OFFER_EXPIRED,
-                    "The seller's payment offer has expired; ask the seller for a new one.",
-                );
-            }
-            None => return refused(INVALID_REQUEST, "The seller's offer has an invalid expiry."),
-        },
+    match offer_open(&requirements, now) {
+        Ok(()) => {}
+        Err((reason, message)) => return refused(reason, message),
     }
+    let within = match x402::settle_within(&requirements) {
+        Ok(seconds) => seconds,
+        Err(error) => return refused(INVALID_REQUEST, &error.message),
+    };
     if !ledger
         .genesis_hash()?
         .starts_with(&DEVNET["solana:".len()..])
@@ -303,11 +342,17 @@ fn admit(
             "The facilitator's Solana RPC endpoint serves another network than Solana Devnet",
         ));
     }
-    let Some(bound) = ledger.blockhash_bound(&check.blockhash)? else {
+    let Some(recent) = ledger.blockhash_heights(&check.blockhash)? else {
         return refused(
             BLOCKHASH_EXPIRED,
             "The Solana ledger no longer accepts the payment's blockhash; sign the payment again with a recent one.",
         );
+    };
+    // The seller's settlement time: the payment cannot land later than `maxTimeoutSeconds` of
+    // blocks from now, as the baseline facilitator requires.
+    let bound = match x402::check_expiry(within, &recent) {
+        Ok(bound) => bound,
+        Err(error) => return refused(SETTLEMENT_TIME, &error.message),
     };
     if let Some(reason) = ledger.simulate(&wire)? {
         return refused(SIMULATION_FAILED, &reason);
@@ -332,11 +377,31 @@ fn admit(
     };
     Ok(Ok(Admitted {
         wire,
+        requirements,
         check,
         bound,
         authorization,
         mint,
     }))
+}
+
+/// Whether the seller's offer of `requirements` is open at the Unix time `now`: an offer with
+/// an `expiresAt` is open before it.
+fn offer_open(
+    requirements: &Value,
+    now: u64,
+) -> std::result::Result<(), (&'static str, &'static str)> {
+    match &requirements["extra"]["expiresAt"] {
+        Value::Null => Ok(()),
+        at => match at.as_u64() {
+            Some(at) if at > now => Ok(()),
+            Some(_) => Err((
+                OFFER_EXPIRED,
+                "The seller's payment offer has expired; ask the seller for a new one.",
+            )),
+            None => Err((INVALID_REQUEST, "The seller's offer has an invalid expiry.")),
+        },
+    }
 }
 
 fn verify_reply(refusal: Option<&Refusal>, payer: Option<&str>) -> Value {
@@ -402,26 +467,28 @@ impl Service {
 
     /// Keep `admitted` and reserve its fee in the budget of the hour of `now`, before anything is
     /// signed. A refusal when the payment is already kept or the budget cannot hold the fee.
-    fn reserve(&self, admitted: &Admitted, now: u64) -> Result<std::result::Result<(), Refusal>> {
+    fn reserve(&self, admitted: &Admitted, now: u64) -> Result<std::result::Result<(), Reserved>> {
         let hourly_fee = self.hourly_fee;
         self.book(|book| {
             book.kept
                 .retain(|_, kept| now.saturating_sub(kept.signed_at) < KEEP_SECONDS);
             let payer = Some(admitted.authorization.payer.clone());
             if let Some(kept) = book.kept.get(&admitted.check.id) {
-                return Err(duplicate(kept));
+                return Err(Reserved::Kept(Box::new(kept.clone())));
             }
-            let hour = now / 3_600;
-            if book.hour != hour {
+            // The hour of the budget never goes back: a request that carries an earlier time than
+            // one before it counts in the later hour, and does not empty that hour's count.
+            let hour = (now / 3_600).max(book.hour);
+            if hour > book.hour {
                 (book.hour, book.spent) = (hour, 0);
             }
             let fee = u128::from(admitted.check.fee);
             if book.spent.saturating_add(fee) > hourly_fee {
-                return Err(Refusal(
+                return Err(Reserved::Refused(Refusal(
                     BUDGET_EXHAUSTED,
                     "The Allowit facilitator's network-fee budget of this hour is spent; settle again in the next hour.".into(),
                     payer,
-                ));
+                )));
             }
             book.spent += fee;
             book.kept.insert(
@@ -440,6 +507,19 @@ impl Service {
             );
             Ok(())
         })
+    }
+
+    /// The answer for a payment that the service keeps already. One that is signed answers its
+    /// outcome on the ledger now, or pending with its transaction; one that another request is
+    /// signing at this moment is a duplicate.
+    fn known(&self, ledger: &dyn SettlementLedger, kept: &Kept) -> Settled {
+        if kept.wire.is_empty() {
+            return refused(duplicate(kept));
+        }
+        match self.reconcile(ledger, &kept.authorization.id, kept) {
+            Ok(Some(settled)) => settled,
+            Ok(None) | Err(_) => pending(kept),
+        }
     }
 
     /// Give back the fee of `id` and forget it: nothing of it was sent, or it lapsed.
@@ -492,25 +572,44 @@ impl Service {
         now: u64,
         poll: Duration,
     ) -> Result<Settled> {
-        // A payment that this service already signed is refused before the ledger is asked.
+        let started = Instant::now();
+        // A payment that this service already signed is never signed or built again. A second
+        // request for it answers what the ledger shows of the first one, with its transaction;
+        // one that arrives while the first is being signed is refused as a duplicate.
         if let Ok((_, wire)) = read(network, request)
             && let Ok(message) = message_of(&wire)
-            && let Some(refusal) = self.book(|book| {
+            && let Some(kept) = self.book(|book| {
                 book.kept
                     .get(&crate::packets::message_hash(message))
-                    .map(duplicate)
+                    .cloned()
             })?
         {
-            return Ok(refused(refusal));
+            return Ok(self.known(ledger, &kept));
         }
         let admitted = match admit(ledger, network, signer.identity(), request, limits, now)? {
             Ok(admitted) => admitted,
             Err(refusal) => return Ok(refused(refusal)),
         };
         if let Err(refusal) = self.reserve(&admitted, now)? {
-            return Ok(refused(refusal));
+            return Ok(match refusal {
+                Reserved::Kept(kept) => self.known(ledger, &kept),
+                Reserved::Refused(refusal) => refused(refusal),
+            });
         }
         let id = admitted.check.id;
+        // The ledger reads of the admission took time: the offer is checked again at the time
+        // of the signature, so the key signs no payment of an offer that expired meanwhile.
+        if let Err((reason, message)) = offer_open(
+            &admitted.requirements,
+            now.saturating_add(started.elapsed().as_secs()),
+        ) {
+            self.release(&id)?;
+            return Ok(refused(Refusal(
+                reason,
+                message.to_owned(),
+                Some(admitted.authorization.payer.clone()),
+            )));
+        }
         let signed = match sign(&admitted, signer) {
             Ok(signed) => signed,
             Err(error) => {
@@ -530,11 +629,12 @@ impl Service {
         let Some(kept) = kept else {
             return Err(Error::config("The settlement book lost a kept payment"));
         };
-        // An error answer leaves the outcome unknown: the ledger is read by the signature.
+        // An error answer leaves the outcome unknown: the ledger is read by the signature. From
+        // here on nothing is an error: the payment can land, so the answer names it.
         let _ = ledger.submit(&kept.wire);
         let deadline = Instant::now() + limits.wait;
         loop {
-            if let Some(settled) = self.reconcile(ledger, &id, &kept)? {
+            if let Ok(Some(settled)) = self.reconcile(ledger, &id, &kept) {
                 return Ok(settled);
             }
             if Instant::now() >= deadline {
@@ -641,7 +741,9 @@ impl Service {
                 })
             }
             Status::Finalized { failed } => {
-                let Some(receipt) = ledger.transaction(&kept.signature)? else {
+                // A receipt that the node cannot give now is read again later: the transaction
+                // is on the ledger, and an error here would read as "nothing settled".
+                let Ok(Some(receipt)) = ledger.transaction(&kept.signature) else {
                     return Ok(None);
                 };
                 // Settlement success reflects the ledger's effects, not the simulation.
@@ -687,15 +789,11 @@ fn paid(receipt: &Finalized, kept: &Kept) -> bool {
 
 /// The refusal of a payment that this service keeps.
 fn duplicate(kept: &Kept) -> Refusal {
-    let message = if kept.wire.is_empty() {
-        "This facilitator is settling this payment in another request; read its outcome instead of settling it again.".to_owned()
-    } else {
-        format!(
-            "This facilitator already signed this payment as transaction {}; read its outcome instead of settling it again.",
-            bs58::encode(kept.signature).into_string()
-        )
-    };
-    Refusal(DUPLICATE, message, Some(kept.authorization.payer.clone()))
+    Refusal(
+        DUPLICATE,
+        "This facilitator is settling this payment in another request; send the request again for its outcome.".to_owned(),
+        Some(kept.authorization.payer.clone()),
+    )
 }
 
 /// The message of a signed transaction: a one-byte signature count, then the signatures.
@@ -826,28 +924,40 @@ mod tests {
     }
 
     #[test]
-    fn the_rpc_bounds_a_blockhash_by_a_bank_that_accepted_it() {
+    fn the_rpc_reads_a_blockhash_and_its_last_valid_height_from_the_ledgers_recent_list() {
+        let wanted = Hash::new_from_array([7; 32]);
+        let listed = |hashes: &[String]| {
+            let entries: Vec<Value> = hashes.iter().map(|h| json!({"blockhash": h})).collect();
+            json!({"context": {"slot": 77}, "value": {"data": {"parsed": {"info": entries}}}})
+        };
+        // The third newest of the list: valid for 148 more blocks from the height that is read
+        // at or after the list's bank.
         let (ledger, node) = rpc(vec![
             (
-                "isBlockhashValid",
-                json!({"context": {"slot": 77}, "value": true}),
+                "getAccountInfo",
+                listed(&["a".into(), "b".into(), wanted.to_string()]),
             ),
-            (
-                "getLatestBlockhash",
-                json!({"value": {"blockhash": "x", "lastValidBlockHeight": 1_150}}),
-            ),
+            ("getBlockHeight", json!(1_000)),
         ]);
+        let recent = ledger.blockhash_heights(&wanted).unwrap().unwrap();
         assert_eq!(
-            ledger.blockhash_bound(&Hash::default()).unwrap(),
-            Some(1_150)
+            (recent.block_height, recent.last_valid_block_height),
+            (1_000, 1_148)
         );
+        assert_eq!(recent.blockhash, wanted);
         let calls = node.1.lock().unwrap();
+        assert_eq!(calls[0].1[0], RECENT_BLOCKHASHES);
         assert_eq!(calls[1].1[0]["minContextSlot"], 77);
-        let (lapsed, _) = rpc(vec![(
-            "isBlockhashValid",
-            json!({"context": {"slot": 77}, "value": false}),
+        // A blockhash that the list lacks is no longer accepted: the height is not read.
+        let (lapsed, node) = rpc(vec![("getAccountInfo", listed(&["a".into()]))]);
+        assert_eq!(lapsed.blockhash_heights(&wanted).unwrap(), None);
+        assert_eq!(node.1.lock().unwrap().len(), 1);
+        // An answer without the list is an error, never an acceptance.
+        let (odd, _) = rpc(vec![(
+            "getAccountInfo",
+            json!({"context": {"slot": 77}, "value": null}),
         )]);
-        assert_eq!(lapsed.blockhash_bound(&Hash::default()).unwrap(), None);
+        assert!(odd.blockhash_heights(&wanted).is_err());
     }
 
     #[test]

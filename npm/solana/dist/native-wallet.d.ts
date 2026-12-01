@@ -225,6 +225,20 @@ export interface HeldInstallation extends Installation {
  * An unreadable node throws.
  */
 export declare function installationOnChain(network: string, wallet: string, send?: Send): Promise<HeldInstallation | null>;
+/**
+ * What the finalized bank holds at a wallet's address: nothing (`absent`), an account that is not a wallet's token
+ * account as the rail knows it (`foreign`), or the token account with its owner, its mint, whether it names a delegate
+ * and the installation that this delegate establishes (`installationOnChain`). A delegate that is not the rail's
+ * multisig of an agent and a server establishes none: `delegated` is then true and `installation` null.
+ * An unreadable node throws.
+ */
+export type HeldWallet = 'absent' | 'foreign' | {
+    owner: string;
+    mint: string;
+    delegated: boolean;
+    installation: HeldInstallation | null;
+};
+export declare function walletOnChain(network: string, wallet: string, send?: Send): Promise<HeldWallet>;
 /** Whether owner steps act on the wallet of `installation`, with its agent and server: their delegate is then its delegate. */
 export declare function stepsHold(facts: OwnerStepsFacts, installation: unknown): boolean;
 /**
