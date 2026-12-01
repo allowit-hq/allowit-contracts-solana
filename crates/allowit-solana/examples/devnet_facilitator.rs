@@ -391,16 +391,22 @@ mod common;
 #[cfg(test)]
 mod tests {
     use super::{common::*, *};
-    use allowit_solana::{native::Budget, settlement_service as service};
+    use allowit_solana::native::Budget;
     use solana_hash::Hash;
 
     impl SettlementLedger for Svm {
         fn genesis_hash(&self) -> Result<String> {
             Ok(DEVNET_GENESIS.into())
         }
-        fn blockhash_bound(&self, blockhash: &Hash) -> Result<Option<u64>> {
+        fn blockhash_heights(&self, blockhash: &Hash) -> Result<Option<x402::Recent>> {
             let state = self.0.lock().unwrap();
-            Ok((state.svm.latest_blockhash() == *blockhash).then_some(state.height + 150))
+            Ok(
+                (state.svm.latest_blockhash() == *blockhash).then_some(x402::Recent {
+                    blockhash: *blockhash,
+                    last_valid_block_height: state.height + 150,
+                    block_height: state.height,
+                }),
+            )
         }
         fn simulate(&self, wire: &[u8]) -> Result<Option<String>> {
             let tx: Transaction = wincode::deserialize(wire).unwrap();
@@ -454,7 +460,7 @@ mod tests {
         let fee_payer = host.signer.identity();
         let requirements = json!({
             "scheme": "exact", "network": DEVNET, "amount": units.to_string(), "asset": USDC_DEVNET,
-            "payTo": seller.to_string(), "maxTimeoutSeconds": 60, "extra": {"feePayer": fee_payer},
+            "payTo": seller.to_string(), "maxTimeoutSeconds": 75, "extra": {"feePayer": fee_payer},
         });
         let ata = x402::associated_token_account(seller, &f.wallet.mint);
         let blockhash = f.chain.0.lock().unwrap().svm.latest_blockhash();
@@ -608,7 +614,14 @@ mod tests {
             f.balance(&x402::associated_token_account(&seller, &f.wallet.mint)),
             2 * TOKEN
         );
+        // The seller's retry answers the settlement that landed, with its transaction: nothing
+        // is signed or paid twice.
         let (_, again) = call("POST", "/facilitator/settle", &body);
-        assert_eq!(again["errorReason"], service::DUPLICATE);
+        assert_eq!(again["success"], true, "{again}");
+        assert_eq!(again["transaction"], settled["transaction"]);
+        assert_eq!(
+            f.balance(&x402::associated_token_account(&seller, &f.wallet.mint)),
+            2 * TOKEN
+        );
     }
 }
