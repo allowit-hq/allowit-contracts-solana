@@ -238,6 +238,14 @@ export type HeldWallet = 'absent' | 'foreign' | {
     delegated: boolean;
     installation: HeldInstallation | null;
 };
+/**
+ * Whether the delegate address of `roles` is free for them: no account sits there, or the rail's two-of-two multisig
+ * of exactly their agent and server. An approval names the delegate by its address alone, so an account there with
+ * other signers would get the allowance. An unreadable node throws.
+ */
+export declare function delegateIsTheirs(network: string, roles: Roles, send?: Send): Promise<boolean>;
+/** Whether `facts` are the owner steps of the action `action` of the request. */
+export declare function stepsAre(facts: OwnerStepsFacts, action: string): boolean;
 export declare function walletOnChain(network: string, wallet: string, send?: Send): Promise<HeldWallet>;
 /** Whether owner steps act on the wallet of `installation`, with its agent and server: their delegate is then its delegate. */
 export declare function stepsHold(facts: OwnerStepsFacts, installation: unknown): boolean;
