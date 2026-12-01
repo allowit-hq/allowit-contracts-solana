@@ -156,7 +156,7 @@ fn a_native_payment_settles_once_with_three_signatures() {
     let s = seller();
     let request = s.request(2 * TOKEN, "order 1");
     let identity = address(&s.facilitator).to_string();
-    let verified = Service::new(service::HOURLY_FEE_LAMPORTS)
+    let verified = Service::new()
         .verify_on(&*s.f.chain, DEVNET, &identity, &request, &LIMITS, NOW)
         .unwrap();
     assert_eq!(verified.reply["isValid"], true, "{}", verified.reply);
@@ -166,7 +166,7 @@ fn a_native_payment_settles_once_with_three_signatures() {
         s.f.wallet.token_account().to_string()
     );
 
-    let service = Service::new(service::HOURLY_FEE_LAMPORTS);
+    let service = Service::new();
     let settled = s.settle(&service, &request);
     assert_eq!(settled.outcome, Outcome::Settled, "{}", settled.reply);
     assert_eq!(settled.reply["success"], true);
@@ -198,7 +198,7 @@ fn a_native_payment_settles_once_with_three_signatures() {
 fn a_lost_answer_is_read_by_its_signature_and_only_the_same_bytes_are_sent_again() {
     let s = seller();
     let request = s.request(TOKEN, "order 2");
-    let service = Service::new(service::HOURLY_FEE_LAMPORTS);
+    let service = Service::new();
     s.f.chain.0.lock().unwrap().lose = true;
     let pending = s.settle(&service, &request);
     assert_eq!(pending.outcome, Outcome::Pending, "{}", pending.reply);
@@ -242,7 +242,7 @@ fn a_lost_answer_is_read_by_its_signature_and_only_the_same_bytes_are_sent_again
 #[test]
 fn a_payment_that_outlives_the_sellers_settlement_time_is_refused_before_it_is_signed() {
     let s = seller();
-    let service = Service::new(service::HOURLY_FEE_LAMPORTS);
+    let service = Service::new();
     // The fixture's blockhash is valid for 150 more blocks, 75 seconds of blocks. A seller that
     // allows 60 seconds allows 120 blocks: the payment could land after the seller gave up.
     let mut request = s.request(TOKEN, "order 8");
@@ -281,53 +281,13 @@ fn a_payment_that_outlives_the_sellers_settlement_time_is_refused_before_it_is_s
 }
 
 #[test]
-fn the_hours_budget_does_not_empty_when_a_request_carries_an_earlier_time() {
+fn a_lapsed_blockhash_gives_a_lapse_proof_that_a_retry_reads_again() {
     let s = seller();
-    // A budget of one payment's fee.
-    let service = Service::new(15_001);
-    let settle_at = |request: &Value, now: u64| {
-        service
-            .settle_on(
-                &*s.f.chain,
-                DEVNET,
-                &s.facilitator,
-                request,
-                &LIMITS,
-                now,
-                Duration::ZERO,
-            )
-            .unwrap()
-    };
-    let first = settle_at(&s.request(TOKEN, "order 9"), NOW + 3_600);
-    assert_eq!(first.outcome, Outcome::Settled, "{}", first.reply);
-    // A request whose time was taken in the hour before arrives after it: it counts in the
-    // hour that the budget has reached, which is spent.
-    let late = settle_at(&s.request(TOKEN, "order 10"), NOW);
-    assert_eq!(reason(&late), service::BUDGET_EXHAUSTED);
-    // And it did not move the budget back: the later hour is still spent.
-    let again = settle_at(&s.request(TOKEN, "order 11"), NOW + 3_600);
-    assert_eq!(reason(&again), service::BUDGET_EXHAUSTED);
-    // The next hour has its own budget.
-    let next = settle_at(&s.request(TOKEN, "order 12"), NOW + 7_200);
-    assert_eq!(next.outcome, Outcome::Settled, "{}", next.reply);
-    assert_eq!(s.paid(), 2 * TOKEN);
-}
-
-#[test]
-fn a_lapsed_blockhash_gives_a_lapse_proof_and_returns_the_reserved_fee() {
-    let s = seller();
-    // A budget of one payment's fee.
-    let service = Service::new(15_001);
+    let service = Service::new();
     let request = s.request(TOKEN, "order 3");
     s.f.chain.0.lock().unwrap().lose = true;
     let pending = s.settle(&service, &request);
     assert_eq!(pending.outcome, Outcome::Pending);
-    // The budget holds the reservation while the outcome is unknown.
-    let other = s.request(TOKEN, "order 4");
-    assert_eq!(
-        reason(&s.settle(&service, &other)),
-        service::BUDGET_EXHAUSTED
-    );
     // Still valid: no lapse yet.
     let still = service
         .observe_on(&*s.f.chain, DEVNET, &request, &pending.transaction.unwrap())
@@ -349,7 +309,7 @@ fn a_lapsed_blockhash_gives_a_lapse_proof_and_returns_the_reserved_fee() {
     assert_eq!(lapsed.reply["lapse"]["finalizedBlockHeight"], 1_151);
     assert_eq!(s.paid(), 0);
     // A retry of the lapsed payment reads the same proof with the same transaction: it is
-    // not signed again, and its fee does not come back twice.
+    // not signed again.
     let retried = s.settle(&service, &request);
     assert_eq!(
         (retried.outcome, reason(&retried)),
@@ -357,19 +317,15 @@ fn a_lapsed_blockhash_gives_a_lapse_proof_and_returns_the_reserved_fee() {
     );
     assert_eq!(retried.reply["lapse"], lapsed.reply["lapse"]);
     assert_eq!(retried.reply["transaction"], pending.reply["transaction"]);
-    // The fee came back, once: one next payment fits the budget, and no second one.
+    // Another payment settles beside it.
     let next = s.settle(&service, &s.request(TOKEN, "order 5"));
     assert_eq!(next.outcome, Outcome::Settled, "{}", next.reply);
-    assert_eq!(
-        reason(&s.settle(&service, &s.request(TOKEN, "order 5b"))),
-        service::BUDGET_EXHAUSTED
-    );
 }
 
 #[test]
 fn a_retry_under_other_requirements_gets_no_answer_of_the_first_settlement() {
     let s = seller();
-    let service = Service::new(service::HOURLY_FEE_LAMPORTS);
+    let service = Service::new();
     let request = s.request(TOKEN, "order 13");
     let settled = s.settle(&service, &request);
     assert_eq!(settled.outcome, Outcome::Settled, "{}", settled.reply);
@@ -389,7 +345,7 @@ fn a_retry_under_other_requirements_gets_no_answer_of_the_first_settlement() {
 #[test]
 fn an_open_payment_is_kept_however_long_its_outcome_takes() {
     let s = seller();
-    let service = Service::new(service::HOURLY_FEE_LAMPORTS);
+    let service = Service::new();
     let settle_at = |request: &Value, now: u64| {
         service
             .settle_on(
@@ -419,7 +375,7 @@ fn an_open_payment_is_kept_however_long_its_outcome_takes() {
 #[test]
 fn the_service_refuses_before_it_signs() {
     let s = seller();
-    let service = Service::new(service::HOURLY_FEE_LAMPORTS);
+    let service = Service::new();
     let refused = |request: &Value, limits: &Limits| {
         let settled = service
             .settle_on(
