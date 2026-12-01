@@ -99,8 +99,14 @@ fn vault_fixture(balance: u64) -> VaultFixture {
     fixture(Tier::Standard, balance)
 }
 
+thread_local! {
+    /// The check program of this test's Custom vaults. Each test runs on its own thread.
+    static CHECK: std::cell::Cell<&'static str> = const { std::cell::Cell::new("daily_limits.so") };
+}
+
 /// A Devnet USDC Custom vault that holds `balance`. Its check program is the `daily-limits`
-/// fixture of `sbf-tests/programs/custom-policy`: at most 5 tokens a day.
+/// fixture of `sbf-tests/programs/custom-policy`, at most 5 tokens a day, unless the test
+/// names another one in [`CHECK`].
 fn custom_fixture(balance: u64) -> VaultFixture {
     fixture(Tier::Custom, balance)
 }
@@ -177,7 +183,7 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
     // A Custom vault's code is its check program, at the address of its owner and instance.
     let mut programs = BTreeMap::new();
     if tier == Tier::Custom {
-        let file = deployed("daily_limits.so");
+        let file = deployed(CHECK.get());
         let digest: [u8; 32] = Sha256::digest(std::fs::read(&file).unwrap()).into();
         config.module_digest = digest;
         if created {
@@ -998,6 +1004,36 @@ fn a_signed_vault_payment_fails_on_the_ledger_when_the_payee_no_longer_owns_its_
 /// A Custom vault calls its check program on every payment. The rail names that program in
 /// the payment, and prepares and signs only while the ledger holds the exact code that the
 /// installation names; the check program refuses on chain what the server let through.
+/// The check program of `sbf-tests/programs/authored-policy` is built from a policy source as
+/// an owner writes it, against the rail's on-chain `allowit` crate: the day's two canonical
+/// limits and a cap of its own, read from an owner param through `ok`.
+#[test]
+fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
+    CHECK.set("authored_policy.so");
+    let f = custom_fixture(20 * TOKEN);
+    let i = f.installed();
+    assert_eq!(f.config.kind(), WalletKind::Custom);
+    assert!(f.runtime.resources(&i).unwrap().code_present);
+    let pay = |nonce, units: u64| {
+        let (_, signed) = f.signed(&i, nonce, units * TOKEN);
+        f.runtime.broadcast(&signed, NOW).unwrap();
+        f.runtime.status(&signed).unwrap()
+    };
+    // Four tokens are within the server's five a payment and over the policy's own cap of
+    // three: the policy's typed read of the owner's param runs on the ledger and refuses.
+    assert_eq!(pay(1, 4), Status::Failed);
+    assert_eq!(f.balance(&f.payee), 0);
+    // Three pass the cap and the day's five.
+    assert_eq!(pay(2, 3), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), 3 * TOKEN);
+    // Three more would be six a day: the canonical rule refuses.
+    assert_eq!(pay(3, 3), Status::Failed);
+    // Two more are within the day.
+    assert_eq!(pay(4, 2), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), 5 * TOKEN);
+    assert_eq!(f.balance(&f.vault.token_account()), 15 * TOKEN);
+}
+
 #[test]
 fn a_custom_vault_pays_through_its_check_program_which_refuses_on_chain() {
     let f = custom_fixture(20 * TOKEN);

@@ -32,6 +32,7 @@ jobs:
           cargo fmt --all --check
           (cd programs/test-check && cargo fmt --all --check)
           (cd programs/custom-policy && cargo fmt --all --check)
+          (cd programs/authored-policy && cargo fmt --all --check)
           cargo clippy --locked --all-targets -- -D warnings
       - name: Mollusk tests
         working-directory: sbf-tests
