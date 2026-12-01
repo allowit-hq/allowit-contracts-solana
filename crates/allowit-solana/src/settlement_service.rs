@@ -133,9 +133,13 @@ impl SettlementLedger for Rpc {
     }
 
     /// The ledger lists its recent blockhashes, newest first, in the recent-blockhashes sysvar:
-    /// the entry at index `i` is valid for `MAX_VALID_BLOCKS - i` more blocks. The block height
-    /// is read at or after the bank of that list, so the last valid height is an upper bound.
-    /// A blockhash that the list lacks is no longer accepted.
+    /// the entry at index `i` is valid for `MAX_VALID_BLOCKS - i` more blocks, which is what the
+    /// seller's settlement time is held to. The block height comes from a second read of a
+    /// processed bank, which can be of another fork with a lower height, so the last valid
+    /// height adds [`FORK_MARGIN_BLOCKS`]: it bounds the lapse proof from above, and the reported
+    /// block height is that bound less the blocks to go. A blockhash that the list lacks is no
+    /// longer accepted: that includes one in its last valid block, which is refused one block
+    /// early.
     fn blockhash_heights(&self, blockhash: &Hash) -> Result<Option<x402::Recent>> {
         let listed = self.0.call(
             "getAccountInfo",
@@ -164,10 +168,11 @@ impl SettlementLedger for Rpc {
             )?
             .as_u64()
             .ok_or_else(|| malformed("getBlockHeight"))?;
+        let last_valid_block_height = block_height + left + FORK_MARGIN_BLOCKS;
         Ok(Some(x402::Recent {
             blockhash: *blockhash,
-            last_valid_block_height: block_height + left,
-            block_height,
+            last_valid_block_height,
+            block_height: last_valid_block_height - left,
         }))
     }
 
@@ -189,6 +194,10 @@ impl SettlementLedger for Rpc {
     }
 }
 
+/// Blocks added to a last valid height that was computed from a processed bank: more than the
+/// processed banks of two forks differ by before one of them is finalized. A lapse is then
+/// proven a few seconds later, and never while the payment can land.
+pub const FORK_MARGIN_BLOCKS: u64 = 32;
 /// The sysvar account that lists the ledger's recent blockhashes, newest first.
 const RECENT_BLOCKHASHES: &str = "SysvarRecentB1ockHashes11111111111111111111";
 
@@ -212,6 +221,19 @@ struct Kept {
     authorization: Authorization,
     destination: Address,
     mint: Address,
+    /// The requirements that the payment was admitted for: a retry answers these alone.
+    requirements: Value,
+    /// How the payment ended, once the ledger showed it. An open payment is never forgotten.
+    closed: Option<Closed>,
+}
+
+/// The end of a kept payment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closed {
+    /// The ledger finalized it, paid or failed: every read gives the same answer again.
+    Finalized,
+    /// It lapsed, proven at this finalized block height; its fee went back to the budget once.
+    Lapsed(u64),
 }
 
 #[derive(Default)]
@@ -470,8 +492,12 @@ impl Service {
     fn reserve(&self, admitted: &Admitted, now: u64) -> Result<std::result::Result<(), Reserved>> {
         let hourly_fee = self.hourly_fee;
         self.book(|book| {
-            book.kept
-                .retain(|_, kept| now.saturating_sub(kept.signed_at) < KEEP_SECONDS);
+            // Only a payment that ended is forgotten, an hour after it was signed. One that is
+            // being signed, or whose outcome the ledger has not shown, stays: forgetting it
+            // would let a retry sign it again.
+            book.kept.retain(|_, kept| {
+                kept.closed.is_none() || now.saturating_sub(kept.signed_at) < KEEP_SECONDS
+            });
             let payer = Some(admitted.authorization.payer.clone());
             if let Some(kept) = book.kept.get(&admitted.check.id) {
                 return Err(Reserved::Kept(Box::new(kept.clone())));
@@ -503,6 +529,8 @@ impl Service {
                     authorization: admitted.authorization.clone(),
                     destination: admitted.check.destination,
                     mint: admitted.mint,
+                    requirements: admitted.requirements.clone(),
+                    closed: None,
                 },
             );
             Ok(())
@@ -522,7 +550,21 @@ impl Service {
         }
     }
 
-    /// Give back the fee of `id` and forget it: nothing of it was sent, or it lapsed.
+    /// Record the end of `id`. A lapse gives its fee back to the hour's budget, once.
+    fn close(&self, id: &[u8; 32], end: Closed) -> Result<()> {
+        self.book(|book| {
+            let hour = book.hour;
+            let Some(kept) = book.kept.get_mut(id).filter(|kept| kept.closed.is_none()) else {
+                return;
+            };
+            kept.closed = Some(end);
+            if matches!(end, Closed::Lapsed(_)) && kept.hour == hour {
+                book.spent = book.spent.saturating_sub(u128::from(kept.fee));
+            }
+        })
+    }
+
+    /// Give back the fee of `id` and forget it: nothing of it was signed.
     fn release(&self, id: &[u8; 32]) -> Result<()> {
         self.book(|book| {
             if let Some(kept) = book.kept.remove(id)
@@ -576,13 +618,16 @@ impl Service {
         // A payment that this service already signed is never signed or built again. A second
         // request for it answers what the ledger shows of the first one, with its transaction;
         // one that arrives while the first is being signed is refused as a duplicate.
-        if let Ok((_, wire)) = read(network, request)
+        // Only for the requirements of the first request: the same payment under another
+        // seller's requirements is checked as any request, and that check refuses it.
+        if let Ok((requirements, wire)) = read(network, request)
             && let Ok(message) = message_of(&wire)
             && let Some(kept) = self.book(|book| {
                 book.kept
                     .get(&crate::packets::message_hash(message))
                     .cloned()
             })?
+            && kept.requirements == requirements
         {
             return Ok(self.known(ledger, &kept));
         }
@@ -592,16 +637,21 @@ impl Service {
         };
         if let Err(refusal) = self.reserve(&admitted, now)? {
             return Ok(match refusal {
-                Reserved::Kept(kept) => self.known(ledger, &kept),
+                Reserved::Kept(kept) if kept.requirements == admitted.requirements => {
+                    self.known(ledger, &kept)
+                }
+                Reserved::Kept(kept) => refused(duplicate(&kept)),
                 Reserved::Refused(refusal) => refused(refusal),
             });
         }
         let id = admitted.check.id;
         // The ledger reads of the admission took time: the offer is checked again at the time
         // of the signature, so the key signs no payment of an offer that expired meanwhile.
+        // `now` is a whole second and so is the time that passed: one second is added, so a
+        // fraction never hides the second in which the offer expires.
         if let Err((reason, message)) = offer_open(
             &admitted.requirements,
-            now.saturating_add(started.elapsed().as_secs()),
+            now.saturating_add(started.elapsed().as_secs() + 1),
         ) {
             self.release(&id)?;
             return Ok(refused(Refusal(
@@ -691,6 +741,9 @@ impl Service {
         id: &[u8; 32],
         kept: &Kept,
     ) -> Result<Option<Settled>> {
+        if let Some(Closed::Lapsed(finalized_height)) = kept.closed {
+            return Ok(Some(lapsed(kept, finalized_height)));
+        }
         // A failed read leaves the outcome unknown.
         let Ok(Observation {
             status,
@@ -716,29 +769,10 @@ impl Service {
                 None
             }
             Status::Unknown => {
-                // The lapse proof: a finalized height past the bound and no status.
-                self.release(id)?;
-                let mut reply = settle_reply(
-                    false,
-                    Some((
-                        LAPSED,
-                        "The payment's blockhash expired before the Solana ledger took it; nothing was paid. Sign the payment again with a recent blockhash.",
-                    )),
-                    payer,
-                    Some(&kept.signature),
-                );
-                reply["lapse"] = json!({
-                    "signature": bs58::encode(kept.signature).into_string(),
-                    "lastValidBlockHeight": kept.bound,
-                    "finalizedBlockHeight": finalized_height,
-                });
-                Some(Settled {
-                    reply,
-                    outcome: Outcome::Refused,
-                    authorization: Some(kept.authorization.clone()),
-                    transaction: None,
-                    fee_paid: None,
-                })
+                // The lapse proof: a finalized height past the bound and no status. It is kept:
+                // a retry reads the same proof, and the fee goes back once.
+                self.close(id, Closed::Lapsed(finalized_height))?;
+                Some(lapsed(kept, finalized_height))
             }
             Status::Finalized { failed } => {
                 // A receipt that the node cannot give now is read again later: the transaction
@@ -760,6 +794,7 @@ impl Service {
                 } else {
                     None
                 };
+                self.close(id, Closed::Finalized)?;
                 Some(settled(
                     if reason.is_none() {
                         Outcome::Settled
@@ -771,6 +806,32 @@ impl Service {
                 ))
             }
         })
+    }
+}
+
+/// The answer for a payment that lapsed, with its proof: a finalized height past the last valid
+/// height of its blockhash and no status of its signature.
+fn lapsed(kept: &Kept, finalized_height: u64) -> Settled {
+    let mut reply = settle_reply(
+        false,
+        Some((
+            LAPSED,
+            "The payment's blockhash expired before the Solana ledger took it; nothing was paid. Sign the payment again with a recent blockhash.",
+        )),
+        Some(kept.authorization.payer.as_str()),
+        Some(&kept.signature),
+    );
+    reply["lapse"] = json!({
+        "signature": bs58::encode(kept.signature).into_string(),
+        "lastValidBlockHeight": kept.bound,
+        "finalizedBlockHeight": finalized_height,
+    });
+    Settled {
+        reply,
+        outcome: Outcome::Refused,
+        authorization: Some(kept.authorization.clone()),
+        transaction: None,
+        fee_paid: None,
     }
 }
 
@@ -791,7 +852,7 @@ fn paid(receipt: &Finalized, kept: &Kept) -> bool {
 fn duplicate(kept: &Kept) -> Refusal {
     Refusal(
         DUPLICATE,
-        "This facilitator is settling this payment in another request; send the request again for its outcome.".to_owned(),
+        "This facilitator keeps this payment from another request; send that request again for its outcome.".to_owned(),
         Some(kept.authorization.payer.clone()),
     )
 }
@@ -940,10 +1001,13 @@ mod tests {
             ("getBlockHeight", json!(1_000)),
         ]);
         let recent = ledger.blockhash_heights(&wanted).unwrap().unwrap();
+        // 148 blocks to go, and a bound that allows for a height of another fork.
         assert_eq!(
             (recent.block_height, recent.last_valid_block_height),
-            (1_000, 1_148)
+            (1_032, 1_180)
         );
+        assert_eq!(x402::check_expiry(74, &recent).unwrap(), 1_180);
+        assert!(x402::check_expiry(73, &recent).is_err());
         assert_eq!(recent.blockhash, wanted);
         let calls = node.1.lock().unwrap();
         assert_eq!(calls[0].1[0], RECENT_BLOCKHASHES);

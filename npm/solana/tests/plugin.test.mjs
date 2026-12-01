@@ -296,7 +296,7 @@ test('a step that the server prepared is described instruction by instruction', 
 
 test('an owner step is shown only when every instruction acts on the wallet that its memo names', async () => {
   const later = Math.floor(Date.now() / 1000) + 60;
-  const shown = (payload, expected = installation) => element('owner-sign', {network, step: {action: 'fund', payload, hash: messageHash(unbase64(payload)), expiresAt: later}, summary: [], owner: v.owner, expected}).textContent;
+  const shown = (payload, expected = installation, action = 'fund') => element('owner-sign', {network, step: {action, payload, hash: messageHash(unbase64(payload)), expiresAt: later}, summary: [], owner: v.owner, expected}).textContent;
   const invalid = 'This owner step is invalid.';
   assert.match(shown(await forgedRefill()), /spend up to 7 USDC/);
   // An approval of another delegate on the wallet, or of the wallet's delegate on another token account of the owner.
@@ -307,13 +307,19 @@ test('an owner step is shown only when every instruction acts on the wallet that
   assert.equal(shown(await forgedRefill({memo: `allowit:steps:${v.agent}:${v.recipient}:allowit:owner:fund`})), invalid);
   // The crate's other steps are shown with the wallet and its agent; a recovery names its destination without
   // calling it the owner's.
-  const [stop, recover, close, all] = v.ownerSteps.map(step => shown(step.message));
-  for (const text of [stop, recover, close, all]) assert.ok(text.includes(v.tokenAccount) && text.includes(v.agent), text);
+  // Each step is shown under the action that the rail's runtime gives it, and under no other: a return of tokens is
+  // never signed as a refill. The runtime makes one step for an action, so several steps in one are no action here.
+  const actions = ['pause', 'withdraw', 'close'];
+  const [stop, recover, close] = v.ownerSteps.slice(0, 3).map((step, i) => shown(step.message, installation, actions[i]));
+  for (const step of v.ownerSteps.slice(0, 3)) assert.equal(shown(step.message), invalid);
+  assert.equal(shown((await forgedRefill()), installation, 'withdraw'), invalid);
+  assert.equal(shown((await forgedRefill()), installation, 'refill'), invalid);
+  for (const action of ['fund', ...actions]) assert.equal(shown(v.ownerSteps[3].message, installation, action), invalid);
+  for (const text of [stop, recover, close]) assert.ok(text.includes(v.tokenAccount) && text.includes(v.agent), text);
   assert.match(stop, /Stop the wallet/);
   assert.match(recover, new RegExp(`Move 2\.5 USDC from the wallet ${v.tokenAccount} to the token account ${v.recipient}\.`));
   assert.doesNotMatch(recover, /your token account/);
   assert.match(close, /Close the empty wallet/);
-  assert.match(all, /Stop the wallet.*Move 2\.5 USDC.*Close the empty wallet/);
 });
 
 test('an owner step is shown only for the wallet, the agent and the server of the installation of the request', () => {
@@ -637,6 +643,10 @@ test('with a stated installation an owner step is signed only for the wallet tha
   // multisig of the rail: the host's word does not stand against the network.
   await refused(ledger({...mine, server: v.recipient}, {delegate: walletOf({...mine, server: v.recipient}).delegate}), /differs from the ones shown/);
   await refused(ledger(mine, {delegate: v.recipient}), /differs from the ones shown/);
+  // A stopped wallet whose delegate address holds a multisig of other signers: the approval names the delegate by
+  // its address alone, so that account would get the allowance. Not signed, though the host states the roles.
+  await refused(ledger(mine, {stopped: true, signers: [v.agent, v.recipient]}), /delegate address of this wallet holds an account/);
+  await refused(ledger(mine, {stopped: true, threshold: 1}), /delegate address of this wallet holds an account/);
   // No account, an account that is not the wallet's token account, and a node that cannot be read.
   await refused(node({getAccountInfo: {context: {slot: 10}, value: null}}), /does not exist on the network/);
   await refused(ledger(mine, {state: 2}), /not this wallet's token account/);
