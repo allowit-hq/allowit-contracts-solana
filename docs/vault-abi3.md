@@ -50,7 +50,10 @@ Owner instructions never call the check program. Agent and server never act alon
 - A deposit is an SPL Token transfer into the vault's token account, which the program does not see. The
   rail's deposit therefore carries, before the transfer, `Recover { amount: 0 }` to the owner's token
   account: the program loads the state of this owner and instance, takes the owner's signature and moves
-  nothing. The deposit fails with it when the state is closed. A creation's first deposit follows Initialize
+  nothing. The deposit fails with it when the state is closed. The check binds the vault's address, which is
+  of the owner and the instance, and no version: a vault that its owner closed and created again, or whose
+  roles its owner changed, takes the deposit. Each of those steps is the owner's own, and the owner can take
+  the deposit back. A creation's first deposit follows Initialize
   in the same transaction and needs no second check.
 
 ## Account order

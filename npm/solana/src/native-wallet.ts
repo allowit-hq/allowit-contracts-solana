@@ -437,6 +437,24 @@ export async function installationOnChain(network: string, wallet: string, send?
  * An unreadable node throws.
  */
 export type HeldWallet = 'absent' | 'foreign' | {owner: string; mint: string; delegated: boolean; installation: HeldInstallation | null};
+/**
+ * Whether the delegate address of `roles` is free for them: no account sits there, or the rail's two-of-two multisig
+ * of exactly their agent and server. An approval names the delegate by its address alone, so an account there with
+ * other signers would get the allowance. An unreadable node throws.
+ */
+export async function delegateIsTheirs(network: string, roles: Roles, send?: Send): Promise<boolean> {
+  const held = await account(network, walletOf(roles).delegate, send);
+  return !held || (held.owner === TOKEN_PROGRAM && isDelegate(held.data, roles.agent, roles.server));
+}
+/**
+ * The owner steps that each action of the rail's runtime makes: one step, of one kind. A transaction under one of
+ * these actions that does anything else is not that action.
+ */
+const NATIVE_ACTIONS: Readonly<Record<string, OwnerStepFact['kind']>> = {fund: 'approve', pause: 'stop', withdraw: 'recover', close: 'close'};
+/** Whether `facts` are the owner steps of the action `action` of the request. */
+export function stepsAre(facts: OwnerStepsFacts, action: string): boolean {
+  return Object.hasOwn(NATIVE_ACTIONS, action) && facts.steps.length === 1 && facts.steps[0].kind === NATIVE_ACTIONS[action];
+}
 export async function walletOnChain(network: string, wallet: string, send?: Send): Promise<HeldWallet> {
   if (!address(wallet)) return 'foreign';
   const held = await account(network, wallet, send);

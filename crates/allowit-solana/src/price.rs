@@ -16,8 +16,10 @@
 //! - **A quote is not depth.** `price` and `paid` are what the program's `PreviewRedeem`
 //!   computes, with the program's rounding (down). `depth` is the amount that the vault can
 //!   redeem in that bank: the asked shares when the price is inside the band, the redeem pays
-//!   more than nothing and the vault's asset account holds what it pays; zero otherwise.
-//!   `vault.executable` says which, and `vault.reserves` what the asset account holds.
+//!   more than nothing, the vault's asset account holds what it pays, that many shares exist
+//!   and, when a holder is named, the holder has them; zero otherwise. `vault.executable` says
+//!   which, `vault.reserves` what the asset account holds and `vault.shareSupply` the shares
+//!   that exist.
 //!
 //! Prices are units of the vault's asset for each share, in display units, scaled by [`SCALE`].
 //! The observation has the shape of the vault observation of the other rails, so a host reads
@@ -47,6 +49,8 @@ pub const STATE_LEN: usize = 148;
 pub const VAULT_SEED: &[u8] = b"allowit-test-vault";
 /// The first seed of a test vault's share mint; the state follows.
 pub const SHARES_SEED: &[u8] = b"shares";
+/// The size of an SPL Token mint.
+const MINT_LEN: usize = 82;
 /// The size of an SPL Token account.
 const TOKEN_ACCOUNT_LEN: usize = 165;
 /// Most decimals of a price read: ten to their power fits 64 bits.
@@ -162,6 +166,8 @@ pub struct Observation {
     pub inside: bool,
     /// What the vault's asset account holds in the observed bank, in asset base units.
     pub reserves: u64,
+    /// The share units that exist in the observed bank: the supply of the share mint.
+    pub share_supply: u64,
     /// The slot of the finalized bank that every account of the observation was read from.
     pub slot: u64,
     /// The holder's share units and what redeeming them pays now.
@@ -172,9 +178,14 @@ pub struct Observation {
 
 impl Observation {
     /// Whether the vault can redeem `shares` in the observed bank: the program refuses a redeem
-    /// that pays nothing and one that pays more than its asset account holds.
+    /// that pays nothing and one that pays more than its asset account holds, and nobody can
+    /// burn more shares than exist, or than the named holder has.
     pub fn executable(&self) -> bool {
-        self.inside && self.paid > 0 && self.reserves >= self.paid
+        self.inside
+            && self.paid > 0
+            && self.reserves >= self.paid
+            && self.share_supply >= self.shares
+            && self.held.is_none_or(|(held, _)| held >= self.shares)
     }
 
     pub fn to_json(&self) -> Value {
@@ -196,6 +207,7 @@ impl Observation {
                 "shares": self.shares.to_string(),
                 "paid": self.paid.to_string(),
                 "reserves": self.reserves.to_string(),
+                "shareSupply": self.share_supply.to_string(),
                 "executable": self.executable(),
                 "program": v.program.to_string(),
                 "slot": self.slot,
@@ -266,7 +278,7 @@ pub fn observe_vault(
     let named = decode(&first)?;
     let asset_account = associated_token_account(vault, &named.asset_mint);
     let share_account = holder.map(|holder| associated_token_account(holder, &named.share_mint));
-    let mut addresses = vec![*vault, asset_account];
+    let mut addresses = vec![*vault, asset_account, named.share_mint];
     addresses.extend(share_account);
     // One finalized bank for the state, the reserves and the holder's shares.
     let (slot, accounts) = chain.accounts_of_one_bank(&addresses).map_err(gave)?;
@@ -283,6 +295,23 @@ pub fn observe_vault(
         .and_then(|account| token_amount(account, &state.asset_mint, vault))
         .ok_or_else(|| {
             format!("{asset_account} is not the asset account of the test vault {vault}")
+        })?;
+    // The share mint: an initialized SPL Token mint whose authority is the vault's state.
+    let share_supply = accounts[2]
+        .as_ref()
+        .filter(|mint| {
+            mint.owner == TOKEN_PROGRAM
+                && mint.data.len() == MINT_LEN
+                && mint.data[..4] == [1, 0, 0, 0]
+                && key(&mint.data, 4) == *vault
+                && mint.data[45] == 1
+        })
+        .map(|mint| u64::from_le_bytes(mint.data[36..44].try_into().expect("8 bytes")))
+        .ok_or_else(|| {
+            format!(
+                "{} is not the share mint of the test vault {vault}",
+                state.share_mint
+            )
         })?;
     let code = asset_code(network, &state.asset_mint);
     if let Some(to) = to
@@ -317,7 +346,7 @@ pub fn observe_vault(
     };
     let held = match (holder, share_account) {
         (Some(holder), Some(at)) => {
-            let held = match accounts[2].as_ref() {
+            let held = match accounts[3].as_ref() {
                 None => 0,
                 Some(account) => {
                     token_amount(account, &state.share_mint, holder).ok_or_else(|| {
@@ -346,6 +375,7 @@ pub fn observe_vault(
         paid,
         inside,
         reserves,
+        share_supply,
         slot,
         held,
         observed_at,
@@ -518,6 +548,18 @@ mod tests {
         }
         Rpc(Arc::new(Bank(Node(accounts))))
     }
+    /// The share mint of the recorded vault with `supply` share units.
+    fn shares(supply: u64) -> (&'static str, Value) {
+        let (address, owner, data) = recorded();
+        let vault = TestVault::decode(&address, &owner, &data).unwrap();
+        let mut mint = vec![0; MINT_LEN];
+        mint[..4].copy_from_slice(&[1, 0, 0, 0]);
+        mint[4..36].copy_from_slice(address.as_ref());
+        mint[36..44].copy_from_slice(&supply.to_le_bytes());
+        mint[44] = vault.share_decimals;
+        mint[45] = 1;
+        account(&vault.share_mint, &TOKEN_PROGRAM, &mint)
+    }
     /// The vault's asset account with `amount` base units of USDC.
     fn reserves(vault: &Address, amount: u64) -> (&'static str, Value) {
         let mint: Address = USDC_DEVNET.parse().unwrap();
@@ -560,6 +602,7 @@ mod tests {
         let chain = node(vec![
             account(&address, &owner, &data),
             reserves(&address, 5_000_000),
+            shares(10_000_000),
         ]);
         let observe = |to, shares, band| {
             observe_vault(&chain, DEVNET, &owner, &address, to, shares, band, None)
@@ -610,6 +653,7 @@ mod tests {
             node(vec![
                 account(&address, &owner, &data),
                 reserves(&address, amount),
+                shares(10_000_000),
             ])
         };
         let observe = |chain: &Rpc, shares| {
@@ -632,6 +676,16 @@ mod tests {
         let nothing = observe(&with(5_000_000), Some(1));
         assert_eq!(nothing.paid, 0);
         assert_eq!(nothing.to_json()["depth"], "0");
+        // Assets that someone sent to the vault while no share exists: nothing can be redeemed.
+        let unissued = node(vec![
+            account(&address, &owner, &data),
+            reserves(&address, 5_000_000),
+            shares(0),
+        ]);
+        let seen = observe(&unissued, None);
+        assert!(!seen.executable());
+        assert_eq!(seen.to_json()["vault"]["shareSupply"], "0");
+        assert_eq!(seen.to_json()["depth"], "0");
         // Without the vault's asset account in the bank, nothing is observed.
         let bare = node(vec![account(&address, &owner, &data)]);
         let error =
@@ -645,6 +699,7 @@ mod tests {
         let chain = node(vec![
             account(&address, &owner, &data),
             reserves(&address, 5_000_000),
+            shares(10_000_000),
         ]);
         // The account names its own program truthfully, and the host approved another one.
         let approved = Address::from([7; 32]);
@@ -692,6 +747,7 @@ mod tests {
         let chain = node(vec![
             account(&address, &owner, &data),
             reserves(&address, 5_000_000),
+            shares(10_000_000),
             account(&at, &TOKEN_PROGRAM, &token),
         ]);
         let observe = |chain: &Rpc| {
@@ -710,12 +766,19 @@ mod tests {
         let seen = observe(&chain);
         assert_eq!(seen.held, Some((6_000_000, 5_640_000)));
         assert_eq!(seen.to_json()["vault"]["heldValue"], "5640000");
+        // The holder has the one share that is asked: it can be redeemed.
+        assert!(seen.executable());
         // A holder without a share account holds none.
         let chain = node(vec![
             account(&address, &owner, &data),
             reserves(&address, 5_000_000),
+            shares(10_000_000),
         ]);
-        assert_eq!(observe(&chain).held, Some((0, 0)));
+        let none = observe(&chain);
+        assert_eq!(none.held, Some((0, 0)));
+        // A holder without the asked shares cannot redeem them: quoted, with no depth.
+        assert!(!none.executable());
+        assert_eq!(none.to_json()["depth"], "0");
     }
 
     #[test]
