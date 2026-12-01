@@ -232,6 +232,10 @@ test('a step holds only for the token and the standard rules that the host state
   assert.ok(!vaultStepHolds(create, 'create_wallet', installation, valued('destinations', [v.agent, v.recipient])));
   assert.ok(!vaultStepHolds(create, 'create_wallet', installation, valued('destinations', [v.recipient])));
   assert.ok(!vaultStepHolds(create, 'create_wallet', installation, valued('operations', '*')));
+  // A reviewed list with a hole is no list of the stored values, and neither are rule names with a hole.
+  assert.ok(!vaultStepHolds(create, 'create_wallet', installation, valued('destinations', new Array(2))));
+  assert.ok(!vaultStepHolds(create, 'create_wallet', installation, valued('operations', new Array(1))));
+  assert.ok(!vaultStepHolds(create, 'create_wallet', installation, {...reviewed, rules: new Array(5)}));
   assert.ok(!vaultStepHolds(create, 'create_wallet', installation, valued('tokens', [v.mint])));
   assert.ok(!vaultStepHolds(update, 'update_params', installation, {...reviewedUpdate, params: {...reviewedUpdate.params, operations: ['transfer']}}));
   assert.ok(!vaultStepHolds(update, 'update_params', installation, {...reviewedUpdate, params: {...reviewedUpdate.params, daily_spending_limit: '9000000'}}));

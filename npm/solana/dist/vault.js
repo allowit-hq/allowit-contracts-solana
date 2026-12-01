@@ -328,14 +328,15 @@ function sameValue(stored, reviewed) {
         return statedUnits(reviewed) === stored.value;
     if (stored.value === '*')
         return reviewed === '*';
-    return Array.isArray(reviewed) && reviewed.length === stored.value.length && reviewed.every((item, i) => item === stored.value[i]);
+    // The stored list is walked, not the reviewed one: `every` of an array with holes skips them.
+    return Array.isArray(reviewed) && reviewed.length === stored.value.length && stored.value.every((item, i) => Object.hasOwn(reviewed, i) && reviewed[i] === item);
 }
 /**
  * Whether the policy that a step stores is the reviewed one: exactly the rules `rules`, by their canonical names and
  * in their order, each with its value of `params`, and no value that names no stored rule.
  */
 function policyIsReviewed(policy, rules, params) {
-    if (!Array.isArray(rules) || rules.length !== policy.rules.length || policy.params.length !== policy.rules.length
+    if (!Array.isArray(rules) || rules.length !== policy.rules.length || !policy.rules.every((_, i) => Object.hasOwn(rules, i) && typeof rules[i] === 'string') || policy.params.length !== policy.rules.length
         || !params || typeof params !== 'object' || Array.isArray(params))
         return false;
     const values = params;
