@@ -350,25 +350,34 @@ export function statesInstallation(value) {
  * An unreadable node throws.
  */
 export async function installationOnChain(network, wallet, send) {
+    const held = await walletOnChain(network, wallet, send);
+    return typeof held === 'object' ? held.installation : null;
+}
+export async function walletOnChain(network, wallet, send) {
     if (!address(wallet))
-        return null;
+        return 'foreign';
     const held = await account(network, wallet, send);
-    if (!held || held.owner !== TOKEN_PROGRAM || held.data.length !== TOKEN_ACCOUNT_LEN
-        || !equal(held.data.subarray(72, 76), Uint8Array.of(1, 0, 0, 0)))
-        return null;
+    if (!held)
+        return 'absent';
+    if (held.owner !== TOKEN_PROGRAM || held.data.length !== TOKEN_ACCOUNT_LEN)
+        return 'foreign';
     const [mint, owner, delegate] = [base58(held.data.subarray(0, 32)), base58(held.data.subarray(32, 64)), base58(held.data.subarray(76, 108))];
     // The wallet's token account as the rail knows it: initialized, not frozen, and closable by its owner alone.
     if (!isTokenAccount(held.data, mint, owner))
-        return null;
+        return 'foreign';
+    const delegated = equal(held.data.subarray(72, 76), Uint8Array.of(1, 0, 0, 0));
+    const none = { owner, mint, delegated, installation: null };
+    if (!delegated)
+        return none;
     const signers = await account(network, delegate, send);
     if (!signers || signers.owner !== TOKEN_PROGRAM || signers.data.length !== MULTISIG_LEN
         || signers.data[0] !== 2 || signers.data[1] !== 2 || signers.data[2] !== 1)
-        return null;
+        return none;
     const [agent, server] = [base58(signers.data.subarray(3, 35)), base58(signers.data.subarray(35, 67))];
     if (!canSign(agent) || !canSign(server) || agent === server)
-        return null;
+        return none;
     const own = walletOf({ owner, mint, agent, server });
-    return own.tokenAccount === wallet && own.delegate === delegate ? { wallet, agent, server, owner, mint } : null;
+    return own.tokenAccount === wallet && own.delegate === delegate ? { ...none, installation: { wallet, agent, server, owner, mint } } : none;
 }
 /** Whether owner steps act on the wallet of `installation`, with its agent and server: their delegate is then its delegate. */
 export function stepsHold(facts, installation) {

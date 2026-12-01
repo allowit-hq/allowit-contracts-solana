@@ -51,7 +51,12 @@ policy approval is held to an installation: the wallet with its agent and its se
 two places.
 
 - The host states it in `data.expected` (`{wallet, agent, server}`). A step or an approval that names another wallet,
-  agent or server is not shown. An `expected` that names only part of an installation is refused.
+  agent or server is not shown. An `expected` that names only part of an installation is refused. The host names the
+  roles; the network still names the holder. Right before the wallet signs, the element reads the wallet from the
+  finalized bank (`walletOnChain`): the token account must belong to the account that signs and hold the named token,
+  and a delegate that it names must be the stated agent's and server's. A wallet without a delegate (stopped, or
+  never approved) passes on the host's word, which is all that names its server. A transaction acts on an account that
+  exists; only an approval message may come before the account does.
 - The host states none. The element shows the agent and the server that the step names and, right before the wallet
   signs, reads the wallet from the finalized bank (`installationOnChain`): the wallet's token account names its
   delegate, and that delegate must be the rail's two-of-two multisig of exactly that agent and that server. A step
@@ -62,6 +67,17 @@ two places.
 
 A setup shows its server too. It is held to a stated installation, and on a wallet that the network already holds with
 a delegate it must name that delegate's agent and server: a setup never moves a wallet's allowance to another server.
+A wallet that exists and names no agent and server on the network (it is stopped, or its delegate is not the rail's
+multisig) gives no word on its server: its setup is signed only when the host states the installation. The account at
+the wallet's address must be the token account of the account that signs and of the setup's token.
+
+A policy approval is held to the review on both paths: `data.expected.sourceHash` and `data.expected.paramsHash`, the
+hashes of the reviewed source and values, are required, and the approval must name exactly them. `policyId` is
+compared when the host states it.
+
+What this does not complete: the SDK's `approval.holds` and refill hooks must pass the installation to the rail, and
+the app must pass it and the hashes as `expected` (TASK-1368). Until the hosts do, the app's approval and refill on
+this rail are refused, and no owner journey has run in a browser wallet on Devnet.
 
 The network is read before the signature, and the ledger takes the transaction after it. An approval states the
 delegate that it approves and no condition on the one before, so a stop or a change of the delegate that lands in
