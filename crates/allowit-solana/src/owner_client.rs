@@ -261,9 +261,7 @@ pub fn setup(cx: &Context<'_>, r: Setup<'_>) -> Result<Value> {
             "Setup server differs from independently configured authority",
         ));
     }
-    // The caller's own values are checked before the owner is asked for any signature. An
-    // allowance without the asset that the owner confirmed is refused among them.
-    r.confirmed_asset()?;
+    // The caller's own values are checked before the owner is asked for any signature.
     let address = |text: &str, what: &str| -> Result<Address> {
         keys::signer_identity(&keys::public_key(text)?)
             .map_err(|_| Error::usage(format!("The {what} is not a key that can sign")))?;
@@ -710,11 +708,11 @@ mod tests {
         let (owner, agent, server) = (Owner(key(1)), key(2), key(3));
         let store = || panic!("no journal is opened");
         let clock = || panic!("the owner is not signed in");
-        let run_with = |authority: &str,
-                        agent: &str,
-                        named: &str,
-                        amount: Option<&str>,
-                        asset: Option<&NativeWalletAsset>| {
+        let confirmed = NativeWalletAsset {
+            symbol: "USDC".into(),
+            issuer: Some(USDC_DEVNET.into()),
+        };
+        let run = |authority: &str, agent: &str, named: &str| {
             let authority =
                 ServerAuthority::validated(DEVNET, "http://localhost:8080", authority).unwrap();
             let cx = Context {
@@ -737,14 +735,11 @@ mod tests {
                     server: named,
                     request_id: "setup-001",
                     fee_per_operation: "0",
-                    amount,
-                    asset,
+                    amount: None,
+                    asset: &confirmed,
                 },
             )
             .unwrap_err()
-        };
-        let run = |authority: &str, agent: &str, named: &str| {
-            run_with(authority, agent, named, None, None)
         };
         let (owner_id, agent_id, server_id) = (
             owner.0.identity().to_owned(),
@@ -758,16 +753,6 @@ mod tests {
         run(&server_id, &server_id, &server_id);
         run(&server_id, &agent_id, &agent_id);
         run(&server_id, "not-a-key", &server_id);
-        // An allowance without the asset that the owner confirmed is no quantity that an owner
-        // confirmed: Core's rule refuses it with the caller's other values.
-        let refused = run_with(&server_id, &agent_id, &server_id, Some("20"), None);
-        assert_eq!(
-            (refused.code, refused.message.as_str()),
-            (
-                2,
-                "A setup that funds the wallet names the asset of its amount"
-            )
-        );
     }
 
     /// The setup approves an allowance only in the asset that the owner confirmed: the
@@ -782,7 +767,7 @@ mod tests {
             symbol: symbol.into(),
             issuer: mint.map(Into::into),
         };
-        let check = |amount: Option<&str>, asset: Option<&NativeWalletAsset>| {
+        let check = |amount: Option<&str>, asset: &NativeWalletAsset| {
             confirm_asset(
                 &Setup {
                     agent: &agent,
@@ -796,10 +781,8 @@ mod tests {
             )
         };
         let usdc = asset("USDC", Some(USDC_DEVNET));
-        check(Some("20"), Some(&usdc)).unwrap();
-        check(None, Some(&usdc)).unwrap();
-        // A setup that approves no allowance and whose owner confirmed no asset is not compared.
-        check(None, None).unwrap();
+        check(Some("20"), &usdc).unwrap();
+        check(None, &usdc).unwrap();
         // Another mint of the same code, another code of the same mint, and no mint.
         for other in [
             asset("USDC", Some(&agent)),
@@ -807,7 +790,7 @@ mod tests {
             asset("USDC", None),
         ] {
             for amount in [Some("20"), None] {
-                let refused = check(amount, Some(&other)).unwrap_err();
+                let refused = check(amount, &other).unwrap_err();
                 assert_eq!(refused.api_code.as_deref(), Some("asset_mismatch"));
                 assert!(
                     refused.message.starts_with(&format!(
