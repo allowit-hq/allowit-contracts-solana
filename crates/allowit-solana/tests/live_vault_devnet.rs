@@ -432,7 +432,7 @@ fn a_standard_vault_lives_its_whole_life_on_devnet() {
         owner_step(&runtime, &owner, &close, "close"),
         Status::Confirmed
     );
-    assert!(retry(|| runtime.wallet_closed(&imported)));
+    assert!(retry(|| runtime.wallet_closed(&imported, 0)).is_some());
     // The 0.05 paid back and the 0.15 that the close returned: all 0.2 of the creation.
     assert_eq!(tokens(&ledger, &owner_ata), before + USDC / 5);
 }
@@ -482,7 +482,7 @@ fn the_vault_of_an_interrupted_run_closes() {
         }
     };
     let installed = install(run);
-    if retry(|| runtime.wallet_closed(&installed)) {
+    if retry(|| runtime.wallet_closed(&installed, 0)).is_some() {
         println!("the vault of run {run} is closed already");
         return;
     }
@@ -491,5 +491,5 @@ fn the_vault_of_an_interrupted_run_closes() {
         owner_step(&runtime, &owner, &close, "close"),
         Status::Confirmed
     );
-    assert!(retry(|| runtime.wallet_closed(&installed)));
+    assert!(retry(|| runtime.wallet_closed(&installed, 0)).is_some());
 }
