@@ -1,18 +1,13 @@
+import type { OwnerStep } from '@allowit/core';
 import { base64 } from '../bytes.js';
 import { readMessage } from '../message.js';
 import { type OwnerStepsFacts } from '../native-wallet.js';
 import { type Data } from './base.js';
 /**
- * An owner step. For a transaction, `payload` is the base64 text of its message and `hash` the SHA-256 of that
- * message; for a policy approval, `payload` is the base64 text of the approval message.
+ * An owner step is Core's contract. On this rail, for a transaction, `payload` is the base64 text of its message and
+ * `hash` the SHA-256 of that message; for a policy approval, `payload` is the base64 text of the approval message.
  */
-export interface OwnerStep {
-    action: string;
-    payload: string;
-    hash: string;
-    expiresAt: number;
-    explorer?: string | null;
-}
+export type { OwnerStep };
 export declare function ownerStep(value: unknown): OwnerStep | null;
 /**
  * The message of a transaction step, or null: the payload must be a legacy message that only its fee payer signs and

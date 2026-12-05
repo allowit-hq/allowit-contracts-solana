@@ -139,6 +139,8 @@ fn the_server_offers_the_native_wallet_on_devnet_and_signs_an_owner_in() {
         agent: agent.identity().into(),
         server: identity.into(),
         route: Route::Native,
+        tier: None,
+        rules: Vec::new(),
         mint: allowit_solana::USDC_DEVNET.into(),
         asset_symbol: "USDC".into(),
         decimals: 6,

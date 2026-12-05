@@ -306,6 +306,8 @@ pub fn installation(network: &str, wallet: &Wallet, found: &Template) -> Result<
         agent: wallet.agent.to_string(),
         server: wallet.server.to_string(),
         route: Route::Native,
+        tier: None,
+        rules: Vec::new(),
         mint: found.mint.clone(),
         asset_symbol: found.symbol.clone(),
         decimals: found.decimals,
@@ -524,6 +526,11 @@ pub fn fund(
     if config.network != network {
         return Err(Error::config(
             "The installation belongs to another network than this request",
+        ));
+    }
+    if config.route == crate::config::Route::Vault {
+        return Err(Error::unsupported(
+            "A Simple or Standard vault is funded by the owner's deposit step, which the server prepares; this client refills Native wallets only",
         ));
     }
     let wallet = config.roles()?;
