@@ -217,6 +217,18 @@ impl Runtime {
         }
     }
 
+    /// `config` is an installation of this runtime's network. The addresses of a wallet's buffer
+    /// and check program are the same on every network, so what another network's ledger holds
+    /// there says nothing of this wallet.
+    fn on_this_network(&self, config: &WalletConfig) -> Result<()> {
+        if config.network != self.network {
+            return Err(Error::config(
+                "The installation belongs to another network than this runtime",
+            ));
+        }
+        Ok(())
+    }
+
     /// The instructions that deploy a Custom vault's check program before its vault is created:
     /// none for another kind, and none where the ledger already holds the program as the
     /// installation names it. The code comes from the buffer of the wallet's server and
@@ -227,6 +239,7 @@ impl Runtime {
     /// returns them to the server, which paid them to hold the code: the owner pays the
     /// program's deposit, and the server only the fees of its writes.
     pub fn check_program_deployment(&self, config: &WalletConfig) -> Result<Vec<Instruction>> {
+        self.on_this_network(config)?;
         if config.kind() != WalletKind::Custom {
             return Ok(Vec::new());
         }
@@ -303,6 +316,7 @@ impl Runtime {
         config: &WalletConfig,
         code: &[u8],
     ) -> Result<Vec<Vec<Instruction>>> {
+        self.on_this_network(config)?;
         if config.kind() != WalletKind::Custom {
             return Err(Error::usage("Only a Custom wallet has a check program"));
         }

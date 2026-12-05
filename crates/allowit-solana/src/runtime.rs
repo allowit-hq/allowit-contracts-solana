@@ -511,7 +511,7 @@ impl Runtime {
     /// The ledger's endpoint serves this runtime's network: the network's id is the head of its
     /// genesis hash. An endpoint of another network decides nothing of a step and gets no signed
     /// bytes. A read that fails is the caller's to classify.
-    fn endpoint_network(&self) -> Result<()> {
+    pub(crate) fn endpoint_network(&self) -> Result<()> {
         crate::owner::endpoint_network(&*self.chain, self.network)
     }
 

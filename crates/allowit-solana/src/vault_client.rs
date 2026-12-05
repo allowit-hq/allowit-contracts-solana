@@ -244,6 +244,10 @@ pub fn check_creation(config: &WalletConfig, units: u64, message: &[u8]) -> Resu
 /// server. The owner's client reads the buffer itself, so the server chooses neither the code
 /// nor an amount. Where the ledger already holds the program as the installation names it, the
 /// creation deploys nothing.
+///
+/// The runtime must be of the installation's network, and its endpoint is asked for its network
+/// before the read. The buffer's address is the same on every network: a buffer with the same
+/// code and more lamports on another network would make the owner return those lamports here.
 pub fn check_custom_creation(
     runtime: &crate::runtime::Runtime,
     config: &WalletConfig,
@@ -253,6 +257,12 @@ pub fn check_custom_creation(
     if config.kind() != WalletKind::Custom {
         return Err(Error::usage("Only a Custom wallet deploys a check program"));
     }
+    if config.network != runtime.network {
+        return Err(Error::config(
+            "The installation belongs to another network than this runtime",
+        ));
+    }
+    runtime.endpoint_network()?;
     creation_is(
         config,
         units,

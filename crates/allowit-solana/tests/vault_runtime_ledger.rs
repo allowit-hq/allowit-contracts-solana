@@ -1582,6 +1582,24 @@ fn the_server_writes_the_buffer_in_pieces_and_the_creation_returns_its_deposit()
                 .message
                 .contains("its instructions differ")
         );
+        // The buffer's address is the same on every network, and there the server could give
+        // the buffer more lamports for the owner to return here. An installation of another
+        // network than the runtime's, and an endpoint of another network, are refused before
+        // anything is read or compared.
+        let mut elsewhere = f.config.clone();
+        elsewhere.network = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp".into();
+        for refused in [
+            check_custom_creation(&f.runtime, &elsewhere, 0, &message).map(|_| ()),
+            f.runtime.check_program_deployment(&elsewhere).map(|_| ()),
+            f.runtime.check_buffer_upload(&elsewhere, &code).map(|_| ()),
+        ] {
+            assert!(refused.unwrap_err().message.contains("another network"));
+        }
+        f.chain.0.lock().unwrap().genesis = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d".into();
+        let refused = check_custom_creation(&f.runtime, &f.config, 0, &message).unwrap_err();
+        assert!(refused.config && refused.message.contains("serves another network"));
+        f.chain.0.lock().unwrap().genesis = DEVNET_GENESIS.into();
+        check_custom_creation(&f.runtime, &f.config, 0, &message).unwrap();
         // A Standard wallet deploys no check program.
         let standard = vault_fixture(0);
         assert!(check_custom_creation(&standard.runtime, &standard.config, 0, &message).is_err());
