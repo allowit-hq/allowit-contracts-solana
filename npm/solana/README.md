@@ -44,8 +44,11 @@ signature. A wallet that changes the transaction, for example by adding its own 
 `wallet_signed_other_transaction` and nothing is reported as signed. The signed payload is the base64 text of the whole
 signed transaction, which is what the server's `native/owner/submit` reads.
 
-`wallet-sign-in` signs only a CAIP-122 message whose first line names the current site and whose second line is the
-wallet account. The signature is the wallet's Ed25519 signature over the message bytes, as base64 text.
+`wallet-sign-in` signs only the server's whole sign-in message: the current site's host, the wallet account, the
+sign-in statement, the site's origin, version 1, a nonce and the two times, with no other text, and only inside its
+time (five minutes at most). The check (`signInAccount` in `sign-in.ts`) runs before the wallet opens: for any other
+text the wallet gets no request. The wallet's account must then be the account that the message names. The signature
+is the wallet's Ed25519 signature over the message bytes, as base64 text.
 
 ### Native wallet
 
