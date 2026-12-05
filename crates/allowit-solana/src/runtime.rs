@@ -912,8 +912,10 @@ impl RuntimeProvider for Runtime {
             Seen::Finalized { failed: false } => Status::Confirmed,
             Seen::Finalized { failed: true } => Status::Failed,
             Seen::Pending => Status::Submitted,
-            // The lapse: the bytes never ran and can no longer run.
+            // The lapse: the bytes never ran and can no longer run. What an endpoint of another
+            // network lacks proves none.
             Seen::Unknown if seen.finalized_height > doc.prepared.last_valid_block_height => {
+                self.endpoint_network()?;
                 Status::Prepared
             }
             Seen::Unknown => Status::SubmissionUnknown,
@@ -952,6 +954,8 @@ impl RuntimeProvider for Runtime {
         if self.chain.bank()?.height <= doc.last_valid_block_height {
             return Ok(false);
         }
+        // The heights and the history of another network's endpoint prove no lapse.
+        self.endpoint_network()?;
         let since = doc.created_at.saturating_sub(HISTORY_CLOCK_MARGIN_SECS);
         let _ = wallet;
         for signature in self.chain.history(&doc.config.token_account()?, since)? {
@@ -1270,7 +1274,8 @@ impl RuntimeProvider for Runtime {
             ));
         }
         match account {
-            None => Ok(Some(height)),
+            // An account that another network's endpoint lacks is no closed wallet.
+            None => self.endpoint_network().map(|()| Some(height)),
             // A vault's account is checked as every read of a vault checks it.
             Some(_) if config.route == Route::Vault => self.vault_held(&config).map(|_| None),
             Some(account) => Self::held_in(&wallet, &account).map(|_| None),

@@ -381,6 +381,12 @@ fn a_lost_payment_stays_unknown_until_its_blockhash_lapses() {
         Status::SubmissionUnknown
     );
     f.chain.0.lock().unwrap().height = 1_151;
+    // What an endpoint of another network lacks proves no lapse of the payment: its heights
+    // are other heights, and the wallet has no history there.
+    f.chain.0.lock().unwrap().genesis = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d".into();
+    assert!(f.runtime.status(&signed).unwrap_err().config);
+    assert!(f.runtime.lapsed(&prepared).unwrap_err().config);
+    f.chain.0.lock().unwrap().genesis = DEVNET_GENESIS.into();
     assert_eq!(f.runtime.status(&signed).unwrap(), Status::Prepared);
     assert!(f.runtime.lapsed(&prepared).unwrap());
     assert_eq!(f.balance(&f.payee), 0);
@@ -578,6 +584,10 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
     // The wallet is closed at the height of the read, for a caller that knows it at that height
     // or before; a read of an earlier height than the caller knows is not a closure.
     let height = f.chain.0.lock().unwrap().height;
+    // An account that another network's endpoint lacks is no closed wallet.
+    f.chain.0.lock().unwrap().genesis = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d".into();
+    assert!(f.runtime.wallet_closed(&i, 1).unwrap_err().config);
+    f.chain.0.lock().unwrap().genesis = DEVNET_GENESIS.into();
     assert_eq!(f.runtime.wallet_closed(&i, 1).unwrap(), Some(height));
     assert_eq!(f.runtime.wallet_closed(&i, height).unwrap(), Some(height));
     assert!(f.runtime.wallet_closed(&i, height + 1).is_err());
