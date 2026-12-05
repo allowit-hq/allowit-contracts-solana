@@ -23,7 +23,7 @@ use allowit_core::{
     vendor::{
         error::{Error, Result},
         input::asset::decimal_units,
-        owner::{Context, NativeWalletAsset, Setup},
+        owner::{Context, NativeWalletAsset, Setup, SetupAsset},
         owner_session,
         plugin::LinkKind,
         runtime::{Signer, Status},
@@ -268,10 +268,24 @@ pub fn native_wallet_asset(cx: &Context<'_>) -> Result<NativeWalletAsset> {
         cx.authority.public_key(),
         (cx.clock)()?,
     )?;
-    Ok(NativeWalletAsset {
-        symbol: found.symbol,
-        issuer: Some(found.mint),
-    })
+    Ok(template_asset(&found))
+}
+
+/// A template's asset in Core's terms: its code, and its mint as the issuer.
+fn template_asset(found: &Template) -> NativeWalletAsset {
+    NativeWalletAsset {
+        symbol: found.symbol.clone(),
+        issuer: Some(found.mint.clone()),
+    }
+}
+
+/// The setup approves an allowance only in the asset that the owner confirmed: Core's rule
+/// refuses a template whose code or mint differs, with the code `asset_mismatch`. The setup
+/// calls this after it reads the template and before the owner signs a transaction. The mint
+/// is part of the wallet, and the wallet is part of a request's identity, so a transaction
+/// that an earlier run retained under the same id for another mint is refused there.
+fn confirm_asset(r: &Setup<'_>, found: &Template) -> Result<()> {
+    r.check_asset(SetupAsset::Template(&template_asset(found)))
 }
 
 /// The installation that the setup registers: the wallet of these roles with no policy yet.
@@ -349,6 +363,7 @@ pub fn setup(cx: &Context<'_>, r: Setup<'_>) -> Result<Value> {
     let (found, offered) = setup_template(kept, retained, || {
         template(&session, network, r.server, (cx.clock)()?)
     })?;
+    confirm_asset(&r, &found)?;
     let wallet = Wallet {
         owner,
         mint: found
@@ -1048,6 +1063,10 @@ mod tests {
         let (owner, agent, server) = (Owner(key(1)), key(2), key(3));
         let store = || panic!("no journal is opened");
         let clock = || panic!("the owner is not signed in");
+        let confirmed = NativeWalletAsset {
+            symbol: "USDC".into(),
+            issuer: Some(USDC_DEVNET.into()),
+        };
         let run = |authority: &str, agent: &str, named: &str| {
             let authority =
                 ServerAuthority::validated(DEVNET, "http://localhost:8080", authority).unwrap();
@@ -1072,6 +1091,7 @@ mod tests {
                     request_id: "setup-001",
                     fee_per_operation: "0",
                     amount: None,
+                    asset: &confirmed,
                 },
             )
             .unwrap_err()
@@ -1088,6 +1108,54 @@ mod tests {
         run(&server_id, &server_id, &server_id);
         run(&server_id, &agent_id, &agent_id);
         run(&server_id, "not-a-key", &server_id);
+    }
+
+    /// The setup approves an allowance only in the asset that the owner confirmed: the
+    /// template's mint and code are that asset, or the setup is refused with `asset_mismatch`
+    /// after the template is read and before the owner signs a transaction.
+    #[test]
+    fn a_template_asset_that_differs_from_the_confirmed_asset_is_refused() {
+        let server = key(3).identity().to_owned();
+        let agent = key(2).identity().to_owned();
+        let found = read_template(&reply(&server), DEVNET, &server).unwrap();
+        let asset = |symbol: &str, mint: Option<&str>| NativeWalletAsset {
+            symbol: symbol.into(),
+            issuer: mint.map(Into::into),
+        };
+        let check = |amount: Option<&str>, asset: &NativeWalletAsset| {
+            confirm_asset(
+                &Setup {
+                    agent: &agent,
+                    server: &server,
+                    request_id: "setup-001",
+                    fee_per_operation: "0",
+                    amount,
+                    asset,
+                },
+                &found,
+            )
+        };
+        let usdc = asset("USDC", Some(USDC_DEVNET));
+        check(Some("20"), &usdc).unwrap();
+        check(None, &usdc).unwrap();
+        // Another mint of the same code, another code of the same mint, and no mint.
+        for other in [
+            asset("USDC", Some(&agent)),
+            asset("USDT", Some(USDC_DEVNET)),
+            asset("USDC", None),
+        ] {
+            for amount in [Some("20"), None] {
+                let refused = check(amount, &other).unwrap_err();
+                assert_eq!(refused.api_code.as_deref(), Some("asset_mismatch"));
+                assert!(
+                    refused.message.starts_with(&format!(
+                        "The server's wallet template names USDC of issuer {USDC_DEVNET}; the owner confirmed "
+                    )),
+                    "{}",
+                    refused.message
+                );
+            }
+        }
     }
 
     #[test]
