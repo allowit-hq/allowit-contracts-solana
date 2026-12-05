@@ -105,23 +105,51 @@ compute units: deposit 9,516, redeem 9,819.
 Nothing here deploys. The steps below need a funded Devnet key that the owner controls; no faucet
 step is part of this repository.
 
-1. Build from a clean checkout of the commit to deploy and record the hash:
-   `sha256sum "$CARGO_TARGET_DIR/deploy/allowit_test_vault.so"`.
-   For a hash that any host can reproduce, build in the pinned verifiable-build image that the vault
-   program uses (`scripts/build-sbf.sh` once the vault ABI 3 pull request is merged), with this
-   manifest.
+1. Build from a clean checkout of the commit to deploy, in the pinned verifiable-build image that
+   the vault program uses (the `IMAGE` of `scripts/build-sbf.sh`), with this manifest, and record
+   the hash. From the repository's root:
+   ```sh
+   IMAGE=$(sed -n 's/^IMAGE=//p' scripts/build-sbf.sh)
+   docker run --rm --platform linux/amd64 -v "$PWD:/build" -w /build \
+     -e CARGO_TARGET_DIR=/build/target/test-vault "$IMAGE" bash -euc "
+       cargo build-sbf --manifest-path programs/test-vault/Cargo.toml --arch v3 --optimize-size \
+         --tools-version v1.57 --sbf-out-dir target/test-vault/deploy -- --locked"
+   sha256sum target/test-vault/deploy/allowit_test_vault.so
+   ```
+   `--arch v3` is required: Devnet refuses to deploy the program that `cargo build-sbf` builds by
+   default ("sbpf_version required by the executable which are not enabled", seen on 2026-12-05).
 2. Generate a new program keypair outside the repository (do not reuse the one that `cargo
    build-sbf` writes beside the build): `solana-keygen new -o <outside-repo>/test-vault-program.json`.
 3. Deploy immutable, with no upgrade authority:
-   `solana program deploy --url devnet --program-id <outside-repo>/test-vault-program.json --final "$CARGO_TARGET_DIR/deploy/allowit_test_vault.so"`.
+   `solana program deploy --url devnet --program-id <outside-repo>/test-vault-program.json --final target/test-vault/deploy/allowit_test_vault.so`.
 4. Check that it is immutable: `solana program show --url devnet <PROGRAM_ID>` names no upgrade
    authority (`Authority: none`).
 5. Compare the deployed bytes with the build:
    `solana program dump --url devnet <PROGRAM_ID> dumped.so`, then
-   `head -c "$(stat -c %s allowit_test_vault.so)" dumped.so | sha256sum` must equal step 1, and the
-   rest of `dumped.so`, if any, must be zero bytes.
+   `head -c "$(stat -c %s target/test-vault/deploy/allowit_test_vault.so)" dumped.so | sha256sum`
+   must equal step 1, and the rest of `dumped.so`, if any, must be zero bytes.
 6. Initialize a vault with the admin key: tag 0, name (for example `devnet-usdc`), price 1_000_000
    (one USDC a share), USDC mint `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`, with the accounts in
    the table above. The repository has no client for this step yet.
 7. Record the program id and the vault state address in the project's plan; `allowit price <STATE>`
    reads the price.
+
+## Devnet deployment
+
+Deployed immutable (upgrade authority none) on 2026-12-05. The program's source is the same at every
+commit since `1206d74`:
+
+| Item | Value |
+| --- | --- |
+| Network | `solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1` (Devnet) |
+| Program ID | `EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H` |
+| ProgramData | `EFnVLkCSFAzdrUwJufq4cxUboTD2fYQEFhn4CC4yF8Fz` |
+| Deployed in slot | 529784813, transaction `W1CxiuV5YFDdr1kfjKmEeHrUAe29BD5g4cxMqiRGrAyzQD64RuLx8Hqqooy8mBtUjJV74P6Vuxr7AxUc2Xgwz3v` |
+| ELF | 99,024 bytes, SHA-256 `8b2e4cde74cdd188c5873fb011ed0458f5619d828da026a39eb1ef693c836864` |
+| Build | The command of step 1 in `solanafoundation/solana-verifiable-build:4.3.0` gives these bytes. `solana program dump` of the program ID gives the same SHA-256 |
+| Vault `devnet-usdc` | state `523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM`, share mint `92GMPXzzKP87niMArjnQMSecPickDEYSDFJpnoBvqBsG`, asset account `BRCfCf544WLEjz5aJg3ePCFzx6WGBuszwkdJYMhKHPS8`, admin `FEEfPYaQ31HwrcAdoDtXg9SUVpMTbT7JotQDSkYivwuA`, price 1_000_000 |
+
+On the day of the deployment the admin deposited 2 USDC for 2 shares (transaction
+`5Rua6swk9GBk3qkKuD4ii9UpiFTdbCEuhRQ4ZDJJvDkkevqixAtAef6JACQvaUiHubpnz9q54a43mkQtT2fXdpqJ`) and
+redeemed them for 2 USDC (`5hcJ3GUxBfVynrjj5D1y1kHz6h9mNPg7tRWSfLnQ2PRJ9Rz2AKv5iuSRCoXXj3Ro4NcYqwfuwAmNPAcZh6ahB1EX`),
+and the rail's price read of the state gave one USDC a share.
