@@ -407,6 +407,55 @@ fn a_lost_payment_stays_unknown_until_its_blockhash_lapses() {
     );
 }
 
+/// This rail does not run an owner step through a journal yet (TASK-1066): a pass is refused
+/// with Core's "unsupported", before the journal is read or written and before anything is sent.
+/// The rail's own check, send and lookup of the same step stay as they are.
+#[test]
+fn a_pass_of_an_owner_step_is_refused_and_touches_no_journal() {
+    use allowit_core::vendor::runtime::OwnerStepJournal;
+    let f = fixture(5 * TOKEN, 10 * TOKEN);
+    let i = f.installed();
+    let step = f
+        .runtime
+        .prepare_owner(&i, OwnerAction::SetPause { paused: true }, 5_000, NOW)
+        .unwrap();
+    let info = step.0.provider().owner_info(&step.0).unwrap();
+    let message = STANDARD.decode(&info.signing_payload).unwrap();
+    let mut wire = vec![1u8];
+    wire.extend(f.owner.sign_bytes(&message).unwrap());
+    wire.extend(message);
+    let signed = f
+        .runtime
+        .read_owner_signed(&step, STANDARD.encode(wire).as_bytes())
+        .unwrap();
+    /// A journal that no pass may touch.
+    struct Untouched;
+    impl OwnerStepJournal for Untouched {
+        fn load(&self) -> Result<Option<Vec<u8>>> {
+            panic!("the refusal reads no journal")
+        }
+        fn save(&mut self, _: &[u8]) -> Result<()> {
+            panic!("the refusal writes no journal")
+        }
+    }
+    for on in [Some(&i), None] {
+        let refused = f
+            .runtime
+            .run_owner_step(&mut Untouched, &signed, on, NOW)
+            .map(|pass| pass.state)
+            .unwrap_err();
+        assert_eq!(refused.code, Error::unsupported("").code);
+    }
+    assert_eq!(f.chain.0.lock().unwrap().submissions, 0);
+    // The notices of a wallet: this rail gives none.
+    assert!(f.runtime.owner_warnings(&i).unwrap().is_empty());
+    // The same step still goes out by the rail's own send.
+    assert_eq!(
+        f.runtime.broadcast_owner(&signed, Some(&i), NOW).unwrap(),
+        Status::Submitted
+    );
+}
+
 #[test]
 fn the_owner_stops_returns_and_closes_the_wallet_alone() {
     let f = fixture(5 * TOKEN, 10 * TOKEN);

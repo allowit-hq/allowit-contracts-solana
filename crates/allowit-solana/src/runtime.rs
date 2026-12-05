@@ -24,8 +24,8 @@ use allowit_core::vendor::{
     runtime::{
         Accounting, Action, Evaluator, ExpenseBound, FeeCeiling, Installation,
         OWNER_TRANSACTION_EXPIRED, ObservedAuthorization, OperationOutcome, OwnerAction,
-        OwnerPacket, OwnerSigned, PacketProvider as _, Poll, Prepared, Receipt, RequestPacket,
-        Resources, Settlement, Signature, Signed, Signer, Snapshot, Status, Terms, Validity,
+        OwnerPacket, OwnerSigned, PacketProvider as _, Prepared, Receipt, RequestPacket, Resources,
+        Settlement, Signature, Signed, Signer, Snapshot, Status, Terms, Validity,
         owner::Configuration,
     },
 };
@@ -1070,30 +1070,6 @@ impl RuntimeProvider for Runtime {
             original,
             wire: wire.into(),
         })
-    }
-
-    /// The superseded send-and-wait loop: retain, send once, read the receipt until it comes.
-    fn submit_owner<'a>(
-        &self,
-        p: &OwnerSigned,
-        retain: Retain<'a, OwnerSigned>,
-        poll: Poll,
-        now: u64,
-    ) -> Result<Receipt> {
-        self.validate_owner_signed(p, None, now)?;
-        retain(p)?;
-        self.broadcast_owner(p, None, now)?;
-        for attempt in 0..poll.attempts.max(1) {
-            if let Some(receipt) = self.observe_owner(p)? {
-                return Ok(receipt);
-            }
-            if attempt + 1 < poll.attempts {
-                std::thread::sleep(poll.interval);
-            }
-        }
-        Err(Error::uncertain(
-            "The owner step has no receipt yet; look it up before any replacement",
-        ))
     }
 
     fn observe_owner(&self, p: &OwnerSigned) -> Result<Option<Receipt>> {
