@@ -83,8 +83,13 @@ The network is read before the signature, and the ledger takes the transaction a
 delegate that it approves and no condition on the one before, so a stop or a change of the delegate that lands in
 between is not seen: the element narrows that window and does not close it.
 
-`wallet-sign-in` signs only a CAIP-122 message whose first line names the current site and whose second line is the
-wallet account. The signature is the wallet's Ed25519 signature over the message bytes, as base64 text.
+`wallet-sign-in` signs only the server's whole sign-in message: the current site's host, an account address, the
+sign-in statement, the site's origin, version 1, a nonce of 64 lowercase hexadecimal digits and the two times, with no
+other text. The message must be inside its time: issued no later than five minutes after the browser's clock, not
+expired, and valid for five minutes at most. The check (`signInAccount` in `sign-in.ts`) runs before the wallet opens:
+for any other text the wallet gets no request. It runs again when the wallet has connected, and the wallet's account
+must be the account that the message names. The signature is the wallet's Ed25519 signature over the message bytes, as
+base64 text.
 
 ### Native wallet
 

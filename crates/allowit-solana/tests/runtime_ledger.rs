@@ -543,7 +543,11 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
         Status::Confirmed
     );
     assert_eq!(f.balance(&f.payee), 10 * TOKEN);
-    assert!(!f.runtime.wallet_closed(&i).unwrap());
+    // The wallet is present for a caller that knows it at the bank's height or before. A read
+    // of a height before the one that the caller knows decides nothing.
+    let height = f.chain.0.lock().unwrap().height;
+    assert_eq!(f.runtime.wallet_closed(&i, height).unwrap(), None);
+    assert!(f.runtime.wallet_closed(&i, height + 1).is_err());
     // A step that the owner signed and never sent, for the lapse below.
     let unsent = f
         .runtime
@@ -571,7 +575,12 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
             .unwrap(),
         Status::Submitted
     );
-    assert!(f.runtime.wallet_closed(&i).unwrap());
+    // The wallet is closed at the height of the read, for a caller that knows it at that height
+    // or before; a read of an earlier height than the caller knows is not a closure.
+    let height = f.chain.0.lock().unwrap().height;
+    assert_eq!(f.runtime.wallet_closed(&i, 1).unwrap(), Some(height));
+    assert_eq!(f.runtime.wallet_closed(&i, height).unwrap(), Some(height));
+    assert!(f.runtime.wallet_closed(&i, height + 1).is_err());
     assert!(!f.runtime.resources(&i).unwrap().wallet_present);
     // A closed wallet takes no step, and a Native wallet has nothing to extend.
     for action in [OwnerAction::Fund { units: 1 }, OwnerAction::Extend] {
