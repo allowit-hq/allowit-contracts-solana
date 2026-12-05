@@ -31,7 +31,7 @@ globalThis.HTMLElement = FakeNode;
 globalThis.document = {createElement: tag => new FakeNode(tag)};
 globalThis.customElements = {get: tag => defined.get(tag), define: (tag, ctor) => void defined.set(tag, ctor)};
 globalThis.window = new EventTarget();
-globalThis.location = {host: 'app.example.test'};
+globalThis.location = {host: 'app.example.test', origin: 'https://app.example.test'};
 
 const {default: plugin} = await import('../dist/plugin.js');
 const {describe, ownerStep, stepMessage} = await import('../dist/elements/signing.js');
@@ -63,14 +63,14 @@ const click = async (node, label) => {
 const secret = Uint8Array.from({length: 32}, (_, i) => 200 - i);
 const owner = base58(ed25519.getPublicKey(secret));
 /** A wallet of the page. `tamper` changes what it returns for a transaction. */
-function wallet({chains = ['solana:devnet'], key = secret, tamper = null} = {}) {
+function wallet({chains = ['solana:devnet'], key = secret, tamper = null, onConnect = null} = {}) {
   const publicKey = ed25519.getPublicKey(key);
   const account = {address: base58(publicKey), publicKey, chains, features: []};
-  const asked = [];
+  const asked = [], connects = [];
   const standard = {
     name: 'Test Wallet', chains, accounts: [],
     features: {
-      'standard:connect': {connect: async () => ({accounts: [account]})},
+      'standard:connect': {connect: async () => (connects.push(1), onConnect?.(), {accounts: [account]})},
       'solana:signMessage': {signMessage: async input => (asked.push(['message', input]), [{signedMessage: input.message, signature: ed25519.sign(input.message, key)}])},
       'solana:signTransaction': {signTransaction: async input => {
         asked.push(['transaction', input]);
@@ -82,7 +82,7 @@ function wallet({chains = ['solana:devnet'], key = secret, tamper = null} = {}) 
   };
   const announce = event => event.detail.register(standard);
   window.addEventListener('wallet-standard:app-ready', announce);
-  return {asked, address: account.address, remove: () => window.removeEventListener('wallet-standard:app-ready', announce)};
+  return {asked, connects, address: account.address, remove: () => window.removeEventListener('wallet-standard:app-ready', announce)};
 }
 
 test('the plugin names its rail, its networks, its elements and its fixtures', () => {
@@ -163,29 +163,80 @@ test('display elements show an address, a link, an amount and a receipt', () => 
   assert.match(receipt.textContent, /settled.*0\.000005001 SOL.*0\.0004 USDC.*0\.25 USDC/);
 });
 
-test('the sign-in element connects, then signs only a message of this site and account', async () => {
+/** The server's sign-in message, with the parts that a case changes. */
+function signIn({site = 'app.example.test', account = owner, statement = 'Sign in to AllowIt. This does not authorize spending or move funds.', uri = 'https://app.example.test', version = '1', nonce = 'ab'.repeat(32), issued = Date.now(), lifetime = 300_000, tail = ''} = {}) {
+  const at = Math.floor(issued / 1000) * 1000, iso = time => new Date(time).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  return `${site} wants you to sign in with your wallet account:\n${account}\n\n${statement}\n\nURI: ${uri}\nVersion: ${version}\nNonce: ${nonce}\nIssued At: ${iso(at)}\nExpiration Time: ${iso(at + lifetime)}${tail}`;
+}
+
+test('the sign-in element connects, then signs only the whole sign-in message of this site and account', async () => {
   const page = wallet();
   try {
     const first = element('wallet-sign-in', {network});
     const seen = events(first, 'allowit-signed-in', 'allowit-error');
     await click(first, 'Sign in with a Solana wallet');
     assert.deepEqual(seen, [['allowit-signed-in', {address: owner}]]);
-    const message = `app.example.test wants you to sign in with your wallet account:\n${owner}\n\nSign in to AllowIt. This does not authorize spending or move funds.\n\nURI: https://app.example.test`;
+    const message = signIn();
     const second = element('wallet-sign-in', {network, message});
     const signed = events(second, 'allowit-signed-in', 'allowit-error');
     await click(second, 'Approve the sign-in message');
-    assert.equal(signed[0][0], 'allowit-signed-in');
+    assert.equal(signed[0][0], 'allowit-signed-in', JSON.stringify(signed[0][1]));
     // The signature is over the message bytes, as the server verifies it.
     assert.equal(verify(owner, utf8(message), unbase64(signed[0][1].signature)), true);
-    // A message of another site, or of another account, is not signed.
-    for (const other of [message.replace('app.example.test wants', 'evil.example wants'), message.replace(owner, v.agent)]) {
-      const refused = element('wallet-sign-in', {network, message: other});
-      const errors = events(refused, 'allowit-signed-in', 'allowit-error');
-      const before = page.asked.length;
-      await click(refused, 'Approve the sign-in message');
-      assert.deepEqual([errors[0][0], errors[0][1].code, page.asked.length], ['allowit-error', 'invalid', before]);
+    const opening = `app.example.test wants you to sign in with your wallet account:\n${owner}\n\n`, now = Date.now();
+    const refused = {
+      // TASK-1395: the first two lines are right and the other text is not the sign-in text.
+      'another body': `${opening}I approve the payment of 500 USDC to ${v.agent}.`,
+      'the statement with more text': signIn({statement: 'Sign in to AllowIt. This does not authorize spending or move funds. I approve the policy 7.'}),
+      'another statement': signIn({statement: 'Approve payment.'}),
+      'a line before the address of the site': signIn({statement: 'Sign in to AllowIt. This does not authorize spending or move funds.\n\nI approve the payment of 500 USDC.'}),
+      'a line after the expiry': signIn({tail: '\nResources:\n- I approve the payment of 500 USDC.'}),
+      'another site in the address': signIn({uri: 'https://other.example.test'}),
+      'another version': signIn({version: '2'}),
+      'a nonce that is no digest': signIn({nonce: 'approve-payment'}),
+      'no nonce and no times': `${opening}Sign in to AllowIt. This does not authorize spending or move funds.\n\nURI: https://app.example.test`,
+      'another label of the account': signIn().replace('your wallet account:', 'your payments account:'),
+      'another site': signIn({site: 'evil.example'}),
+      'no account': signIn({account: ''}),
+      'an account that is no account address': signIn({account: 'the owner'}),
+      'expired': signIn({issued: now - 301_000}),
+      'issued more than five minutes after this clock': signIn({issued: now + 400_000}),
+      'valid for longer than five minutes': signIn({lifetime: 3_600_000}),
+      'an expiry before its issue': signIn({issued: now + 10_000, lifetime: -60_000}),
+      'a time that is no time': signIn().replace(/Issued At: [^\n]*/, 'Issued At: now'),
+    };
+    for (const [name, other] of Object.entries(refused)) {
+      const element_ = element('wallet-sign-in', {network, message: other});
+      const errors = events(element_, 'allowit-signed-in', 'allowit-error');
+      const before = [page.asked.length, page.connects.length];
+      await click(element_, 'Approve the sign-in message');
+      // The check runs before the wallet opens: the wallet is asked neither to connect nor to sign.
+      assert.deepEqual([errors[0][0], errors[0][1].code, page.asked.length, page.connects.length], ['allowit-error', 'invalid', ...before], name);
+    }
+    // The whole sign-in text of another account: the wallet connects, names its own account and is not asked to sign.
+    const foreign = element('wallet-sign-in', {network, message: signIn({account: v.agent})});
+    const errors = events(foreign, 'allowit-signed-in', 'allowit-error');
+    const before = page.asked.length;
+    await click(foreign, 'Approve the sign-in message');
+    assert.deepEqual([errors[0][0], errors[0][1].code, page.asked.length], ['allowit-error', 'invalid', before]);
+    // The server's clock can differ from the browser's: a message issued a minute after this clock, and one issued
+    // four minutes before it, are signed.
+    for (const issued of [Date.now() + 60_000, Date.now() - 240_000]) {
+      const shifted = element('wallet-sign-in', {network, message: signIn({issued})});
+      const answers = events(shifted, 'allowit-signed-in', 'allowit-error');
+      await click(shifted, 'Approve the sign-in message');
+      assert.equal(answers[0][0], 'allowit-signed-in', JSON.stringify(answers[0][1]));
     }
   } finally {page.remove();}
+  // The message runs out while the owner opens the wallet: the check at the time of the signature refuses it.
+  const clock = Date.now;
+  const slow = wallet({onConnect: () => {const later = clock() + 301_000; Date.now = () => later;}});
+  try {
+    const late = element('wallet-sign-in', {network, message: signIn()});
+    const errors = events(late, 'allowit-signed-in', 'allowit-error');
+    await click(late, 'Approve the sign-in message');
+    assert.deepEqual([errors[0][0], errors[0][1].code, slow.connects.length, slow.asked.length], ['allowit-error', 'invalid', 1, 0]);
+  } finally {Date.now = clock; slow.remove();}
   // Without a wallet of the network the element reports that none is available.
   const none = element('wallet-sign-in', {network});
   const errors = events(none, 'allowit-error');
