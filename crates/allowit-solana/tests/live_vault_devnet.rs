@@ -208,6 +208,18 @@ fn installation(
     server: &KeySigner,
     run: u64,
 ) -> PolicyInstallation {
+    installation_of(owner, agent, server, run, Tier::Standard, "")
+}
+
+/// The vault of the run `run` of `tier`; `code_hash` names a Custom vault's check program.
+fn installation_of(
+    owner: &KeySigner,
+    agent: &KeySigner,
+    server: &KeySigner,
+    run: u64,
+    tier: Tier,
+    code_hash: &str,
+) -> PolicyInstallation {
     PolicyInstallation {
         description: Description {
             network: DEVNET.into(),
@@ -220,7 +232,7 @@ fn installation(
             asset_symbol: "USDC".into(),
             source: SOURCE.into(),
             source_hash: String::new(),
-            module_digest: String::new(),
+            module_digest: code_hash.into(),
             params: [(
                 "payment_limit".to_string(),
                 PolicyValue(AllowitValue::Int(i128::from(USDC / 10))),
@@ -228,7 +240,7 @@ fn installation(
             .into(),
         },
         policy_instance: Sha256::digest(format!("live-vault-{run}")).into(),
-        tier: Tier::Standard,
+        tier,
         asset: Asset::Token {
             code: "USDC".into(),
             issuer: Some(USDC_DEVNET.into()),
@@ -435,6 +447,274 @@ fn a_standard_vault_lives_its_whole_life_on_devnet() {
     assert!(retry(|| runtime.wallet_closed(&imported, 0)).is_some());
     // The 0.05 paid back and the 0.15 that the close returned: all 0.2 of the creation.
     assert_eq!(tokens(&ledger, &owner_ata), before + USDC / 5);
+}
+
+/// The owner's key of the run, and the agent's and the server's keys, which derive from it.
+fn keys() -> (KeySigner, KeySigner, KeySigner) {
+    let seed_file = std::env::var("ALLOWIT_LIVE_OWNER_SEED").expect("ALLOWIT_LIVE_OWNER_SEED");
+    let text = std::fs::read_to_string(seed_file).unwrap();
+    let seed: [u8; 32] = (0..32)
+        .map(|i| u8::from_str_radix(&text.trim()[2 * i..2 * i + 2], 16).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let derive =
+        |role: &str| -> [u8; 32] { Sha256::digest([&seed[..], role.as_bytes()].concat()).into() };
+    (
+        KeySigner(KEYS.derive(&seed).unwrap()),
+        KeySigner(KEYS.derive(&derive("agent")).unwrap()),
+        KeySigner(KEYS.derive(&derive("server")).unwrap()),
+    )
+}
+
+/// `payer` signs and sends `ixs` as one transaction of the blockhash `recent`; its signature.
+/// A send that the public RPC refuses under its rate limit is tried again.
+fn send(
+    ledger: &Rpc,
+    payer: &KeySigner,
+    ixs: &[Instruction],
+    recent: &solana_hash::Hash,
+) -> Vec<u8> {
+    let key: Address = payer.identity().parse().unwrap();
+    let bytes = Message::new_with_blockhash(ixs, Some(&key), recent).serialize();
+    let signature = payer.sign_bytes(&bytes).unwrap();
+    let mut wire = vec![1u8];
+    wire.extend_from_slice(&signature);
+    wire.extend_from_slice(&bytes);
+    retry(|| ledger.submit(&wire));
+    signature
+}
+
+/// A Custom wallet's deployment and first payments on Solana Devnet, through the rail's runtime
+/// only: `ALLOWIT_LIVE_CHECK_PROGRAM` names the built check program, the `daily-limits` fixture
+/// of `sbf-tests/programs/custom-policy` (at most 5 USDC a day). The owner needs 7 Devnet USDC
+/// and about 0.4 SOL: the program's deposit, about 0.18 SOL for the fixture's 70,560 bytes on
+/// 2026-12-06, stays on the ledger for good, since the program is immutable, and the server's
+/// deposit for the buffer returns to it.
+///
+/// The server, a key that derives from the owner's seed, installs the wallet, creates the
+/// buffer, writes the code in about seventy transactions and hands the buffer to the owner. The
+/// owner creates the wallet with 7 USDC in one transaction that deploys the program from the
+/// buffer, makes it immutable and returns the buffer's deposit to the server. The agent and the
+/// server pay 3 USDC back to the owner through the check program; 3 USDC more are over the
+/// day's 5, so the check program refuses them in the RPC's simulation and the payment lapses.
+/// The owner closes the wallet and every token returns. The run is not repeated for a wallet:
+/// each run is a new policy instance and a new program.
+#[test]
+#[ignore = "live: needs ALLOWIT_LIVE_RPC, ALLOWIT_LIVE_OWNER_SEED and ALLOWIT_LIVE_CHECK_PROGRAM; leaves the deposit of an immutable program on the ledger"]
+fn a_custom_vault_is_deployed_from_the_servers_buffer_and_pays_on_devnet() {
+    let endpoint = std::env::var("ALLOWIT_LIVE_RPC").expect("ALLOWIT_LIVE_RPC");
+    let code = std::fs::read(
+        std::env::var("ALLOWIT_LIVE_CHECK_PROGRAM").expect("ALLOWIT_LIVE_CHECK_PROGRAM"),
+    )
+    .unwrap();
+    let code_hash: String = Sha256::digest(&code)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let (owner, agent, server) = keys();
+    let key = |s: &KeySigner| -> Address { s.identity().parse().unwrap() };
+    let transport = PLUGIN.connect(DEVNET, &endpoint).unwrap();
+    let ledger = Rpc(transport.clone());
+    let runtime = Runtime::new(DEVNET, Arc::new(Rpc(transport))).unwrap();
+    let lamports = |at: &Address| retry(|| ledger.account(at)).map_or(0, |a| a.lamports);
+    let owner_ata = vault::associated_token_account(&key(&owner), &USDC_DEVNET.parse().unwrap());
+    assert!(
+        tokens(&ledger, &owner_ata) >= 7 * USDC,
+        "the owner {} needs 7 Devnet USDC in {owner_ata}: https://faucet.circle.com",
+        owner.identity()
+    );
+
+    // The run of an interrupted upload goes on: `ALLOWIT_LIVE_VAULT_RUN` names it.
+    let run = std::env::var("ALLOWIT_LIVE_VAULT_RUN")
+        .ok()
+        .map_or_else(now, |run| run.parse().unwrap());
+    let installed = PLUGIN
+        .install(installation_of(
+            &owner,
+            &agent,
+            &server,
+            run,
+            Tier::Custom,
+            &code_hash,
+        ))
+        .unwrap();
+    let config = WalletConfig::decode(installed.native_document()).unwrap();
+    let v = config.vault().unwrap().unwrap();
+    let buffer_at = v.check_buffer(&key(&server));
+    println!("run     {run}");
+    println!("owner   {}", owner.identity());
+    println!("server  {}", server.identity());
+    println!("vault   {}", v.state());
+    println!("program {}", v.check_program());
+    println!("buffer  {buffer_at}");
+    println!("code    {} bytes, SHA-256 {code_hash}", code.len());
+
+    // The server pays the buffer's deposit and the fees of its writes: the owner gives it SOL
+    // for both where it has less.
+    let deposit =
+        retry(|| ledger.deposit((allowit_solana::loader::BUFFER_HEAD + code.len()) as u64));
+    let need = deposit + 5_000_000;
+    let server_before = lamports(&key(&server));
+    if lamports(&buffer_at) == 0 && server_before < need {
+        let ix =
+            allowit_solana::loader::transfer(&key(&owner), &key(&server), need - server_before);
+        let recent = retry(|| ledger.recent());
+        let signature = send(&ledger, &owner, &[ix], &recent.blockhash);
+        println!("server funded: {}", tx_link(&signature));
+        std::thread::sleep(Duration::from_secs(25));
+    }
+    let server_start = lamports(&key(&server));
+
+    // The server's upload, as the runtime orders it against the finalized ledger. The creation
+    // of the buffer and the hand-over are sent alone; the writes together, in any order. What
+    // the node dropped is in the next plan.
+    let mut sent = 0;
+    loop {
+        let steps = retry(|| runtime.check_buffer_upload(&config, &code));
+        let Some(first) = steps.first() else { break };
+        let alone = steps.len() == 1 || first.len() == 2;
+        let batch = if alone {
+            &steps[..1]
+        } else {
+            &steps[..steps.len() - 1]
+        };
+        for group in batch.chunks(15) {
+            let recent = retry(|| ledger.recent());
+            for ixs in group {
+                let signature = send(&ledger, &server, ixs, &recent.blockhash);
+                sent += 1;
+                if alone {
+                    let what = if first.len() == 2 {
+                        "buffer created"
+                    } else {
+                        "buffer handed to the owner"
+                    };
+                    println!("{what}: {}", tx_link(&signature));
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        }
+        if !alone {
+            println!("{} writes sent", batch.len());
+        }
+        std::thread::sleep(Duration::from_secs(25));
+    }
+    println!("the server sent {sent} transactions");
+    let held = retry(|| runtime_buffer(&ledger, &buffer_at));
+    assert_eq!(held.authority, Some(key(&owner)));
+    assert_eq!(held.digest.to_vec(), Sha256::digest(&code).to_vec());
+    let server_uploaded = lamports(&key(&server));
+    let buffer_lamports = lamports_of_buffer(&ledger, &buffer_at);
+    println!(
+        "the upload cost the server {} lamports: {buffer_lamports} of deposit in the buffer, the rest fees",
+        server_start - server_uploaded
+    );
+
+    // The owner's one transaction: the program account, the deployment, no upgrade authority,
+    // the deposit back to the server, the vault, 7 USDC.
+    let owner_before = lamports(&key(&owner));
+    let create = retry(|| {
+        runtime.prepare_owner(
+            &installed,
+            OwnerAction::Create {
+                wasm: code.clone(),
+                units: i128::from(7 * USDC),
+                fee_asset_units: 0,
+            },
+            10_000,
+            now(),
+        )
+    });
+    assert_eq!(
+        owner_step(&runtime, &owner, &create, "create"),
+        Status::Confirmed
+    );
+    assert_eq!(lamports(&key(&server)), server_uploaded + buffer_lamports);
+    println!(
+        "the creation cost the owner {} lamports; the server has its deposit back",
+        owner_before - lamports(&key(&owner))
+    );
+    assert_eq!(tokens(&ledger, &v.token_account()), 7 * USDC);
+    assert!(retry(|| runtime.resources(&installed)).code_present);
+    assert!(retry(|| runtime.check_buffer_upload(&config, &code)).is_empty());
+
+    // The server imports it as the owner consented to its source.
+    let payload = consent_payload(
+        &config,
+        &format!("live-vault-{run}"),
+        1,
+        "",
+        "portable",
+        &[],
+        &serde_json::json!({}),
+        "",
+    );
+    let signature = owner
+        .sign_bytes(consent_message(&payload).unwrap().as_bytes())
+        .unwrap();
+    let bundle = serde_json::to_vec(&Bundle {
+        version: 1,
+        policy_id: format!("live-vault-{run}"),
+        config: config.clone(),
+        consent: Consent {
+            payload,
+            signature: bs58::encode(signature).into_string(),
+        },
+    })
+    .unwrap();
+    let authority =
+        ServerAuthority::validated(DEVNET, "https://allowit.example", server.identity()).unwrap();
+    let imported = retry(|| runtime.import(&authority, &bundle));
+
+    // 3 USDC back to the owner pass the check program. 3 more would be 6 a day: the check
+    // program refuses, so the RPC's simulation keeps the payment off the ledger, and it lapses.
+    let before = tokens(&ledger, &owner_ata);
+    let paid = pay(
+        &runtime,
+        &imported,
+        &agent,
+        &server,
+        &key(&owner),
+        3 * USDC,
+        &format!("pay-{run}"),
+    );
+    assert_eq!(paid, Status::Confirmed);
+    assert_eq!(tokens(&ledger, &owner_ata), before + 3 * USDC);
+    let over = pay(
+        &runtime,
+        &imported,
+        &agent,
+        &server,
+        &key(&owner),
+        3 * USDC,
+        &format!("over-{run}"),
+    );
+    assert_eq!(over, Status::Prepared);
+    assert_eq!(tokens(&ledger, &v.token_account()), 4 * USDC);
+
+    // The owner closes it: the balance returns. The program stays, immutable.
+    let close = retry(|| runtime.prepare_close(&imported, 10_000, now()));
+    assert_eq!(
+        owner_step(&runtime, &owner, &close, "close"),
+        Status::Confirmed
+    );
+    assert_eq!(tokens(&ledger, &owner_ata), before + 7 * USDC);
+}
+
+/// The code buffer at `at`, which the finalized bank must hold.
+fn runtime_buffer(
+    ledger: &Rpc,
+    at: &Address,
+) -> allowit_core::vendor::error::Result<allowit_solana::loader::CodeBuffer> {
+    use allowit_solana::runtime::Chain as _;
+    Ok(ledger.buffer(at)?.expect("a buffer"))
+}
+
+/// The lamports of the loader's account at `at`, or zero where there is none.
+fn lamports_of_buffer(ledger: &Rpc, at: &Address) -> u64 {
+    use allowit_solana::runtime::Chain as _;
+    retry(|| ledger.loader_account(at)).map_or(0, |held| held.lamports)
 }
 
 /// Close the vault that an interrupted run left: `ALLOWIT_LIVE_VAULT_RUN` names the run, as the

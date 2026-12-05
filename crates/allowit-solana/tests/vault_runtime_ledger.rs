@@ -1207,18 +1207,12 @@ fn a_custom_vault_pays_through_its_check_program_which_refuses_on_chain() {
     assert_eq!(f.balance(&owner_ata), 15 * TOKEN);
 }
 
-/// The owner's one creation transaction of a Custom wallet: it makes the program account at
-/// the address of the owner and the instance, deploys the code from the buffer that the server
-/// wrote and handed over, removes the upgrade authority, and creates the vault that pins the
-/// program. The loader itself runs it here. Only the owner signs.
-#[test]
-fn the_owner_deploys_the_check_program_and_creates_the_custom_vault_in_one_transaction() {
-    let f = fixture_of(Tier::Custom, 0, false);
-    // The server installs the wallet before anything of it is on the ledger: the installation
-    // names the vault, and with the code hash of the owner's build its check program.
+/// The server installs a Custom wallet before anything of it is on the ledger: the installation
+/// names the vault, and with the code hash of the owner's build its check program.
+fn installed_before_creation(f: &VaultFixture) -> Installation {
     use allowit_core::vendor::plugin::RailPlugin as _;
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let i = allowit_solana::PLUGIN
+    allowit_solana::PLUGIN
         .install(allowit_core::vendor::runtime::PolicyInstallation {
             description: allowit_core::vendor::profiles::Description {
                 network: DEVNET.into(),
@@ -1242,7 +1236,17 @@ fn the_owner_deploys_the_check_program_and_creates_the_custom_vault_in_one_trans
             },
             max_fee_units: 20_000,
         })
-        .unwrap();
+        .unwrap()
+}
+
+/// The owner's one creation transaction of a Custom wallet: it makes the program account at
+/// the address of the owner and the instance, deploys the code from the buffer that the server
+/// wrote and handed over, removes the upgrade authority, and creates the vault that pins the
+/// program. The loader itself runs it here. Only the owner signs.
+#[test]
+fn the_owner_deploys_the_check_program_and_creates_the_custom_vault_in_one_transaction() {
+    let f = fixture_of(Tier::Custom, 0, false);
+    let i = installed_before_creation(&f);
     assert_eq!(WalletConfig::decode(i.native_document()).unwrap(), f.config);
     let (program, buffer_at) = (
         f.vault.check_program(),
@@ -1375,4 +1379,169 @@ fn the_owner_deploys_the_check_program_and_creates_the_custom_vault_in_one_trans
     let (_, over) = f.signed(&i, 2, 3 * TOKEN);
     f.runtime.broadcast(&over, NOW).unwrap();
     assert_eq!(f.runtime.status(&over).unwrap(), Status::Failed);
+}
+
+/// The server's side of a Custom wallet's deployment, through the loader itself: the server
+/// creates the buffer, writes the code in pieces of one packet each and hands the buffer to the
+/// owner. A run that stopped goes on from what the ledger holds. The owner's creation returns
+/// the buffer's deposit to the server, so the owner pays the program's deposit.
+#[test]
+fn the_server_writes_the_buffer_in_pieces_and_the_creation_returns_its_deposit() {
+    use allowit_solana::loader::{self, WRITE_LEN};
+    let f = fixture_of(Tier::Custom, 0, false);
+    let i = installed_before_creation(&f);
+    let code = std::fs::read(deployed("daily_limits.so")).unwrap();
+    let (server, owner) = (address(&f.server), address(&f.owner));
+    let buffer_at = f.vault.check_buffer(&server);
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .airdrop(&server, 2_000_000_000)
+        .unwrap();
+    let lamports = |at: &Address| {
+        let state = f.chain.0.lock().unwrap();
+        state
+            .svm
+            .get_account(at)
+            .map_or(0, |account| account.lamports)
+    };
+    let plan = || f.runtime.check_buffer_upload(&f.config, &code).unwrap();
+
+    // Only the code that the installation names is written.
+    let mut other = code.clone();
+    *other.last_mut().unwrap() ^= 1;
+    let error = f
+        .runtime
+        .check_buffer_upload(&f.config, &other)
+        .unwrap_err();
+    assert!(
+        error.message.contains("not the check program"),
+        "{}",
+        error.message
+    );
+
+    // Nothing on the ledger: the creation of the buffer, one write a piece, the hand-over.
+    // Each is one packet that only the server signs.
+    let steps = plan();
+    let pieces = code.len().div_ceil(WRITE_LEN);
+    assert_eq!(steps.len(), 1 + pieces + 1);
+    for ixs in &steps {
+        let message = Message::new_with_blockhash(ixs, Some(&server), &Default::default());
+        assert_eq!(message.header.num_required_signatures, 1);
+        assert!(1 + 64 + message.serialize().len() <= 1_232);
+    }
+    let full = Message::new_with_blockhash(&steps[1], Some(&server), &Default::default());
+    assert_eq!(
+        1 + 64 + full.serialize().len(),
+        1_232,
+        "a write fills a packet"
+    );
+
+    // The run stops after the creation and half of the writes. The owner's creation is not
+    // prepared from a buffer that the server still holds.
+    let half = 1 + pieces / 2;
+    for ixs in &steps[..half] {
+        send(&f.chain, ixs, &f.server);
+    }
+    let create = || {
+        f.runtime.prepare_owner(
+            &i,
+            OwnerAction::Create {
+                wasm: code.clone(),
+                units: 0,
+                fee_asset_units: 0,
+            },
+            5_000,
+            NOW,
+        )
+    };
+    let error = create().unwrap_err();
+    assert!(
+        error.message.contains("not handed to the owner"),
+        "{}",
+        error.message
+    );
+    // The next run sends only what the ledger does not hold yet.
+    let rest = plan();
+    assert_eq!(rest.len(), steps.len() - half);
+    assert_eq!(rest[..], steps[half..]);
+    for ixs in &rest {
+        send(&f.chain, ixs, &f.server);
+    }
+    assert!(
+        plan().is_empty(),
+        "the owner holds the buffer with the code"
+    );
+    let buffer = f.chain.buffer(&buffer_at).unwrap().unwrap();
+    assert_eq!(buffer.authority, Some(owner));
+    assert_eq!(buffer.digest, f.config.module_digest);
+    // The server cannot write the owner's buffer: other code there is refused, not written.
+    let error = loader::upload(
+        &server,
+        &owner,
+        &buffer_at,
+        &f.vault.check_buffer_seed(),
+        0,
+        &other,
+        f.chain
+            .loader_account(&buffer_at)
+            .unwrap()
+            .map(|held| held.data)
+            .as_deref(),
+    )
+    .unwrap_err();
+    assert!(error.contains("other code"), "{error}");
+
+    // The owner's one transaction deploys from the buffer and returns its deposit to the
+    // server: the server holds what it held before the upload, less the fees of its writes.
+    // With a first deposit of tokens the creation is still one packet.
+    let funded = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Create {
+                wasm: code.clone(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            5_000,
+            NOW,
+        )
+        .unwrap();
+    let info = funded.0.provider().owner_info(&funded.0).unwrap();
+    let message = STANDARD
+        .decode(String::from_utf8(info.signing_payload).unwrap())
+        .unwrap();
+    assert!(1 + 64 + message.len() <= 1_232, "{} bytes", message.len());
+    let deposit = lamports(&buffer_at);
+    assert_eq!(
+        deposit,
+        f.chain
+            .deposit((loader::BUFFER_HEAD + code.len()) as u64)
+            .unwrap()
+    );
+    let before = lamports(&server);
+    let step = create().unwrap();
+    let info = step.0.provider().owner_info(&step.0).unwrap();
+    let message = STANDARD
+        .decode(String::from_utf8(info.signing_payload).unwrap())
+        .unwrap();
+    assert_eq!(message[0], 1, "one required signature");
+    assert!(1 + 64 + message.len() <= 1_232, "{} bytes", message.len());
+    assert_eq!(owner_step(&f, &step), Status::Confirmed);
+    assert_eq!(lamports(&server), before + deposit);
+    assert_eq!(lamports(&buffer_at), 0);
+    assert_eq!(
+        f.chain.program(&f.vault.check_program()).unwrap(),
+        Some(Program {
+            immutable: true,
+            digest: f.config.module_digest
+        })
+    );
+    assert!(
+        plan().is_empty(),
+        "the program is deployed: nothing to write"
+    );
 }

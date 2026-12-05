@@ -68,7 +68,15 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     }
     /// The code buffer at `address` under the upgradeable loader, or `None` when the finalized
     /// bank holds no buffer there.
-    fn buffer(&self, _address: &Address) -> Result<Option<crate::loader::CodeBuffer>> {
+    fn buffer(&self, address: &Address) -> Result<Option<crate::loader::CodeBuffer>> {
+        Ok(self
+            .loader_account(address)?
+            .and_then(|held| crate::loader::buffer(&held.data)))
+    }
+    /// The account at `address` when the upgradeable loader owns it, from the finalized bank,
+    /// whole: a code buffer is far larger than the accounts that [`Ledger::account`] reads.
+    /// `None` for no account and for an account of another program.
+    fn loader_account(&self, _address: &Address) -> Result<Option<crate::loader::Held>> {
         Ok(None)
     }
     /// The finalized bank now.

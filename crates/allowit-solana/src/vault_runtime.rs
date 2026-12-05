@@ -222,7 +222,10 @@ impl Runtime {
     /// installation names it. The code comes from the buffer of the wallet's server and
     /// instance. The owner signs for exactly the code that the installation names and that
     /// nobody but the owner can still change: the buffer's authority is the owner, and its
-    /// bytes hash to the installation's code hash. The owner pays both deposits.
+    /// bytes hash to the installation's code hash. The owner pays both deposits. The loader
+    /// gives the buffer's lamports to the owner, who pays the deployment, so the transaction
+    /// returns them to the server, which paid them to hold the code: the owner pays the
+    /// program's deposit, and the server only the fees of its writes.
     fn check_program_deployment(&self, config: &WalletConfig) -> Result<Vec<Instruction>> {
         if config.kind() != WalletKind::Custom {
             return Ok(Vec::new());
@@ -248,9 +251,15 @@ impl Runtime {
         }
         let roles = config.roles()?;
         let buffer_at = vault.check_buffer(&roles.server);
-        let buffer = self.chain.buffer(&buffer_at)?.ok_or_else(|| {
-            Error::usage("The server has not written the wallet's check program to its buffer yet")
-        })?;
+        let held = self.chain.loader_account(&buffer_at)?;
+        let (buffer, lamports) = held
+            .as_ref()
+            .and_then(|held| Some((loader::buffer(&held.data)?, held.lamports)))
+            .ok_or_else(|| {
+                Error::usage(
+                    "The server has not written the wallet's check program to its buffer yet",
+                )
+            })?;
         if buffer.authority != Some(roles.owner) {
             return Err(Error::config(
                 "The buffer of the wallet's check program is not handed to the owner: its code could still change before the owner deploys it",
@@ -277,7 +286,58 @@ impl Runtime {
             ),
             loader::deploy(&roles.owner, &program, &buffer_at, buffer.code_len),
             loader::make_immutable(&roles.owner, &program),
+            loader::transfer(&roles.owner, &roles.server, lamports),
         ])
+    }
+
+    /// What the server still sends so that the buffer of a Custom wallet holds `code` and
+    /// belongs to the owner, as [`loader::upload`] orders it: the instructions of each
+    /// transaction, which the server pays and signs alone. Empty when the owner holds the
+    /// buffer with this code, and when the ledger holds the check program already. `code` must
+    /// be the code that the installation names. The server's deposit for the buffer returns
+    /// with the owner's creation; until then the server cannot take it back, because the buffer
+    /// is the owner's.
+    pub fn check_buffer_upload(
+        &self,
+        config: &WalletConfig,
+        code: &[u8],
+    ) -> Result<Vec<Vec<Instruction>>> {
+        if config.kind() != WalletKind::Custom {
+            return Err(Error::usage("Only a Custom wallet has a check program"));
+        }
+        if <[u8; 32]>::from(Sha256::digest(code)) != config.module_digest {
+            return Err(Error::usage(
+                "The code is not the check program that the installation names",
+            ));
+        }
+        let vault = config.vault()?.expect("a vault document");
+        if self.chain.program(&vault.check_program())?.is_some() {
+            self.check_program_ready(config)?;
+            return Ok(Vec::new());
+        }
+        let roles = config.roles()?;
+        let buffer_at = vault.check_buffer(&roles.server);
+        let held = self.chain.loader_account(&buffer_at)?;
+        if held.is_none() && self.chain.account(&buffer_at)?.is_some() {
+            return Err(Error::config(
+                "The address of the buffer of the wallet's check program holds another account already: install the policy again for a new wallet",
+            ));
+        }
+        loader::upload(
+            &roles.server,
+            &roles.owner,
+            &buffer_at,
+            &vault.check_buffer_seed(),
+            self.chain
+                .deposit((loader::BUFFER_HEAD + code.len()) as u64)?,
+            code,
+            held.as_ref().map(|held| held.data.as_slice()),
+        )
+        .map_err(|why| {
+            Error::config(format!(
+                "The buffer of the wallet's check program cannot be written: {why}"
+            ))
+        })
     }
 
     /// A vault is present while its state is; its code is the program, immutable, and for a
