@@ -791,15 +791,28 @@ pub fn status(
     request_id: &str,
 ) -> Result<Value> {
     let network = networks::network(network)?.id;
+    let chain = Rpc(transport(network, rpc_url)?);
+    status_on(&chain, journal, network, request_id)
+}
+
+/// [`status`] against `ledger`. The ledger's endpoint is asked for its network first: on an
+/// endpoint of another network a transaction that settled would read as lapsed, and the owner
+/// would be told to run the request again.
+pub(crate) fn status_on(
+    ledger: &dyn owner::Ledger,
+    journal: &dyn owner::Journal,
+    network: &str,
+    request_id: &str,
+) -> Result<Value> {
     let retained = journal
         .load(request_id)?
         .ok_or_else(|| Error::usage("No owner transaction is retained under this request ID"))?;
-    let chain = Rpc(transport(network, rpc_url)?);
+    owner::endpoint_network(ledger, network)?;
     Ok(status_document(
         network,
         request_id,
         &retained.signature,
-        owner::resolve(&chain, &retained)?,
+        owner::resolve(ledger, &retained)?,
     ))
 }
 

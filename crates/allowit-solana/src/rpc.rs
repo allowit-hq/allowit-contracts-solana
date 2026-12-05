@@ -58,9 +58,9 @@ impl Rpc {
         self.0.call(method, params)
     }
 
-    /// The data of the account at `address` when the upgradeable loader owns it, from the
-    /// finalized bank: a program's code or a code buffer, far larger than a wallet's accounts.
-    fn loader_account(&self, address: &Address) -> Result<Option<Vec<u8>>> {
+    /// The account at `address` when the upgradeable loader owns it, from the finalized bank:
+    /// a program's code or a code buffer, far larger than a wallet's accounts.
+    fn loader_held(&self, address: &Address) -> Result<Option<loader::Held>> {
         let bad = || malformed("getAccountInfo");
         let reply = self.call(
             "getAccountInfo",
@@ -81,7 +81,10 @@ impl Rpc {
             .and_then(Value::as_str)
             .filter(|text| text.len() <= MAX_PROGRAM_BYTES.div_ceil(3) * 4)
             .ok_or_else(bad)?;
-        STANDARD.decode(encoded).map(Some).map_err(|_| bad())
+        Ok(Some(loader::Held {
+            lamports: value["lamports"].as_u64().ok_or_else(bad)?,
+            data: STANDARD.decode(encoded).map_err(|_| bad())?,
+        }))
     }
 
     /// The accounts at `addresses` as one finalized bank holds them, with that bank's slot: one
@@ -425,15 +428,13 @@ impl Chain for Rpc {
             return Ok(None);
         };
         Ok(self
-            .loader_account(&data_account)?
-            .and_then(|data| loader::program_code(&data))
+            .loader_held(&data_account)?
+            .and_then(|held| loader::program_code(&held.data))
             .map(|(immutable, digest)| Program { immutable, digest }))
     }
 
-    fn buffer(&self, address: &Address) -> Result<Option<loader::CodeBuffer>> {
-        Ok(self
-            .loader_account(address)?
-            .and_then(|data| loader::buffer(&data)))
+    fn loader_account(&self, address: &Address) -> Result<Option<loader::Held>> {
+        self.loader_held(address)
     }
 
     /// The finalized bank's block height, and the time of its slot's block where the node

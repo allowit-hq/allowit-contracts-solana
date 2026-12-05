@@ -1,10 +1,11 @@
 //! The upgradeable BPF loader as the rail speaks it, for the check program of a Custom wallet.
 //!
-//! The server writes the code into a buffer account and hands the buffer to the owner. The
-//! owner's one creation transaction then makes the program account, deploys the code from the
-//! buffer, removes the upgrade authority, and creates the vault that pins the program. Only the
-//! owner signs it. The program account is an account of the owner's key and a seed, so the
-//! owner and the policy instance name the program before anything is deployed.
+//! The server writes the code into a buffer account and hands the buffer to the owner
+//! ([`upload`]). The owner's one creation transaction then makes the program account, deploys
+//! the code from the buffer, removes the upgrade authority, returns the buffer's deposit to the
+//! server, and creates the vault that pins the program. Only the owner signs it. The program
+//! account is an account of the owner's key and a seed, so the owner and the policy instance
+//! name the program before anything is deployed.
 //!
 //! The rail does not link the loader. It holds the few instructions and the two account
 //! layouts here; a ledger test runs them against the loader itself.
@@ -91,6 +92,280 @@ pub fn make_immutable(owner: &Address, program: &Address) -> Instruction {
             AccountMeta::new_readonly(*owner, true),
         ],
     )
+}
+
+/// The most code bytes of one loader `Write`: with one signature, the three accounts and the
+/// instruction's head, the transaction is then exactly the 1,232 bytes of a packet.
+pub const WRITE_LEN: usize = 1_012;
+
+/// System `CreateAccountWithSeed`: the buffer account at the address of `server` and `seed`,
+/// owned by the loader, with room for `code_len` bytes of code and `deposit` lamports. The
+/// server pays and, as the base of the address, is the only signer.
+pub fn create_buffer_account(
+    server: &Address,
+    buffer: &Address,
+    seed: &str,
+    deposit: u64,
+    code_len: u64,
+) -> Instruction {
+    let mut data = 3u32.to_le_bytes().to_vec();
+    data.extend_from_slice(server.as_ref());
+    data.extend_from_slice(&(seed.len() as u64).to_le_bytes());
+    data.extend_from_slice(seed.as_bytes());
+    data.extend_from_slice(&deposit.to_le_bytes());
+    data.extend_from_slice(&(BUFFER_HEAD as u64 + code_len).to_le_bytes());
+    data.extend_from_slice(UPGRADEABLE_LOADER.as_ref());
+    Instruction::new_with_bytes(
+        SYSTEM_PROGRAM,
+        &data,
+        vec![
+            AccountMeta::new(*server, true),
+            AccountMeta::new(*buffer, false),
+            AccountMeta::new_readonly(*server, true),
+        ],
+    )
+}
+
+/// Loader `InitializeBuffer`: `buffer` becomes a code buffer that only `authority` writes.
+pub fn initialize_buffer(buffer: &Address, authority: &Address) -> Instruction {
+    Instruction::new_with_bytes(
+        UPGRADEABLE_LOADER,
+        &0u32.to_le_bytes(),
+        vec![
+            AccountMeta::new(*buffer, false),
+            AccountMeta::new_readonly(*authority, false),
+        ],
+    )
+}
+
+/// Loader `Write`: `bytes` of code at `offset` of the code of `buffer`, signed by its
+/// authority.
+pub fn write(buffer: &Address, authority: &Address, offset: u32, bytes: &[u8]) -> Instruction {
+    let mut data = 1u32.to_le_bytes().to_vec();
+    data.extend_from_slice(&offset.to_le_bytes());
+    data.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    data.extend_from_slice(bytes);
+    Instruction::new_with_bytes(
+        UPGRADEABLE_LOADER,
+        &data,
+        vec![
+            AccountMeta::new(*buffer, false),
+            AccountMeta::new_readonly(*authority, true),
+        ],
+    )
+}
+
+/// Loader `SetAuthority` of a buffer: `authority` hands `buffer` to `next`, which alone can
+/// write or deploy it from then on.
+pub fn hand_over(buffer: &Address, authority: &Address, next: &Address) -> Instruction {
+    Instruction::new_with_bytes(
+        UPGRADEABLE_LOADER,
+        &4u32.to_le_bytes(),
+        vec![
+            AccountMeta::new(*buffer, false),
+            AccountMeta::new_readonly(*authority, true),
+            AccountMeta::new_readonly(*next, false),
+        ],
+    )
+}
+
+/// System `Transfer` of `lamports` from `from`, which signs, to `to`.
+pub fn transfer(from: &Address, to: &Address, lamports: u64) -> Instruction {
+    let mut data = 2u32.to_le_bytes().to_vec();
+    data.extend_from_slice(&lamports.to_le_bytes());
+    Instruction::new_with_bytes(
+        SYSTEM_PROGRAM,
+        &data,
+        vec![AccountMeta::new(*from, true), AccountMeta::new(*to, false)],
+    )
+}
+
+/// System `AllocateWithSeed`: the account at the address of `server` and `seed`, which holds
+/// lamports and nothing else, gets room for `code_len` bytes of code and the loader as its
+/// owner. The server, as the base of the address, is the only signer.
+pub fn allocate_buffer_account(
+    server: &Address,
+    buffer: &Address,
+    seed: &str,
+    code_len: u64,
+) -> Instruction {
+    let mut data = 9u32.to_le_bytes().to_vec();
+    data.extend_from_slice(server.as_ref());
+    data.extend_from_slice(&(seed.len() as u64).to_le_bytes());
+    data.extend_from_slice(seed.as_bytes());
+    data.extend_from_slice(&(BUFFER_HEAD as u64 + code_len).to_le_bytes());
+    data.extend_from_slice(UPGRADEABLE_LOADER.as_ref());
+    Instruction::new_with_bytes(
+        SYSTEM_PROGRAM,
+        &data,
+        vec![
+            AccountMeta::new(*buffer, false),
+            AccountMeta::new_readonly(*server, true),
+        ],
+    )
+}
+
+/// What the ledger holds at the address of a buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufferAt<'a> {
+    /// No account.
+    Nothing,
+    /// An account of the System program with these lamports and no data: anyone can send
+    /// lamports to the address before the server creates the buffer, since the address is
+    /// derived.
+    Lamports(u64),
+    /// An account of the loader with this data.
+    Loader(&'a [u8]),
+}
+
+/// Loader `Close` of a buffer: `authority` closes `buffer` and its lamports go to `recipient`.
+/// The server takes the deposit of a buffer back with it while the buffer is still its own.
+pub fn close_buffer(buffer: &Address, recipient: &Address, authority: &Address) -> Instruction {
+    Instruction::new_with_bytes(
+        UPGRADEABLE_LOADER,
+        &5u32.to_le_bytes(),
+        vec![
+            AccountMeta::new(*buffer, false),
+            AccountMeta::new(*recipient, false),
+            AccountMeta::new_readonly(*authority, true),
+        ],
+    )
+}
+
+/// One transaction of the server's upload: what it does to the buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Piece {
+    /// Create the account with the deposit and make it a buffer of the server.
+    Create,
+    /// Take over an account that only holds lamports: add `missing` lamports of the deposit,
+    /// allocate it and make it a buffer of the server.
+    TakeOver { missing: u64 },
+    /// Write `bytes` of the code at `offset`.
+    Write { offset: u32, bytes: Vec<u8> },
+    /// Hand the buffer to the owner.
+    HandOver,
+}
+
+impl Piece {
+    /// The instructions of this transaction for the buffer of `code_len` bytes of code.
+    pub fn instructions(
+        &self,
+        server: &Address,
+        owner: &Address,
+        buffer_at: &Address,
+        seed: &str,
+        deposit: u64,
+        code_len: u64,
+    ) -> Vec<Instruction> {
+        match self {
+            Piece::Create => vec![
+                create_buffer_account(server, buffer_at, seed, deposit, code_len),
+                initialize_buffer(buffer_at, server),
+            ],
+            Piece::TakeOver { missing } => {
+                let mut ixs = Vec::new();
+                if *missing != 0 {
+                    ixs.push(transfer(server, buffer_at, *missing));
+                }
+                ixs.push(allocate_buffer_account(server, buffer_at, seed, code_len));
+                ixs.push(initialize_buffer(buffer_at, server));
+                ixs
+            }
+            Piece::Write { offset, bytes } => vec![write(buffer_at, server, *offset, bytes)],
+            Piece::HandOver => vec![hand_over(buffer_at, server, owner)],
+        }
+    }
+}
+
+/// What the server sends next so that `buffer_at` holds `code` and belongs to `owner`: the
+/// instructions of each transaction. The server is the fee payer and the only signer of each.
+/// The transactions of one answer can land in any order. The caller sends them, waits until
+/// they are final or lapsed, and asks again with what the ledger then holds, until the answer
+/// is empty. So a run that stopped goes on where the ledger stands.
+///
+/// - No account: one transaction creates it with `deposit` lamports and makes it a buffer of
+///   the server. An account that only holds lamports is taken over: the server adds what is
+///   missing of the deposit, allocates the account and gives it to the loader.
+/// - A buffer of the server: one transaction for each piece of [`WRITE_LEN`] bytes that
+///   differs from the code.
+/// - A buffer of the server with the whole code: one transaction hands it to the owner. It is
+///   never in an answer with a write, because the server cannot write after it.
+/// - A buffer that the owner holds with this code: nothing.
+///
+/// It refuses an account that is no buffer of this code's length, and a buffer of another
+/// authority than the server or the owner: the server cannot make either the buffer of this
+/// code. It also refuses a buffer that the owner holds with other code.
+pub fn upload(
+    server: &Address,
+    owner: &Address,
+    buffer_at: &Address,
+    seed: &str,
+    deposit: u64,
+    code: &[u8],
+    held: BufferAt,
+) -> Result<Vec<Vec<Instruction>>, &'static str> {
+    Ok(pieces(server, owner, deposit, code, held)?
+        .iter()
+        .map(|piece| piece.instructions(server, owner, buffer_at, seed, deposit, code.len() as u64))
+        .collect())
+}
+
+/// The transactions of [`upload`], each as what it does.
+pub fn pieces(
+    server: &Address,
+    owner: &Address,
+    deposit: u64,
+    code: &[u8],
+    held: BufferAt,
+) -> Result<Vec<Piece>, &'static str> {
+    if code.is_empty() || code.len() as u64 > MAX_CODE_LEN {
+        return Err("the code is empty or longer than the rail deploys");
+    }
+    let data = match held {
+        BufferAt::Nothing => return Ok(vec![Piece::Create]),
+        BufferAt::Lamports(lamports) => {
+            return Ok(vec![Piece::TakeOver {
+                missing: deposit.saturating_sub(lamports),
+            }]);
+        }
+        BufferAt::Loader(data) => data,
+    };
+    let state = buffer(data).ok_or("the account at the buffer's address is no buffer")?;
+    if state.code_len != code.len() as u64 {
+        return Err("the buffer has room for another length of code");
+    }
+    let written = &data[BUFFER_HEAD..];
+    if state.authority == Some(*owner) {
+        return if written == code {
+            Ok(Vec::new())
+        } else {
+            Err("the owner holds the buffer with other code")
+        };
+    }
+    if state.authority != Some(*server) {
+        return Err("the buffer belongs to neither the server nor the owner");
+    }
+    let mut steps = Vec::new();
+    for (index, piece) in code.chunks(WRITE_LEN).enumerate() {
+        let offset = index * WRITE_LEN;
+        if written[offset..offset + piece.len()] != *piece {
+            steps.push(Piece::Write {
+                offset: offset as u32,
+                bytes: piece.to_vec(),
+            });
+        }
+    }
+    if steps.is_empty() {
+        steps.push(Piece::HandOver);
+    }
+    Ok(steps)
+}
+
+/// An account of the loader as the ledger holds it: its lamports and its data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+    pub lamports: u64,
+    pub data: Vec<u8>,
 }
 
 /// A buffer account as the ledger holds it: who may still write it, and its code.
@@ -180,6 +455,79 @@ mod tests {
         data[12] = 1;
         assert!(!program_code(&data).unwrap().0);
         assert_eq!(program_code(&held), None);
+    }
+
+    /// The order of the server's upload against each state of the buffer's address, and what
+    /// the server cannot make the buffer of the code.
+    #[test]
+    fn the_upload_follows_what_the_ledger_holds_and_refuses_what_it_cannot_write() {
+        let key = |n| Address::new_from_array([n; 32]);
+        let (server, owner, at) = (key(1), key(2), key(3));
+        let code: Vec<u8> = (0..2 * WRITE_LEN + 5).map(|i| i as u8).collect();
+        let held = |authority: Option<Address>, code: &[u8]| {
+            let mut data = vec![1, 0, 0, 0, u8::from(authority.is_some())];
+            data.extend(authority.unwrap_or_default().to_bytes());
+            data.extend_from_slice(code);
+            data
+        };
+        let plan =
+            |at_address: BufferAt| upload(&server, &owner, &at, "seed", 900, &code, at_address);
+        // No account: one transaction creates the buffer and makes it the server's.
+        let create = plan(BufferAt::Nothing).unwrap();
+        assert_eq!(create.len(), 1);
+        assert_eq!(create[0].len(), 2);
+        assert_eq!(&create[0][0].data[..4], &[3, 0, 0, 0]);
+        // Lamports at the address: the server adds what is missing of the deposit, or nothing.
+        let poor = plan(BufferAt::Lamports(400)).unwrap();
+        assert_eq!(poor[0].len(), 3);
+        assert_eq!(poor[0][0], transfer(&server, &at, 500));
+        assert_eq!(&poor[0][1].data[..4], &[9, 0, 0, 0]);
+        assert_eq!(plan(BufferAt::Lamports(900)).unwrap()[0].len(), 2);
+        assert_eq!(plan(BufferAt::Lamports(5_000)).unwrap()[0].len(), 2);
+        // An empty buffer of the server: one write a piece, the last one short, no hand-over.
+        let empty = held(Some(server), &vec![0; code.len()]);
+        let writes = plan(BufferAt::Loader(&empty)).unwrap();
+        assert_eq!(writes.len(), 3);
+        assert_eq!(
+            writes[2][0],
+            write(&at, &server, 2 * WRITE_LEN as u32, &code[2 * WRITE_LEN..])
+        );
+        // One piece differs: only that piece is written.
+        let mut partly = held(Some(server), &code);
+        partly[BUFFER_HEAD + WRITE_LEN] ^= 1;
+        assert_eq!(
+            plan(BufferAt::Loader(&partly)).unwrap(),
+            vec![vec![write(
+                &at,
+                &server,
+                WRITE_LEN as u32,
+                &code[WRITE_LEN..2 * WRITE_LEN]
+            )]]
+        );
+        // The whole code: the hand-over alone. Then nothing.
+        assert_eq!(
+            plan(BufferAt::Loader(&held(Some(server), &code))).unwrap(),
+            vec![vec![hand_over(&at, &server, &owner)]]
+        );
+        assert!(
+            plan(BufferAt::Loader(&held(Some(owner), &code)))
+                .unwrap()
+                .is_empty()
+        );
+        // What the server cannot make the buffer of this code.
+        let refused = |data: &[u8], what: &str| {
+            let error = plan(BufferAt::Loader(data)).unwrap_err();
+            assert!(error.contains(what), "{error}");
+        };
+        refused(&partly[..BUFFER_HEAD - 1], "no buffer");
+        refused(&held(Some(server), &code[1..]), "another length");
+        refused(&held(Some(owner), &empty[BUFFER_HEAD..]), "other code");
+        refused(
+            &held(Some(key(9)), &code),
+            "neither the server nor the owner",
+        );
+        refused(&held(None, &code), "neither the server nor the owner");
+        assert!(upload(&server, &owner, &at, "seed", 900, &[], BufferAt::Nothing).is_err());
     }
 
     #[test]

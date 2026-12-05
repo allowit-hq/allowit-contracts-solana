@@ -772,7 +772,9 @@ mod tests {
         assert!(chain.sent.borrow().is_empty());
         // An endpoint that does not state its network is an uncertain error, and signs nothing.
         chain.genesis.set("");
-        assert!(go().is_err());
+        let unread = go().unwrap_err();
+        assert!(!unread.config, "{}", unread.message);
+        assert!(unread.message.contains("did not answer"));
         assert!(book.load("a").unwrap().is_none());
         // On the wallet's network the step is sent. It then lapses there with no status.
         chain
@@ -788,9 +790,18 @@ mod tests {
         chain
             .genesis
             .set("5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d");
-        assert!(go().is_err());
+        assert!(go().unwrap_err().message.contains("another network"));
         assert_eq!(book.load("a").unwrap().unwrap(), kept);
         assert_eq!(chain.sent.borrow().len(), 1);
+        // The client's status reads nothing from it either: it would call the step lapsed.
+        let status = |id| crate::owner_client::status_on(&chain, &book, DEVNET, id);
+        assert!(status("a").unwrap_err().message.contains("another network"));
+        assert!(
+            status("none")
+                .unwrap_err()
+                .message
+                .contains("No owner transaction")
+        );
         // A network id that is no Solana id matches no endpoint.
         assert!(
             send(
@@ -808,6 +819,7 @@ mod tests {
         chain
             .genesis
             .set("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG");
+        assert_eq!(status("a").unwrap()["resolution"], "lapsed");
         assert_ne!(pending(go().unwrap()), first);
     }
 

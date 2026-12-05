@@ -34,6 +34,31 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use solana_instruction::Instruction;
 
+/// The server's upload of a Custom wallet's check program as the ledger stands: the buffer and
+/// the transactions that are left.
+pub(crate) struct BufferUpload {
+    pub server: Address,
+    pub owner: Address,
+    pub buffer_at: Address,
+    pub seed: String,
+    pub deposit: u64,
+    pub code_len: u64,
+    pub pieces: Vec<loader::Piece>,
+}
+
+impl BufferUpload {
+    pub fn instructions(&self, piece: &loader::Piece) -> Vec<Instruction> {
+        piece.instructions(
+            &self.server,
+            &self.owner,
+            &self.buffer_at,
+            &self.seed,
+            self.deposit,
+            self.code_len,
+        )
+    }
+}
+
 /// A vault as the finalized bank holds it: its state and its token account's balance.
 pub(crate) struct Held {
     pub state: VaultState,
@@ -217,13 +242,29 @@ impl Runtime {
         }
     }
 
+    /// `config` is an installation of this runtime's network. The addresses of a wallet's buffer
+    /// and check program are the same on every network, so what another network's ledger holds
+    /// there says nothing of this wallet.
+    fn on_this_network(&self, config: &WalletConfig) -> Result<()> {
+        if config.network != self.network {
+            return Err(Error::config(
+                "The installation belongs to another network than this runtime",
+            ));
+        }
+        Ok(())
+    }
+
     /// The instructions that deploy a Custom vault's check program before its vault is created:
     /// none for another kind, and none where the ledger already holds the program as the
     /// installation names it. The code comes from the buffer of the wallet's server and
     /// instance. The owner signs for exactly the code that the installation names and that
     /// nobody but the owner can still change: the buffer's authority is the owner, and its
-    /// bytes hash to the installation's code hash. The owner pays both deposits.
-    fn check_program_deployment(&self, config: &WalletConfig) -> Result<Vec<Instruction>> {
+    /// bytes hash to the installation's code hash. The owner pays both deposits. The loader
+    /// gives the buffer's lamports to the owner, who pays the deployment, so the transaction
+    /// returns them to the server, which paid them to hold the code: the owner pays the
+    /// program's deposit, and the server only the fees of its writes.
+    pub fn check_program_deployment(&self, config: &WalletConfig) -> Result<Vec<Instruction>> {
+        self.on_this_network(config)?;
         if config.kind() != WalletKind::Custom {
             return Ok(Vec::new());
         }
@@ -248,9 +289,15 @@ impl Runtime {
         }
         let roles = config.roles()?;
         let buffer_at = vault.check_buffer(&roles.server);
-        let buffer = self.chain.buffer(&buffer_at)?.ok_or_else(|| {
-            Error::usage("The server has not written the wallet's check program to its buffer yet")
-        })?;
+        let held = self.chain.loader_account(&buffer_at)?;
+        let (buffer, lamports) = held
+            .as_ref()
+            .and_then(|held| Some((loader::buffer(&held.data)?, held.lamports)))
+            .ok_or_else(|| {
+                Error::usage(
+                    "The server has not written the wallet's check program to its buffer yet",
+                )
+            })?;
         if buffer.authority != Some(roles.owner) {
             return Err(Error::config(
                 "The buffer of the wallet's check program is not handed to the owner: its code could still change before the owner deploys it",
@@ -277,22 +324,157 @@ impl Runtime {
             ),
             loader::deploy(&roles.owner, &program, &buffer_at, buffer.code_len),
             loader::make_immutable(&roles.owner, &program),
+            loader::transfer(&roles.owner, &roles.server, lamports),
         ])
     }
 
+    /// What the server sends next so that the buffer of a Custom wallet holds `code` and
+    /// belongs to the owner, as [`loader::upload`] orders it: the instructions of each
+    /// transaction, which the server pays and signs alone. The caller sends them, waits until
+    /// they are final or lapsed, and asks again until the answer is empty. It is empty when the
+    /// owner holds the buffer with this code, and when the ledger holds the check program
+    /// already. `code` must be the code that the installation names. The server's deposit for
+    /// the buffer returns with the owner's creation. Before the hand-over the server can close
+    /// the buffer and take the deposit back ([`Self::check_buffer_close`]); after it the buffer
+    /// is the owner's.
+    pub fn check_buffer_upload(
+        &self,
+        config: &WalletConfig,
+        code: &[u8],
+    ) -> Result<Vec<Vec<Instruction>>> {
+        let upload = self.check_buffer_pieces(config, code)?;
+        Ok(upload
+            .pieces
+            .iter()
+            .map(|piece| upload.instructions(piece))
+            .collect())
+    }
+
+    /// The transactions of [`Self::check_buffer_upload`], each as what it does, with the
+    /// buffer's address and deposit.
+    pub(crate) fn check_buffer_pieces(
+        &self,
+        config: &WalletConfig,
+        code: &[u8],
+    ) -> Result<BufferUpload> {
+        self.on_this_network(config)?;
+        if config.kind() != WalletKind::Custom {
+            return Err(Error::usage("Only a Custom wallet has a check program"));
+        }
+        if <[u8; 32]>::from(Sha256::digest(code)) != config.module_digest {
+            return Err(Error::usage(
+                "The code is not the check program that the installation names",
+            ));
+        }
+        let vault = config.vault()?.expect("a vault document");
+        let roles = config.roles()?;
+        let buffer_at = vault.check_buffer(&roles.server);
+        let mut upload = BufferUpload {
+            server: roles.server,
+            owner: roles.owner,
+            buffer_at,
+            seed: vault.check_buffer_seed(),
+            deposit: 0,
+            code_len: code.len() as u64,
+            pieces: Vec::new(),
+        };
+        if self.chain.program(&vault.check_program())?.is_some() {
+            self.check_program_ready(config)?;
+            return Ok(upload);
+        }
+        let held = self.chain.loader_account(&buffer_at)?;
+        let at = match &held {
+            Some(held) => loader::BufferAt::Loader(&held.data),
+            // No account of the loader: the address is read once more for any other account.
+            None => match self.chain.account(&buffer_at)? {
+                None => loader::BufferAt::Nothing,
+                // Lamports that someone sent to the derived address: the server takes the
+                // account over. It cannot take over an account with data or of another program.
+                Some(account)
+                    if account.owner == crate::native::SYSTEM_PROGRAM
+                        && account.data.is_empty() =>
+                {
+                    loader::BufferAt::Lamports(account.lamports)
+                }
+                Some(_) => {
+                    return Err(Error::config(
+                        "The address of the buffer of the wallet's check program holds another account already: install the policy again for a new wallet",
+                    ));
+                }
+            },
+        };
+        upload.deposit = self
+            .chain
+            .deposit((loader::BUFFER_HEAD + code.len()) as u64)?;
+        upload.pieces = loader::pieces(&roles.server, &roles.owner, upload.deposit, code, at)
+            .map_err(|why| {
+                Error::config(format!(
+                    "The buffer of the wallet's check program cannot be written: {why}"
+                ))
+            })?;
+        Ok(upload)
+    }
+
+    /// The transaction with which the server closes the buffer of a Custom wallet and takes its
+    /// deposit back, while the buffer is still the server's: an upload that no owner's creation
+    /// will follow, such as one whose owner left. `None` where the ledger holds no buffer of the
+    /// server there: a buffer that the owner holds is the owner's to close. The server pays and
+    /// signs alone. Every lamport of the buffer goes to the server, also lamports that someone
+    /// else sent to the address before the server took the account over.
+    pub fn check_buffer_close(&self, config: &WalletConfig) -> Result<Option<Vec<Instruction>>> {
+        self.on_this_network(config)?;
+        if config.kind() != WalletKind::Custom {
+            return Err(Error::usage("Only a Custom wallet has a check program"));
+        }
+        let vault = config.vault()?.expect("a vault document");
+        let roles = config.roles()?;
+        let buffer_at = vault.check_buffer(&roles.server);
+        let held = self.chain.loader_account(&buffer_at)?;
+        Ok(held
+            .and_then(|held| loader::buffer(&held.data))
+            .filter(|buffer| buffer.authority == Some(roles.server))
+            .map(|_| {
+                vec![loader::close_buffer(
+                    &buffer_at,
+                    &roles.server,
+                    &roles.server,
+                )]
+            }))
+    }
+
     /// A vault is present while its state is; its code is the program, immutable, and for a
-    /// Custom vault also its check program.
+    /// Custom vault also its check program. Before a Custom vault is created, its code is also
+    /// present while the owner holds the buffer with the code that the installation names: the
+    /// creation deploys the program from it, so the server has nothing left to upload. A caller
+    /// uploads while the code is not present, one code transaction at a time.
     pub(crate) fn vault_resources(&self, config: &WalletConfig) -> Result<Resources> {
         let vault = config.vault()?.expect("a vault document");
+        let wallet_present = self.vault_held(config)?.is_some();
+        let check_present = || -> Result<bool> {
+            if config.kind() != WalletKind::Custom
+                || self.chain.program(&vault.check_program())?.is_some()
+            {
+                return Ok(true);
+            }
+            if wallet_present {
+                return Ok(false);
+            }
+            let roles = config.roles()?;
+            Ok(self
+                .chain
+                .buffer(&vault.check_buffer(&roles.server))?
+                .is_some_and(|buffer| {
+                    buffer.authority == Some(roles.owner) && buffer.digest == config.module_digest
+                }))
+        };
         let code_present = self
             .chain
             .account(&vault.program)?
             .is_some_and(|program| !program.data.is_empty())
-            && (config.kind() != WalletKind::Custom
-                || self.chain.program(&vault.check_program())?.is_some());
+            && check_present()?;
         Ok(Resources {
             code_present,
-            wallet_present: self.vault_held(config)?.is_some(),
+            wallet_present,
             lifetime: None,
         })
     }
