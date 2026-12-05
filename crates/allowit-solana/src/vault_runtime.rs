@@ -226,7 +226,7 @@ impl Runtime {
     /// gives the buffer's lamports to the owner, who pays the deployment, so the transaction
     /// returns them to the server, which paid them to hold the code: the owner pays the
     /// program's deposit, and the server only the fees of its writes.
-    fn check_program_deployment(&self, config: &WalletConfig) -> Result<Vec<Instruction>> {
+    pub fn check_program_deployment(&self, config: &WalletConfig) -> Result<Vec<Instruction>> {
         if config.kind() != WalletKind::Custom {
             return Ok(Vec::new());
         }

@@ -1541,6 +1541,51 @@ fn the_server_writes_the_buffer_in_pieces_and_the_creation_returns_its_deposit()
         .unwrap();
     assert_eq!(message[0], 1, "one required signature");
     assert!(1 + 64 + message.len() <= 1_232, "{} bytes", message.len());
+    // The owner's client signs only the creation that it builds itself, with the deployment as
+    // its own endpoint's ledger gives it: the server chooses neither the code nor an amount.
+    {
+        use allowit_solana::vault_client::{check_creation, check_custom_creation};
+        check_custom_creation(&f.runtime, &f.config, 0, &message).unwrap();
+        assert!(check_custom_creation(&f.runtime, &f.config, TOKEN, &message).is_err());
+        // The creation without the deployment is another message.
+        assert!(check_creation(&f.config, 0, &message).is_err());
+        // The server asks the owner to return one lamport more than the buffer holds.
+        let more = Message::new_with_blockhash(
+            &{
+                let mut ixs = f.runtime.check_program_deployment(&f.config).unwrap();
+                let last = ixs.len() - 1;
+                ixs[last] = loader::transfer(&owner, &server, deposit + 1);
+                ixs.push(
+                    f.vault
+                        .initialize(
+                            f.config.kind(),
+                            &address(&f.agent),
+                            &server,
+                            &f.config.stored_policy().unwrap(),
+                        )
+                        .unwrap(),
+                );
+                ixs.push(Instruction::new_with_bytes(
+                    allowit_solana::native::MEMO_PROGRAM,
+                    format!("allowit:owner:{}", "0".repeat(64)).as_bytes(),
+                    vec![],
+                ));
+                ixs
+            },
+            Some(&owner),
+            &Default::default(),
+        );
+        let refused = check_custom_creation(&f.runtime, &f.config, 0, &more.serialize());
+        assert!(
+            refused
+                .unwrap_err()
+                .message
+                .contains("its instructions differ")
+        );
+        // A Standard wallet deploys no check program.
+        let standard = vault_fixture(0);
+        assert!(check_custom_creation(&standard.runtime, &standard.config, 0, &message).is_err());
+    }
     assert_eq!(owner_step(&f, &step), Status::Confirmed);
     assert_eq!(lamports(&server), before + deposit);
     assert_eq!(lamports(&buffer_at), 0);
