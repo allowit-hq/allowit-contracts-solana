@@ -116,6 +116,127 @@ pub struct SignedDoc {
     pub wire: String,
 }
 
+/// A code transaction of the server with its signature: one transaction of the upload of a
+/// Custom wallet's check program to its buffer. The server's key pays it and signs it alone.
+/// It takes the path of a signed payment: the caller sends it and reads its receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodeDoc {
+    pub version: u8,
+    pub network: String,
+    /// The wallet whose check program the buffer holds.
+    pub wallet: String,
+    /// The account that pays and signs the transaction: the server's key.
+    pub account: String,
+    pub buffer: String,
+    pub step: CodeStep,
+    #[serde(with = "hex32")]
+    pub transaction_hash: [u8; 32],
+    pub last_valid_block_height: u64,
+    pub created_at: u64,
+    pub expires_at: u64,
+    /// The signed transaction, base64: one signature, then the message.
+    pub wire: String,
+}
+
+/// What a code transaction does to the buffer, so that the ledger says whether it is still
+/// needed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
+pub enum CodeStep {
+    /// Make the account a buffer of the server.
+    Create,
+    /// Write `len` bytes with the SHA-256 `digest` at `offset` of the code.
+    Write {
+        offset: u32,
+        len: u32,
+        #[serde(with = "hex32")]
+        digest: [u8; 32],
+    },
+    /// Hand the buffer to the wallet's owner.
+    HandOver { owner: String },
+}
+
+impl CodeDoc {
+    /// Check the document by itself: `wire` is one signature of `account` over a message whose
+    /// hash is the document's. Returns the transaction's signature.
+    pub fn validate(&self) -> Result<[u8; 64]> {
+        crate::networks::network(&self.network)?;
+        let address =
+            |text: &str, what: &str| -> Result<Address> { text.parse().map_err(|_| bad(what)) };
+        let account = address(&self.account, "the account of a code transaction")?;
+        address(&self.buffer, "the buffer of a code transaction")?;
+        address(&self.wallet, "the wallet of a code transaction")?;
+        if let CodeStep::HandOver { owner } = &self.step {
+            address(owner, "the owner of a code transaction")?;
+        }
+        let wire = STANDARD.decode(&self.wire).map_err(|_| bad("the wire"))?;
+        let (signature, message) = match wire.split_first() {
+            Some((1, rest)) if rest.len() > 64 => rest.split_at(64),
+            _ => return Err(bad("a code transaction has one signature")),
+        };
+        if self.version != 1
+            || message_hash(message) != self.transaction_hash
+            || self.last_valid_block_height == 0
+            || self.expires_at <= self.created_at
+        {
+            return Err(bad("the code transaction"));
+        }
+        payment::verify(&account, message, signature)?;
+        Ok(signature.try_into().expect("64 bytes"))
+    }
+}
+
+/// A signed packet of this rail: a payment, or a code transaction of the server.
+pub enum SignedPacket {
+    Payment(Box<SignedDoc>),
+    Code(Box<CodeDoc>),
+}
+
+impl SignedPacket {
+    /// The document of `text`. The two documents share no shape: each refuses unknown fields.
+    pub fn parse(text: &str) -> Result<Self> {
+        serde_json::from_str::<SignedDoc>(text)
+            .map(|doc| Self::Payment(Box::new(doc)))
+            .or_else(|_| serde_json::from_str::<CodeDoc>(text).map(|doc| Self::Code(Box::new(doc))))
+            .map_err(|_| bad("not a document of its kind"))
+    }
+    pub fn read(packet: &Packet) -> Result<Self> {
+        Self::parse(packet.document().get())
+    }
+    /// Check the document by itself. Returns the transaction's signature.
+    pub fn validate(&self) -> Result<[u8; 64]> {
+        match self {
+            Self::Payment(doc) => doc.validate(),
+            Self::Code(doc) => doc.validate(),
+        }
+    }
+    pub fn network(&self) -> &str {
+        match self {
+            Self::Payment(doc) => &doc.prepared.config.network,
+            Self::Code(doc) => &doc.network,
+        }
+    }
+    pub fn wire(&self) -> &str {
+        match self {
+            Self::Payment(doc) => &doc.wire,
+            Self::Code(doc) => &doc.wire,
+        }
+    }
+    pub fn expires_at(&self) -> u64 {
+        match self {
+            Self::Payment(doc) => doc.prepared.expires_at,
+            Self::Code(doc) => doc.expires_at,
+        }
+    }
+    pub fn last_valid_block_height(&self) -> u64 {
+        match self {
+            Self::Payment(doc) => doc.prepared.last_valid_block_height,
+            Self::Code(doc) => doc.last_valid_block_height,
+        }
+    }
+}
+
 /// What the ledger did with a transaction of this rail.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -518,7 +639,19 @@ impl PacketProvider for Packets {
     fn info(&self, p: &Packet, k: Kind) -> Result<PacketInfo> {
         let prepared = match k {
             Kind::Prepared => decode::<PreparedDoc>(p)?,
-            Kind::Signed => decode::<SignedDoc>(p)?.prepared,
+            Kind::Signed => match SignedPacket::read(p)? {
+                SignedPacket::Payment(doc) => doc.prepared,
+                // A code transaction is its own operation: its identity is its transaction hash.
+                SignedPacket::Code(doc) => {
+                    doc.validate()?;
+                    return Ok(PacketInfo {
+                        operation_id: doc.transaction_hash,
+                        transaction_hash: doc.transaction_hash,
+                        wallet: doc.wallet,
+                        expires_at: doc.expires_at,
+                    });
+                }
+            },
             _ => return Err(bad("only a payment has an operation")),
         };
         prepared.validate()?;
@@ -531,7 +664,7 @@ impl PacketProvider for Packets {
     }
 
     fn validate_signed(&self, p: &Packet) -> Result<()> {
-        decode::<SignedDoc>(p)?.validate().map(|_| ())
+        SignedPacket::read(p)?.validate().map(|_| ())
     }
 
     fn signed_preparation(&self, p: &Packet) -> Result<Prepared> {
@@ -689,9 +822,9 @@ pub fn restore(kind: Kind, raw: Box<serde_json::value::RawValue>) -> Result<Pack
             doc.config.network
         }
         Kind::Signed => {
-            let doc: SignedDoc = serde_json::from_str(text).map_err(|_| read("signed payment"))?;
+            let doc = SignedPacket::parse(text).map_err(|_| read("signed payment"))?;
             doc.validate()?;
-            doc.prepared.config.network
+            doc.network().to_owned()
         }
         Kind::Receipt => {
             let doc: ReceiptDoc = serde_json::from_str(text).map_err(|_| read("receipt"))?;

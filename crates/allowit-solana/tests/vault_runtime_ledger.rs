@@ -1691,3 +1691,179 @@ fn the_server_takes_over_a_buffer_address_that_holds_lamports() {
         error.message
     );
 }
+
+/// The server's sending accounts of a test: one key, which signs whole messages.
+struct OneKey(KeySigner);
+impl allowit_core::vendor::runtime::SendingAccounts for OneKey {
+    fn account(&self) -> Result<String> {
+        Ok(self.0.identity().into())
+    }
+    fn sign(&self, _: &str, _: &[u8; 32]) -> Result<Vec<u8>> {
+        Err(Error::unsupported("This rail signs whole messages"))
+    }
+    fn sign_bytes(&self, account: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+        assert_eq!(account, self.0.identity());
+        self.0.sign_bytes(bytes)
+    }
+}
+
+/// The upload as the server's engine runs it: it asks the rail for the next code transaction,
+/// sends it as any signed operation, follows it to its receipt and asks again, until nothing is
+/// left. The server's own key signs each one. Then the owner's creation deploys from the buffer.
+#[test]
+fn the_upload_runs_as_code_transactions_that_the_servers_key_signs() {
+    use allowit_core::vendor::plugin::RailPlugin as _;
+    use allowit_core::vendor::runtime::Kind;
+    use allowit_solana::loader::WRITE_LEN;
+    let f = fixture_of(Tier::Custom, 0, false);
+    let i = installed_before_creation(&f);
+    let code = std::fs::read(deployed("daily_limits.so")).unwrap();
+    let server = address(&f.server);
+    let buffer_at = f.vault.check_buffer(&server);
+    let with = |key: KeySigner| {
+        Runtime::new(DEVNET, f.chain.clone())
+            .unwrap()
+            .with_sender(Arc::new(OneKey(key)))
+    };
+    // A runtime without a sending account prepares none, and so does one whose account is not
+    // the server's key: the buffer is an account of that key.
+    let refused = f.runtime.prepare_code_within(&i, &code, 5_000, NOW);
+    assert!(refused.unwrap_err().message.contains("no sending account"));
+    let refused = with(signer(9)).prepare_code_within(&i, &code, 5_000, NOW);
+    assert!(refused.unwrap_err().message.contains("server's own key"));
+    let runtime = with(signer(3));
+    assert_eq!(address(&signer(3)), server, "the fixture's server key");
+    // A fee limit below one signature's fee prepares none; other code neither.
+    assert!(runtime.prepare_code_within(&i, &code, 4_999, NOW).is_err());
+    let mut other = code.clone();
+    *other.last_mut().unwrap() ^= 1;
+    assert!(runtime.prepare_code_within(&i, &other, 5_000, NOW).is_err());
+
+    let mut ids = std::collections::BTreeSet::new();
+    let mut first = None;
+    while let Some(signed) = runtime.prepare_code_within(&i, &code, 5_000, NOW).unwrap() {
+        // Each transaction is an operation of its own, named by its transaction hash, and the
+        // retained bytes restore to the same one.
+        let info = signed.0.provider().info(&signed.0, Kind::Signed).unwrap();
+        assert_eq!(info.operation_id, info.transaction_hash);
+        assert_eq!(info.wallet, f.config.wallet);
+        assert_eq!(info.expires_at, NOW + 60);
+        assert!(
+            ids.insert(info.operation_id),
+            "another id for every transaction"
+        );
+        let raw = serde_json::value::RawValue::from_string(signed.0.document().get().to_owned());
+        let restored = allowit_solana::PLUGIN
+            .restore(Kind::Signed, raw.unwrap())
+            .unwrap();
+        assert_eq!(
+            restored
+                .provider()
+                .info(&restored, Kind::Signed)
+                .unwrap()
+                .operation_id,
+            info.operation_id
+        );
+        // It is needed until the ledger holds what it does; then it is not sent again.
+        assert!(runtime.code_needed(&signed).unwrap());
+        runtime.validate_signed(&signed, NOW).unwrap();
+        assert!(runtime.validate_signed(&signed, NOW + 60).is_err());
+        assert_eq!(runtime.broadcast(&signed, NOW).unwrap(), Status::Submitted);
+        assert_eq!(runtime.status(&signed).unwrap(), Status::Confirmed);
+        let receipt = runtime.observe(&signed).unwrap().unwrap();
+        let seen = receipt.0.provider().receipt_info(&receipt.0).unwrap();
+        assert_eq!(seen.status, Status::Confirmed);
+        assert_eq!(seen.fee.native_units, 5_000);
+        assert!(!runtime.code_needed(&signed).unwrap());
+        first.get_or_insert(signed);
+    }
+    // The creation of the buffer, one write a piece, the hand-over.
+    assert_eq!(ids.len(), 1 + code.len().div_ceil(WRITE_LEN) + 1);
+    let buffer = f.chain.buffer(&buffer_at).unwrap().unwrap();
+    assert_eq!(buffer.authority, Some(address(&f.owner)));
+    assert_eq!(buffer.digest, f.config.module_digest);
+    // A payment is no code transaction, and a code transaction signs no payment.
+    assert!(!runtime.code_needed(&first.unwrap()).unwrap());
+
+    // The owner's creation finds the buffer from the installation alone and deploys from it.
+    let step = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Create {
+                wasm: code.clone(),
+                units: 0,
+                fee_asset_units: 0,
+            },
+            5_000,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(owner_step(&f, &step), Status::Confirmed);
+    assert!(
+        runtime
+            .prepare_code_within(&i, &code, 5_000, NOW)
+            .unwrap()
+            .is_none(),
+        "the program is deployed"
+    );
+}
+
+/// The server closes a buffer that is still its own and takes the deposit back: an upload that
+/// no creation follows. A buffer that the owner holds is not the server's to close.
+#[test]
+fn the_server_closes_its_own_buffer_and_takes_the_deposit_back() {
+    use allowit_solana::loader;
+    let f = fixture_of(Tier::Custom, 0, false);
+    let code = std::fs::read(deployed("daily_limits.so")).unwrap();
+    let (server, owner) = (address(&f.server), address(&f.owner));
+    let buffer_at = f.vault.check_buffer(&server);
+    let lamports = |at: &Address| {
+        let state = f.chain.0.lock().unwrap();
+        state
+            .svm
+            .get_account(at)
+            .map_or(0, |account| account.lamports)
+    };
+    // No buffer: nothing to close.
+    assert!(f.runtime.check_buffer_close(&f.config).unwrap().is_none());
+    let plan = || f.runtime.check_buffer_upload(&f.config, &code).unwrap();
+    send(&f.chain, &plan()[0], &f.server);
+    send(&f.chain, &plan()[0], &f.server);
+    let deposit = lamports(&buffer_at);
+    let before = lamports(&server);
+    let close = f.runtime.check_buffer_close(&f.config).unwrap().unwrap();
+    assert_eq!(
+        close,
+        vec![loader::close_buffer(&buffer_at, &server, &server)]
+    );
+    send(&f.chain, &close, &f.server);
+    assert!(f.chain.loader_account(&buffer_at).unwrap().is_none());
+    assert_eq!(lamports(&server), before + deposit - 5_000, "less the fee");
+    // The upload starts again from nothing.
+    assert_eq!(plan().len(), 1);
+
+    // After the hand-over the buffer is the owner's.
+    loop {
+        let steps = plan();
+        if steps.is_empty() {
+            break;
+        }
+        for ixs in &steps {
+            send(&f.chain, ixs, &f.server);
+        }
+    }
+    assert_eq!(
+        f.chain.buffer(&buffer_at).unwrap().unwrap().authority,
+        Some(owner)
+    );
+    assert!(f.runtime.check_buffer_close(&f.config).unwrap().is_none());
+    // A Standard wallet has no buffer.
+    let standard = vault_fixture(0);
+    assert!(
+        standard
+            .runtime
+            .check_buffer_close(&standard.config)
+            .is_err()
+    );
+}

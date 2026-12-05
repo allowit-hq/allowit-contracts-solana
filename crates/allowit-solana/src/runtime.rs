@@ -12,9 +12,9 @@ use crate::config::{self, Route, WalletConfig, hex32};
 use crate::native::{Address, OwnerStep, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, Wallet, fee};
 use crate::owner::{Account, Ledger, Status as Seen};
 use crate::packets::{
-    self, OwnerDoc, OwnerSignedDoc, PACKETS, PreparedDoc, ReceiptDoc, Request, SignedDoc,
-    SnapshotDoc, Transfer, check_request, decode, message_hash, packet, payment_message,
-    request_hash,
+    self, CodeDoc, CodeStep, OwnerDoc, OwnerSignedDoc, PACKETS, PreparedDoc, ReceiptDoc, Request,
+    SignedDoc, SignedPacket, SnapshotDoc, Transfer, check_request, decode, message_hash, packet,
+    payment_message, request_hash,
 };
 use crate::payment::{self, Finalized, Receipts};
 use allowit_core::vendor::{
@@ -26,7 +26,7 @@ use allowit_core::vendor::{
         Accounting, Action, Evaluator, ExpenseBound, FeeCeiling, Installation,
         OWNER_TRANSACTION_EXPIRED, ObservedAuthorization, OperationOutcome, OwnerAction,
         OwnerPacket, OwnerSigned, PacketProvider as _, Prepared, Receipt, RequestPacket, Resources,
-        Settlement, Signature, Signed, Signer, Snapshot, Status, Terms, Validity,
+        SendingAccounts, Settlement, Signature, Signed, Signer, Snapshot, Status, Terms, Validity,
         owner::Configuration,
     },
 };
@@ -271,6 +271,10 @@ struct Held {
 pub struct Runtime {
     pub network: &'static str,
     pub chain: Arc<dyn Chain>,
+    /// The server's sending accounts, for a code transaction. On this rail the server's own
+    /// key pays and signs each: the buffer of a wallet's check program is an account of that
+    /// key, so that the owner's creation finds it from the installation alone.
+    pub sender: Option<Arc<dyn SendingAccounts>>,
 }
 
 impl Runtime {
@@ -278,7 +282,14 @@ impl Runtime {
         Ok(Self {
             network: crate::networks::network(network)?.id,
             chain,
+            sender: None,
         })
+    }
+
+    /// The server's runtime, whose code transactions `sender` signs.
+    pub fn with_sender(mut self, sender: Arc<dyn SendingAccounts>) -> Self {
+        self.sender = Some(sender);
+        self
     }
 
     /// The installation's document, on this runtime's network.
@@ -511,6 +522,78 @@ impl Runtime {
     /// The ledger's endpoint serves this runtime's network: the network's id is the head of its
     /// genesis hash. An endpoint of another network decides nothing of a step and gets no signed
     /// bytes. A read that fails is the caller's to classify.
+    /// [`RuntimeProvider::prepare_code_within`] for a Custom wallet.
+    fn prepare_check_code(
+        &self,
+        config: &WalletConfig,
+        code: &[u8],
+        max_fee: u64,
+        now: u64,
+    ) -> Result<Option<Signed>> {
+        let upload = self.check_buffer_pieces(config, code)?;
+        let Some(piece) = upload.pieces.first() else {
+            return Ok(None);
+        };
+        let sender = self.sender.as_ref().ok_or_else(|| {
+            Error::unsupported(
+                "This runtime has no sending account of the server: it prepares no code transaction",
+            )
+        })?;
+        // The buffer is an account of the server's key, so that key pays and signs.
+        let account = sender.account()?;
+        if account != config.server {
+            return Err(Error::config(
+                "On the Solana rail the server's own key sends a code transaction: the sending account is another key",
+            ));
+        }
+        if max_fee < config::MIN_FEE_LAMPORTS {
+            return Err(Error::usage(
+                "The fee limit is below the fee of one signature",
+            ));
+        }
+        self.endpoint_network()?;
+        let recent = self.chain.recent()?;
+        let message = crate::native::Prepared::new(
+            &upload.instructions(piece),
+            &upload.server,
+            recent.blockhash,
+        )?;
+        let bytes = message.message_bytes();
+        let signature = sender.sign_bytes(&account, bytes)?;
+        payment::verify(&upload.server, bytes, &signature)?;
+        let mut wire = vec![1u8];
+        wire.extend_from_slice(&signature);
+        wire.extend_from_slice(bytes);
+        let step = match piece {
+            crate::loader::Piece::Create | crate::loader::Piece::TakeOver { .. } => {
+                CodeStep::Create
+            }
+            crate::loader::Piece::Write { offset, bytes } => CodeStep::Write {
+                offset: *offset,
+                len: bytes.len() as u32,
+                digest: Sha256::digest(bytes).into(),
+            },
+            crate::loader::Piece::HandOver => CodeStep::HandOver {
+                owner: config.owner.clone(),
+            },
+        };
+        let doc = CodeDoc {
+            version: 1,
+            network: self.network.into(),
+            wallet: config.wallet.clone(),
+            account,
+            buffer: upload.buffer_at.to_string(),
+            step,
+            transaction_hash: message_hash(bytes),
+            last_valid_block_height: recent.last_valid_height,
+            created_at: now,
+            expires_at: now + MAX_VALIDITY_SECS,
+            wire: STANDARD.encode(wire),
+        };
+        doc.validate()?;
+        Ok(Some(Signed(packet(self.network, &doc)?)))
+    }
+
     pub(crate) fn endpoint_network(&self) -> Result<()> {
         crate::owner::endpoint_network(&*self.chain, self.network)
     }
@@ -881,12 +964,12 @@ impl RuntimeProvider for Runtime {
     }
 
     fn validate_signed(&self, p: &Signed, now: u64) -> Result<()> {
-        let doc: SignedDoc = decode(&p.0)?;
+        let doc = SignedPacket::read(&p.0)?;
         doc.validate()?;
-        if doc.prepared.config.network != self.network {
+        if doc.network() != self.network {
             return Err(Error::config("The payment belongs to another network"));
         }
-        if now >= doc.prepared.expires_at {
+        if now >= doc.expires_at() {
             return Err(Error::usage("The signed payment expired"));
         }
         Ok(())
@@ -894,16 +977,21 @@ impl RuntimeProvider for Runtime {
 
     fn broadcast(&self, p: &Signed, now: u64) -> Result<Status> {
         self.validate_signed(p, now)?;
-        let doc: SignedDoc = decode(&p.0)?;
+        let doc = SignedPacket::read(&p.0)?;
         let signature = doc.validate()?;
+        // A code transaction is the server's alone: like an owner step, it goes to no endpoint
+        // of another network.
+        if matches!(doc, SignedPacket::Code(_)) {
+            self.endpoint_network()?;
+        }
         let wire = STANDARD
-            .decode(&doc.wire)
+            .decode(doc.wire())
             .map_err(|_| Error::config("Invalid signed payment"))?;
         self.send(&wire, &signature)
     }
 
     fn status(&self, p: &Signed) -> Result<Status> {
-        let doc: SignedDoc = decode(&p.0)?;
+        let doc = SignedPacket::read(&p.0)?;
         let signature = doc.validate()?;
         let seen = self.chain.observe(&signature)?;
         Ok(match seen.status {
@@ -912,7 +1000,7 @@ impl RuntimeProvider for Runtime {
             Seen::Pending => Status::Submitted,
             // The lapse: the bytes never ran and can no longer run. What an endpoint of another
             // network lacks proves none.
-            Seen::Unknown if seen.finalized_height > doc.prepared.last_valid_block_height => {
+            Seen::Unknown if seen.finalized_height > doc.last_valid_block_height() => {
                 self.endpoint_network()?;
                 Status::Prepared
             }
@@ -921,14 +1009,19 @@ impl RuntimeProvider for Runtime {
     }
 
     fn observe(&self, p: &Signed) -> Result<Option<Receipt>> {
-        let doc: SignedDoc = decode(&p.0)?;
+        let doc = SignedPacket::read(&p.0)?;
         let signature = doc.validate()?;
         let Some(finalized) = self.chain.transaction(&signature)? else {
             return Ok(None);
         };
         let wire = STANDARD
-            .decode(&doc.wire)
+            .decode(doc.wire())
             .map_err(|_| Error::config("Invalid signed payment"))?;
+        let doc = match doc {
+            SignedPacket::Payment(doc) => doc,
+            // A code transaction moves no tokens: its receipt is its status and its fee.
+            SignedPacket::Code(_) => return self.receipt_of(&finalized, &wire, None).map(Some),
+        };
         let wallet = doc.prepared.config.roles()?;
         self.receipt_of(
             &finalized,
@@ -1298,16 +1391,28 @@ impl RuntimeProvider for Runtime {
         self.vault_prepare_params_update(&config, update, fee_limit, now)
     }
 
-    /// The vault program is immutable and deployed once per network: no code to upload. A
-    /// vault installation names it by its hash, and the creation by its address.
+    /// The next transaction of the server's upload of a Custom wallet's check program to its
+    /// buffer, signed by the server's key, or `None` when nothing is left: the owner holds the
+    /// buffer with the code, or the ledger holds the program. The upload is many transactions,
+    /// since one holds about a thousand bytes of code: the caller sends this one, follows it to
+    /// its receipt and asks again, until the answer is `None`. Each answer is made from what the
+    /// finalized ledger holds, so a run that stopped goes on from there. The last one hands the
+    /// buffer to the owner. The fee of one signature must be within `max_fee`.
+    ///
+    /// The vault program of a Simple or a Standard wallet is immutable and deployed once per
+    /// network: no code to upload. A vault installation names it by its hash, and the creation
+    /// by its address.
     fn prepare_code_within(
         &self,
         i: &Installation,
         code: &[u8],
-        _: u64,
-        _: u64,
+        max_fee: u64,
+        now: u64,
     ) -> Result<Option<Signed>> {
         let (config, _) = self.config(i)?;
+        if config.kind() == allowit_core::vendor::kinds::WalletKind::Custom {
+            return self.prepare_check_code(&config, code, max_fee, now);
+        }
         let vault = config.vault()?.ok_or_else(|| unsupported("has no code"))?;
         if !code.is_empty() && <[u8; 32]>::from(Sha256::digest(code)) != config.module_digest {
             return Err(Error::usage(
@@ -1324,6 +1429,50 @@ impl RuntimeProvider for Runtime {
             ));
         }
         Ok(None)
+    }
+
+    /// A code transaction is needed while the ledger lacks what it does: the buffer for its
+    /// creation, these bytes for a write, the owner as the buffer's authority for the hand-over.
+    fn code_needed(&self, p: &Signed) -> Result<bool> {
+        let SignedPacket::Code(doc) = SignedPacket::read(&p.0)? else {
+            return Err(Error::usage("A payment is no code transaction"));
+        };
+        doc.validate()?;
+        if doc.network != self.network {
+            return Err(Error::config(
+                "The code transaction belongs to another network",
+            ));
+        }
+        self.endpoint_network()?;
+        let parse = |text: &str| -> Result<Address> {
+            text.parse()
+                .map_err(|_| Error::config("Invalid code transaction"))
+        };
+        let (buffer_at, account) = (parse(&doc.buffer)?, parse(&doc.account)?);
+        let held = self.chain.loader_account(&buffer_at)?;
+        let buffer = held
+            .as_ref()
+            .and_then(|held| Some((crate::loader::buffer(&held.data)?, held)));
+        Ok(match (&doc.step, buffer) {
+            (CodeStep::Create, held) => held.is_none(),
+            // Without a buffer of the server no write and no hand-over can run.
+            (_, None) => false,
+            (_, Some((state, _))) if state.authority != Some(account) => false,
+            (
+                CodeStep::Write {
+                    offset,
+                    len,
+                    digest,
+                },
+                Some((_, held)),
+            ) => {
+                let from = crate::loader::BUFFER_HEAD + *offset as usize;
+                held.data
+                    .get(from..from + *len as usize)
+                    .is_some_and(|bytes| <[u8; 32]>::from(Sha256::digest(bytes)) != *digest)
+            }
+            (CodeStep::HandOver { .. }, Some(_)) => true,
+        })
     }
 
     fn prepare_code_until(

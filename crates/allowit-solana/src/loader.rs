@@ -218,6 +218,65 @@ pub enum BufferAt<'a> {
     Loader(&'a [u8]),
 }
 
+/// Loader `Close` of a buffer: `authority` closes `buffer` and its lamports go to `recipient`.
+/// The server takes the deposit of a buffer back with it while the buffer is still its own.
+pub fn close_buffer(buffer: &Address, recipient: &Address, authority: &Address) -> Instruction {
+    Instruction::new_with_bytes(
+        UPGRADEABLE_LOADER,
+        &5u32.to_le_bytes(),
+        vec![
+            AccountMeta::new(*buffer, false),
+            AccountMeta::new(*recipient, false),
+            AccountMeta::new_readonly(*authority, true),
+        ],
+    )
+}
+
+/// One transaction of the server's upload: what it does to the buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Piece {
+    /// Create the account with the deposit and make it a buffer of the server.
+    Create,
+    /// Take over an account that only holds lamports: add `missing` lamports of the deposit,
+    /// allocate it and make it a buffer of the server.
+    TakeOver { missing: u64 },
+    /// Write `bytes` of the code at `offset`.
+    Write { offset: u32, bytes: Vec<u8> },
+    /// Hand the buffer to the owner.
+    HandOver,
+}
+
+impl Piece {
+    /// The instructions of this transaction for the buffer of `code_len` bytes of code.
+    pub fn instructions(
+        &self,
+        server: &Address,
+        owner: &Address,
+        buffer_at: &Address,
+        seed: &str,
+        deposit: u64,
+        code_len: u64,
+    ) -> Vec<Instruction> {
+        match self {
+            Piece::Create => vec![
+                create_buffer_account(server, buffer_at, seed, deposit, code_len),
+                initialize_buffer(buffer_at, server),
+            ],
+            Piece::TakeOver { missing } => {
+                let mut ixs = Vec::new();
+                if *missing != 0 {
+                    ixs.push(transfer(server, buffer_at, *missing));
+                }
+                ixs.push(allocate_buffer_account(server, buffer_at, seed, code_len));
+                ixs.push(initialize_buffer(buffer_at, server));
+                ixs
+            }
+            Piece::Write { offset, bytes } => vec![write(buffer_at, server, *offset, bytes)],
+            Piece::HandOver => vec![hand_over(buffer_at, server, owner)],
+        }
+    }
+}
+
 /// What the server sends next so that `buffer_at` holds `code` and belongs to `owner`: the
 /// instructions of each transaction. The server is the fee payer and the only signer of each.
 /// The transactions of one answer can land in any order. The caller sends them, waits until
@@ -245,30 +304,34 @@ pub fn upload(
     code: &[u8],
     held: BufferAt,
 ) -> Result<Vec<Vec<Instruction>>, &'static str> {
+    Ok(pieces(server, owner, deposit, code, held)?
+        .iter()
+        .map(|piece| piece.instructions(server, owner, buffer_at, seed, deposit, code.len() as u64))
+        .collect())
+}
+
+/// The transactions of [`upload`], each as what it does.
+pub fn pieces(
+    server: &Address,
+    owner: &Address,
+    deposit: u64,
+    code: &[u8],
+    held: BufferAt,
+) -> Result<Vec<Piece>, &'static str> {
     if code.is_empty() || code.len() as u64 > MAX_CODE_LEN {
         return Err("the code is empty or longer than the rail deploys");
     }
-    let code_len = code.len() as u64;
     let data = match held {
-        BufferAt::Nothing => {
-            return Ok(vec![vec![
-                create_buffer_account(server, buffer_at, seed, deposit, code_len),
-                initialize_buffer(buffer_at, server),
-            ]]);
-        }
+        BufferAt::Nothing => return Ok(vec![Piece::Create]),
         BufferAt::Lamports(lamports) => {
-            let mut ixs = Vec::new();
-            if lamports < deposit {
-                ixs.push(transfer(server, buffer_at, deposit - lamports));
-            }
-            ixs.push(allocate_buffer_account(server, buffer_at, seed, code_len));
-            ixs.push(initialize_buffer(buffer_at, server));
-            return Ok(vec![ixs]);
+            return Ok(vec![Piece::TakeOver {
+                missing: deposit.saturating_sub(lamports),
+            }]);
         }
         BufferAt::Loader(data) => data,
     };
     let state = buffer(data).ok_or("the account at the buffer's address is no buffer")?;
-    if state.code_len != code_len {
+    if state.code_len != code.len() as u64 {
         return Err("the buffer has room for another length of code");
     }
     let written = &data[BUFFER_HEAD..];
@@ -286,11 +349,14 @@ pub fn upload(
     for (index, piece) in code.chunks(WRITE_LEN).enumerate() {
         let offset = index * WRITE_LEN;
         if written[offset..offset + piece.len()] != *piece {
-            steps.push(vec![write(buffer_at, server, offset as u32, piece)]);
+            steps.push(Piece::Write {
+                offset: offset as u32,
+                bytes: piece.to_vec(),
+            });
         }
     }
     if steps.is_empty() {
-        steps.push(vec![hand_over(buffer_at, server, owner)]);
+        steps.push(Piece::HandOver);
     }
     Ok(steps)
 }
