@@ -295,10 +295,9 @@ impl Runtime {
     /// transaction, which the server pays and signs alone. The caller sends them, waits until
     /// they are final or lapsed, and asks again until the answer is empty. It is empty when the
     /// owner holds the buffer with this code, and when the ledger holds the check program
-    /// already. `code` must
-    /// be the code that the installation names. The server's deposit for the buffer returns
-    /// with the owner's creation; until then the server cannot take it back, because the buffer
-    /// is the owner's.
+    /// already. `code` must be the code that the installation names. The server's deposit for
+    /// the buffer returns with the owner's creation; until then the server cannot take it back,
+    /// because the buffer is the owner's.
     pub fn check_buffer_upload(
         &self,
         config: &WalletConfig,
@@ -320,22 +319,25 @@ impl Runtime {
         let roles = config.roles()?;
         let buffer_at = vault.check_buffer(&roles.server);
         let held = self.chain.loader_account(&buffer_at)?;
-        let at = match (&held, self.chain.account(&buffer_at)) {
-            (Some(held), _) => loader::BufferAt::Loader(&held.data),
-            (None, Ok(None)) => loader::BufferAt::Nothing,
-            // Lamports that someone sent to the derived address: the server takes the account
-            // over. It cannot take over an account with data or of another program.
-            (None, Ok(Some(account)))
-                if account.owner == crate::native::SYSTEM_PROGRAM && account.data.is_empty() =>
-            {
-                loader::BufferAt::Lamports(account.lamports)
-            }
-            (None, Ok(Some(_))) => {
-                return Err(Error::config(
-                    "The address of the buffer of the wallet's check program holds another account already: install the policy again for a new wallet",
-                ));
-            }
-            (None, Err(error)) => return Err(error),
+        let at = match &held {
+            Some(held) => loader::BufferAt::Loader(&held.data),
+            // No account of the loader: the address is read once more for any other account.
+            None => match self.chain.account(&buffer_at)? {
+                None => loader::BufferAt::Nothing,
+                // Lamports that someone sent to the derived address: the server takes the
+                // account over. It cannot take over an account with data or of another program.
+                Some(account)
+                    if account.owner == crate::native::SYSTEM_PROGRAM
+                        && account.data.is_empty() =>
+                {
+                    loader::BufferAt::Lamports(account.lamports)
+                }
+                Some(_) => {
+                    return Err(Error::config(
+                        "The address of the buffer of the wallet's check program holds another account already: install the policy again for a new wallet",
+                    ));
+                }
+            },
         };
         loader::upload(
             &roles.server,
