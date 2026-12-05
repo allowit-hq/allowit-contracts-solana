@@ -26,7 +26,7 @@ use allowit_core::{
         owner::{Context, NativeWalletAsset, Setup, SetupAsset},
         owner_session,
         plugin::LinkKind,
-        runtime::Signer,
+        runtime::{Signer, Status},
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -188,6 +188,76 @@ pub fn read_template(reply: &Value, network: &str, server: &str) -> Result<Templ
     })
 }
 
+/// The journal's name of the template that the setup of `request_id` was prepared with. It
+/// holds a space, which no request ID has: it names no owner transaction.
+fn template_record(request_id: &str) -> String {
+    format!("setup template {:x}", Sha256::digest(request_id.as_bytes()))
+}
+
+/// The template as the journal keeps it beside the setup's transaction.
+fn template_value(found: &Template) -> Value {
+    json!({
+        "version": 1,
+        "mint": found.mint,
+        "symbol": found.symbol,
+        "decimals": found.decimals,
+        "maxFeeLamports": found.max_fee_lamports,
+    })
+}
+
+/// The template that the journal keeps for a setup of `network`: exactly what
+/// [`template_value`] wrote, of a token that the rail still lists with those units.
+fn kept_template(network: &str, record: &Value) -> Result<Template> {
+    let bad = || {
+        Error::config("The owner journal holds a setup template that the Solana rail did not write")
+    };
+    let object = record
+        .as_object()
+        .filter(|o| o.len() == 5 && o.get("version") == Some(&json!(1)))
+        .ok_or_else(bad)?;
+    let text = |key: &str| object.get(key).and_then(Value::as_str).ok_or_else(bad);
+    let (mint, symbol) = (text("mint")?, text("symbol")?);
+    let decimals = object
+        .get("decimals")
+        .and_then(Value::as_u64)
+        .and_then(|decimals| u8::try_from(decimals).ok())
+        .ok_or_else(bad)?;
+    let max_fee_lamports = object
+        .get("maxFeeLamports")
+        .and_then(Value::as_u64)
+        .ok_or_else(bad)?;
+    networks::tokens(network)
+        .iter()
+        .find(|token| {
+            token.issuer == Some(mint) && token.code == symbol && token.decimals == decimals
+        })
+        .ok_or_else(bad)?;
+    Ok(Template {
+        mint: mint.into(),
+        symbol: symbol.into(),
+        decimals,
+        max_fee_lamports,
+    })
+}
+
+/// The template of a setup, and whether the server offered it now. A request ID that names a
+/// transaction stays with the template that the transaction was prepared with: the wallet, its
+/// allowance and the installation that the server registers are of that transaction, whatever
+/// the server offers today, and also when it offers nothing. That holds for a lapsed
+/// transaction too: the ledger may hold it although the node no longer says so, and a
+/// replacement is the same request. A request ID that names no transaction yet, and one of a
+/// journal without a kept template, read the server's template.
+fn setup_template(
+    kept: Option<Template>,
+    retained: bool,
+    offered: impl FnOnce() -> Result<Template>,
+) -> Result<(Template, bool)> {
+    match kept {
+        Some(kept) if retained => Ok((kept, false)),
+        _ => Ok((offered()?, true)),
+    }
+}
+
 /// The asset of a new Native wallet, read as the setup reads it. The owner signs in to read it
 /// and signs nothing else.
 pub fn native_wallet_asset(cx: &Context<'_>) -> Result<NativeWalletAsset> {
@@ -277,7 +347,22 @@ pub fn setup(cx: &Context<'_>, r: Setup<'_>) -> Result<Value> {
         ));
     }
     let session = sign_in(cx)?;
-    let found = template(&session, network, r.server, (cx.clock)()?)?;
+    let chain = Rpc(transport(network, cx.rpc_url)?);
+    // The journal is read and closed before the server is asked for a template.
+    let (kept, retained) = {
+        let journal = (cx.store)()?;
+        let kept = journal
+            .load::<Value>(&template_record(r.request_id))?
+            .map(|record| kept_template(network, &record))
+            .transpose()?;
+        (
+            kept,
+            owner::Journal::load(&journal, r.request_id)?.is_some(),
+        )
+    };
+    let (found, offered) = setup_template(kept, retained, || {
+        template(&session, network, r.server, (cx.clock)()?)
+    })?;
     confirm_asset(&r, &found)?;
     let wallet = Wallet {
         owner,
@@ -295,10 +380,21 @@ pub fn setup(cx: &Context<'_>, r: Setup<'_>) -> Result<Value> {
             .map_err(|_| Error::usage("The setup allowance is out of range"))?,
     };
     let config = installation(network, &wallet, &found)?;
-    let chain = Rpc(transport(network, cx.rpc_url)?);
     // The journal is closed, and its lock released, before the server is asked.
     let outcome = {
         let journal = (cx.store)()?;
+        // The template is kept before the transaction, under the journal's lock: a repeat of
+        // the request ID then reads the configuration of the transaction that it names. A
+        // request ID that names a transaction by now took its template from another run of
+        // this setup, which the lock let in between: its template is never written over.
+        if offered {
+            if !retained && owner::Journal::load(&journal, r.request_id)?.is_some() {
+                return Err(Error::uncertain(
+                    "Another run of this setup started with the same request ID. Run the setup again with the same request ID: nothing was signed by this run.",
+                ));
+            }
+            journal.save(&template_record(r.request_id), &template_value(&found))?;
+        }
         owner::send(
             &chain,
             &journal,
@@ -314,6 +410,7 @@ pub fn setup(cx: &Context<'_>, r: Setup<'_>) -> Result<Value> {
     let mut document = json!({
         "requestId": r.request_id,
         "network": network,
+        "action": SETUP,
         "wallet": config.wallet,
         "delegate": wallet.delegate().to_string(),
         "asset": {"symbol": found.symbol, "mint": found.mint},
@@ -324,47 +421,106 @@ pub fn setup(cx: &Context<'_>, r: Setup<'_>) -> Result<Value> {
     });
     let signature = match outcome {
         Outcome::Settled { signature } => signature,
-        Outcome::Pending { signature } => {
-            document["status"] = "pending".into();
-            document["signature"] = signature_text(&signature).into();
-            document["next"] =
-                "The setup is sent and not finalized yet. Run the setup again with the same request ID.".into();
-            return Ok(document);
+        Outcome::Pending { .. } | Outcome::Unconfirmed { .. } => {
+            return Err(unfinished(
+                network,
+                r.request_id,
+                SETUP,
+                &outcome,
+                "The setup is sent and not finalized yet. Run the setup again with the same request ID: the owner signs in again, and the setup transaction is not signed again while it can still settle.",
+            ));
+        }
+        Outcome::Unresolved { signature } => {
+            return Err(unresolved(network, r.request_id, SETUP, &signature, None));
         }
         Outcome::Failed { signature } => {
-            return Err(Error::config(format!(
-                "The setup transaction {} failed on the ledger: nothing was set up, and its fee was paid. Use a new request ID after checking the owner's balance.",
-                signature_text(&signature)
-            )));
+            return Err(failed(
+                network,
+                r.request_id,
+                SETUP,
+                &signature,
+                "The setup transaction failed on the ledger: nothing was set up, and its fee was paid. Use a new request ID after checking the owner's balance.",
+            ));
         }
     };
-    let text = signature_text(&signature);
-    document["status"] = "settled".into();
-    document["explorer"] = json!(networks::explorer(network, LinkKind::Transaction, &text));
-    document["signature"] = text.into();
+    document["transactions"] = json!([transaction(network, SETUP, &signature, Status::Confirmed)]);
     // The ledger holds the wallet: the server registers it from the ledger. A refusal leaves
     // the wallet set up, and the same request ID asks again and signs nothing.
-    match session.owner_request::<Value>(
-        Method::Post,
-        &format!("/api/native/register?network={network}"),
-        Some(&json!({"configuration": config})),
-        (cx.clock)()?,
-        false,
-    ) {
-        Ok(registration) => document["registration"] = registration,
-        Err(error) => {
-            document["registration"] = json!({"registered": false, "error": error.message});
-        }
+    let registration = session
+        .owner_request::<Value>(
+            Method::Post,
+            &format!("/api/native/register?network={network}"),
+            Some(&json!({"configuration": config})),
+            (cx.clock)()?,
+            false,
+        )
+        .map_err(|error| not_registered(&document, error))?;
+    if registration["registered"] != true {
+        return Err(not_registered(
+            &document,
+            Error::usage("its reply does not say that the wallet is registered"),
+        ));
     }
+    document["registration"] = registration;
+    document["registered"] = true.into();
     Ok(document)
+}
+
+/// The server did not register a wallet that the ledger holds, as on every rail: a refusal
+/// that the server answered keeps its own code and status; a reply that never came leaves the
+/// registration unknown (uncertain), since the server may have registered the wallet. Either
+/// way the same setup asks again and signs no transaction, and the details name the setup's
+/// transaction and the installation that a refill reads.
+fn not_registered(document: &Value, error: Error) -> Error {
+    let wallet = document["wallet"].as_str().unwrap_or_default();
+    let again = "Run the same setup again with the same request ID: it signs in and asks the server again, and signs no transaction.";
+    // A refusal is a client error that the server answered; a server or gateway error, a
+    // timeout or a rate limit proves nothing about the registration.
+    let answered = error
+        .status
+        .filter(|status| (400..500).contains(status) && ![408, 429].contains(status));
+    let mut refused = match answered {
+        Some(status) => Error::api(
+            status,
+            format!(
+                "The wallet account {wallet} is set up on the ledger, but the server did not register it: {}. {again}",
+                error.message
+            ),
+        ),
+        None => Error::uncertain(format!(
+            "The wallet account {wallet} is set up on the ledger, and the registration of it is unknown: {}. {again}",
+            error.message
+        )),
+    }
+    .with_details(json!({
+        "requestId": document["requestId"],
+        "network": document["network"],
+        "wallet": wallet,
+        "registered": answered.map(|_| false),
+        "configuration": document["configuration"],
+        "transactions": document["transactions"],
+    }));
+    refused.api_code = error.api_code;
+    // The status stays, also on an uncertain answer: a rate limit, a gateway error and a lost
+    // reply read apart.
+    refused.status = error.status;
+    refused
 }
 
 /// Add `amount` to what the wallet of `document` may still spend: the owner's own approval,
 /// which also resumes a stopped wallet. The server is not asked: it reads the allowance from
-/// the ledger. No tokens move; the wallet spends what its account holds.
-pub fn fund(cx: &Context<'_>, document: &[u8], request_id: &str, amount: &str) -> Result<Value> {
+/// the ledger. No tokens move; the wallet spends what its account holds. `fee_limit` bounds the
+/// network fee in lamports and is checked before the owner signs.
+pub fn fund(
+    cx: &Context<'_>,
+    document: &[u8],
+    request_id: &str,
+    amount: &str,
+    fee_limit: &str,
+) -> Result<Value> {
+    owner::check_fee_limit(fee_limit)?;
     let network = network(cx)?;
-    let config = WalletConfig::decode(document)?;
+    let config = installation_of(document)?;
     if config.network != network {
         return Err(Error::config(
             "The installation belongs to another network than this request",
@@ -373,6 +529,14 @@ pub fn fund(cx: &Context<'_>, document: &[u8], request_id: &str, amount: &str) -
     let wallet = config.roles()?;
     if config.owner != cx.signer.address() {
         return Err(Error::usage("Only the wallet's owner refills it"));
+    }
+    // The refill approves the allowance of the wallet's delegate, the multisig of the agent and
+    // the server. As at the setup, that server must be the independently configured authority:
+    // a document that names another server key is refused before the owner signs.
+    if config.server != cx.authority.public_key() {
+        return Err(Error::usage(
+            "The wallet's server key differs from the independently configured server authority: nothing was signed",
+        ));
     }
     let units = u64::try_from(decimal_units(amount, config.decimals)?)
         .ok()
@@ -393,34 +557,220 @@ pub fn fund(cx: &Context<'_>, document: &[u8], request_id: &str, amount: &str) -
             },
         )?
     };
-    let (status, signature) = match outcome {
-        Outcome::Settled { signature } => ("settled", signature),
-        Outcome::Pending { signature } => ("pending", signature),
+    let signature = match outcome {
+        Outcome::Settled { signature } => signature,
+        Outcome::Pending { .. } | Outcome::Unconfirmed { .. } => {
+            return Err(unfinished(
+                network,
+                request_id,
+                REFILL,
+                &outcome,
+                "The refill is sent and not finalized yet. Run it again with the same request ID: the refill transaction is not signed again while it can still settle.",
+            ));
+        }
+        Outcome::Unresolved { signature } => {
+            return Err(unresolved(
+                network,
+                request_id,
+                REFILL,
+                &signature,
+                Some(units),
+            ));
+        }
         Outcome::Failed { signature } => {
-            return Err(Error::config(format!(
-                "The refill transaction {} failed on the ledger: the allowance is unchanged, and its fee was paid. Use a new request ID.",
-                signature_text(&signature)
-            )));
+            return Err(failed(
+                network,
+                request_id,
+                REFILL,
+                &signature,
+                "The refill transaction failed on the ledger: the allowance is unchanged, and its fee was paid. Use a new request ID.",
+            ));
         }
     };
-    let text = signature_text(&signature);
+    Ok(refilled(
+        network,
+        request_id,
+        &config.wallet,
+        units,
+        &signature,
+        owner::remaining(&chain, &wallet),
+    ))
+}
+
+/// The document of a refill that the ledger finalized. The refill is confirmed whatever the
+/// read of the allowance afterwards answers: a read that fails leaves the allowance out and
+/// says so, and the confirmed transaction and its status stay.
+fn refilled(
+    network: &str,
+    request_id: &str,
+    wallet: &str,
+    units: u64,
+    signature: &[u8; 64],
+    allowance: Result<u64>,
+) -> Value {
     let mut document = json!({
         "requestId": request_id,
         "network": network,
-        "wallet": config.wallet,
+        "action": REFILL,
+        "wallet": wallet,
         "added": units.to_string(),
+        "allowance": Value::Null,
+        "transactions": [transaction(network, REFILL, signature, Status::Confirmed)],
+    });
+    match allowance {
+        Ok(allowance) => document["allowance"] = allowance.to_string().into(),
+        Err(error) => {
+            document["allowanceUnavailable"] = format!(
+                "The refill is confirmed, and the Solana RPC did not answer the wallet's allowance afterwards: {}",
+                error.message
+            )
+            .into()
+        }
+    }
+    document
+}
+
+/// A setup or a refill whose transaction lapsed while the wallet's history cannot tell whether
+/// it ran: uncertain. Nothing was signed again, since a second approval would grant its
+/// allowance on top of one that the first may have granted. The journal keeps the transaction
+/// that the owner signed for this request ID, and the details name it and, for a refill, the
+/// amount that the owner approved. The wallet's allowance alone does not tell what happened:
+/// payments since may have spent what the transaction granted.
+fn unresolved(
+    network: &str,
+    request_id: &str,
+    action: &str,
+    signature: &[u8; 64],
+    added: Option<u64>,
+) -> Error {
+    let mut details = json!({
+        "requestId": request_id,
+        "network": network,
+        "reason": "outcome_not_established",
+        "transactions": [transaction(network, action, signature, Status::SubmissionUnknown)],
+    });
+    if let Some(units) = added {
+        details["added"] = units.to_string().into();
+    }
+    Error::uncertain(format!(
+        "The transaction {} of this request can no longer run, and one page of history from the Solana RPC does not tell whether it ran: the node keeps too little history, or many later transactions follow it. Nothing was signed again: a second approval could grant its allowance twice. Run the same request again with the same request ID on an RPC endpoint that keeps the full history; if that changes nothing, look the transaction up in an explorer before any new request.",
+        signature_text(signature)
+    ))
+    .with_details(details)
+}
+
+/// The installation of a refill's `document`: the installation itself, or the document of the
+/// setup that names it under `configuration`, as `wallet setup` prints it.
+fn installation_of(document: &[u8]) -> Result<WalletConfig> {
+    let value: Value = serde_json::from_slice(document)
+        .map_err(|_| Error::usage("The wallet document is not JSON"))?;
+    match value.get("configuration") {
+        Some(configuration) if value["action"] == SETUP => WalletConfig::decode(
+            &serde_json::to_vec(configuration)
+                .map_err(|_| Error::usage("The setup document's configuration is not readable"))?,
+        ),
+        _ => WalletConfig::decode(document),
+    }
+}
+
+/// What the owner confirms before this rail signs `step`: the owner's transaction approves an
+/// allowance of the wallet's delegate, the agent and the server together, over the wallet's
+/// token account. It moves no tokens. A deployment is none of this rail's steps.
+pub fn question(network: &str, step: allowit_core::vendor::owner::Question<'_>) -> Option<String> {
+    use allowit_core::vendor::owner::Question;
+    let label = networks::network(network).ok()?.label;
+    // The typed amount is shown only as a plain decimal: any other text is refused before
+    // anything is signed, and it never reaches the terminal.
+    let shown = |amount: &str| {
+        let mut parts = amount.split('.');
+        let whole = parts.next().unwrap_or_default();
+        let fraction = parts.next();
+        let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        if amount.len() <= 40
+            && digits(whole)
+            && (whole == "0" || !whole.starts_with('0'))
+            && fraction.is_none_or(digits)
+            && parts.next().is_none()
+        {
+            amount.to_owned()
+        } else {
+            "the given amount".to_owned()
+        }
+    };
+    match step {
+        Question::Setup { amount } => Some(format!(
+            "Set up this agent's wallet on {label} from the owner's account: open its token account and its delegate (the agent and the server sign together) where they do not exist yet, and set that delegate's allowance to {} of the wallet's asset, replacing any allowance that it has. The owner's account pays the SOL deposits of new accounts and the network fee; no wallet asset moves: send the asset to the wallet afterwards",
+            amount.map_or_else(|| "0".to_owned(), shown)
+        )),
+        Question::Fund { amount } => Some(format!(
+            "Set the on-chain allowance of the wallet's delegate (the agent and the server sign together) on {label} to its allowance as read when this refill is prepared, plus {} of the wallet's asset. A retry with the same request ID sends the same approval while it can still land; after it lapses, the approval is prepared again from the allowance then. The owner's account pays the network fee; no wallet asset moves: the wallet spends what its token account holds",
+            shown(amount)
+        )),
+        _ => None,
+    }
+}
+
+/// The action of a setup and of a refill, as an owner document names it.
+pub(crate) const SETUP: &str = "native_setup";
+const REFILL: &str = "refill";
+
+/// One transaction of an owner document, as every host reads it: its action, its hash, Core's
+/// status of it and its explorer link. Core's `confirmed` is the rail's finalized result.
+fn transaction(network: &str, action: &str, signature: &[u8; 64], status: Status) -> Value {
+    let text = signature_text(signature);
+    json!({
+        "action": action,
+        "transactionHash": text,
         "status": status,
         "explorer": networks::explorer(network, LinkKind::Transaction, &text),
-        "signature": text,
-    });
-    if status == "pending" {
-        document["next"] =
-            "The refill is sent and not finalized yet. Run it again with the same request ID."
-                .into();
-    } else {
-        document["allowance"] = owner::remaining(&chain, &wallet)?.to_string().into();
-    }
-    Ok(document)
+    })
+}
+
+/// A step that failed on the ledger: rejected (code 4), as the hosts read a failed owner step
+/// and as `policy owner-status` exits for it. The step is over: a new request ID starts
+/// again. The details name its transaction.
+fn failed(
+    network: &str,
+    request_id: &str,
+    action: &str,
+    signature: &[u8; 64],
+    message: &str,
+) -> Error {
+    // Core's classification of a finalized failure: a typed refusal, code 4.
+    Error::coded(
+        "owner_transaction_failed",
+        format!("{message} Transaction: {}.", signature_text(signature)),
+    )
+    .with_details(json!({
+        "requestId": request_id,
+        "network": network,
+        "transactions": [transaction(network, action, signature, Status::Failed)],
+    }))
+}
+
+/// A step that is sent and not finalized: uncertain, so a host asks again with the same request
+/// ID and never reports it done. The details name its transaction in Core's status:
+/// `submitted` once the ledger holds it or the RPC accepted it, `submissionUnknown` otherwise,
+/// as `owner-status` says of a transaction that the ledger does not show.
+fn unfinished(
+    network: &str,
+    request_id: &str,
+    action: &str,
+    outcome: &Outcome,
+    next: &str,
+) -> Error {
+    let (signature, status) = match outcome {
+        Outcome::Pending { signature } => (signature, Status::Submitted),
+        Outcome::Unconfirmed { signature }
+        | Outcome::Unresolved { signature }
+        | Outcome::Settled { signature }
+        | Outcome::Failed { signature } => (signature, Status::SubmissionUnknown),
+    };
+    Error::uncertain(next).with_details(json!({
+        "requestId": request_id,
+        "network": network,
+        "transactions": [transaction(network, action, signature, status)],
+    }))
 }
 
 /// Where the owner's transaction of `request_id` stands, from the journal and one read of the
@@ -444,43 +794,48 @@ pub fn status(
     ))
 }
 
-/// The status document of a retained owner transaction.
+/// The status document of a retained owner transaction. Its transaction carries Core's status:
+/// `confirmed` once finalized, `failed` once finalized with an error, `submitted` while the
+/// ledger holds it unfinalized, and `submissionUnknown` while the ledger does not show it, as
+/// after a lapse. `resolution` keeps the rail's own word, and `next` says what the owner does.
 pub fn status_document(
     network: &str,
     request_id: &str,
     signature: &[u8; 64],
     resolution: Resolution,
 ) -> Value {
-    let (status, next) = match resolution {
-        Resolution::Settled => ("settled", None),
+    let (word, status, next) = match resolution {
+        Resolution::Settled => ("settled", Status::Confirmed, None),
         Resolution::Failed => (
             "failed",
+            Status::Failed,
             Some("Nothing of the request took effect, and its fee was paid. Use a new request ID."),
         ),
         Resolution::Pending => (
             "pending",
+            Status::Submitted,
             Some("The transaction is on the ledger and not finalized yet. Ask again."),
         ),
         Resolution::Unsent => (
             "uncertain",
+            Status::SubmissionUnknown,
             Some(
                 "The ledger does not show the transaction, and it can still settle. Run the same request again with the same request ID: the identical transaction is sent again.",
             ),
         ),
         Resolution::Lapsed => (
             "lapsed",
+            Status::SubmissionUnknown,
             Some(
-                "The transaction never ran and can no longer run. Run the same request again with the same request ID: a new transaction is signed.",
+                "The ledger does not show the transaction, and it can no longer run. Run the same request again with the same request ID: a new transaction is signed only with proof that this one never ran, and a request that would otherwise take effect twice stays uncertain without it.",
             ),
         ),
     };
-    let text = signature_text(signature);
     let mut document = json!({
         "requestId": request_id,
         "network": network,
-        "status": status,
-        "explorer": networks::explorer(network, LinkKind::Transaction, &text),
-        "signature": text,
+        "resolution": word,
+        "transactions": [transaction(network, "owner_step", signature, status)],
     });
     if let Some(next) = next {
         document["next"] = next.into();
@@ -806,17 +1161,142 @@ mod tests {
     #[test]
     fn a_status_names_what_the_owner_does_next_and_never_calls_an_unseen_transaction_lost() {
         let status = |resolution| status_document(DEVNET, "step-1", &[7; 64], resolution);
+        // The hosts read Core's status of each transaction: only a finalized one is confirmed.
+        let core = |document: &Value| document["transactions"][0]["status"].clone();
         let settled = status(Resolution::Settled);
-        assert_eq!(settled["status"], "settled");
+        assert_eq!(settled["resolution"], "settled");
+        assert_eq!(core(&settled), "confirmed");
         assert!(settled.get("next").is_none());
-        assert_eq!(settled["signature"], bs58::encode([7u8; 64]).into_string());
+        assert_eq!(
+            settled["transactions"][0]["transactionHash"],
+            bs58::encode([7u8; 64]).into_string()
+        );
+        assert!(
+            settled["transactions"][0]["explorer"]
+                .as_str()
+                .unwrap()
+                .contains("devnet")
+        );
         // Not seen while its blockhash is valid is uncertain, not failed: it can still settle.
         let unsent = status(Resolution::Unsent);
-        assert_eq!(unsent["status"], "uncertain");
+        assert_eq!(unsent["resolution"], "uncertain");
+        assert_eq!(core(&unsent), "submissionUnknown");
         assert!(unsent["next"].as_str().unwrap().contains("identical"));
-        assert_eq!(status(Resolution::Lapsed)["status"], "lapsed");
-        assert_eq!(status(Resolution::Pending)["status"], "pending");
-        assert_eq!(status(Resolution::Failed)["status"], "failed");
+        let lapsed = status(Resolution::Lapsed);
+        assert_eq!(lapsed["resolution"], "lapsed");
+        assert_eq!(core(&lapsed), "submissionUnknown");
+        assert_eq!(core(&status(Resolution::Pending)), "submitted");
+        assert_eq!(core(&status(Resolution::Failed)), "failed");
+    }
+
+    /// A refusal that the server answered keeps its status; a lost reply leaves the
+    /// registration unknown, never refused.
+    #[test]
+    fn a_lost_registration_reply_is_unknown_and_a_refusal_keeps_its_status() {
+        let document = json!({"requestId": "setup-1", "network": DEVNET, "wallet": "W",
+            "configuration": {}, "transactions": []});
+        let refused = not_registered(&document, Error::refused(403, "not_allowed", "No."));
+        assert_eq!(refused.status, Some(403));
+        assert_eq!(refused.api_code.as_deref(), Some("not_allowed"));
+        assert_eq!(refused.details.unwrap()["registered"], false);
+        for status in [502, 504, 500, 408, 429] {
+            let unknown = not_registered(&document, Error::api(status, "upstream"));
+            assert_eq!(unknown.code, 5, "{status} is no answer");
+            assert_eq!(unknown.status, Some(status));
+            assert!(unknown.details.unwrap()["registered"].is_null());
+        }
+        let lost = not_registered(&document, Error::uncertain("timed out"));
+        assert_eq!(lost.code, 5, "uncertain");
+        assert_eq!(lost.status, None);
+        assert!(lost.message.contains("unknown"), "{}", lost.message);
+        assert!(lost.details.unwrap()["registered"].is_null());
+    }
+
+    /// A step that is sent and not finalized is an uncertain error, never a finished document,
+    /// and its details name the transaction to ask about.
+    #[test]
+    fn an_unfinished_step_is_uncertain_and_names_its_transaction() {
+        let pending = Outcome::Pending { signature: [7; 64] };
+        let error = unfinished(DEVNET, "fund-1", REFILL, &pending, "Run it again.");
+        assert_eq!(error.code, 5, "uncertain");
+        let details = error.details.unwrap();
+        assert_eq!(details["requestId"], "fund-1");
+        assert_eq!(details["transactions"][0]["status"], "submitted");
+        assert_eq!(details["transactions"][0]["action"], "refill");
+        // A submission that the RPC did not accept and the ledger does not show is unknown, as
+        // `owner-status` says of it: never `submitted`.
+        let unconfirmed = Outcome::Unconfirmed { signature: [7; 64] };
+        let error = unfinished(DEVNET, "fund-1", REFILL, &unconfirmed, "Run it again.");
+        assert_eq!(error.code, 5, "uncertain");
+        assert_eq!(
+            error.details.unwrap()["transactions"][0]["status"],
+            "submissionUnknown"
+        );
+        // A step that failed on the ledger is Core's typed `owner_transaction_failed` refusal
+        // and names its failed transaction.
+        let error = failed(DEVNET, "fund-1", REFILL, &[7; 64], "It failed.");
+        assert_eq!(error.code, 4);
+        assert_eq!(error.api_code.as_deref(), Some("owner_transaction_failed"));
+        assert!(
+            error
+                .message
+                .contains(&bs58::encode([7u8; 64]).into_string())
+        );
+        assert_eq!(
+            error.details.unwrap()["transactions"][0]["status"],
+            "failed"
+        );
+    }
+
+    /// The owner confirms what the step signs: an allowance approval, never a transfer.
+    #[test]
+    fn the_owner_confirms_an_allowance_approval_and_no_transfer() {
+        use allowit_core::vendor::owner::Question;
+        let fund = question(DEVNET, Question::Fund { amount: "2.5" }).unwrap();
+        // The approval replaces the on-chain allowance read when it is prepared: no increment.
+        assert!(
+            fund.contains("on-chain allowance") && fund.contains("is prepared, plus 2.5"),
+            "{fund}"
+        );
+        assert!(fund.contains("no wallet asset moves"), "{fund}");
+        assert!(!fund.to_lowercase().contains("transfer"), "{fund}");
+        // A typed amount that is no plain decimal never reaches the terminal.
+        for typed in [
+            "1\nYes",
+            "2\u{1b}[2J",
+            "",
+            "1e9",
+            "1.2.3",
+            ".5",
+            "1.",
+            "01",
+            "00.5",
+        ] {
+            let asked = question(DEVNET, Question::Fund { amount: typed }).unwrap();
+            assert!(asked.contains("the given amount"), "{asked}");
+            assert!(!asked.chars().any(char::is_control), "{asked}");
+        }
+        let setup = question(DEVNET, Question::Setup { amount: Some("10") }).unwrap();
+        assert!(
+            setup.contains("allowance to 10") && setup.contains("replacing any allowance"),
+            "{setup}"
+        );
+        assert!(setup.contains("pays the SOL deposits"), "{setup}");
+        assert!(setup.contains("no wallet asset moves"), "{setup}");
+        assert!(
+            question(DEVNET, Question::Setup { amount: None })
+                .unwrap()
+                .contains("allowance to 0")
+        );
+        // No deployment of this rail, and no question on another network.
+        assert_eq!(
+            question(DEVNET, Question::NativeDeploy { amount: None }),
+            None
+        );
+        assert_eq!(
+            question("unknown:none", Question::Fund { amount: "1" }),
+            None
+        );
     }
 
     #[test]
@@ -849,5 +1329,191 @@ mod tests {
         // The rail's own configuration reads the document that the server will register.
         let document = serde_json::to_vec(&config).unwrap();
         crate::config::configuration(DEVNET, &document).unwrap();
+        // A refill reads the installation alone or the document that the setup prints, with
+        // the installation under `configuration`; any other wrapper is refused.
+        assert_eq!(installation_of(&document).unwrap(), config);
+        let setup = json!({"action": SETUP, "wallet": config.wallet, "configuration": config,
+            "registered": true});
+        assert_eq!(
+            installation_of(&serde_json::to_vec(&setup).unwrap()).unwrap(),
+            config
+        );
+        let other = json!({"action": REFILL, "configuration": config});
+        assert!(installation_of(&serde_json::to_vec(&other).unwrap()).is_err());
+        assert!(installation_of(b"not json").is_err());
+    }
+
+    /// A finalized setup is recovered by its request ID with the template that it was prepared
+    /// with, whatever the server offers now, and also when it offers nothing.
+    #[test]
+    fn a_setup_that_the_ledger_holds_keeps_the_template_that_it_was_prepared_with() {
+        let server = key(3).identity().to_owned();
+        let prepared = read_template(&reply(&server), DEVNET, &server).unwrap();
+        let changed = Template {
+            max_fee_lamports: 5_000,
+            ..prepared.clone()
+        };
+        let gone = || -> Result<Template> { Err(Error::api(503, "no templates")) };
+        // The request ID names a transaction, whatever the ledger says of it: the kept
+        // template, and the server is not asked.
+        let asked = std::cell::Cell::new(false);
+        let (found, offered) = setup_template(Some(prepared.clone()), true, || {
+            asked.set(true);
+            Ok(changed.clone())
+        })
+        .unwrap();
+        assert_eq!((found, offered), (prepared.clone(), false));
+        assert!(!asked.get());
+        setup_template(Some(prepared.clone()), true, gone).unwrap();
+        // The registration that follows names the installation of the kept template.
+        let wallet = Wallet {
+            owner: key(1).identity().parse().unwrap(),
+            mint: USDC_DEVNET.parse().unwrap(),
+            agent: key(2).identity().parse().unwrap(),
+            server: server.parse().unwrap(),
+        };
+        let (found, _) = setup_template(Some(prepared.clone()), true, gone).unwrap();
+        assert_eq!(
+            installation(DEVNET, &wallet, &found).unwrap(),
+            installation(DEVNET, &wallet, &prepared).unwrap()
+        );
+        // A request ID that names no transaction yet, also with a template that an interrupted
+        // run left, and a transaction of a journal without a template read the server's, which
+        // the journal then keeps; an unavailable template is then an error.
+        for (kept, retained) in [(None, false), (Some(prepared.clone()), false), (None, true)] {
+            let (found, offered) =
+                setup_template(kept.clone(), retained, || Ok(changed.clone())).unwrap();
+            assert_eq!((found, offered), (changed.clone(), true));
+            assert!(setup_template(kept, retained, gone).is_err());
+        }
+        // The journal keeps exactly the template, and refuses what the rail did not write.
+        let record = template_value(&prepared);
+        assert_eq!(kept_template(DEVNET, &record).unwrap(), prepared);
+        assert_ne!(template_record("setup-1"), template_record("setup-2"));
+        assert!(template_record(&"r".repeat(128)).len() <= 100);
+        // The record's name is no request ID: it cannot collide with an owner transaction.
+        assert!(
+            !template_record("setup-1")
+                .bytes()
+                .all(|b| b.is_ascii_graphic())
+        );
+        let change = |key: &str, value: Value| {
+            let mut record = record.clone();
+            record[key] = value;
+            record
+        };
+        for bad in [
+            json!(null),
+            change("version", json!(2)),
+            change("extra", json!(1)),
+            change("mint", json!(key(9).identity())),
+            change("symbol", json!("USDT")),
+            change("decimals", json!(9)),
+            change("maxFeeLamports", json!("20000")),
+        ] {
+            assert!(kept_template(DEVNET, &bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A confirmed refill reports its transaction also when the allowance cannot be read
+    /// afterwards, and an unresolved one names the amount that the owner approved.
+    #[test]
+    fn a_confirmed_refill_keeps_its_transaction_when_the_allowance_read_fails() {
+        let read = refilled(DEVNET, "fund-1", "W", 7_000_000, &[7; 64], Ok(12_000_000));
+        assert_eq!(read["allowance"], "12000000");
+        assert!(read.get("allowanceUnavailable").is_none());
+        let unread = refilled(
+            DEVNET,
+            "fund-1",
+            "W",
+            7_000_000,
+            &[7; 64],
+            Err(Error::uncertain("timed out")),
+        );
+        assert!(unread["allowance"].is_null());
+        assert!(
+            unread["allowanceUnavailable"]
+                .as_str()
+                .unwrap()
+                .contains("timed out")
+        );
+        for document in [&read, &unread] {
+            assert_eq!(document["added"], "7000000");
+            assert_eq!(document["transactions"][0]["status"], "confirmed");
+            assert_eq!(
+                document["transactions"][0]["transactionHash"],
+                bs58::encode([7u8; 64]).into_string()
+            );
+        }
+        let error = unresolved(DEVNET, "fund-1", REFILL, &[7; 64], Some(7_000_000));
+        assert_eq!(error.code, 5, "uncertain");
+        assert!(error.message.contains("Nothing was signed again"));
+        assert!(error.message.contains("same request ID"));
+        assert!(!error.message.contains("new request ID"));
+        let setup = unresolved(DEVNET, "setup-1", SETUP, &[7; 64], None);
+        assert!(setup.details.unwrap().get("added").is_none());
+        let details = error.details.unwrap();
+        assert_eq!(details["added"], "7000000");
+        assert_eq!(details["reason"], "outcome_not_established");
+        assert_eq!(details["transactions"][0]["status"], "submissionUnknown");
+    }
+
+    /// A refill approves an allowance of the delegate that the document's server key is part
+    /// of. A document that names another server than the configured authority is refused
+    /// before the journal is opened, the ledger is asked or the owner signs.
+    #[test]
+    fn a_refill_for_another_server_than_the_configured_one_is_refused_before_the_owner_signs() {
+        use allowit_core::vendor::config::ServerAuthority;
+        struct Owner(crate::KeySigner);
+        impl allowit_core::vendor::wallet::Signer for Owner {
+            fn network(&self) -> &str {
+                DEVNET
+            }
+            fn address(&self) -> &str {
+                self.0.identity()
+            }
+            fn sign_hash(&self, _: &[u8]) -> Result<Vec<u8>> {
+                panic!("nothing is signed")
+            }
+        }
+        let (owner, configured, named) = (Owner(key(1)), key(3), key(9));
+        let found = read_template(&reply(named.identity()), DEVNET, named.identity()).unwrap();
+        let wallet = Wallet {
+            owner: owner.0.identity().parse().unwrap(),
+            mint: USDC_DEVNET.parse().unwrap(),
+            agent: key(2).identity().parse().unwrap(),
+            server: named.identity().parse().unwrap(),
+        };
+        let config = installation(DEVNET, &wallet, &found).unwrap();
+        let bare = serde_json::to_vec(&config).unwrap();
+        let printed = serde_json::to_vec(&json!({"action": SETUP, "wallet": config.wallet,
+            "configuration": config, "registered": true}))
+        .unwrap();
+        let store = || panic!("no journal is opened");
+        let clock = || panic!("the owner is not signed in");
+        let authority =
+            ServerAuthority::validated(DEVNET, "http://localhost:8080", configured.identity())
+                .unwrap();
+        let cx = Context {
+            network: DEVNET,
+            backend: "http://localhost:8080",
+            authority: &authority,
+            origin: "http://localhost:5173",
+            rpc_url: "http://localhost:8899",
+            store: &store,
+            signer: &owner,
+            clock: &clock,
+        };
+        // The installation alone and the document that the setup prints are refused alike.
+        for document in [&bare, &printed] {
+            let error = fund(&cx, document, "fund-001", "1", "20000").unwrap_err();
+            assert_eq!(error.code, 2, "a usage error: {}", error.message);
+            assert!(
+                error.message.contains("configured server authority"),
+                "{}",
+                error.message
+            );
+            assert!(error.message.contains("nothing was signed"));
+        }
     }
 }

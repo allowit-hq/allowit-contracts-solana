@@ -597,6 +597,16 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
     let height = f.chain.0.lock().unwrap().height;
     assert_eq!(f.runtime.wallet_closed(&i, height).unwrap(), None);
     assert!(f.runtime.wallet_closed(&i, height + 1).is_err());
+    // A step that the owner signed and never sent, for the lapse below.
+    let unsent = f
+        .runtime
+        .prepare_owner(&i, OwnerAction::SetPause { paused: true }, 5_000, NOW + 3)
+        .unwrap();
+    let unsent = f
+        .runtime
+        .read_owner_signed(&unsent, sign(&unsent, &f.owner).as_bytes())
+        .unwrap();
+    assert!(!f.runtime.owner_step_lapsed(&unsent, NOW + 3).unwrap());
     let close = f.runtime.prepare_close(&i, 5_000, NOW + 3).unwrap();
     let signed = f
         .runtime
@@ -625,5 +635,20 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
     for action in [OwnerAction::Fund { units: 1 }, OwnerAction::Extend] {
         assert!(f.runtime.prepare_owner(&i, action, 5_000, NOW).is_err());
     }
-    let _ = &f.wallet;
+    // The finalized height passes both steps' blockhash. The unsent step lapsed: the owner's
+    // history lists other transactions and not this one. The close ran; a node that forgot
+    // its status answers none, and the history still lists it: no lapse, so no host
+    // discards the step and prepares its effect again.
+    {
+        let mut state = f.chain.0.lock().unwrap();
+        state.height = 9_000;
+        let ran: Vec<[u8; 64]> = state.finalized.keys().copied().collect();
+        let listed = state.named[&f.wallet.owner].clone();
+        state
+            .finalized
+            .retain(|signature, _| !listed.contains(signature));
+        assert!(state.finalized.len() < ran.len());
+    }
+    assert!(f.runtime.owner_step_lapsed(&unsent, NOW + 3).unwrap());
+    assert!(!f.runtime.owner_step_lapsed(&signed, NOW + 3).unwrap());
 }
