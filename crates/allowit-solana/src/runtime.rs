@@ -51,9 +51,9 @@ pub struct Bank {
 pub trait Chain: Ledger + Receipts + Send + Sync {
     /// The finalized bank now.
     fn bank(&self) -> Result<Bank>;
-    /// The account at `address`, if any, with a finalized block height that the answer is not
-    /// older than: the answer is of a bank at that height or past it. An answer that such a
-    /// height does not date is an error.
+    /// The account at `address`, if any, as one read of the finalized bank holds it, with the
+    /// block height of that bank. A read whose height cannot be established is an uncertain
+    /// error.
     fn account_at(&self, address: &Address) -> Result<(u64, Option<Account>)>;
     /// The signatures of every finalized transaction that names `address` and whose block time
     /// is `since` or later, or unknown, read from a node at the finalized bank or past it. An
@@ -1148,12 +1148,11 @@ impl RuntimeProvider for Runtime {
     }
 
     /// A wallet is closed when its token account is gone. One dated read decides
-    /// ([`Chain::account_at`]): the account, or none, of a finalized bank at the read's height or
-    /// past it. That height dates the read: the answer is of that height or of a later one. With
-    /// no account and a height at or after `since` the wallet is closed, and the answer is that
-    /// height; with the wallet's token account it is present. A read whose height is before
-    /// `since` comes from a node that trails what the caller knows: it decides nothing and is an
-    /// uncertain error.
+    /// ([`Chain::account_at`]): the account, or none, of one finalized bank, with that bank's
+    /// block height. With no account at a height at or after `since` the wallet is closed, and the
+    /// answer is that height; with the wallet's token account at such a height it is present. A
+    /// read of a height before `since` comes from a node that trails what the caller knows: it
+    /// decides nothing and is an uncertain error.
     fn wallet_closed(&self, i: &Installation, since: u64) -> Result<Option<u64>> {
         let (_, wallet) = self.config(i)?;
         let (height, account) = self.chain.account_at(&wallet.token_account())?;

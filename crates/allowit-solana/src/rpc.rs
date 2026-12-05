@@ -27,6 +27,16 @@ const MAX_ACCOUNT_BYTES: usize = 1_024;
 /// A Solana RPC endpoint as the rail's ledger.
 pub struct Rpc(pub Arc<dyn Transport>);
 
+/// A failed call or an unreadable reply of a read that proves a state: an uncertain error. A call
+/// that got no answer keeps its code.
+fn uncertain(error: Error) -> Error {
+    let mut unknown = Error::uncertain(error.message);
+    if error.code == crate::plugin::NETWORK_UNAVAILABLE {
+        unknown.code = error.code;
+    }
+    unknown
+}
+
 fn malformed(method: &str) -> Error {
     Error::config(format!(
         "The Solana RPC answered {method} in a form that the rail does not read"
@@ -251,23 +261,31 @@ impl Chain for Rpc {
         Ok(Bank { height, time })
     }
 
-    /// The finalized bank's block height, then the account from a node that has finalized that
-    /// bank's slot: the account's reply is of a bank at that height or past it. A reply from a
-    /// node behind the bank whose height was read dates nothing, and it is an error to ask again.
+    /// The account in the finalized bank of one `getAccountInfo` reply, with the block height of
+    /// that bank: the reply's context names its slot, and `getBlock` gives the height of the
+    /// block of that slot, which is the same on every node. So the height is the height of the
+    /// reply itself. A reply without its slot, a slot whose block the node does not give, and a
+    /// call without a reply date nothing: each is an uncertain error.
     fn account_at(&self, address: &Address) -> Result<(u64, Option<Account>)> {
-        let bad = || malformed("getEpochInfo");
-        let bank = self.call("getEpochInfo", json!([{"commitment":"finalized"}]))?;
-        let height = bank["blockHeight"].as_u64().ok_or_else(bad)?;
-        let slot = bank["absoluteSlot"].as_u64().ok_or_else(bad)?;
-        let (reply, account) = self.account_reply(address)?;
-        let answered = reply["context"]["slot"]
+        let undated = |method: &str| {
+            Error::uncertain(format!(
+                "The Solana RPC answered {method} in a form that dates no account read; read again"
+            ))
+        };
+        let (reply, account) = self.account_reply(address).map_err(uncertain)?;
+        let slot = reply["context"]["slot"]
             .as_u64()
-            .ok_or_else(|| malformed("getAccountInfo"))?;
-        if answered < slot {
-            return Err(Error::uncertain(
-                "The Solana RPC answered an account from a node behind its finalized bank; ask again",
-            ));
-        }
+            .ok_or_else(|| undated("getAccountInfo"))?;
+        let block = self
+            .call(
+                "getBlock",
+                json!([slot, {"commitment":"finalized","transactionDetails":"none",
+                    "rewards":false,"maxSupportedTransactionVersion":0}]),
+            )
+            .map_err(uncertain)?;
+        let height = block["blockHeight"]
+            .as_u64()
+            .ok_or_else(|| undated("getBlock"))?;
         Ok((height, account))
     }
 
@@ -429,29 +447,54 @@ mod tests {
         .observe(&[7; 64])
     }
 
-    /// The dated account read: the bank's height, then the account from a node at that bank's
-    /// slot or past it. A node behind that bank, and a reply without its slot, date nothing.
+    /// The dated account read: the account of one reply, and the block height of that reply's
+    /// own slot. A reply without its slot, a slot without its block and a call without a reply
+    /// date nothing: uncertain errors.
     #[test]
-    fn a_dated_account_read_refuses_a_node_behind_the_bank() {
+    fn a_dated_account_read_takes_the_height_of_its_own_slot() {
         let address = Address::new_from_array([4; 32]);
-        let dated = |context: Value| {
-            rpc(vec![
-                ("getEpochInfo", json!({"blockHeight":300,"absoluteSlot":20})),
-                ("getAccountInfo", json!({"context":context,"value":null})),
-            ])
-            .0
-            .account_at(&address)
+        let dated = |account: Value, block: Option<Value>| {
+            let mut replies = vec![("getAccountInfo", account)];
+            replies.extend(block.map(|block| ("getBlock", block)));
+            let (ledger, node) = rpc(replies);
+            (ledger.account_at(&address), node)
         };
-        for slot in [20, 21] {
-            let (height, account) = dated(json!({"slot":slot})).unwrap();
-            assert_eq!((height, account.is_none()), (300, true));
-        }
-        assert_eq!(
-            dated(json!({"slot":19})).unwrap_err().code,
-            Error::uncertain("").code
+        let (read, node) = dated(
+            json!({"context":{"slot":21},"value":null}),
+            Some(json!({"blockHeight":301,"blockhash":"x"})),
         );
-        assert!(dated(json!({})).is_err());
-        assert!(dated(Value::Null).is_err());
+        let (height, account) = read.unwrap();
+        assert_eq!((height, account.is_none()), (301, true));
+        // The height is asked for the reply's own slot.
+        let asked = node.asked.lock().unwrap();
+        assert_eq!(asked[1].0, "getBlock");
+        assert_eq!(asked[1].1[0], json!(21));
+        drop(asked);
+        let unknown = Error::uncertain("").code;
+        for (account, block) in [
+            // No slot in the account reply.
+            (json!({"value":null}), Some(json!({"blockHeight":301}))),
+            (
+                json!({"context":{},"value":null}),
+                Some(json!({"blockHeight":301})),
+            ),
+            // The node gives no block for the slot, or a block without its height.
+            (
+                json!({"context":{"slot":21},"value":null}),
+                Some(Value::Null),
+            ),
+            (json!({"context":{"slot":21},"value":null}), Some(json!({}))),
+            // The call for the block gets no reply.
+            (json!({"context":{"slot":21},"value":null}), None),
+            // The account reply itself is unreadable.
+            (
+                json!({"context":{"slot":21}}),
+                Some(json!({"blockHeight":301})),
+            ),
+        ] {
+            let refused = dated(account.clone(), block.clone()).0.unwrap_err();
+            assert_eq!(refused.code, unknown, "{account} {block:?}");
+        }
     }
 
     #[test]
