@@ -63,14 +63,14 @@ const click = async (node, label) => {
 const secret = Uint8Array.from({length: 32}, (_, i) => 200 - i);
 const owner = base58(ed25519.getPublicKey(secret));
 /** A wallet of the page. `tamper` changes what it returns for a transaction. */
-function wallet({chains = ['solana:devnet'], key = secret, tamper = null} = {}) {
+function wallet({chains = ['solana:devnet'], key = secret, tamper = null, onConnect = null} = {}) {
   const publicKey = ed25519.getPublicKey(key);
   const account = {address: base58(publicKey), publicKey, chains, features: []};
   const asked = [], connects = [];
   const standard = {
     name: 'Test Wallet', chains, accounts: [],
     features: {
-      'standard:connect': {connect: async () => (connects.push(1), {accounts: [account]})},
+      'standard:connect': {connect: async () => (connects.push(1), onConnect?.(), {accounts: [account]})},
       'solana:signMessage': {signMessage: async input => (asked.push(['message', input]), [{signedMessage: input.message, signature: ed25519.sign(input.message, key)}])},
       'solana:signTransaction': {signTransaction: async input => {
         asked.push(['transaction', input]);
@@ -198,8 +198,9 @@ test('the sign-in element connects, then signs only the whole sign-in message of
       'another label of the account': signIn().replace('your wallet account:', 'your payments account:'),
       'another site': signIn({site: 'evil.example'}),
       'no account': signIn({account: ''}),
+      'an account that is no account address': signIn({account: 'the owner'}),
       'expired': signIn({issued: now - 301_000}),
-      'issued after this clock': signIn({issued: now + 90_000}),
+      'issued more than five minutes after this clock': signIn({issued: now + 400_000}),
       'valid for longer than five minutes': signIn({lifetime: 3_600_000}),
       'an expiry before its issue': signIn({issued: now + 10_000, lifetime: -60_000}),
       'a time that is no time': signIn().replace(/Issued At: [^\n]*/, 'Issued At: now'),
@@ -218,7 +219,24 @@ test('the sign-in element connects, then signs only the whole sign-in message of
     const before = page.asked.length;
     await click(foreign, 'Approve the sign-in message');
     assert.deepEqual([errors[0][0], errors[0][1].code, page.asked.length], ['allowit-error', 'invalid', before]);
+    // The server's clock can differ from the browser's: a message issued a minute after this clock, and one issued
+    // four minutes before it, are signed.
+    for (const issued of [Date.now() + 60_000, Date.now() - 240_000]) {
+      const shifted = element('wallet-sign-in', {network, message: signIn({issued})});
+      const answers = events(shifted, 'allowit-signed-in', 'allowit-error');
+      await click(shifted, 'Approve the sign-in message');
+      assert.equal(answers[0][0], 'allowit-signed-in', JSON.stringify(answers[0][1]));
+    }
   } finally {page.remove();}
+  // The message runs out while the owner opens the wallet: the check at the time of the signature refuses it.
+  const clock = Date.now;
+  const slow = wallet({onConnect: () => {const later = clock() + 301_000; Date.now = () => later;}});
+  try {
+    const late = element('wallet-sign-in', {network, message: signIn()});
+    const errors = events(late, 'allowit-signed-in', 'allowit-error');
+    await click(late, 'Approve the sign-in message');
+    assert.deepEqual([errors[0][0], errors[0][1].code, slow.connects.length, slow.asked.length], ['allowit-error', 'invalid', 1, 0]);
+  } finally {Date.now = clock; slow.remove();}
   // Without a wallet of the network the element reports that none is available.
   const none = element('wallet-sign-in', {network});
   const errors = events(none, 'allowit-error');

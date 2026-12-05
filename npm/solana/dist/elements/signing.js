@@ -69,9 +69,9 @@ export function walletSignInElement() {
                         throw Object.assign(new Error('The sign-in request is invalid.'), { code: 'invalid' });
                     // The wallet signs only the server's whole sign-in text for this site, inside its time. The check runs
                     // before the wallet opens: for any other text the wallet is asked for nothing.
-                    const named = message == null ? null : signInAccount(message, location.origin, Date.now());
-                    if (message != null && named === null)
-                        throw Object.assign(new Error('This is not the sign-in message of this site, or its time is over. Start the sign-in again.'), { code: 'invalid' });
+                    const refused = () => Object.assign(new Error('This is not the sign-in message of this site, or it is outside its time. Start the sign-in again.'), { code: 'invalid' });
+                    if (message != null && signInAccount(message, location.origin, Date.now()) === null)
+                        throw refused();
                     const { connectWallet, signWalletMessage } = await import('../wallet.js');
                     const account = await connectWallet(id);
                     if (message == null) {
@@ -79,7 +79,11 @@ export function walletSignInElement() {
                         emit(this, 'allowit-signed-in', { address: account });
                         return;
                     }
-                    // The message signs in the account that it names: the wallet's account must be that account.
+                    // The owner can take any time to open the wallet: the check runs again at the time of the signature. The
+                    // message signs in the account that it names, so the wallet's account must be that account.
+                    const named = signInAccount(message, location.origin, Date.now());
+                    if (named === null)
+                        throw refused();
                     if (account !== named)
                         throw Object.assign(new Error('The sign-in message names another account than the wallet account. Select that account in the wallet, then start the sign-in again.'), { code: 'invalid' });
                     const signature = await signWalletMessage(message, account, id);
