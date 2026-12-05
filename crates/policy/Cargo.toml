@@ -17,7 +17,7 @@ allowit-core = { workspace = true, features = ["std"] }
 
 [package.metadata.allowit-core-source]
 repository = "https://github.com/allowit-hq/allowit-core"
-revision = "150fe2bfea2609aa2caa5ea84c79491711e636c0"
+revision = "93933d94e58cdd7bc75db6d23d26da6ec4ac97df"
 path = "crates/allowit-core/src/portable/core.rs"
 resource = "allowit_core::SOURCE_CORE_RS"
 
