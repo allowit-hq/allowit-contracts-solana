@@ -16,6 +16,9 @@ multisig of the agent and the server, two of two. No Allowit program runs. Simpl
 run the vault program [`programs/vault`](programs/vault) (ABI 3), described with its build and its Devnet
 deployment in [`docs/vault-abi3.md`](docs/vault-abi3.md); [`sbf-tests`](sbf-tests) tests it with Mollusk.
 
+The server's runtime checks, sends and looks up an owner-signed step. It does not run a step through a journal:
+Core's `run_owner_step` answers "unsupported" on this rail, reads and writes no journal and sends nothing.
+
 The earlier implementation is in the Git history, last at commit
 [`fd44e94`](https://github.com/allowit-hq/allowit-contracts-solana/tree/fd44e94379560ef242e2d214c0d9832d41ec02cd):
 the vault program (ABI 2) and its policy helper, the PaySH and mandate programs, the host crates, the native SDK
