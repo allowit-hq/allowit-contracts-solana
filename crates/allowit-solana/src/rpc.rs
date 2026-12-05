@@ -5,11 +5,13 @@
 //! lapse come from two calls, so [`Rpc::observe`] refuses a status answered by a node that is
 //! behind the bank whose height it read: an older node cannot report "no status" for a
 //! transaction that the newer bank holds.
+use crate::loader;
 use crate::owner::{
     Account, BLOCKHASH_LIFE_BLOCKS, Journal, Ledger, Observation, Recent, Retained, Status,
 };
 use crate::payment::{Finalized, Receipts, TokenBalance};
-use crate::runtime::{Bank, Chain};
+use crate::runtime::{Bank, Chain, Program};
+use crate::vault::UPGRADEABLE_LOADER;
 use allowit_core::{
     client::store::Store,
     vendor::{
@@ -25,6 +27,12 @@ use std::sync::Arc;
 
 /// The largest account that the rail reads: a multisig is 355 bytes, a token account 165.
 const MAX_ACCOUNT_BYTES: usize = 1_024;
+/// The most bytes of a program's data account that the rail reads to hash its code.
+const MAX_PROGRAM_BYTES: usize = 400_000;
+const _: () = assert!(
+    loader::MAX_CODE_LEN as usize + loader::PROGRAM_DATA_HEAD <= MAX_PROGRAM_BYTES,
+    "the rail reads every program that it deploys"
+);
 
 /// A Solana RPC endpoint as the rail's ledger.
 pub struct Rpc(pub Arc<dyn Transport>);
@@ -48,6 +56,32 @@ fn malformed(method: &str) -> Error {
 impl Rpc {
     fn call(&self, method: &str, params: Value) -> Result<Value> {
         self.0.call(method, params)
+    }
+
+    /// The data of the account at `address` when the upgradeable loader owns it, from the
+    /// finalized bank: a program's code or a code buffer, far larger than a wallet's accounts.
+    fn loader_account(&self, address: &Address) -> Result<Option<Vec<u8>>> {
+        let bad = || malformed("getAccountInfo");
+        let reply = self.call(
+            "getAccountInfo",
+            json!([address.to_string(), {"encoding":"base64","commitment":"finalized"}]),
+        )?;
+        let value = reply.get("value").ok_or_else(bad)?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        // An answer without an owner is no answer: it is never read as an absent account.
+        if value["owner"].as_str().ok_or_else(bad)? != UPGRADEABLE_LOADER.to_string() {
+            return Ok(None);
+        }
+        let encoded = value["data"]
+            .as_array()
+            .filter(|data| data.get(1).and_then(Value::as_str) == Some("base64"))
+            .and_then(|data| data.first())
+            .and_then(Value::as_str)
+            .filter(|text| text.len() <= MAX_PROGRAM_BYTES.div_ceil(3) * 4)
+            .ok_or_else(bad)?;
+        STANDARD.decode(encoded).map(Some).map_err(|_| bad())
     }
 
     /// The accounts at `addresses` as one finalized bank holds them, with that bank's slot: one
@@ -368,6 +402,30 @@ impl Receipts for Rpc {
 }
 
 impl Chain for Rpc {
+    /// The program account names its data account; the data account holds the upgrade
+    /// authority and the code. Both are read from the finalized bank.
+    fn program(&self, address: &Address) -> Result<Option<Program>> {
+        let Some(program) = self.account(address)? else {
+            return Ok(None);
+        };
+        let Some(data_account) = (program.owner == UPGRADEABLE_LOADER)
+            .then(|| loader::program_data_of(&program.data))
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .loader_account(&data_account)?
+            .and_then(|data| loader::program_code(&data))
+            .map(|(immutable, digest)| Program { immutable, digest }))
+    }
+
+    fn buffer(&self, address: &Address) -> Result<Option<loader::CodeBuffer>> {
+        Ok(self
+            .loader_account(address)?
+            .and_then(|data| loader::buffer(&data)))
+    }
+
     /// The finalized bank's block height, and the time of its slot's block where the node
     /// states one. A node that cannot say the time still gives the height.
     fn bank(&self) -> Result<Bank> {
@@ -531,6 +589,7 @@ impl Journal for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest as _, Sha256};
     use std::sync::Mutex;
 
     /// A transport that answers each method from a table and records what it was asked.
@@ -1014,6 +1073,84 @@ mod tests {
             let (ledger, _) = rpc(vec![epoch(1_000), ("getSignaturesForAddress", bad)]);
             assert!(ledger.never_ran(&wanted, &address, 650).is_err());
         }
+    }
+
+    /// A deployed program is read from its program account and its data account: whether an
+    /// upgrade authority can still change it, and the hash of its code.
+    #[test]
+    fn a_program_is_read_with_its_authority_and_the_hash_of_its_code() {
+        let at = Address::new_from_array([4; 32]);
+        let data_at = Address::new_from_array([5; 32]);
+        let loader = UPGRADEABLE_LOADER.to_string();
+        let code = [7u8; 300];
+        let account = |owner: &str, data: &[u8]| {
+            json!({"context":{"slot":9},"value":{"lamports":1_000_000,"owner":owner,
+                "data":[STANDARD.encode(data),"base64"],"executable":false}})
+        };
+        let program = |owner: &str, tag: u8| {
+            let mut data = vec![tag, 0, 0, 0];
+            data.extend(data_at.to_bytes());
+            account(owner, &data)
+        };
+        // The data account: its state tag, the slot of its deployment, the optional upgrade
+        // authority (padded to a fixed head), then the code.
+        let program_data = |authority: Option<[u8; 32]>, tag: u8| {
+            let mut data = vec![tag, 0, 0, 0];
+            data.extend(77u64.to_le_bytes());
+            data.push(u8::from(authority.is_some()));
+            data.extend(authority.unwrap_or([0; 32]));
+            data.extend(code);
+            account(&loader, &data)
+        };
+        // The table answers one reply a method, so each read below names one account's reply:
+        // the transport gives the program account first and the data account second.
+        struct Two(Mutex<Vec<Value>>);
+        impl Transport for Two {
+            fn call(&self, method: &str, _: Value) -> Result<Value> {
+                assert_eq!(method, "getAccountInfo");
+                let mut replies = self.0.lock().unwrap();
+                if replies.is_empty() {
+                    return Err(Error::config("refused"));
+                }
+                Ok(replies.remove(0))
+            }
+        }
+        let read = |replies: Vec<Value>| Rpc(Arc::new(Two(Mutex::new(replies)))).program(&at);
+        let digest: [u8; 32] = Sha256::digest(code).into();
+        assert_eq!(
+            read(vec![program(&loader, 2), program_data(None, 3)]).unwrap(),
+            Some(Program {
+                immutable: true,
+                digest
+            })
+        );
+        // An upgrade authority can still change the code.
+        assert_eq!(
+            read(vec![program(&loader, 2), program_data(Some([8; 32]), 3)]).unwrap(),
+            Some(Program {
+                immutable: false,
+                digest
+            })
+        );
+        // No account, an account of another program, a buffer, and a data account that is none.
+        let none = json!({"context":{"slot":9},"value":null});
+        assert_eq!(read(vec![none.clone()]).unwrap(), None);
+        assert_eq!(
+            read(vec![program(
+                &Address::new_from_array([1; 32]).to_string(),
+                2
+            )])
+            .unwrap(),
+            None
+        );
+        assert_eq!(read(vec![program(&loader, 1)]).unwrap(), None);
+        assert_eq!(read(vec![program(&loader, 2), none]).unwrap(), None);
+        assert_eq!(
+            read(vec![program(&loader, 2), program_data(None, 1)]).unwrap(),
+            None
+        );
+        // A node that does not answer the data account is an error, never an absence.
+        assert!(read(vec![program(&loader, 2)]).is_err());
     }
 
     #[test]

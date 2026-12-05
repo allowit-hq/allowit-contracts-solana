@@ -32,7 +32,13 @@ jobs:
           cargo fmt --all --check
           (cd programs/test-check && cargo fmt --all --check)
           (cd programs/custom-policy && cargo fmt --all --check)
+          (cd programs/authored-policy && cargo fmt --all --check)
           cargo clippy --locked --all-targets -- -D warnings
+      - name: The on-chain policy binding gives the answers of Core's host evaluator
+        # The image wrote target/ as root: this build keeps its own folder.
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/policy-target
+        run: cargo test --locked -p allowit-solana-policy
       - name: Mollusk tests
         working-directory: sbf-tests
         run: cargo test --locked --test vault -- --test-threads=1

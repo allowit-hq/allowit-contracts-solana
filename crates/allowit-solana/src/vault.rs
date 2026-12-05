@@ -35,6 +35,8 @@ pub const MAX_LIFETIME_SECS: u64 = 600;
 /// The Associated Token Account program.
 pub const ASSOCIATED_TOKEN_PROGRAM: Address =
     address!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+/// The upgradeable BPF loader: the program that owns every deployed check program.
+pub const UPGRADEABLE_LOADER: Address = address!("BPFLoaderUpgradeab1e11111111111111111111111");
 /// The immutable vault program on Solana Devnet (`docs/vault-abi3.md`, "Devnet deployment").
 pub const DEVNET_PROGRAM: Address = address!("4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc");
 /// The SHA-256 of the Devnet program's ELF: the code that a vault installation names.
@@ -243,6 +245,39 @@ impl Vault {
     /// The vault's token account: the associated token account of the state PDA.
     pub fn token_account(&self) -> Address {
         associated_token_account(&self.state(), &self.mint)
+    }
+    /// The seed of the check program's address: 32 characters that bind the policy instance.
+    pub fn check_program_seed(&self) -> String {
+        use sha2::{Digest as _, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"allowit-check-v1\0");
+        hash.update(self.instance);
+        let digest = hash.finalize();
+        digest[..16].iter().map(|b| format!("{b:02x}")).collect()
+    }
+    /// The check program of a Custom wallet: the account that the owner creates from its own
+    /// key with [`Self::check_program_seed`] under the upgradeable loader. The owner and the
+    /// policy instance name it, as they name the vault, so an installation names its check
+    /// program before anything is deployed, and nobody else can create an account there.
+    pub fn check_program(&self) -> Address {
+        Address::create_with_seed(&self.owner, &self.check_program_seed(), &UPGRADEABLE_LOADER)
+            .expect("a 32-character seed and the loader are valid")
+    }
+    /// The buffer that holds the check program's code before the owner deploys it: an account
+    /// of the server's key and the policy instance under the upgradeable loader. The server
+    /// creates and writes it, then hands its authority to the owner.
+    pub fn check_buffer(&self, server: &Address) -> Address {
+        use sha2::{Digest as _, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"allowit-check-buffer-v1\0");
+        hash.update(self.owner);
+        hash.update(self.instance);
+        let seed: String = hash.finalize()[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Address::create_with_seed(server, &seed, &UPGRADEABLE_LOADER)
+            .expect("a 32-character seed and the loader are valid")
     }
     /// The owner's associated token account of the mint: where owner steps move tokens.
     pub fn owner_token_account(&self) -> Address {
@@ -658,6 +693,28 @@ pub fn error(code: u32) -> Option<(&'static str, &'static str)> {
 mod tests {
     use super::*;
     use allowit_core::Address as CoreAddress;
+
+    /// The check program of a Custom vault sits at an address of its owner and its instance:
+    /// another owner or another instance is another address, and the seed fits.
+    #[test]
+    fn the_check_program_is_the_account_of_its_owner_and_instance() {
+        let vault = |owner: u8, instance: u8| Vault {
+            program: DEVNET_PROGRAM,
+            owner: Address::new_from_array([owner; 32]),
+            instance: [instance; 32],
+            mint: Address::new_from_array([3; 32]),
+        };
+        let own = vault(1, 5);
+        assert_eq!(own.check_program_seed().len(), 32);
+        assert_eq!(
+            own.check_program(),
+            Address::create_with_seed(&own.owner, &own.check_program_seed(), &UPGRADEABLE_LOADER)
+                .unwrap()
+        );
+        assert_ne!(own.check_program(), vault(2, 5).check_program());
+        assert_ne!(own.check_program(), vault(1, 6).check_program());
+        assert_ne!(own.check_program(), own.state());
+    }
 
     fn key(byte: u8) -> Address {
         Address::new_from_array([byte; 32])

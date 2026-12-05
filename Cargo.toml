@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/allowit-solana", "programs/vault"]
+members = ["crates/allowit-solana", "crates/policy", "programs/vault"]
 exclude = ["sbf-tests"]
 resolver = "2"
 
