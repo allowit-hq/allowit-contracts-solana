@@ -22,8 +22,10 @@ step that never left is refused for good, and one that possibly left is closed a
 cutoff every pass sends the same signed bytes again. A closed step ends by its receipt. With no status of its
 signature at a finalized height past its blockhash it can no longer run: it lapsed when the owner's finalized
 history proves that it never ran, and it ended without a result when that history proves nothing. A read that
-fails is an uncertain error, and a call that got no answer keeps its code. A wallet of this rail has no lifetime on
-its network that runs out, so a pass gives no notice.
+fails is an uncertain error, and a call that got no answer keeps its code. Before its first lookup and before a
+first send a pass asks the endpoint for its genesis hash, and so does the rail's own proof of a lapse: an endpoint
+of another network gets no signed bytes and proves nothing. A wallet of this rail has no lifetime on its network
+that runs out, so a pass gives no notice.
 
 The earlier implementation is in the Git history, last at commit
 [`fd44e94`](https://github.com/allowit-hq/allowit-contracts-solana/tree/fd44e94379560ef242e2d214c0d9832d41ec02cd):

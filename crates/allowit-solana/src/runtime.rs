@@ -73,6 +73,9 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     }
     /// The finalized bank now.
     fn bank(&self) -> Result<Bank>;
+    /// The genesis hash of the network that the ledger's endpoint serves, base58: what tells
+    /// one network's endpoint from another's.
+    fn network_genesis(&self) -> Result<String>;
     /// The account at `address`, if any, as one read of the finalized bank holds it, with the
     /// block height of that bank. A read whose height cannot be established is an uncertain
     /// error.
@@ -498,6 +501,20 @@ impl Runtime {
                 Ok(Seen::Unknown) | Err(_) => Status::SubmissionUnknown,
             },
         )
+    }
+
+    /// The ledger's endpoint serves this runtime's network: the network's id is the head of its
+    /// genesis hash. An endpoint of another network decides nothing of a step and gets no signed
+    /// bytes. A read that fails is the caller's to classify.
+    fn endpoint_network(&self) -> Result<()> {
+        let genesis = self.chain.network_genesis()?;
+        if genesis.starts_with(&self.network["solana:".len()..]) {
+            return Ok(());
+        }
+        Err(Error::config(format!(
+            "The Solana RPC endpoint serves another network than {}",
+            self.network
+        )))
     }
 
     fn owner_doc(&self, p: &OwnerSigned) -> Result<(OwnerSignedDoc, Vec<u8>, [u8; 64])> {
@@ -1215,6 +1232,8 @@ impl RuntimeProvider for Runtime {
     /// history that proves nothing, or that the node refuses, is no lapse: the step stays.
     fn owner_step_lapsed(&self, p: &OwnerSigned, _: u64) -> Result<bool> {
         let (doc, _, signature) = self.owner_doc(p)?;
+        // What an endpoint of another network holds or lacks proves no lapse.
+        self.endpoint_network()?;
         let seen = self.chain.observe(&signature)?;
         if seen.status != Seen::Unknown
             || seen.finalized_height <= doc.original.last_valid_block_height

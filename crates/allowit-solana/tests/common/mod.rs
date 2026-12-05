@@ -31,6 +31,8 @@ pub use std::sync::{Arc, Mutex};
 pub const DECIMALS: u8 = 6;
 pub const TOKEN: u64 = 1_000_000;
 pub const NOW: u64 = 1_800_000_000;
+/// The genesis hash of Solana Devnet.
+pub const DEVNET_GENESIS: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 
 pub fn signer(seed: u8) -> KeySigner {
     KeySigner(KEYS.derive(&[seed; 32]).unwrap())
@@ -69,6 +71,8 @@ pub struct State {
     /// The code of the error that every read of a transaction answers with, for a ledger that
     /// cannot be read.
     pub unread: Option<i32>,
+    /// The genesis hash that the endpoint answers: Devnet's, unless a test states another.
+    pub genesis: String,
     pub submissions: usize,
     pub finalized: BTreeMap<[u8; 64], Finalized>,
     /// Each account's finalized transactions, in the order the ledger took them.
@@ -235,6 +239,11 @@ impl Chain for Svm {
             time: Some(NOW),
         })
     }
+    fn network_genesis(&self) -> Result<String> {
+        let state = self.0.lock().unwrap();
+        state.read()?;
+        Ok(state.genesis.clone())
+    }
     fn account_at(&self, address: &Address) -> Result<(u64, Option<owner::Account>)> {
         let height = self.0.lock().unwrap().height;
         Ok((height, Ledger::account(self, address)?))
@@ -301,6 +310,7 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
         height: 1_000,
         lose: false,
         unread: None,
+        genesis: DEVNET_GENESIS.into(),
         submissions: 0,
         finalized: BTreeMap::new(),
         named: BTreeMap::new(),

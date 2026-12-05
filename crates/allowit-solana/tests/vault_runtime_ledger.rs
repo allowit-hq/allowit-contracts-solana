@@ -204,6 +204,7 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
         height: 1_000,
         lose: false,
         unread: None,
+        genesis: DEVNET_GENESIS.into(),
         submissions: 0,
         finalized: BTreeMap::new(),
         named: BTreeMap::new(),

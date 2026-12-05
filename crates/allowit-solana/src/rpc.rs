@@ -445,6 +445,14 @@ impl Chain for Rpc {
     /// block of that slot, which is the same on every node. So the height is the height of the
     /// reply itself. A reply without its slot, a slot whose block the node does not give, and a
     /// call without a reply date nothing: each is an uncertain error.
+    fn network_genesis(&self) -> Result<String> {
+        self.call("getGenesisHash", json!([]))
+            .map_err(uncertain)?
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| uncertain(malformed("getGenesisHash")))
+    }
+
     fn account_at(&self, address: &Address) -> Result<(u64, Option<Account>)> {
         let undated = |method: &str| {
             Error::uncertain(format!(
