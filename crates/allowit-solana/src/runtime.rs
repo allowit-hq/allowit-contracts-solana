@@ -81,9 +81,6 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     }
     /// The finalized bank now.
     fn bank(&self) -> Result<Bank>;
-    /// The genesis hash of the network that the ledger's endpoint serves, base58: what tells
-    /// one network's endpoint from another's.
-    fn network_genesis(&self) -> Result<String>;
     /// The account at `address`, if any, as one read of the finalized bank holds it, with the
     /// block height of that bank. A read whose height cannot be established is an uncertain
     /// error.
@@ -515,14 +512,7 @@ impl Runtime {
     /// genesis hash. An endpoint of another network decides nothing of a step and gets no signed
     /// bytes. A read that fails is the caller's to classify.
     fn endpoint_network(&self) -> Result<()> {
-        let genesis = self.chain.network_genesis()?;
-        if genesis.starts_with(&self.network["solana:".len()..]) {
-            return Ok(());
-        }
-        Err(Error::config(format!(
-            "The Solana RPC endpoint serves another network than {}",
-            self.network
-        )))
+        crate::owner::endpoint_network(&*self.chain, self.network)
     }
 
     fn owner_doc(&self, p: &OwnerSigned) -> Result<(OwnerSignedDoc, Vec<u8>, [u8; 64])> {

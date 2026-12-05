@@ -25,7 +25,8 @@ history proves that it never ran, and it ended without a result when that histor
 fails is an uncertain error, and a call that got no answer keeps its code. Before its first lookup and before a
 first send a pass asks the endpoint for its genesis hash: an endpoint of another network gets no signed bytes and
 proves nothing. The runtime asks the same before it states the lapse of an owner step or of a payment, and before
-it states that a wallet is closed. A wallet of this rail has no lifetime on its network that runs out, so a pass
+it states that a wallet is closed. The owner's client asks it before each owner step that it sends or resolves
+(`owner::send`). A wallet of this rail has no lifetime on its network that runs out, so a pass
 gives no notice.
 
 The earlier implementation is in the Git history, last at commit
