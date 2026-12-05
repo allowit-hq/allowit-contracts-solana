@@ -1733,6 +1733,28 @@ fn the_upload_runs_as_code_transactions_that_the_servers_key_signs() {
     assert!(refused.unwrap_err().message.contains("server's own key"));
     let runtime = with(signer(3));
     assert_eq!(address(&signer(3)), server, "the fixture's server key");
+    // The caller's time bound is the transaction's, at most one blockhash; a bound that is not
+    // after its start signs nothing.
+    let until = |now, expires_at| {
+        runtime.prepare_code_until(&i, &code, 5_000, Validity { now, expires_at })
+    };
+    assert!(
+        until(NOW, NOW)
+            .unwrap_err()
+            .message
+            .contains("nothing was signed")
+    );
+    assert!(until(NOW, NOW - 1).is_err());
+    let bound = |signed: &Signed| {
+        signed
+            .0
+            .provider()
+            .info(&signed.0, Kind::Signed)
+            .unwrap()
+            .expires_at
+    };
+    assert_eq!(bound(&until(NOW, NOW + 10).unwrap().unwrap()), NOW + 10);
+    assert_eq!(bound(&until(NOW, NOW + 600).unwrap().unwrap()), NOW + 60);
     // A fee limit below one signature's fee prepares none; other code neither.
     assert!(runtime.prepare_code_within(&i, &code, 4_999, NOW).is_err());
     let mut other = code.clone();
@@ -1774,6 +1796,14 @@ fn the_upload_runs_as_code_transactions_that_the_servers_key_signs() {
         let seen = receipt.0.provider().receipt_info(&receipt.0).unwrap();
         assert_eq!(seen.status, Status::Confirmed);
         assert_eq!(seen.fee.native_units, 5_000);
+        // The receipt is this transaction's, as the server's engine checks it before it reads
+        // the receipt; it is no other code transaction's.
+        let provider = receipt.0.provider();
+        provider.verify_receipt(&receipt.0, &signed.0).unwrap();
+        if let Some(earlier) = &first {
+            let earlier: &Signed = earlier;
+            assert!(provider.verify_receipt(&receipt.0, &earlier.0).is_err());
+        }
         assert!(!runtime.code_needed(&signed).unwrap());
         first.get_or_insert(signed);
     }

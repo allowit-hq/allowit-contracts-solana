@@ -724,7 +724,8 @@ impl PacketProvider for Packets {
         Ok(a.config == b.config && a.delegate == b.delegate && a.vault == b.vault)
     }
 
-    /// `r` is the receipt of the transaction of `p`: a payment, signed or not, or an owner step.
+    /// `r` is the receipt of the transaction of `p`: a payment, signed or not, an owner step, or
+    /// a code transaction of the server, which moves no tokens.
     fn verify_receipt(&self, r: &Packet, p: &Packet) -> Result<()> {
         let receipt: ReceiptDoc = decode(r)?;
         let signature = receipt.validate()?;
@@ -749,6 +750,16 @@ impl PacketProvider for Packets {
         if let Ok(step) = decode::<OwnerSignedDoc>(p) {
             if step.validate()? != signature
                 || step.original.transaction_hash != receipt.transaction_hash
+            {
+                return Err(other());
+            }
+            return Ok(());
+        }
+        if let Ok(code) = decode::<CodeDoc>(p) {
+            if code.validate()? != signature
+                || code.transaction_hash != receipt.transaction_hash
+                || code.network != receipt.network
+                || receipt.transfer.is_some()
             {
                 return Err(other());
             }
@@ -822,7 +833,7 @@ pub fn restore(kind: Kind, raw: Box<serde_json::value::RawValue>) -> Result<Pack
             doc.config.network
         }
         Kind::Signed => {
-            let doc = SignedPacket::parse(text).map_err(|_| read("signed payment"))?;
+            let doc = SignedPacket::parse(text).map_err(|_| read("signed transaction"))?;
             doc.validate()?;
             doc.network().to_owned()
         }

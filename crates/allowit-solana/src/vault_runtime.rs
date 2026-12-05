@@ -419,7 +419,8 @@ impl Runtime {
     /// deposit back, while the buffer is still the server's: an upload that no owner's creation
     /// will follow, such as one whose owner left. `None` where the ledger holds no buffer of the
     /// server there: a buffer that the owner holds is the owner's to close. The server pays and
-    /// signs alone.
+    /// signs alone. Every lamport of the buffer goes to the server, also lamports that someone
+    /// else sent to the address before the server took the account over.
     pub fn check_buffer_close(&self, config: &WalletConfig) -> Result<Option<Vec<Instruction>>> {
         self.on_this_network(config)?;
         if config.kind() != WalletKind::Custom {

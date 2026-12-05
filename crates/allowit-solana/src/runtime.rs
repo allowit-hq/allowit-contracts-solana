@@ -519,17 +519,22 @@ impl Runtime {
         )
     }
 
-    /// The ledger's endpoint serves this runtime's network: the network's id is the head of its
-    /// genesis hash. An endpoint of another network decides nothing of a step and gets no signed
-    /// bytes. A read that fails is the caller's to classify.
-    /// [`RuntimeProvider::prepare_code_within`] for a Custom wallet.
+    /// [`RuntimeProvider::prepare_code_within`] and [`RuntimeProvider::prepare_code_until`] for a
+    /// Custom wallet. The transaction's own bound is `validity.expires_at`, and at most one
+    /// blockhash from `validity.now`; a bound that is not after `validity.now` signs nothing.
     fn prepare_check_code(
         &self,
         config: &WalletConfig,
         code: &[u8],
         max_fee: u64,
-        now: u64,
+        validity: Validity,
     ) -> Result<Option<Signed>> {
+        if validity.expires_at <= validity.now {
+            return Err(Error::usage(
+                "The time bound of the code transaction is not after its start: nothing was signed",
+            ));
+        }
+        let now = validity.now;
         let upload = self.check_buffer_pieces(config, code)?;
         let Some(piece) = upload.pieces.first() else {
             return Ok(None);
@@ -587,13 +592,16 @@ impl Runtime {
             transaction_hash: message_hash(bytes),
             last_valid_block_height: recent.last_valid_height,
             created_at: now,
-            expires_at: now + MAX_VALIDITY_SECS,
+            expires_at: validity.expires_at.min(now + MAX_VALIDITY_SECS),
             wire: STANDARD.encode(wire),
         };
         doc.validate()?;
         Ok(Some(Signed(packet(self.network, &doc)?)))
     }
 
+    /// The ledger's endpoint serves this runtime's network: the network's id is the head of its
+    /// genesis hash. An endpoint of another network decides nothing of a step and gets no signed
+    /// bytes. A read that fails is the caller's to classify.
     pub(crate) fn endpoint_network(&self) -> Result<()> {
         crate::owner::endpoint_network(&*self.chain, self.network)
     }
@@ -1411,7 +1419,11 @@ impl RuntimeProvider for Runtime {
     ) -> Result<Option<Signed>> {
         let (config, _) = self.config(i)?;
         if config.kind() == allowit_core::vendor::kinds::WalletKind::Custom {
-            return self.prepare_check_code(&config, code, max_fee, now);
+            let validity = Validity {
+                now,
+                expires_at: now + MAX_VALIDITY_SECS,
+            };
+            return self.prepare_check_code(&config, code, max_fee, validity);
         }
         let vault = config.vault()?.ok_or_else(|| unsupported("has no code"))?;
         if !code.is_empty() && <[u8; 32]>::from(Sha256::digest(code)) != config.module_digest {
@@ -1482,6 +1494,10 @@ impl RuntimeProvider for Runtime {
         max_fee: u64,
         validity: Validity,
     ) -> Result<Option<Signed>> {
+        let (config, _) = self.config(i)?;
+        if config.kind() == allowit_core::vendor::kinds::WalletKind::Custom {
+            return self.prepare_check_code(&config, code, max_fee, validity);
+        }
         self.prepare_code_within(i, code, max_fee, validity.now)
     }
 
