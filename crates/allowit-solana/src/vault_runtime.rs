@@ -443,18 +443,38 @@ impl Runtime {
     }
 
     /// A vault is present while its state is; its code is the program, immutable, and for a
-    /// Custom vault also its check program.
+    /// Custom vault also its check program. Before a Custom vault is created, its code is also
+    /// present while the owner holds the buffer with the code that the installation names: the
+    /// creation deploys the program from it, so the server has nothing left to upload. A caller
+    /// uploads while the code is not present, one code transaction at a time.
     pub(crate) fn vault_resources(&self, config: &WalletConfig) -> Result<Resources> {
         let vault = config.vault()?.expect("a vault document");
+        let wallet_present = self.vault_held(config)?.is_some();
+        let check_present = || -> Result<bool> {
+            if config.kind() != WalletKind::Custom
+                || self.chain.program(&vault.check_program())?.is_some()
+            {
+                return Ok(true);
+            }
+            if wallet_present {
+                return Ok(false);
+            }
+            let roles = config.roles()?;
+            Ok(self
+                .chain
+                .buffer(&vault.check_buffer(&roles.server))?
+                .is_some_and(|buffer| {
+                    buffer.authority == Some(roles.owner) && buffer.digest == config.module_digest
+                }))
+        };
         let code_present = self
             .chain
             .account(&vault.program)?
             .is_some_and(|program| !program.data.is_empty())
-            && (config.kind() != WalletKind::Custom
-                || self.chain.program(&vault.check_program())?.is_some());
+            && check_present()?;
         Ok(Resources {
             code_present,
-            wallet_present: self.vault_held(config)?.is_some(),
+            wallet_present,
             lifetime: None,
         })
     }

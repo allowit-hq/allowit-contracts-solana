@@ -1763,7 +1763,10 @@ fn the_upload_runs_as_code_transactions_that_the_servers_key_signs() {
 
     let mut ids = std::collections::BTreeSet::new();
     let mut first = None;
+    // The caller uploads while the wallet's code is not present.
+    assert!(!runtime.resources(&i).unwrap().code_present);
     while let Some(signed) = runtime.prepare_code_within(&i, &code, 5_000, NOW).unwrap() {
+        assert!(!runtime.resources(&i).unwrap().code_present);
         // Each transaction is an operation of its own, named by its transaction hash, and the
         // retained bytes restore to the same one.
         let info = signed.0.provider().info(&signed.0, Kind::Signed).unwrap();
@@ -1812,7 +1815,11 @@ fn the_upload_runs_as_code_transactions_that_the_servers_key_signs() {
     let buffer = f.chain.buffer(&buffer_at).unwrap().unwrap();
     assert_eq!(buffer.authority, Some(address(&f.owner)));
     assert_eq!(buffer.digest, f.config.module_digest);
-    // A payment is no code transaction, and a code transaction signs no payment.
+    // The owner holds the buffer with the code: the code for the creation is present, and
+    // the wallet is not yet.
+    let resources = runtime.resources(&i).unwrap();
+    assert!(resources.code_present && !resources.wallet_present);
+    // The creation of the buffer is long done and no longer needed.
     assert!(!runtime.code_needed(&first.unwrap()).unwrap());
 
     // The owner's creation finds the buffer from the installation alone and deploys from it.
@@ -1837,6 +1844,8 @@ fn the_upload_runs_as_code_transactions_that_the_servers_key_signs() {
             .is_none(),
         "the program is deployed"
     );
+    let resources = runtime.resources(&i).unwrap();
+    assert!(resources.code_present && resources.wallet_present);
 }
 
 /// The server closes a buffer that is still its own and takes the deposit back: an upload that
