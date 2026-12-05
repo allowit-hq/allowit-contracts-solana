@@ -175,6 +175,10 @@ impl Chain for Svm {
             time: Some(NOW),
         })
     }
+    fn account_at(&self, address: &Address) -> Result<(u64, Option<owner::Account>)> {
+        let height = self.0.lock().unwrap().height;
+        Ok((height, Ledger::account(self, address)?))
+    }
     fn history(&self, address: &Address, _: u64) -> Result<Vec<[u8; 64]>> {
         let state = self.0.lock().unwrap();
         Ok(state

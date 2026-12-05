@@ -39,8 +39,10 @@ impl Rpc {
     }
 }
 
-impl Ledger for Rpc {
-    fn account(&self, address: &Address) -> Result<Option<Account>> {
+impl Rpc {
+    /// The account at `address` in the finalized bank of one `getAccountInfo` reply, with the
+    /// whole reply, whose context names the slot of that bank.
+    fn account_reply(&self, address: &Address) -> Result<(Value, Option<Account>)> {
         let bad = || malformed("getAccountInfo");
         let reply = self.call(
             "getAccountInfo",
@@ -48,7 +50,7 @@ impl Ledger for Rpc {
         )?;
         let value = reply.get("value").ok_or_else(bad)?;
         if value.is_null() {
-            return Ok(None);
+            return Ok((reply, None));
         }
         let data = value["data"].as_array().ok_or_else(bad)?;
         let encoded = data
@@ -59,14 +61,21 @@ impl Ledger for Rpc {
         if data.get(1).and_then(Value::as_str) != Some("base64") {
             return Err(bad());
         }
-        Ok(Some(Account {
+        let account = Account {
             lamports: value["lamports"].as_u64().ok_or_else(bad)?,
             owner: value["owner"]
                 .as_str()
                 .and_then(|owner| owner.parse().ok())
                 .ok_or_else(bad)?,
             data: STANDARD.decode(encoded).map_err(|_| bad())?,
-        }))
+        };
+        Ok((reply, Some(account)))
+    }
+}
+
+impl Ledger for Rpc {
+    fn account(&self, address: &Address) -> Result<Option<Account>> {
+        self.account_reply(address).map(|(_, account)| account)
     }
 
     fn deposit(&self, len: u64) -> Result<u64> {
@@ -242,6 +251,26 @@ impl Chain for Rpc {
         Ok(Bank { height, time })
     }
 
+    /// The finalized bank's block height, then the account from a node that has finalized that
+    /// bank's slot: the account's reply is of a bank at that height or past it. A reply from a
+    /// node behind the bank whose height was read dates nothing, and it is an error to ask again.
+    fn account_at(&self, address: &Address) -> Result<(u64, Option<Account>)> {
+        let bad = || malformed("getEpochInfo");
+        let bank = self.call("getEpochInfo", json!([{"commitment":"finalized"}]))?;
+        let height = bank["blockHeight"].as_u64().ok_or_else(bad)?;
+        let slot = bank["absoluteSlot"].as_u64().ok_or_else(bad)?;
+        let (reply, account) = self.account_reply(address)?;
+        let answered = reply["context"]["slot"]
+            .as_u64()
+            .ok_or_else(|| malformed("getAccountInfo"))?;
+        if answered < slot {
+            return Err(Error::uncertain(
+                "The Solana RPC answered an account from a node behind its finalized bank; ask again",
+            ));
+        }
+        Ok((height, account))
+    }
+
     /// Pages of `getSignaturesForAddress`, newest first, from a node that has finalized the slot
     /// of the bank read just before. The read ends at the first row older than `since`, or at a
     /// short page; more pages than `HISTORY_PAGES` are an error, not a partial answer.
@@ -398,6 +427,31 @@ mod tests {
         ])
         .0
         .observe(&[7; 64])
+    }
+
+    /// The dated account read: the bank's height, then the account from a node at that bank's
+    /// slot or past it. A node behind that bank, and a reply without its slot, date nothing.
+    #[test]
+    fn a_dated_account_read_refuses_a_node_behind_the_bank() {
+        let address = Address::new_from_array([4; 32]);
+        let dated = |context: Value| {
+            rpc(vec![
+                ("getEpochInfo", json!({"blockHeight":300,"absoluteSlot":20})),
+                ("getAccountInfo", json!({"context":context,"value":null})),
+            ])
+            .0
+            .account_at(&address)
+        };
+        for slot in [20, 21] {
+            let (height, account) = dated(json!({"slot":slot})).unwrap();
+            assert_eq!((height, account.is_none()), (300, true));
+        }
+        assert_eq!(
+            dated(json!({"slot":19})).unwrap_err().code,
+            Error::uncertain("").code
+        );
+        assert!(dated(json!({})).is_err());
+        assert!(dated(Value::Null).is_err());
     }
 
     #[test]
