@@ -4,7 +4,8 @@ import test from 'node:test';
 import {ed25519} from '@noble/curves/ed25519';
 import {base58, base64, unbase64, utf8} from '../dist/bytes.js';
 import {compile, messageBytes, readWire, verify, wire} from '../dist/message.js';
-import {approvalStep, canonical, messageHash, ownerStepsMessage, ownerStepsOf, prepareSetup} from '../dist/native-wallet.js';
+import {approvalStep, canonical, installationOnChain, messageHash, ownerStepsMessage, ownerStepsOf, prepareSetup, walletOf} from '../dist/native-wallet.js';
+import {address} from '../dist/message.js';
 import {signatureOf} from '../dist/signatures.js';
 import {USDC, forgedRefill, installation, node, roles, v} from './helpers.mjs';
 
@@ -32,6 +33,8 @@ globalThis.document = {createElement: tag => new FakeNode(tag)};
 globalThis.customElements = {get: tag => defined.get(tag), define: (tag, ctor) => void defined.set(tag, ctor)};
 globalThis.window = new EventTarget();
 globalThis.location = {host: 'app.example.test', origin: 'https://app.example.test'};
+// The network of a page whose test sets none: no account exists there yet, as before a wallet's first setup.
+globalThis.fetch = node({getAccountInfo: {context: {slot: 10}, value: null}});
 
 const {default: plugin} = await import('../dist/plugin.js');
 const {describe, ownerStep, stepMessage} = await import('../dist/elements/signing.js');
@@ -344,7 +347,7 @@ test('a step that the server prepared is described instruction by instruction', 
 
 test('an owner step is shown only when every instruction acts on the wallet that its memo names', async () => {
   const later = Math.floor(Date.now() / 1000) + 60;
-  const shown = (payload, expected = installation) => element('owner-sign', {network, step: {action: 'fund', payload, hash: messageHash(unbase64(payload)), expiresAt: later}, summary: [], owner: v.owner, expected}).textContent;
+  const shown = (payload, expected = installation, action = 'fund') => element('owner-sign', {network, step: {action, payload, hash: messageHash(unbase64(payload)), expiresAt: later}, summary: [], owner: v.owner, expected}).textContent;
   const invalid = 'This owner step is invalid.';
   assert.match(shown(await forgedRefill()), /spend up to 7 USDC/);
   // An approval of another delegate on the wallet, or of the wallet's delegate on another token account of the owner.
@@ -355,13 +358,19 @@ test('an owner step is shown only when every instruction acts on the wallet that
   assert.equal(shown(await forgedRefill({memo: `allowit:steps:${v.agent}:${v.recipient}:allowit:owner:fund`})), invalid);
   // The crate's other steps are shown with the wallet and its agent; a recovery names its destination without
   // calling it the owner's.
-  const [stop, recover, close, all] = v.ownerSteps.map(step => shown(step.message));
-  for (const text of [stop, recover, close, all]) assert.ok(text.includes(v.tokenAccount) && text.includes(v.agent), text);
+  // Each step is shown under the action that the rail's runtime gives it, and under no other: a return of tokens is
+  // never signed as a refill. The runtime makes one step for an action, so several steps in one are no action here.
+  const actions = ['pause', 'withdraw', 'close'];
+  const [stop, recover, close] = v.ownerSteps.slice(0, 3).map((step, i) => shown(step.message, installation, actions[i]));
+  for (const step of v.ownerSteps.slice(0, 3)) assert.equal(shown(step.message), invalid);
+  assert.equal(shown((await forgedRefill()), installation, 'withdraw'), invalid);
+  assert.equal(shown((await forgedRefill()), installation, 'refill'), invalid);
+  for (const action of ['fund', ...actions]) assert.equal(shown(v.ownerSteps[3].message, installation, action), invalid);
+  for (const text of [stop, recover, close]) assert.ok(text.includes(v.tokenAccount) && text.includes(v.agent), text);
   assert.match(stop, /Stop the wallet/);
   assert.match(recover, new RegExp(`Move 2\.5 USDC from the wallet ${v.tokenAccount} to the token account ${v.recipient}\.`));
   assert.doesNotMatch(recover, /your token account/);
   assert.match(close, /Close the empty wallet/);
-  assert.match(all, /Stop the wallet.*Move 2\.5 USDC.*Close the empty wallet/);
 });
 
 test('an owner step is shown only for the wallet, the agent and the server of the installation of the request', () => {
@@ -376,9 +385,18 @@ test('an owner step is shown only for the wallet, the agent and the server of th
   // H1: another server X on the real wallet; H2: another agent X, whose wallet is another wallet of the owner.
   assert.equal(shown(built({server: v.recipient}), installation), invalid);
   assert.equal(shown(built({agent: v.recipient}), installation), invalid);
-  // Without the installation of the request, or with another one, nothing is shown for signing.
-  assert.equal(shown(v.refill.message, undefined), invalid);
+  // With another installation, or one that is not whole, nothing is shown for signing.
   assert.equal(shown(v.refill.message, {wallet: v.tokenAccount}), invalid);
+  assert.equal(shown(v.refill.message, {agent: v.agent}), invalid);
+  // A host that names an installation with empty values states one too: it is refused, never left to the network.
+  assert.equal(shown(v.refill.message, {wallet: null}), invalid);
+  assert.equal(shown(v.refill.message, {wallet: null, agent: null, server: null}), invalid);
+  // A host that states none leaves the check to the network: the step is shown with the roles that it names, and
+  // the owner is told that the wallet's delegate is checked before signing.
+  const unstated = shown(v.refill.message, undefined);
+  assert.ok(unstated.includes(v.agent) && unstated.includes(v.server), unstated);
+  assert.match(unstated, /Checked on the network right before you sign/);
+  assert.doesNotMatch(text, /Checked on the network/);
   assert.equal(shown(v.refill.message, {...installation, server: v.recipient}), invalid);
   assert.equal(shown(v.refill.message, {...installation, wallet: v.delegate}), invalid);
 });
@@ -390,9 +408,15 @@ test('the approval step signs the approval message of the reviewed policy', asyn
   const fields = {...JSON.parse(json), source, sourceHash: hex(sha256(utf8(source))), params, paramsHash: hex(sha256(utf8(canonical(params))))};
   const message = `Allowit: I approve this policy source for my wallet.\n${JSON.stringify(fields)}`;
   const step = approvalStep(message);
+  // What the host states of the review: the hashes of the reviewed source and values. An approval is held to both.
+  const reviewed = {sourceHash: fields.sourceHash, paramsHash: fields.paramsHash};
   const page = wallet();
+  const fetchBefore = globalThis.fetch;
+  // The wallet of the vectors belongs to another owner than the account that signs here: the host states the
+  // installation, and the network has no account at the wallet's address yet, which an approval may precede.
+  globalThis.fetch = node({getAccountInfo: {context: {slot: 10}, value: null}});
   try {
-    const node = element('owner-sign', {network, step, summary: [], owner, expected: {policyId: 'policy-1', sourceHash: fields.sourceHash, ...installation}});
+    const node = element('owner-sign', {network, step, summary: [], owner, expected: {policyId: 'policy-1', ...reviewed, ...installation}});
     assert.match(node.textContent, /It moves no funds\./);
     // The owner reads the agent and the server that the approval names.
     assert.ok(node.textContent.includes(v.agent) && node.textContent.includes(v.server), node.textContent);
@@ -402,22 +426,47 @@ test('the approval step signs the approval message of the reviewed policy', asyn
     assert.equal(verify(owner, utf8(message), unbase64(seen[0][1].signedPayload)), true);
     assert.equal(plugin.ownerChain.approval.signedBy(owner, step.hash, Array.from(unbase64(seen[0][1].signedPayload))), true);
     assert.equal(messageHash(utf8(message)), step.hash);
-  } finally {page.remove();}
+  } finally {globalThis.fetch = fetchBefore; page.remove();}
+  // With the installation stated, the wallet on the network must still belong to the account that signs: the wallet
+  // of the vectors has another owner, and nothing reaches the wallet.
+  {
+    const page = wallet();
+    globalThis.fetch = ledger(roles);
+    try {
+      const node = element('owner-sign', {network, step, summary: [], owner, expected: {policyId: 'policy-1', ...reviewed, ...installation}});
+      const seen = events(node, 'allowit-signed', 'allowit-error');
+      await click(node, 'Sign the approval');
+      assert.equal(seen[0][0], 'allowit-error', JSON.stringify(seen));
+      assert.equal(seen[0][1].code, 'wallet_mismatch');
+      assert.match(seen[0][1].message, /another owner than the account that signs/);
+      assert.equal(page.asked.filter(([kind]) => kind === 'message').length, 0);
+    } finally {globalThis.fetch = fetchBefore; page.remove();}
+  }
   // Another policy than the page reviewed, or a text that is no approval, is not shown for signing.
   const invalid = data => assert.equal(element('owner-sign', data).textContent, 'This owner step is invalid.');
-  invalid({network, step, summary: [], expected: {...installation, policyId: 'policy-2'}});
-  invalid({network, step, summary: [], expected: {...installation, wallet: v.delegate}});
-  invalid({network, step: approvalStep('Send all funds'), summary: [], expected: installation});
-  invalid({network, step: {...step, payload: base64(utf8(`${message} `))}, summary: [], expected: installation});
-  // An approval is shown only for the installation of the request: none, another one, or an approval that names
-  // another server T or another agent on the real wallet is not shown for signing.
-  invalid({network, step, summary: []});
-  invalid({network, step, summary: [], expected: {policyId: 'policy-1', wallet: v.tokenAccount}});
-  invalid({network, step, summary: [], expected: {...installation, server: v.recipient}});
+  const stated = {...installation, ...reviewed};
+  assert.notEqual(element('owner-sign', {network, step, summary: [], expected: stated}).textContent, 'This owner step is invalid.');
+  invalid({network, step, summary: [], expected: {...stated, policyId: 'policy-2'}});
+  invalid({network, step, summary: [], expected: {...stated, wallet: v.delegate}});
+  invalid({network, step: approvalStep('Send all funds'), summary: [], expected: stated});
+  invalid({network, step: {...step, payload: base64(utf8(`${message} `))}, summary: [], expected: stated});
+  // Without the hashes of the review, or with other ones, an approval is not shown: on either path.
+  invalid({network, step, summary: [], expected: installation});
+  invalid({network, step, summary: [], expected: {...installation, sourceHash: fields.sourceHash}});
+  invalid({network, step, summary: [], expected: {...installation, paramsHash: fields.paramsHash}});
+  invalid({network, step, summary: [], expected: {...stated, paramsHash: 'ab'.repeat(32)}});
+  invalid({network, step, summary: [], expected: {...stated, sourceHash: 'ab'.repeat(32)}});
+  invalid({network, step, summary: [], expected: {policyId: 'policy-1'}});
+  // An approval is shown only for the installation of the request: another one, one that is not whole, or an
+  // approval that names another server T or another agent on the real wallet is not shown for signing.
+  invalid({network, step, summary: [], expected: {policyId: 'policy-1', ...reviewed, wallet: v.tokenAccount}});
+  // A host that states no installation leaves the check to the network.
+  assert.match(element('owner-sign', {network, step, summary: [], expected: {policyId: 'policy-1', ...reviewed}}).textContent, /Checked on the network right before you sign/);
+  invalid({network, step, summary: [], expected: {...stated, server: v.recipient}});
   for (const change of [{server: v.recipient}, {agent: v.recipient}]) {
     const other = `Allowit: I approve this policy source for my wallet.
 ${JSON.stringify({...fields, ...change})}`;
-    invalid({network, step: approvalStep(other), summary: [], expected: installation});
+    invalid({network, step: approvalStep(other), summary: [], expected: stated});
   }
 });
 
@@ -434,6 +483,227 @@ test('the binding review reports whether an installation is of this network', as
   assert.deepEqual(await report({...installed, network: 'other:testnet'}), {ok: false, detail: 'mismatch'});
   assert.deepEqual(await report({...installed, owner: v.tokenAccount}), {ok: false, detail: 'mismatch'});
   assert.deepEqual(await report({...installed, state: 'draft'}), {ok: false, detail: 'mismatch'});
+});
+
+/** The accounts of a wallet as the ledger holds them: its token account with `delegate`, and that delegate's multisig. */
+function ledger(roles, {delegate = walletOf(roles).delegate, signers = [roles.agent, roles.server], stopped = false, threshold = 2, closer = null, state = 1} = {}) {
+  const own = walletOf(roles);
+  const token = new Uint8Array(165);
+  token.set(address(roles.mint), 0);
+  token.set(address(roles.owner), 32);
+  if (!stopped) {token.set([1, 0, 0, 0], 72); token.set(address(delegate), 76);}
+  token[108] = state;
+  if (closer) {token.set([1, 0, 0, 0], 129); token.set(address(closer), 133);}
+  const multisig = new Uint8Array(355);
+  multisig.set([threshold, signers.length, 1]);
+  signers.forEach((key, i) => multisig.set(address(key), 3 + 32 * i));
+  const held = data => ({context: {slot: 10}, value: {lamports: 2_039_280, owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', data: [base64(data), 'base64'], executable: false}});
+  return node({getAccountInfo: ([at]) => at === own.tokenAccount ? held(token) : at === delegate ? held(multisig) : {context: {slot: 10}, value: null}});
+}
+
+test('the installation of a wallet is read from its delegate on the network', async () => {
+  const held = {wallet: v.tokenAccount, agent: v.agent, server: v.server, owner: v.owner, mint: v.mint};
+  assert.deepEqual(await installationOnChain(network, v.tokenAccount, ledger(roles)), held);
+  // A stopped wallet names no delegate, and an address without an account names nothing.
+  assert.equal(await installationOnChain(network, v.tokenAccount, ledger(roles, {stopped: true})), null);
+  assert.equal(await installationOnChain(network, v.recipient, ledger(roles)), null);
+  // A delegate that is not the rail's multisig of its own signers: another server T approved under the wallet, a
+  // multisig at another address, one of one signature, and one with a third signer.
+  const other = {...roles, server: v.recipient};
+  assert.equal(await installationOnChain(network, v.tokenAccount, ledger(roles, {delegate: v.recipient})), null);
+  assert.equal(await installationOnChain(network, v.tokenAccount, ledger(roles, {delegate: walletOf(other).delegate, signers: [v.agent, v.server]})), null);
+  assert.equal(await installationOnChain(network, v.tokenAccount, ledger(roles, {threshold: 1})), null);
+  assert.equal(await installationOnChain(network, v.tokenAccount, ledger(roles, {signers: [v.agent, v.server, v.recipient]})), null);
+  // The wallet's delegate with another server is that server's installation: the network says who the server is.
+  assert.deepEqual(await installationOnChain(network, v.tokenAccount, ledger(roles, {delegate: walletOf(other).delegate, signers: [v.agent, v.recipient]})),
+    {...held, server: v.recipient});
+  // A token account that another key may close, and a frozen one, are not the rail's wallet.
+  assert.equal(await installationOnChain(network, v.tokenAccount, ledger(roles, {closer: v.recipient})), null);
+  assert.equal(await installationOnChain(network, v.tokenAccount, ledger(roles, {state: 2})), null);
+  // A node that cannot be read is an error, never an absence.
+  await assert.rejects(installationOnChain(network, v.tokenAccount, node({})));
+});
+
+test('without a stated installation an owner step is signed only for the delegate that the network holds', async () => {
+  const mine = {...roles, owner};
+  const own = walletOf(mine);
+  const refill = (server = v.server) => {
+    const payload = base64(messageBytes(ownerStepsMessage({...mine, server}, [{kind: 'approve', allowance: 7_000_000n, decimals: 6}], 'allowit:owner:fund', v.blockhash)));
+    return {action: 'fund', payload, hash: messageHash(unbase64(payload)), expiresAt: Math.floor(Date.now() / 1000) + 60};
+  };
+  const run = async (step, fetch) => {
+    const page = wallet();
+    const before = globalThis.fetch;
+    globalThis.fetch = fetch;
+    try {
+      const node = element('owner-sign', {network, step, summary: [], owner});
+      const seen = events(node, 'allowit-signed', 'allowit-error');
+      await click(node, 'Sign in wallet');
+      return {seen, asked: page.asked, text: node.textContent};
+    } finally {globalThis.fetch = before; page.remove();}
+  };
+  // The wallet's delegate on the network is the agent and the server of the step: it is signed.
+  const signed = await run(refill(), ledger(mine));
+  assert.equal(signed.seen[0][0], 'allowit-signed', JSON.stringify(signed.seen));
+  assert.equal(signed.asked.filter(([kind]) => kind === 'transaction').length, 1);
+  // A step that names another server T, whose multisig it would approve: the network holds the real server, so
+  // nothing reaches the wallet.
+  const forged = await run(refill(v.recipient), ledger(mine));
+  assert.equal(forged.seen[0][0], 'allowit-error');
+  assert.equal(forged.seen[0][1].code, 'wallet_mismatch');
+  assert.match(forged.seen[0][1].message, /differs from the ones shown\. Nothing was signed/);
+  assert.equal(forged.asked.filter(([kind]) => kind === 'transaction').length, 0);
+  // A stopped wallet names no server on the network, and a node that cannot be read proves nothing: not signed.
+  const stopped = await run(refill(), ledger(mine, {stopped: true}));
+  assert.equal(stopped.seen[0][1].code, 'wallet_mismatch');
+  assert.match(stopped.seen[0][1].message, /must state the wallet's installation/);
+  assert.equal(stopped.asked.filter(([kind]) => kind === 'transaction').length, 0);
+  const unread = await run(refill(), node({}));
+  assert.equal(unread.seen[0][0], 'allowit-error');
+  assert.equal(unread.asked.filter(([kind]) => kind === 'transaction').length, 0);
+  assert.equal(own.tokenAccount.length > 0, true);
+});
+
+test('without a stated installation an approval is signed only for the delegate that the network holds', async () => {
+  const {sha256, hex} = await import('../dist/bytes.js');
+  const mine = {...roles, owner};
+  const source = 'pub fn execute() {}', params = {payment_limit: {Int: '1000000'}};
+  const json = v.consent.message.slice(v.consent.message.indexOf('\n') + 1);
+  const fields = {...JSON.parse(json), wallet: walletOf(mine).tokenAccount, source, sourceHash: hex(sha256(utf8(source))), params, paramsHash: hex(sha256(utf8(canonical(params))))};
+  const stepOf = change => approvalStep(`Allowit: I approve this policy source for my wallet.\n${JSON.stringify({...fields, ...change})}`);
+  const run = async (step, fetch) => {
+    const page = wallet();
+    const before = globalThis.fetch;
+    globalThis.fetch = fetch;
+    try {
+      const node = element('owner-sign', {network, step, summary: [], owner, expected: {policyId: 'policy-1', sourceHash: fields.sourceHash, paramsHash: fields.paramsHash}});
+      if (node.textContent === 'This owner step is invalid.') return {invalid: true};
+      const seen = events(node, 'allowit-signed', 'allowit-error');
+      await click(node, 'Sign the approval');
+      return {seen, signed: page.asked.filter(([kind]) => kind === 'message').length};
+    } finally {globalThis.fetch = before; page.remove();}
+  };
+  const refused = async (step, fetch, text) => {
+    const {seen, signed} = await run(step, fetch);
+    assert.equal(seen[0][0], 'allowit-error', JSON.stringify(seen));
+    assert.equal(seen[0][1].code, 'wallet_mismatch');
+    assert.match(seen[0][1].message, text);
+    assert.equal(signed, 0);
+  };
+  const signed = await run(stepOf({}), ledger(mine));
+  assert.equal(signed.seen[0][0], 'allowit-signed', JSON.stringify(signed.seen));
+  // An approval that names another server T for the real wallet: the network holds the real server.
+  await refused(stepOf({server: v.recipient}), ledger(mine), /differs from the ones shown/);
+  // A wallet without a delegate names no server, so the host must state the installation.
+  await refused(stepOf({}), ledger(mine, {stopped: true}), /must state the wallet's installation/);
+  // The wallet of another owner than the account that signs, and another token than the wallet holds.
+  await refused(stepOf({wallet: v.tokenAccount}), ledger(roles), /another owner than the account that signs/);
+  await refused(stepOf({mint: v.recipient}), ledger(mine), /another token/);
+  // An approval whose agent or server is no text names no roles to hold it to.
+  assert.ok((await run(stepOf({server: 7}), ledger(mine))).invalid);
+  assert.ok((await run(stepOf({agent: null}), ledger(mine))).invalid);
+});
+
+test('a setup never moves a wallet that exists to another server', async () => {
+  // The wallet of the test owner exists on the network with its agent and the server of the vectors.
+  const mine = {...roles, owner};
+  const existing = options => {
+    const accounts = ledger(mine, options);
+    return node({
+      getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 1_488_440 : 2_810_840,
+      getAccountInfo: async params => (await (await accounts('', {body: JSON.stringify({method: 'getAccountInfo', params})})).json()).result,
+      getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 400}},
+    });
+  };
+  const sign = async (server, expected, options, preparedOn = options) => {
+    const fetch = existing(options);
+    const before = globalThis.fetch;
+    globalThis.fetch = fetch;
+    const page = wallet();
+    try {
+      const prepared = await prepareSetup({network, owner, agent: v.agent, server, amount: '5', asset: USDC, fetch: existing(preparedOn), now: () => Date.now()});
+      const node = element('owner-sign', {network, step: prepared.step, summary: [], owner, expected});
+      if (node.textContent === 'This owner step is invalid.') return {invalid: true};
+      assert.ok(node.textContent.includes(server), 'the setup shows its server');
+      const seen = events(node, 'allowit-signed', 'allowit-error');
+      await click(node, 'Sign in wallet');
+      return {seen, signed: page.asked.filter(([kind]) => kind === 'transaction').length};
+    } finally {globalThis.fetch = before; page.remove();}
+  };
+  // The same server as the network holds: the setup is signed.
+  const same = await sign(v.server);
+  assert.equal(same.seen[0][0], 'allowit-signed', JSON.stringify(same.seen));
+  // Another server T on the existing wallet: its allowance would go to T's delegate. Not signed.
+  const other = await sign(v.recipient);
+  assert.equal(other.seen[0][0], 'allowit-error', JSON.stringify(other.seen));
+  assert.equal(other.seen[0][1].code, 'wallet_mismatch');
+  assert.equal(other.signed, 0);
+  // A host that states the installation holds the setup to it before anything is shown.
+  const stated = {wallet: walletOf(mine).tokenAccount, agent: v.agent, server: v.server};
+  assert.ok((await sign(v.recipient, stated)).invalid);
+  // A wallet that exists and names no agent and server on the network: it is stopped, or its delegate is not the
+  // rail's. The network gives no word on its server, so a setup is signed only when the host states the installation.
+  for (const options of [{stopped: true}, {delegate: v.recipient}]) {
+    const unnamed = await sign(v.server, undefined, options);
+    assert.equal(unnamed.seen[0][0], 'allowit-error', JSON.stringify(unnamed.seen));
+    assert.equal(unnamed.seen[0][1].code, 'wallet_mismatch');
+    assert.match(unnamed.seen[0][1].message, /must state the wallet's installation/);
+    assert.equal(unnamed.signed, 0);
+    const held = await sign(v.server, stated, options);
+    assert.equal(held.seen[0][0], 'allowit-signed', JSON.stringify(held.seen));
+  }
+  // An account at the wallet's address that is frozen after the setup was prepared is not the wallet's token account:
+  // not signed on either path.
+  for (const expected of [undefined, stated]) {
+    const frozen = await sign(v.server, expected, {state: 2}, {});
+    assert.equal(frozen.seen[0][1].code, 'wallet_mismatch');
+    assert.match(frozen.seen[0][1].message, /not this wallet's token account/);
+    assert.equal(frozen.signed, 0);
+  }
+});
+
+test('with a stated installation an owner step is signed only for the wallet that the network holds', async () => {
+  const mine = {...roles, owner};
+  const own = walletOf(mine);
+  const stated = {wallet: own.tokenAccount, agent: v.agent, server: v.server};
+  const later = Math.floor(Date.now() / 1000) + 60;
+  const run = async (fetch, expected = stated) => {
+    const page = wallet();
+    const before = globalThis.fetch;
+    globalThis.fetch = fetch;
+    try {
+      const payload = base64(messageBytes(ownerStepsMessage(mine, [{kind: 'approve', allowance: 7_000_000n, decimals: 6}], v.tag, v.blockhash)));
+      const node = element('owner-sign', {network, step: {action: 'fund', payload, hash: messageHash(unbase64(payload)), expiresAt: later}, summary: [], owner, expected});
+      assert.notEqual(node.textContent, 'This owner step is invalid.');
+      const seen = events(node, 'allowit-signed', 'allowit-error');
+      await click(node, 'Sign in wallet');
+      return {seen, signed: page.asked.filter(([kind]) => kind === 'transaction').length};
+    } finally {globalThis.fetch = before; page.remove();}
+  };
+  const refused = async (fetch, text) => {
+    const {seen, signed} = await run(fetch);
+    assert.equal(seen[0][0], 'allowit-error', JSON.stringify(seen));
+    assert.equal(seen[0][1].code, 'wallet_mismatch');
+    assert.match(seen[0][1].message, text);
+    assert.equal(signed, 0);
+  };
+  // The wallet as the host states it, and a stopped wallet, whose server only the host names: both are signed.
+  assert.equal((await run(ledger(mine))).seen[0][0], 'allowit-signed');
+  assert.equal((await run(ledger(mine, {stopped: true}))).seen[0][0], 'allowit-signed');
+  // The network holds another server's delegate on the wallet than the host states, or a delegate that is no
+  // multisig of the rail: the host's word does not stand against the network.
+  await refused(ledger({...mine, server: v.recipient}, {delegate: walletOf({...mine, server: v.recipient}).delegate}), /differs from the ones shown/);
+  await refused(ledger(mine, {delegate: v.recipient}), /differs from the ones shown/);
+  // A stopped wallet whose delegate address holds a multisig of other signers: the approval names the delegate by
+  // its address alone, so that account would get the allowance. Not signed, though the host states the roles.
+  await refused(ledger(mine, {stopped: true, signers: [v.agent, v.recipient]}), /delegate address of this wallet holds an account/);
+  await refused(ledger(mine, {stopped: true, threshold: 1}), /delegate address of this wallet holds an account/);
+  // No account, an account that is not the wallet's token account, and a node that cannot be read.
+  await refused(node({getAccountInfo: {context: {slot: 10}, value: null}}), /does not exist on the network/);
+  await refused(ledger(mine, {state: 2}), /not this wallet's token account/);
+  const unread = await run(node({}));
+  assert.equal(unread.seen[0][0], 'allowit-error');
+  assert.equal(unread.signed, 0);
 });
 
 test('a vault step is shown in the words of its owner, only as the action and for the installation of the request', () => {
