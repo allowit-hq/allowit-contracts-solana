@@ -155,6 +155,16 @@ impl Rpc {
 }
 
 impl Ledger for Rpc {
+    /// The genesis hash of the endpoint's network. A call without a reply, and a reply that is
+    /// no hash, prove nothing of the network: each is an uncertain error.
+    fn network_genesis(&self) -> Result<String> {
+        self.call("getGenesisHash", json!([]))
+            .map_err(uncertain)?
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| uncertain(malformed("getGenesisHash")))
+    }
+
     fn account(&self, address: &Address) -> Result<Option<Account>> {
         self.account_reply(address).map(|(_, account)| account)
     }

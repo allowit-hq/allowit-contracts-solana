@@ -372,3 +372,49 @@ fn a_refused_save_sends_nothing_before_the_send_and_keeps_possibly_sent_after_it
     ));
     assert_eq!(submissions(&f), before + 1);
 }
+
+/// An endpoint of another network gets no signed bytes and decides nothing of a step: a pass
+/// refuses before its first send, before the lookup of a step that possibly left, and before
+/// the proof of a lapse, and so does the rail's own proof of a lapse.
+#[test]
+fn an_endpoint_of_another_network_gets_no_bytes_and_ends_no_step() {
+    const MAINNET_GENESIS: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+    let f = fixture(5 * TOKEN, 10 * TOKEN);
+    let i = f.installed();
+    let (signed, expires_at) = signed_pause(&f, &i);
+    let before = submissions(&f);
+    let mut journal = Kept::new(&f);
+    let other = |f: &Fixture, journal: &mut Kept<'_>, now: u64| {
+        f.chain.0.lock().unwrap().genesis = MAINNET_GENESIS.into();
+        let refused = f
+            .runtime
+            .run_owner_step(journal, &signed, Some(&i), now)
+            .map(|pass| pass.state)
+            .unwrap_err();
+        f.chain.0.lock().unwrap().genesis = DEVNET_GENESIS.into();
+        assert!(refused.config, "{refused:?}");
+        assert!(refused.message.contains("another network"), "{refused:?}");
+    };
+    // Before the first send: nothing leaves and nothing is recorded.
+    other(&f, &mut journal, NOW);
+    assert_eq!(submissions(&f), before);
+    assert!(journal.record.is_none());
+    // A step that possibly left, at a height where this network would prove its lapse.
+    f.chain.0.lock().unwrap().lose = true;
+    assert!(matches!(
+        state(&f, &mut journal, &signed, &i, NOW),
+        OwnerStepState::Pending
+    ));
+    f.chain.0.lock().unwrap().height += 151;
+    other(&f, &mut journal, expires_at + 5);
+    assert!(!journal.text().contains("lapsed"), "{}", journal.text());
+    f.chain.0.lock().unwrap().genesis = MAINNET_GENESIS.into();
+    assert!(f.runtime.owner_step_lapsed(&signed, 0).unwrap_err().config);
+    f.chain.0.lock().unwrap().genesis = DEVNET_GENESIS.into();
+    assert!(f.runtime.owner_step_lapsed(&signed, 0).unwrap());
+    assert!(matches!(
+        state(&f, &mut journal, &signed, &i, expires_at + 6),
+        OwnerStepState::Lapsed
+    ));
+    assert_eq!(submissions(&f), before + 1);
+}

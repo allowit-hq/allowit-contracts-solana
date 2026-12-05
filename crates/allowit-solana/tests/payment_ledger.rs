@@ -62,6 +62,9 @@ struct Svm {
     finalized: RefCell<BTreeMap<[u8; 64], Finalized>>,
 }
 impl Ledger for Svm {
+    fn network_genesis(&self) -> Result<String> {
+        Ok("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG".into())
+    }
     fn account(&self, at: &Address) -> Result<Option<owner::Account>> {
         Ok(self.svm.borrow().get_account(at).map(|a| owner::Account {
             lamports: a.lamports,
@@ -207,7 +210,16 @@ fn fixture(allowance: u64, balance: u64) -> Fixture {
         allowance,
         decimals: DECIMALS,
     };
-    owner::send(&f.ledger, &f.book, &owner, &f.wallet, "setup", &setup).unwrap();
+    owner::send(
+        allowit_solana::DEVNET,
+        &f.ledger,
+        &f.book,
+        &owner,
+        &f.wallet,
+        "setup",
+        &setup,
+    )
+    .unwrap();
     // Fixture: the mint authority mints the balance, in a test-built transaction.
     let mut data = vec![7u8];
     data.extend_from_slice(&balance.to_le_bytes());

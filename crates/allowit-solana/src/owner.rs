@@ -88,6 +88,30 @@ pub trait Ledger {
     ) -> Result<bool> {
         Ok(false)
     }
+    /// The genesis hash of the network that the ledger's endpoint serves, base58: what tells
+    /// one network's endpoint from another's. A ledger that cannot say it serves no step: the
+    /// answer is an uncertain error.
+    fn network_genesis(&self) -> Result<String> {
+        Err(Error::uncertain(
+            "The ledger does not state which network it serves",
+        ))
+    }
+}
+
+/// The ledger's endpoint serves `network`: the network's id is the head of its genesis hash. An
+/// endpoint of another network decides nothing of a step and gets no signed bytes. A read that
+/// fails is an uncertain error.
+pub fn endpoint_network(ledger: &dyn Ledger, network: &str) -> Result<()> {
+    let genesis = ledger.network_genesis()?;
+    if network
+        .strip_prefix("solana:")
+        .is_some_and(|head| !head.is_empty() && genesis.starts_with(head))
+    {
+        return Ok(());
+    }
+    Err(Error::config(format!(
+        "The Solana RPC endpoint serves another network than {network}"
+    )))
 }
 
 /// How many blocks after the block of its blockhash a transaction can run.
@@ -371,10 +395,17 @@ pub fn resolve(ledger: &dyn Ledger, retained: &Retained) -> Result<Resolution> {
     })
 }
 
-/// Send the owner's `request` for `wallet` under `request_id`, or resolve the transaction that
-/// the id already names. The owner's `signer` signs only when no retained transaction can still
-/// settle.
+/// Send the owner's `request` for `wallet` on `network` under `request_id`, or resolve the
+/// transaction that the id already names. The owner's `signer` signs only when no retained
+/// transaction can still settle.
+///
+/// The ledger's endpoint is asked for its network first. On an endpoint of another network the
+/// bank's height is past every bound and the accounts have another history, so a retained
+/// transaction that ran would read as lapsed and never run, and the step would be signed again;
+/// a new step would be signed for, and sent to, that other network. Such an endpoint decides
+/// nothing and gets no signed bytes.
 pub fn send(
+    network: &str,
     ledger: &dyn Ledger,
     journal: &dyn Journal,
     signer: &dyn Signer,
@@ -394,6 +425,7 @@ pub fn send(
     if signer.identity() != wallet.owner.to_string() {
         return Err(Error::usage("Only the wallet's owner signs an owner step"));
     }
+    endpoint_network(ledger, network)?;
     let identity = identity(wallet, request);
     if let Some(retained) = journal.load(request_id)? {
         if retained.request != identity {
@@ -438,6 +470,7 @@ pub fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::networks::DEVNET;
     use crate::{KEYS, KeySigner};
     use allowit_core::vendor::KeyProvider as _;
     use std::cell::{Cell, RefCell};
@@ -486,6 +519,8 @@ mod tests {
         absent: Cell<bool>,
         /// A node that keeps no history refuses the read.
         unreadable: Cell<bool>,
+        /// The genesis hash that the endpoint states; empty for an endpoint that does not answer.
+        genesis: Cell<&'static str>,
         sent: RefCell<Vec<(Vec<u8>, bool)>>,
     }
     impl<'a> Chain<'a> {
@@ -498,11 +533,18 @@ mod tests {
                 refuse: Cell::new(false),
                 absent: Cell::new(false),
                 unreadable: Cell::new(false),
+                genesis: Cell::new("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"),
                 sent: RefCell::default(),
             }
         }
     }
     impl Ledger for Chain<'_> {
+        fn network_genesis(&self) -> Result<String> {
+            match self.genesis.get() {
+                "" => Err(Error::uncertain("The node did not answer")),
+                genesis => Ok(genesis.into()),
+            }
+        }
         fn account(&self, _: &Address) -> Result<Option<Account>> {
             Ok(None)
         }
@@ -561,7 +603,8 @@ mod tests {
     fn the_signed_bytes_are_retained_before_they_are_sent() {
         let (book, owner) = (Book::default(), signer(1));
         let chain = Chain::new(&book);
-        let signature = pending(send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
+        let signature =
+            pending(send(DEVNET, &chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
         let sent = chain.sent.borrow();
         assert_eq!(sent.len(), 1);
         assert!(sent[0].1, "the journal held the bytes when they were sent");
@@ -591,7 +634,7 @@ mod tests {
         for (id, request) in [("setup", &SETUP), ("refill", &refill), ("stop", &steps)] {
             let (book, owner) = (Book::default(), signer(1));
             let chain = Chain::new(&book);
-            pending(send(&chain, &book, &owner, &wallet(&owner), id, request).unwrap());
+            pending(send(DEVNET, &chain, &book, &owner, &wallet(&owner), id, request).unwrap());
             let wire = book.load(id).unwrap().unwrap().wire;
             assert_eq!(wire[0], 1, "{id}: one signature");
             assert!(
@@ -612,16 +655,18 @@ mod tests {
         let chain = Chain::new(&book);
         chain.refuse.set(true);
         // The RPC refused it and the ledger does not show it: unconfirmed, never pending.
-        let first = unconfirmed(send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
+        let first =
+            unconfirmed(send(DEVNET, &chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
         // A newer blockhash is on offer; the retained bytes are still valid, so it is not used.
         chain.blockhash.set(2);
         chain.height.set(250);
-        let again = unconfirmed(send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
+        let again =
+            unconfirmed(send(DEVNET, &chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
         assert_eq!(first, again);
         // Once the RPC accepts the identical bytes, they are pending.
         chain.refuse.set(false);
         assert_eq!(
-            pending(send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap()),
+            pending(send(DEVNET, &chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap()),
             first
         );
         // Three submissions of the identical bytes.
@@ -640,12 +685,13 @@ mod tests {
             let (book, owner) = (Book::default(), signer(1));
             let chain = Chain::new(&book);
             let signature =
-                pending(send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
+                pending(send(DEVNET, &chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
             // Even past the last valid height, a known signature is never replaced.
             chain.status.set(status);
             chain.height.set(10_000);
             chain.blockhash.set(2);
-            let outcome = send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap();
+            let outcome =
+                send(DEVNET, &chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap();
             assert_eq!(
                 outcome,
                 match settled {
@@ -663,23 +709,25 @@ mod tests {
     fn only_a_lapse_prepares_a_replacement() {
         let (book, owner) = (Book::default(), signer(1));
         let chain = Chain::new(&book);
-        let first = pending(send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
+        let first =
+            pending(send(DEVNET, &chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
         chain.blockhash.set(2);
         // The last valid height itself is not past it.
         chain.height.set(250);
         assert_eq!(
-            pending(send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap()),
+            pending(send(DEVNET, &chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap()),
             first
         );
         chain.height.set(251);
         // Past it, a setup is prepared again only with the proof of the owner's history that
         // the first one never ran: a second setup would restore an allowance that was spent.
         assert_eq!(
-            send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap(),
+            send(DEVNET, &chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap(),
             Outcome::Unresolved { signature: first }
         );
         chain.absent.set(true);
-        let second = pending(send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
+        let second =
+            pending(send(DEVNET, &chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap());
         assert_ne!(first, second);
         let retained = book.load("a").unwrap().unwrap();
         assert_eq!(retained.signature, second);
@@ -688,6 +736,79 @@ mod tests {
         assert_eq!(sent.len(), 3);
         assert_ne!(sent[2].0, sent[0].0);
         assert!(sent[2].1);
+    }
+
+    /// An endpoint of another network decides nothing and gets no signed bytes. Its bank is past
+    /// every bound and its history lists no transaction of this network, so without the question
+    /// a recovery that ran would read as lapsed and never run, and would be signed again.
+    #[test]
+    fn an_endpoint_of_another_network_signs_sends_and_proves_nothing() {
+        let (book, owner) = (Book::default(), signer(1));
+        let chain = Chain::new(&book);
+        let recover = Request::Steps(vec![OwnerStep::Recover {
+            to: Address::new_from_array([8; 32]),
+            amount: 2_500_000,
+            decimals: 6,
+        }]);
+        let go = || {
+            send(
+                DEVNET,
+                &chain,
+                &book,
+                &owner,
+                &wallet(&owner),
+                "a",
+                &recover,
+            )
+        };
+        // Mainnet's endpoint for a Devnet wallet: no step is signed or sent.
+        chain
+            .genesis
+            .set("5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d");
+        let refused = go().unwrap_err();
+        assert!(refused.config, "{}", refused.message);
+        assert!(refused.message.contains("another network"));
+        assert!(book.load("a").unwrap().is_none());
+        assert!(chain.sent.borrow().is_empty());
+        // An endpoint that does not state its network is an uncertain error, and signs nothing.
+        chain.genesis.set("");
+        assert!(go().is_err());
+        assert!(book.load("a").unwrap().is_none());
+        // On the wallet's network the step is sent. It then lapses there with no status.
+        chain
+            .genesis
+            .set("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG");
+        let first = pending(go().unwrap());
+        let kept = book.load("a").unwrap().unwrap();
+        chain.height.set(251);
+        chain.blockhash.set(2);
+        // The other network's history lists no such transaction. It proves nothing: the retained
+        // transaction is neither replaced nor sent there.
+        chain.absent.set(true);
+        chain
+            .genesis
+            .set("5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d");
+        assert!(go().is_err());
+        assert_eq!(book.load("a").unwrap().unwrap(), kept);
+        assert_eq!(chain.sent.borrow().len(), 1);
+        // A network id that is no Solana id matches no endpoint.
+        assert!(
+            send(
+                "solana:",
+                &chain,
+                &book,
+                &owner,
+                &wallet(&owner),
+                "a",
+                &recover
+            )
+            .is_err()
+        );
+        // The wallet's own network proves the absence, and the step is signed again.
+        chain
+            .genesis
+            .set("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG");
+        assert_ne!(pending(go().unwrap()), first);
     }
 
     /// A recovery moves its amount again when it runs twice. After a lapse with no status, it is
@@ -701,7 +822,18 @@ mod tests {
             amount: 2_500_000,
             decimals: 6,
         }]);
-        let go = || send(&chain, &book, &owner, &wallet(&owner), "a", &recover).unwrap();
+        let go = || {
+            send(
+                DEVNET,
+                &chain,
+                &book,
+                &owner,
+                &wallet(&owner),
+                "a",
+                &recover,
+            )
+            .unwrap()
+        };
         let first = pending(go());
         let kept = book.load("a").unwrap().unwrap();
         // The blockhash lapsed and the node answers no status. Its history proves nothing:
@@ -729,10 +861,12 @@ mod tests {
         chain.absent.set(false);
         let stop = Request::Steps(vec![OwnerStep::Stop]);
         chain.height.set(300);
-        let stopped = pending(send(&chain, &book, &owner, &wallet(&owner), "b", &stop).unwrap());
+        let stopped =
+            pending(send(DEVNET, &chain, &book, &owner, &wallet(&owner), "b", &stop).unwrap());
         chain.height.set(451);
         chain.blockhash.set(3);
-        let again = pending(send(&chain, &book, &owner, &wallet(&owner), "b", &stop).unwrap());
+        let again =
+            pending(send(DEVNET, &chain, &book, &owner, &wallet(&owner), "b", &stop).unwrap());
         assert_ne!(again, stopped);
     }
 
@@ -740,24 +874,38 @@ mod tests {
     fn a_request_id_names_one_step_of_one_owner() {
         let (book, owner) = (Book::default(), signer(1));
         let chain = Chain::new(&book);
-        send(&chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap();
+        send(DEVNET, &chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap();
         let other = Request::Setup {
             allowance: 5_000_001,
             decimals: 6,
         };
-        assert!(send(&chain, &book, &owner, &wallet(&owner), "a", &other).is_err());
+        assert!(send(DEVNET, &chain, &book, &owner, &wallet(&owner), "a", &other).is_err());
         let stop = Request::Steps(vec![OwnerStep::Stop]);
-        assert!(send(&chain, &book, &owner, &wallet(&owner), "a", &stop).is_err());
-        let stopped = pending(send(&chain, &book, &owner, &wallet(&owner), "b", &stop).unwrap());
+        assert!(send(DEVNET, &chain, &book, &owner, &wallet(&owner), "a", &stop).is_err());
+        let stopped =
+            pending(send(DEVNET, &chain, &book, &owner, &wallet(&owner), "b", &stop).unwrap());
         // The same step under another id is another transaction, on the same blockhash too.
-        let again = pending(send(&chain, &book, &owner, &wallet(&owner), "b2", &stop).unwrap());
+        let again =
+            pending(send(DEVNET, &chain, &book, &owner, &wallet(&owner), "b2", &stop).unwrap());
         assert_ne!(stopped, again);
-        assert!(send(&chain, &book, &owner, &wallet(&owner), "b 3", &stop).is_err());
+        assert!(send(DEVNET, &chain, &book, &owner, &wallet(&owner), "b 3", &stop).is_err());
         // Another key signs no step of this wallet, and an id is bounded.
-        assert!(send(&chain, &book, &signer(4), &wallet(&owner), "c", &SETUP).is_err());
-        assert!(send(&chain, &book, &owner, &wallet(&owner), "", &SETUP).is_err());
         assert!(
             send(
+                DEVNET,
+                &chain,
+                &book,
+                &signer(4),
+                &wallet(&owner),
+                "c",
+                &SETUP
+            )
+            .is_err()
+        );
+        assert!(send(DEVNET, &chain, &book, &owner, &wallet(&owner), "", &SETUP).is_err());
+        assert!(
+            send(
+                DEVNET,
                 &chain,
                 &book,
                 &owner,
