@@ -10,7 +10,7 @@
 //! outcome stays unknown.
 use crate::config::{self, Route, WalletConfig, hex32};
 use crate::native::{Address, OwnerStep, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, Wallet, fee};
-use crate::owner::{Ledger, Status as Seen};
+use crate::owner::{Account, Ledger, Status as Seen};
 use crate::packets::{
     self, OwnerDoc, OwnerSignedDoc, PACKETS, PreparedDoc, ReceiptDoc, Request, SignedDoc,
     SnapshotDoc, Transfer, check_request, decode, message_hash, packet, payment_message,
@@ -71,6 +71,10 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     }
     /// The finalized bank now.
     fn bank(&self) -> Result<Bank>;
+    /// The account at `address`, if any, as one read of the finalized bank holds it, with the
+    /// block height of that bank. A read whose height cannot be established is an uncertain
+    /// error.
+    fn account_at(&self, address: &Address) -> Result<(u64, Option<Account>)>;
     /// The signatures of every finalized transaction that names `address` and whose block time
     /// is `since` or later, or unknown, read from a node at the finalized bank or past it. An
     /// answer that may be incomplete is an error: the caller proves an absence with it.
@@ -281,9 +285,16 @@ impl Runtime {
 
     /// The wallet's token account as the finalized bank holds it; `None` when it is closed.
     fn held(&self, wallet: &Wallet) -> Result<Option<Held>> {
-        let Some(account) = self.chain.account(&wallet.token_account())? else {
-            return Ok(None);
-        };
+        self.chain
+            .account(&wallet.token_account())?
+            .map(|account| Self::held_in(wallet, &account))
+            .transpose()
+    }
+
+    /// What `account`, read at the wallet's address, holds as the wallet's token account. An
+    /// account of another length, or whose bytes are not those of the wallet's token account, is
+    /// refused.
+    fn held_in(wallet: &Wallet, account: &Account) -> Result<Held> {
         if account.data.len() != TOKEN_ACCOUNT_LEN as usize
             || !wallet.is_token_account(&account.data)
         {
@@ -295,11 +306,11 @@ impl Runtime {
         let u64_at = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().expect("8 bytes"));
         let delegate = (data[72..76] == [1, 0, 0, 0])
             .then(|| Address::new_from_array(data[76..108].try_into().expect("32 bytes")));
-        Ok(Some(Held {
+        Ok(Held {
             allowance: if delegate.is_some() { u64_at(121) } else { 0 },
             delegate,
             balance: u64_at(64),
-        }))
+        })
     }
 
     /// The recipient's token account of the wallet's mint, as the finalized bank holds it. A
@@ -1231,12 +1242,30 @@ impl RuntimeProvider for Runtime {
             .unwrap_or(false))
     }
 
-    fn wallet_closed(&self, i: &Installation) -> Result<bool> {
+    /// A wallet is closed when its account is gone: the token account of a Native wallet, the
+    /// state account of a vault. One dated read decides ([`Chain::account_at`]): the account, or
+    /// none, of one finalized bank, with that bank's block height. With no account at a height at
+    /// or after `since` the wallet is closed, and the answer is that height; with the wallet's
+    /// account at such a height it is present. A read of a height before `since` comes from a
+    /// node that trails what the caller knows: it decides nothing and is an uncertain error.
+    fn wallet_closed(&self, i: &Installation, since: u64) -> Result<Option<u64>> {
         let (config, wallet) = self.config(i)?;
-        if config.route == Route::Vault {
-            return Ok(self.vault_held(&config)?.is_none());
+        let address = match config.vault()? {
+            Some(vault) if config.route == Route::Vault => vault.state(),
+            _ => wallet.token_account(),
+        };
+        let (height, account) = self.chain.account_at(&address)?;
+        if height < since {
+            return Err(Error::uncertain(
+                "The network answered the read of the wallet from a height before the one that the caller last knows the wallet at. The read decides nothing; read again.",
+            ));
         }
-        Ok(self.held(&wallet)?.is_none())
+        match account {
+            None => Ok(Some(height)),
+            // A vault's account is checked as every read of a vault checks it.
+            Some(_) if config.route == Route::Vault => self.vault_held(&config).map(|_| None),
+            Some(account) => Self::held_in(&wallet, &account).map(|_| None),
+        }
     }
 
     /// A vault's params change by an owner step at its next version. A Native wallet's params

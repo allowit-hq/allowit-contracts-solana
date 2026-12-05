@@ -315,7 +315,7 @@ use allowit_core::vendor::runtime::{OwnerAction, OwnerPacket, Prepared, Signed};
 fn a_vault_payment_passes_every_step_and_settles_what_the_vault_moved() {
     let f = vault_fixture(10 * TOKEN);
     let i = f.installed();
-    assert!(!f.runtime.wallet_closed(&i).unwrap());
+    assert!(f.runtime.wallet_closed(&i, 0).unwrap().is_none());
     let resources = f.runtime.resources(&i).unwrap();
     assert!(resources.code_present && resources.wallet_present);
     let accounting = Accounting::default();
@@ -712,7 +712,7 @@ fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
     assert_eq!(config.rules, ["payment_limit"]);
     let vault = config.vault().unwrap().unwrap();
     assert_eq!(i.description.wallet, vault.state().to_string());
-    assert!(f.runtime.wallet_closed(&i).unwrap());
+    assert!(f.runtime.wallet_closed(&i, 0).unwrap().is_some());
     assert_eq!(
         f.runtime
             .prepare_code_within(&i, &[], 1, NOW)
@@ -754,7 +754,7 @@ fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
         assert!(check_creation(&simple, 10 * TOKEN, &message).is_err());
     }
     assert_eq!(owner_step(&f, &create), Status::Confirmed);
-    assert!(!f.runtime.wallet_closed(&i).unwrap());
+    assert!(f.runtime.wallet_closed(&i, 0).unwrap().is_none());
     assert_eq!(f.balance(&vault.token_account()), 10 * TOKEN);
     // A second creation is refused before it is built.
     assert!(
@@ -903,7 +903,7 @@ fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
     let close = f.runtime.prepare_close(&i, 10_000, NOW).unwrap();
     assert_eq!(owner_step(&f, &close), Status::Confirmed);
     assert_eq!(f.balance(&owner_ata), 30 * TOKEN);
-    assert!(f.runtime.wallet_closed(&i).unwrap());
+    assert!(f.runtime.wallet_closed(&i, 0).unwrap().is_some());
 
     // The deposit carries the vault's own check of its state, so the ledger refuses it whole.
     // Without that check the transfer would fail here only because the close also removed the
@@ -1161,7 +1161,7 @@ fn a_custom_vault_pays_through_its_check_program_which_refuses_on_chain() {
     }
     let close = f.runtime.prepare_close(&i, 5_000, NOW).unwrap();
     assert_eq!(owner_step(&f, &close), Status::Confirmed);
-    assert!(f.runtime.wallet_closed(&i).unwrap());
+    assert!(f.runtime.wallet_closed(&i, 0).unwrap().is_some());
     assert_eq!(f.balance(&owner_ata), 15 * TOKEN);
 }
 
