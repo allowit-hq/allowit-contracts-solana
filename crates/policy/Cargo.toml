@@ -1,0 +1,26 @@
+[package]
+name = "allowit-solana-policy"
+version.workspace = true
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Solana bindings of the shared Allowit policy rules, for a Custom wallet's check program"
+
+[lib]
+name = "allowit"
+crate-type = ["rlib"]
+
+[build-dependencies]
+# The exact shared rule source of the pinned Core release. Only the build script reads it: the
+# library itself depends on nothing, so a check program links no host code of Core.
+allowit-core = { workspace = true, features = ["std"] }
+
+[package.metadata.allowit-core-source]
+repository = "https://github.com/allowit-hq/allowit-core"
+revision = "93933d94e58cdd7bc75db6d23d26da6ec4ac97df"
+path = "crates/allowit-core/src/portable/core.rs"
+resource = "allowit_core::SOURCE_CORE_RS"
+
+[dev-dependencies]
+# Core's host evaluator, to hold this binding's answers to the host's on the same source.
+allowit-core = { workspace = true, features = ["std"] }
