@@ -398,6 +398,7 @@ pub fn setup(cx: &Context<'_>, r: Setup<'_>) -> Result<Value> {
             journal.save(&template_record(r.request_id), &template_value(&found))?;
         }
         owner::send(
+            network,
             &chain,
             &journal,
             &OwnerKey(cx.signer),
@@ -553,6 +554,7 @@ pub fn fund(
     let outcome = {
         let journal = (cx.store)()?;
         owner::send(
+            network,
             &chain,
             &journal,
             &OwnerKey(cx.signer),

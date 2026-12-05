@@ -96,6 +96,11 @@ impl State {
 }
 pub struct Svm(pub Mutex<State>);
 impl Ledger for Svm {
+    fn network_genesis(&self) -> Result<String> {
+        let state = self.0.lock().unwrap();
+        state.read()?;
+        Ok(state.genesis.clone())
+    }
     fn account(&self, at: &Address) -> Result<Option<owner::Account>> {
         Ok(self
             .0
@@ -239,11 +244,6 @@ impl Chain for Svm {
             time: Some(NOW),
         })
     }
-    fn network_genesis(&self) -> Result<String> {
-        let state = self.0.lock().unwrap();
-        state.read()?;
-        Ok(state.genesis.clone())
-    }
     fn account_at(&self, address: &Address) -> Result<(u64, Option<owner::Account>)> {
         let height = self.0.lock().unwrap().height;
         Ok((height, Ledger::account(self, address)?))
@@ -320,7 +320,16 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
         allowance,
         decimals: DECIMALS,
     };
-    owner::send(&*chain, &Book::default(), &owner, &wallet, "setup", &setup).unwrap();
+    owner::send(
+        DEVNET,
+        &*chain,
+        &Book::default(),
+        &owner,
+        &wallet,
+        "setup",
+        &setup,
+    )
+    .unwrap();
     // Fixture: the mint authority mints the balance, in a test-built transaction.
     {
         let mut state = chain.0.lock().unwrap();
