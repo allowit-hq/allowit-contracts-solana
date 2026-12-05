@@ -1422,27 +1422,35 @@ fn the_server_writes_the_buffer_in_pieces_and_the_creation_returns_its_deposit()
         error.message
     );
 
-    // Nothing on the ledger: the creation of the buffer, one write a piece, the hand-over.
-    // Each is one packet that only the server signs.
-    let steps = plan();
+    // Each answer is transactions of one packet that only the server signs.
+    let packets = |steps: &[Vec<Instruction>]| {
+        for ixs in steps {
+            let message = Message::new_with_blockhash(ixs, Some(&server), &Default::default());
+            assert_eq!(message.header.num_required_signatures, 1);
+            assert!(1 + 64 + message.serialize().len() <= 1_232);
+        }
+    };
+    // Nothing on the ledger: the creation of the buffer alone.
+    let creation = plan();
+    assert_eq!(creation.len(), 1);
+    packets(&creation);
+    send(&f.chain, &creation[0], &f.server);
+    // Then one write a piece, and no hand-over beside a write. A write fills a packet.
+    let writes = plan();
     let pieces = code.len().div_ceil(WRITE_LEN);
-    assert_eq!(steps.len(), 1 + pieces + 1);
-    for ixs in &steps {
-        let message = Message::new_with_blockhash(ixs, Some(&server), &Default::default());
-        assert_eq!(message.header.num_required_signatures, 1);
-        assert!(1 + 64 + message.serialize().len() <= 1_232);
-    }
-    let full = Message::new_with_blockhash(&steps[1], Some(&server), &Default::default());
+    assert_eq!(writes.len(), pieces);
+    packets(&writes);
+    let full = Message::new_with_blockhash(&writes[0], Some(&server), &Default::default());
     assert_eq!(
         1 + 64 + full.serialize().len(),
         1_232,
         "a write fills a packet"
     );
 
-    // The run stops after the creation and half of the writes. The owner's creation is not
-    // prepared from a buffer that the server still holds.
-    let half = 1 + pieces / 2;
-    for ixs in &steps[..half] {
+    // The run stops after half of the writes. The owner's creation is not prepared from a
+    // buffer that the server still holds.
+    let half = pieces / 2;
+    for ixs in &writes[..half] {
         send(&f.chain, ixs, &f.server);
     }
     let create = || {
@@ -1465,11 +1473,18 @@ fn the_server_writes_the_buffer_in_pieces_and_the_creation_returns_its_deposit()
     );
     // The next run sends only what the ledger does not hold yet.
     let rest = plan();
-    assert_eq!(rest.len(), steps.len() - half);
-    assert_eq!(rest[..], steps[half..]);
+    assert_eq!(rest[..], writes[half..]);
     for ixs in &rest {
         send(&f.chain, ixs, &f.server);
     }
+    // Every piece is written: the hand-over, alone. Then nothing.
+    let last = plan();
+    assert_eq!(
+        last,
+        vec![vec![loader::hand_over(&buffer_at, &server, &owner)]]
+    );
+    packets(&last);
+    send(&f.chain, &last[0], &f.server);
     assert!(
         plan().is_empty(),
         "the owner holds the buffer with the code"
@@ -1485,11 +1500,7 @@ fn the_server_writes_the_buffer_in_pieces_and_the_creation_returns_its_deposit()
         &f.vault.check_buffer_seed(),
         0,
         &other,
-        f.chain
-            .loader_account(&buffer_at)
-            .unwrap()
-            .map(|held| held.data)
-            .as_deref(),
+        loader::BufferAt::Loader(&f.chain.loader_account(&buffer_at).unwrap().unwrap().data),
     )
     .unwrap_err();
     assert!(error.contains("other code"), "{error}");
@@ -1543,5 +1554,77 @@ fn the_server_writes_the_buffer_in_pieces_and_the_creation_returns_its_deposit()
     assert!(
         plan().is_empty(),
         "the program is deployed: nothing to write"
+    );
+}
+
+/// Anyone can send lamports to the buffer's address before the server creates the buffer, since
+/// the address is derived. The server takes such an account over: it adds what is missing of the
+/// deposit and makes the account its buffer.
+#[test]
+fn the_server_takes_over_a_buffer_address_that_holds_lamports() {
+    use allowit_solana::loader::{self, WRITE_LEN};
+    let f = fixture_of(Tier::Custom, 0, false);
+    let code = std::fs::read(deployed("daily_limits.so")).unwrap();
+    let server = address(&f.server);
+    let buffer_at = f.vault.check_buffer(&server);
+    let deposit = f
+        .chain
+        .deposit((loader::BUFFER_HEAD + code.len()) as u64)
+        .unwrap();
+    let sent = Account {
+        lamports: 1_000_000,
+        data: vec![],
+        owner: Address::default(),
+        executable: false,
+        rent_epoch: 0,
+    };
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .set_account(buffer_at, sent)
+        .unwrap();
+    let plan = || f.runtime.check_buffer_upload(&f.config, &code).unwrap();
+    let take = plan();
+    assert_eq!(take.len(), 1);
+    assert_eq!(
+        take[0][0],
+        loader::transfer(&server, &buffer_at, deposit - 1_000_000)
+    );
+    send(&f.chain, &take[0], &f.server);
+    // The account is the server's buffer with the whole deposit and room for the code.
+    let held = f.chain.loader_account(&buffer_at).unwrap().unwrap();
+    assert_eq!(held.lamports, deposit);
+    let buffer = loader::buffer(&held.data).unwrap();
+    assert_eq!(buffer.authority, Some(server));
+    assert_eq!(buffer.code_len, code.len() as u64);
+    assert_eq!(plan().len(), code.len().div_ceil(WRITE_LEN));
+
+    // An account at the address that is not only lamports cannot be taken over.
+    let other = fixture_of(Tier::Custom, 0, false);
+    let taken = Account {
+        lamports: 1_000_000,
+        data: vec![0; 8],
+        owner: TOKEN_PROGRAM,
+        executable: false,
+        rent_epoch: 0,
+    };
+    other
+        .chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .set_account(buffer_at, taken)
+        .unwrap();
+    let error = other
+        .runtime
+        .check_buffer_upload(&other.config, &code)
+        .unwrap_err();
+    assert!(
+        error.message.contains("holds another account"),
+        "{}",
+        error.message
     );
 }

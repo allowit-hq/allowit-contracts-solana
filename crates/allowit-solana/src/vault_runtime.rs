@@ -290,10 +290,12 @@ impl Runtime {
         ])
     }
 
-    /// What the server still sends so that the buffer of a Custom wallet holds `code` and
+    /// What the server sends next so that the buffer of a Custom wallet holds `code` and
     /// belongs to the owner, as [`loader::upload`] orders it: the instructions of each
-    /// transaction, which the server pays and signs alone. Empty when the owner holds the
-    /// buffer with this code, and when the ledger holds the check program already. `code` must
+    /// transaction, which the server pays and signs alone. The caller sends them, waits until
+    /// they are final or lapsed, and asks again until the answer is empty. It is empty when the
+    /// owner holds the buffer with this code, and when the ledger holds the check program
+    /// already. `code` must
     /// be the code that the installation names. The server's deposit for the buffer returns
     /// with the owner's creation; until then the server cannot take it back, because the buffer
     /// is the owner's.
@@ -318,11 +320,23 @@ impl Runtime {
         let roles = config.roles()?;
         let buffer_at = vault.check_buffer(&roles.server);
         let held = self.chain.loader_account(&buffer_at)?;
-        if held.is_none() && self.chain.account(&buffer_at)?.is_some() {
-            return Err(Error::config(
-                "The address of the buffer of the wallet's check program holds another account already: install the policy again for a new wallet",
-            ));
-        }
+        let at = match (&held, self.chain.account(&buffer_at)) {
+            (Some(held), _) => loader::BufferAt::Loader(&held.data),
+            (None, Ok(None)) => loader::BufferAt::Nothing,
+            // Lamports that someone sent to the derived address: the server takes the account
+            // over. It cannot take over an account with data or of another program.
+            (None, Ok(Some(account)))
+                if account.owner == crate::native::SYSTEM_PROGRAM && account.data.is_empty() =>
+            {
+                loader::BufferAt::Lamports(account.lamports)
+            }
+            (None, Ok(Some(_))) => {
+                return Err(Error::config(
+                    "The address of the buffer of the wallet's check program holds another account already: install the policy again for a new wallet",
+                ));
+            }
+            (None, Err(error)) => return Err(error),
+        };
         loader::upload(
             &roles.server,
             &roles.owner,
@@ -331,7 +345,7 @@ impl Runtime {
             self.chain
                 .deposit((loader::BUFFER_HEAD + code.len()) as u64)?,
             code,
-            held.as_ref().map(|held| held.data.as_slice()),
+            at,
         )
         .map_err(|why| {
             Error::config(format!(

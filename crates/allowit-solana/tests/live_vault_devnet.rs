@@ -566,37 +566,28 @@ fn a_custom_vault_is_deployed_from_the_servers_buffer_and_pays_on_devnet() {
     }
     let server_start = lamports(&key(&server));
 
-    // The server's upload, as the runtime orders it against the finalized ledger. The creation
-    // of the buffer and the hand-over are sent alone; the writes together, in any order. What
-    // the node dropped is in the next plan.
+    // The server's upload, as the runtime orders it against the finalized ledger: every answer
+    // is sent whole, and the next one is asked when it is final. What the node dropped is in
+    // the next answer.
     let mut sent = 0;
     loop {
         let steps = retry(|| runtime.check_buffer_upload(&config, &code));
-        let Some(first) = steps.first() else { break };
-        let alone = steps.len() == 1 || first.len() == 2;
-        let batch = if alone {
-            &steps[..1]
-        } else {
-            &steps[..steps.len() - 1]
-        };
-        for group in batch.chunks(15) {
+        if steps.is_empty() {
+            break;
+        }
+        for group in steps.chunks(15) {
             let recent = retry(|| ledger.recent());
             for ixs in group {
                 let signature = send(&ledger, &server, ixs, &recent.blockhash);
                 sent += 1;
-                if alone {
-                    let what = if first.len() == 2 {
-                        "buffer created"
-                    } else {
-                        "buffer handed to the owner"
-                    };
-                    println!("{what}: {}", tx_link(&signature));
+                if steps.len() == 1 {
+                    println!("the server's step alone: {}", tx_link(&signature));
                 }
                 std::thread::sleep(Duration::from_millis(400));
             }
         }
-        if !alone {
-            println!("{} writes sent", batch.len());
+        if steps.len() > 1 {
+            println!("{} writes sent", steps.len());
         }
         std::thread::sleep(Duration::from_secs(25));
     }
