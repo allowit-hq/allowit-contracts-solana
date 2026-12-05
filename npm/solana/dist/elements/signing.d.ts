@@ -23,8 +23,6 @@ export declare function stepMessage(step: OwnerStep): {
  * of the roles that the memo names, and an approval names only that wallet's delegate.
  */
 export declare function describe(facts: OwnerStepsFacts, network: string): string[];
-/** CAIP-122 sign-in text: the first line names this site, the second line is the signing account. */
-export declare function signInMessageFor(message: string, account: string, host: string): boolean;
 export declare function walletSignInElement(): {
     new (): {
         render(): void;
