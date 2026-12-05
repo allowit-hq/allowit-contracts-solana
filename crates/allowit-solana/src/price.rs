@@ -12,30 +12,32 @@
 //!   owns is refused: an account says nothing true of itself by naming its own program.
 //! - **One finalized bank.** The vault's state, its asset account and the holder's share
 //!   account come from one `getMultipleAccounts` read of the finalized bank. The observation's
-//!   time is the time of that bank's block, and its slot is in the answer.
+//!   time is the time of that bank's block, and its slot is the answer's `vault.ledger`.
 //! - **A quote is not depth.** `price` and `paid` are what the program's `PreviewRedeem`
 //!   computes, with the program's rounding (down). `depth` is the amount that the vault can
 //!   redeem in that bank: the asked shares when the price is inside the band, the redeem pays
 //!   more than nothing, the vault's asset account holds what it pays, that many shares exist
 //!   and, when a holder is named, the holder has them; zero otherwise. `vault.executable` says
-//!   which, `vault.reserves` what the asset account holds and `vault.shareSupply` the shares
-//!   that exist.
+//!   whether the vault can redeem them, whatever the band is; `vault.reserves` says what the
+//!   asset account holds and `vault.shareSupply` the shares that exist.
 //!
 //! Prices are units of the vault's asset for each share, in display units, scaled by [`SCALE`].
-//! The observation has the shape of the vault observation of the other rails, so a host reads
-//! them all the same way.
+//! The answer is Core's common form of a price observation (`vendor::price::PriceObservation`),
+//! which states the precision of the asset and of the shares: a host reads that form and none
+//! of this rail's own. `vault.code` is the approved program.
 use crate::native::TOKEN_PROGRAM;
 use crate::networks;
 use crate::owner::{Account, Ledger as _};
 use crate::rpc::Rpc;
 use crate::x402::associated_token_account;
-use serde_json::{Value, json};
+use allowit_core::vendor::price::{PRICE_SCALE, PriceObservation, VaultObservation};
+use serde_json::Value;
 use solana_address::Address;
 
 /// The name under which policies call this function.
-pub const FUNCTION: &str = "price";
-/// Prices are scaled by 10^7, as in `AllowitPrice`.
-pub const SCALE: u128 = 10_000_000;
+pub const FUNCTION: &str = allowit_core::vendor::price::FUNCTION;
+/// Prices are scaled as Core's common form scales them.
+pub const SCALE: u128 = PRICE_SCALE as u128;
 /// The host's fact that names the test vault program that it approved for the network.
 pub const APPROVED_PROGRAM: &str = "testVaultProgram";
 /// The public RPC of Solana Devnet, read when the host names no RPC of its own.
@@ -179,45 +181,58 @@ pub struct Observation {
 impl Observation {
     /// Whether the vault can redeem `shares` in the observed bank: the program refuses a redeem
     /// that pays nothing and one that pays more than its asset account holds, and nobody can
-    /// burn more shares than exist, or than the named holder has.
+    /// burn more shares than exist, or than the named holder has. The host's band has no part
+    /// in it: a vault can redeem at a price that the host does not accept.
     pub fn executable(&self) -> bool {
-        self.inside
-            && self.paid > 0
+        self.paid > 0
             && self.reserves >= self.paid
             && self.share_supply >= self.shares
             && self.held.is_none_or(|(held, _)| held >= self.shares)
     }
 
-    pub fn to_json(&self) -> Value {
+    /// The observation in Core's common form, which is all that a host reads. The program is
+    /// the code that the host approved: [`observe_vault`] reads a vault only as an account of
+    /// that program. The ledger is the slot of the one finalized bank of every figure.
+    pub fn common(&self) -> PriceObservation {
         let v = &self.vault;
-        let mut out = json!({
-            "price": self.price.to_string(),
-            // Depth is what the vault can redeem in the observed bank, not the quote alone.
-            "depth": if self.executable() { self.shares } else { 0 }.to_string(),
-            "tradeAverage": "0",
-            "trades": 0,
-            "observedAt": self.observed_at,
-            "source": format!("{} test vault state, program {}", v.address, v.program),
-            "vault": {
-                "asset": v.asset_mint.to_string(),
-                "assetCode": self.asset_code,
-                // The precision of `paid`, `reserves` and `heldValue`: the asset's own decimals.
-                "assetDecimals": v.asset_decimals,
-                "shareDecimals": v.share_decimals,
-                "shares": self.shares.to_string(),
-                "paid": self.paid.to_string(),
-                "reserves": self.reserves.to_string(),
-                "shareSupply": self.share_supply.to_string(),
-                "executable": self.executable(),
-                "program": v.program.to_string(),
-                "slot": self.slot,
+        let units = |amount: u64| i128::from(amount);
+        PriceObservation {
+            // A price that does not fit is no price: the read refuses it before this point.
+            price: i128::try_from(self.price).unwrap_or(i128::MAX),
+            // Depth is what the vault can redeem in the observed bank at a price inside the
+            // band, not the quote alone.
+            depth: if self.inside && self.executable() {
+                units(self.shares)
+            } else {
+                0
             },
-        });
-        if let Some((held, value)) = self.held {
-            out["vault"]["held"] = held.to_string().into();
-            out["vault"]["heldValue"] = value.to_string().into();
+            trade_average: 0,
+            trades: 0,
+            observed_at: self.observed_at,
+            source: format!("{} test vault state, program {}", v.address, v.program),
+            vault: Some(VaultObservation {
+                asset: v.asset_mint.to_string(),
+                asset_code: self.asset_code.map(str::to_owned),
+                asset_decimals: v.asset_decimals,
+                share_decimals: v.share_decimals,
+                shares: units(self.shares),
+                paid: units(self.paid),
+                executable: self.executable(),
+                ledger: self.slot,
+                code: Some(v.program.to_string()),
+                reserves: Some(units(self.reserves)),
+                share_supply: Some(units(self.share_supply)),
+                held: self.held.map(|(held, _)| units(held)),
+                held_value: self.held.map(|(_, value)| units(value)),
+            }),
         }
-        out
+    }
+
+    /// The common form as the value that the `price` function answers.
+    pub fn to_json(&self) -> Value {
+        self.common()
+            .to_value()
+            .expect("an observation of integers and text encodes")
     }
 }
 
@@ -329,7 +344,11 @@ pub fn observe_vault(
     }
     let overflow = || "The price observation overflows".to_string();
     let paid = state.preview_redeem(shares).ok_or_else(overflow)?;
-    let price = state.display_price(paid, shares).ok_or_else(overflow)?;
+    // The common form holds a price as a signed integer.
+    let price = state
+        .display_price(paid, shares)
+        .filter(|price| i128::try_from(*price).is_ok())
+        .ok_or_else(overflow)?;
     let inside = match band {
         Some((expected, slip)) => {
             let slip = u128::from(slip.min(10_000));
@@ -478,6 +497,7 @@ mod tests {
         runtime::Transport,
     };
     use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde_json::json;
     use std::sync::Arc;
 
     /// The state account of a test vault, as the program wrote it in a LiteSVM run of
@@ -625,8 +645,14 @@ mod tests {
         assert_eq!(out["vault"]["assetDecimals"], 6);
         assert_eq!(out["vault"]["reserves"], "5000000");
         assert_eq!(out["vault"]["executable"], true);
-        assert_eq!(out["vault"]["program"], owner.to_string());
-        assert_eq!(out["vault"]["slot"], 120);
+        assert_eq!(out["vault"]["code"], owner.to_string());
+        assert_eq!(out["vault"]["ledger"], 120);
+        // The answer is Core's common form: a host decodes it as such, with the precision of
+        // every amount.
+        let common = PriceObservation::from_value(&out).unwrap();
+        assert_eq!(common, seen.common());
+        let vault = common.vault.unwrap();
+        assert_eq!((vault.asset_decimals, vault.share_decimals), (6, 6));
         // An amount rounds down, as the program does: 3 share units pay 2.82, so 2.
         let seen = observe(None, Some(3), None).unwrap();
         assert_eq!((seen.paid, seen.price), (2, 6_666_666));
@@ -636,9 +662,18 @@ mod tests {
             observe(None, None, band(150)).unwrap().to_json()["depth"],
             "1000000"
         );
+        // Outside the band the observation has no depth, and the vault can still redeem: the
+        // band is the host's, and `executable` is the rail's reading of the vault alone.
+        let outside = observe(None, None, band(100)).unwrap();
+        let out = outside.to_json();
         assert_eq!(
-            observe(None, None, band(100)).unwrap().to_json()["depth"],
-            "0"
+            (&out["depth"], &out["vault"]["executable"]),
+            (&json!("0"), &json!(true))
+        );
+        assert!(outside.executable() && !outside.inside);
+        assert_eq!(
+            PriceObservation::from_value(&out).unwrap(),
+            outside.common()
         );
         // Another asset, no amount and no account are refused.
         assert!(observe(Some("SOL"), None, None).is_err());
