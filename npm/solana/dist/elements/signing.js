@@ -3,6 +3,7 @@ import { address, canSign, readMessage, readWire } from '../message.js';
 import { assets, canonicalNetwork } from '../networks.js';
 import { APPROVE_POLICY, SET_UP_WALLET, approvalMessage, installationOf, messageHash, ownerStepsOf, plainDecimal, policyApproval, setupOf, stepsHold } from '../native-wallet.js';
 import { reviewAnswer } from '../review-answer.js';
+import { signInAccount } from '../sign-in.js';
 import { remember } from '../signatures.js';
 import { describeVaultStep, vaultStepHolds, vaultStepOf, vaultStepRefusal } from '../vault.js';
 import { base, emit, expiry, h } from './base.js';
@@ -46,11 +47,6 @@ export function describe(facts, network) {
             }
         }), 'A note that names this request.'];
 }
-/** CAIP-122 sign-in text: the first line names this site, the second line is the signing account. */
-export function signInMessageFor(message, account, host) {
-    const lines = message.split('\n');
-    return lines.length > 2 && lines[0].startsWith(`${host} wants you to sign in with your `) && lines[0].endsWith(' account:') && lines[1] === account;
-}
 function button(text, onClick) {
     const node = h('button', { type: 'button' }, text);
     node.addEventListener('click', onClick);
@@ -72,6 +68,11 @@ export function walletSignInElement() {
                 try {
                     if (!id || (message != null && typeof message !== 'string'))
                         throw Object.assign(new Error('The sign-in request is invalid.'), { code: 'invalid' });
+                    // The wallet signs only the server's whole sign-in text for this site, inside its time. The check runs
+                    // before the wallet opens: for any other text the wallet is asked for nothing.
+                    const refused = () => Object.assign(new Error('This is not the sign-in message of this site, or it is outside its time. Start the sign-in again.'), { code: 'invalid' });
+                    if (message != null && signInAccount(message, location.origin, Date.now()) === null)
+                        throw refused();
                     const { connectWallet, signWalletMessage } = await import('../wallet.js');
                     const account = await connectWallet(id);
                     if (message == null) {
@@ -79,8 +80,13 @@ export function walletSignInElement() {
                         emit(this, 'allowit-signed-in', { address: account });
                         return;
                     }
-                    if (!signInMessageFor(message, account, location.host))
-                        throw Object.assign(new Error('The sign-in message does not match this site and account. Nothing was signed.'), { code: 'invalid' });
+                    // The owner can take any time to open the wallet: the check runs again at the time of the signature. The
+                    // message signs in the account that it names, so the wallet's account must be that account.
+                    const named = signInAccount(message, location.origin, Date.now());
+                    if (named === null)
+                        throw refused();
+                    if (account !== named)
+                        throw Object.assign(new Error('The sign-in message names another account than the wallet account. Select that account in the wallet, then start the sign-in again.'), { code: 'invalid' });
                     const signature = await signWalletMessage(message, account, id);
                     status.textContent = '';
                     emit(this, 'allowit-signed-in', { address: account, signature });
