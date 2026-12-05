@@ -255,8 +255,9 @@ impl Runtime {
             .transpose()
     }
 
-    /// What `account`, read at the wallet's address, holds as the wallet's token account. Any
-    /// other account at that address is refused.
+    /// What `account`, read at the wallet's address, holds as the wallet's token account. An
+    /// account of another length, or whose bytes are not those of the wallet's token account, is
+    /// refused.
     fn held_in(wallet: &Wallet, account: &Account) -> Result<Held> {
         if account.data.len() != TOKEN_ACCOUNT_LEN as usize
             || !wallet.is_token_account(&account.data)
@@ -1148,10 +1149,11 @@ impl RuntimeProvider for Runtime {
 
     /// A wallet is closed when its token account is gone. One dated read decides
     /// ([`Chain::account_at`]): the account, or none, of a finalized bank at the read's height or
-    /// past it. With no account at a height at or after `since` the wallet is closed, and the
-    /// answer is that height; with the wallet's token account there it is present. A read whose
-    /// height is before `since` comes from a node that trails what the caller knows: it decides
-    /// nothing and is an uncertain error.
+    /// past it. That height dates the read: the answer is of that height or of a later one. With
+    /// no account and a height at or after `since` the wallet is closed, and the answer is that
+    /// height; with the wallet's token account it is present. A read whose height is before
+    /// `since` comes from a node that trails what the caller knows: it decides nothing and is an
+    /// uncertain error.
     fn wallet_closed(&self, i: &Installation, since: u64) -> Result<Option<u64>> {
         let (_, wallet) = self.config(i)?;
         let (height, account) = self.chain.account_at(&wallet.token_account())?;
