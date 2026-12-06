@@ -1,0 +1,784 @@
+//! The vault program ABI 3 as the rail speaks it: the wallets of the Simple, Standard and Custom
+//! kinds (`docs/vault-abi3.md`).
+//!
+//! The rail does not link the program. It holds the program's instruction and state encoding
+//! (borsh) here, and a test keeps every byte equal to the program crate's own encoding. One state
+//! PDA per owner and instance owns the wallet's token account, the associated token account of
+//! the PDA for the mint. The agent and the server sign an `Execute` together; the owner signs
+//! every other instruction alone.
+use crate::native::{Address, SYSTEM_PROGRAM, TOKEN_PROGRAM};
+use allowit_core::{
+    AllowitValue,
+    policy::PolicyValue,
+    vendor::{
+        error::{Error, Result},
+        kinds::{STANDARD_PARAMS, WalletKind},
+    },
+};
+use borsh::{BorshDeserialize, BorshSerialize};
+use solana_address::address;
+use solana_instruction::{AccountMeta, Instruction};
+use std::collections::BTreeMap;
+
+/// The ABI byte that every state and Custom check input begins with.
+pub const ABI: u8 = 3;
+/// The first seed of a state PDA.
+pub const VAULT_SEED: &[u8] = b"allowit-vault-v3";
+/// The kind bytes of the state.
+pub const SIMPLE: u8 = 1;
+pub const STANDARD: u8 = 2;
+pub const CUSTOM: u8 = 3;
+/// The decimals of every mint that a vault holds.
+pub const DECIMALS: u8 = 6;
+/// The longest validity that the program accepts for a request, in seconds.
+pub const MAX_LIFETIME_SECS: u64 = 600;
+/// The Associated Token Account program.
+pub const ASSOCIATED_TOKEN_PROGRAM: Address =
+    address!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+/// The immutable vault program on Solana Devnet (`docs/vault-abi3.md`, "Devnet deployment").
+pub const DEVNET_PROGRAM: Address = address!("4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc");
+/// The SHA-256 of the Devnet program's ELF: the code that a vault installation names.
+pub const DEVNET_PROGRAM_SHA256: [u8; 32] = [
+    0x4d, 0x3d, 0xd6, 0x1d, 0xad, 0x87, 0x51, 0x31, 0xf3, 0x93, 0x29, 0xc9, 0x4e, 0x7e, 0x31, 0x65,
+    0xac, 0x48, 0x7b, 0xe5, 0xc2, 0x32, 0x2a, 0x40, 0xe8, 0x2a, 0x4f, 0x14, 0x61, 0xee, 0xea, 0x7b,
+];
+
+/// The SHA-256 of the vault program's ELF on a network of the rail.
+pub fn program_digest(network: &str) -> Result<[u8; 32]> {
+    match crate::networks::network(network)?.id {
+        crate::networks::DEVNET => Ok(DEVNET_PROGRAM_SHA256),
+        _ => Err(Error::unsupported(
+            "The Solana rail serves no vault program on this network",
+        )),
+    }
+}
+
+/// The vault program that a network of the rail serves.
+pub fn program(network: &str) -> Result<Address> {
+    match crate::networks::network(network)?.id {
+        crate::networks::DEVNET => Ok(DEVNET_PROGRAM),
+        _ => Err(Error::unsupported(
+            "The Solana rail serves no vault program on this network",
+        )),
+    }
+}
+
+/// The kind byte of a contract wallet kind; Native has none.
+pub fn kind_byte(kind: WalletKind) -> Result<u8> {
+    match kind {
+        WalletKind::Simple => Ok(SIMPLE),
+        WalletKind::Standard => Ok(STANDARD),
+        WalletKind::Custom => Ok(CUSTOM),
+        _ => Err(Error::usage("A Native wallet has no vault")),
+    }
+}
+
+/// The contract wallet kind of a state's kind byte.
+pub fn kind_of(byte: u8) -> Result<WalletKind> {
+    match byte {
+        SIMPLE => Ok(WalletKind::Simple),
+        STANDARD => Ok(WalletKind::Standard),
+        CUSTOM => Ok(WalletKind::Custom),
+        _ => Err(Error::config("The vault state names an unknown kind")),
+    }
+}
+
+#[derive(BorshDeserialize, BorshSerialize, Clone, Debug, Eq, PartialEq)]
+pub enum Operations {
+    Any,
+    Names(Vec<String>),
+}
+
+/// One typed value per stored rule, in the order of the rule indices.
+#[derive(BorshDeserialize, BorshSerialize, Clone, Debug, Eq, PartialEq)]
+pub enum Param {
+    Amount(i128),
+    Count(u64),
+    Expiry(i64),
+    Addresses(Vec<[u8; 32]>),
+    Operations(Operations),
+}
+
+/// The figures that the vault keeps: Core's standard state.
+#[derive(BorshDeserialize, BorshSerialize, Clone, Debug, Default, Eq, PartialEq)]
+pub struct Figures {
+    pub calls: u64,
+    pub spent: i128,
+    pub day: u64,
+    pub day_spent: i128,
+    pub day_total: i128,
+}
+
+/// The state account of a vault.
+#[derive(BorshDeserialize, BorshSerialize, Clone, Debug, Eq, PartialEq)]
+pub struct VaultState {
+    pub abi: u8,
+    pub bump: u8,
+    pub kind: u8,
+    pub paused: bool,
+    pub version: u32,
+    pub owner: [u8; 32],
+    pub agent: [u8; 32],
+    pub server: [u8; 32],
+    pub mint: [u8; 32],
+    pub instance_id: [u8; 32],
+    pub created_slot: u64,
+    pub source_hash: [u8; 32],
+    pub check_program: [u8; 32],
+    pub nonce: u64,
+    pub figures: Figures,
+    pub rules: Vec<u8>,
+    pub params: Vec<Param>,
+}
+
+impl VaultState {
+    /// The state that `data` holds: exactly one ABI 3 state, nothing before or after it.
+    pub fn decode(data: &[u8]) -> Result<Self> {
+        let state = Self::try_from_slice(data)
+            .map_err(|_| Error::config("The account does not hold a vault state"))?;
+        if state.abi != ABI {
+            return Err(Error::config("The vault state has another ABI than 3"));
+        }
+        kind_of(state.kind)?;
+        Ok(state)
+    }
+}
+
+#[derive(BorshDeserialize, BorshSerialize, Clone, Debug, Eq, PartialEq)]
+pub enum VaultInstruction {
+    Initialize {
+        instance_id: [u8; 32],
+        kind: u8,
+        agent: [u8; 32],
+        server: [u8; 32],
+        source_hash: [u8; 32],
+        check_program: [u8; 32],
+        rules: Vec<u8>,
+        params: Vec<Param>,
+    },
+    Execute {
+        amount: u64,
+        nonce: u64,
+        version: u32,
+        created_slot: u64,
+        expires_at: i64,
+    },
+    SetPause {
+        paused: bool,
+        version: u32,
+    },
+    Stop {
+        version: u32,
+    },
+    Recover {
+        amount: u64,
+    },
+    UpdatePolicy {
+        version: u32,
+        agent: [u8; 32],
+        server: [u8; 32],
+        source_hash: [u8; 32],
+        check_program: [u8; 32],
+        rules: Vec<u8>,
+        params: Vec<Param>,
+    },
+    Close {
+        version: u32,
+    },
+}
+
+/// The policy that a vault stores: its source hash, its standard rules and their values, and,
+/// for Custom, its check program.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredPolicy {
+    pub source_hash: [u8; 32],
+    pub check_program: [u8; 32],
+    pub rules: Vec<u8>,
+    pub params: Vec<Param>,
+}
+
+/// The addresses of one vault: its program, owner, instance and mint name it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Vault {
+    pub program: Address,
+    pub owner: Address,
+    pub instance: [u8; 32],
+    pub mint: Address,
+}
+
+fn w(address: Address) -> AccountMeta {
+    AccountMeta::new(address, false)
+}
+fn r(address: Address) -> AccountMeta {
+    AccountMeta::new_readonly(address, false)
+}
+fn ws(address: Address) -> AccountMeta {
+    AccountMeta::new(address, true)
+}
+fn rs(address: Address) -> AccountMeta {
+    AccountMeta::new_readonly(address, true)
+}
+
+/// The associated token account of `holder` for `mint` under SPL Token.
+pub fn associated_token_account(holder: &Address, mint: &Address) -> Address {
+    Address::find_program_address(
+        &[holder.as_ref(), TOKEN_PROGRAM.as_ref(), mint.as_ref()],
+        &ASSOCIATED_TOKEN_PROGRAM,
+    )
+    .0
+}
+
+impl Vault {
+    /// The state PDA and its bump.
+    pub fn state_and_bump(&self) -> (Address, u8) {
+        Address::find_program_address(
+            &[VAULT_SEED, self.owner.as_ref(), &self.instance],
+            &self.program,
+        )
+    }
+    /// The state PDA: the wallet's address.
+    pub fn state(&self) -> Address {
+        self.state_and_bump().0
+    }
+    /// The vault's token account: the associated token account of the state PDA.
+    pub fn token_account(&self) -> Address {
+        associated_token_account(&self.state(), &self.mint)
+    }
+    /// The owner's associated token account of the mint: where owner steps move tokens.
+    pub fn owner_token_account(&self) -> Address {
+        associated_token_account(&self.owner, &self.mint)
+    }
+
+    fn instruction(&self, data: &VaultInstruction, accounts: Vec<AccountMeta>) -> Instruction {
+        Instruction::new_with_borsh(self.program, data, accounts)
+    }
+
+    /// Create the state and the token account of a new vault. The owner signs and pays every
+    /// deposit.
+    pub fn initialize(
+        &self,
+        kind: WalletKind,
+        agent: &Address,
+        server: &Address,
+        policy: &StoredPolicy,
+    ) -> Result<Instruction> {
+        Ok(self.instruction(
+            &VaultInstruction::Initialize {
+                instance_id: self.instance,
+                kind: kind_byte(kind)?,
+                agent: agent.to_bytes(),
+                server: server.to_bytes(),
+                source_hash: policy.source_hash,
+                check_program: policy.check_program,
+                rules: policy.rules.clone(),
+                params: policy.params.clone(),
+            },
+            vec![
+                w(self.state()),
+                ws(self.owner),
+                r(self.mint),
+                w(self.token_account()),
+                r(SYSTEM_PROGRAM),
+                r(TOKEN_PROGRAM),
+                r(ASSOCIATED_TOKEN_PROGRAM),
+            ],
+        ))
+    }
+
+    /// The agent's and the server's transfer of `amount` to `destination`, a token account of
+    /// the mint, bound to the state's nonce, version and creation slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute(
+        &self,
+        agent: &Address,
+        server: &Address,
+        destination: &Address,
+        amount: u64,
+        bound: Bound,
+        expires_at: i64,
+        check: Option<(&Address, Option<&Address>)>,
+    ) -> Instruction {
+        let mut accounts = vec![
+            w(self.state()),
+            rs(*agent),
+            rs(*server),
+            r(self.mint),
+            w(self.token_account()),
+            w(*destination),
+            r(TOKEN_PROGRAM),
+        ];
+        if let Some((program, state)) = check {
+            accounts.push(r(*program));
+            if let Some(state) = state {
+                accounts.push(w(*state));
+            }
+        }
+        self.instruction(
+            &VaultInstruction::Execute {
+                amount,
+                nonce: bound.nonce,
+                version: bound.version,
+                created_slot: bound.created_slot,
+                expires_at,
+            },
+            accounts,
+        )
+    }
+
+    /// Pause or resume at the next version.
+    pub fn set_pause(&self, paused: bool, version: u32) -> Instruction {
+        self.instruction(
+            &VaultInstruction::SetPause { paused, version },
+            vec![w(self.state()), rs(self.owner)],
+        )
+    }
+
+    fn owner_transfer_accounts(&self) -> Vec<AccountMeta> {
+        vec![
+            w(self.state()),
+            ws(self.owner),
+            r(self.mint),
+            w(self.token_account()),
+            w(self.owner_token_account()),
+            r(TOKEN_PROGRAM),
+        ]
+    }
+
+    /// Pause at the next version and move the whole balance to the owner's token account.
+    pub fn stop(&self, version: u32) -> Instruction {
+        self.instruction(
+            &VaultInstruction::Stop { version },
+            self.owner_transfer_accounts(),
+        )
+    }
+
+    /// Move `amount` to `to`, a token account of the mint that the owner owns.
+    pub fn recover(&self, amount: u64, to: &Address) -> Instruction {
+        let mut accounts = self.owner_transfer_accounts();
+        accounts[4] = w(*to);
+        self.instruction(&VaultInstruction::Recover { amount }, accounts)
+    }
+
+    /// The owner's transfer of `amount` from the owner's token account into the vault.
+    pub fn deposit(&self, amount: u64) -> Instruction {
+        let mut data = vec![12u8];
+        data.extend_from_slice(&amount.to_le_bytes());
+        data.push(DECIMALS);
+        Instruction::new_with_bytes(
+            TOKEN_PROGRAM,
+            &data,
+            vec![
+                w(self.owner_token_account()),
+                r(self.mint),
+                w(self.token_account()),
+                rs(self.owner),
+            ],
+        )
+    }
+
+    /// The check that ties a payment to the wallet address that its policy evaluated: the
+    /// Associated Token Account program's idempotent creation of `payee`'s account of the mint.
+    /// For an account that exists the program moves nothing and fails unless the account sits
+    /// at the associated address, holds the mint and is owned by `payee`. In one transaction
+    /// with the vault's `Execute` it therefore proves, at execution, that the credited account
+    /// belongs to the payee: a finalized read before signing proves it only for that read.
+    ///
+    /// `funder` would pay the deposit of an account that does not exist. The rail names the
+    /// agent, whose key holds no lamports, so the check never opens an account for the payee at
+    /// the server's cost: the transaction fails instead.
+    pub fn payee_owns(&self, funder: &Address, payee: &Address) -> Instruction {
+        Instruction::new_with_bytes(
+            ASSOCIATED_TOKEN_PROGRAM,
+            &[1],
+            vec![
+                ws(*funder),
+                w(associated_token_account(payee, &self.mint)),
+                r(*payee),
+                r(self.mint),
+                r(SYSTEM_PROGRAM),
+                r(TOKEN_PROGRAM),
+            ],
+        )
+    }
+
+    /// The check that ties a deposit to a vault that exists: the vault's `Recover` of nothing
+    /// to the owner's token account. The program loads the state at this owner's and
+    /// instance's address, takes the owner's signature, reads the vault's token account and
+    /// moves nothing. It fails when the state is closed, so a deposit in the same transaction
+    /// never lands in a token account that no vault controls.
+    pub fn holds_state(&self) -> Instruction {
+        self.recover(0, &self.owner_token_account())
+    }
+
+    /// Open the owner's associated token account of the mint if it is not open: the account
+    /// that `stop` and `close` move the balance to. The owner pays its deposit.
+    pub fn open_owner_token_account(&self) -> Instruction {
+        Instruction::new_with_bytes(
+            ASSOCIATED_TOKEN_PROGRAM,
+            &[1],
+            vec![
+                ws(self.owner),
+                w(self.owner_token_account()),
+                r(self.owner),
+                r(self.mint),
+                r(SYSTEM_PROGRAM),
+                r(TOKEN_PROGRAM),
+            ],
+        )
+    }
+
+    /// Replace the roles and the policy at the next version. The owner pays a larger state or
+    /// is refunded a smaller one.
+    pub fn update_policy(
+        &self,
+        version: u32,
+        agent: &Address,
+        server: &Address,
+        policy: &StoredPolicy,
+    ) -> Instruction {
+        self.instruction(
+            &VaultInstruction::UpdatePolicy {
+                version,
+                agent: agent.to_bytes(),
+                server: server.to_bytes(),
+                source_hash: policy.source_hash,
+                check_program: policy.check_program,
+                rules: policy.rules.clone(),
+                params: policy.params.clone(),
+            },
+            vec![w(self.state()), ws(self.owner), r(SYSTEM_PROGRAM)],
+        )
+    }
+
+    /// Move the balance to the owner, close the token account and the state at the next
+    /// version; every lamport returns to the owner.
+    pub fn close(&self, version: u32) -> Instruction {
+        self.instruction(
+            &VaultInstruction::Close { version },
+            self.owner_transfer_accounts(),
+        )
+    }
+}
+
+/// What an `Execute` binds of the state it was built against.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Bound {
+    pub nonce: u64,
+    pub version: u32,
+    pub created_slot: u64,
+}
+
+impl From<&VaultState> for Bound {
+    fn from(state: &VaultState) -> Self {
+        Self {
+            nonce: state.nonce,
+            version: state.version,
+            created_slot: state.created_slot,
+        }
+    }
+}
+
+fn invalid_param(key: &str, what: &str) -> Error {
+    Error::usage(format!(
+        "The param {key} cannot be stored by the vault: {what}"
+    ))
+}
+
+fn address_bytes(key: &str, value: &AllowitValue) -> Result<[u8; 32]> {
+    let AllowitValue::Addr(address) = value else {
+        return Err(invalid_param(key, "each entry is an address"));
+    };
+    address
+        .as_str()
+        .parse::<Address>()
+        .map(|address| address.to_bytes())
+        .map_err(|_| invalid_param(key, "an entry is not a Solana address"))
+}
+
+/// The value of rule `index` as the vault stores it. The types follow the program's decoding:
+/// amounts as `i128`, `call_limit` as a count, `expires_at` as a Unix time, `destinations` and
+/// `tokens` as 32-byte addresses, `operations` as `*` or a list of names.
+fn param(index: u8, key: &str, value: &PolicyValue) -> Result<Param> {
+    let int = |value: &AllowitValue| match value {
+        AllowitValue::Int(value) => Ok(*value),
+        _ => Err(invalid_param(key, "it is a whole number")),
+    };
+    Ok(match index {
+        0..=3 => Param::Amount(int(&value.0)?),
+        4 => Param::Count(
+            u64::try_from(int(&value.0)?).map_err(|_| invalid_param(key, "out of range"))?,
+        ),
+        5 | 6 => {
+            let AllowitValue::List(entries) = &value.0 else {
+                return Err(invalid_param(key, "it is a list of addresses"));
+            };
+            Param::Addresses(
+                entries
+                    .as_slice()
+                    .iter()
+                    .map(|entry| address_bytes(key, entry))
+                    .collect::<Result<_>>()?,
+            )
+        }
+        7 => Param::Expiry(
+            i64::try_from(int(&value.0)?).map_err(|_| invalid_param(key, "out of range"))?,
+        ),
+        8 => match &value.0 {
+            AllowitValue::Str(text) if text.as_str() == "*" => Param::Operations(Operations::Any),
+            AllowitValue::List(names) => Param::Operations(Operations::Names(
+                names
+                    .as_slice()
+                    .iter()
+                    .map(|name| match name {
+                        AllowitValue::Str(name) => Ok(name.as_str().to_owned()),
+                        _ => Err(invalid_param(key, "each entry is an operation name")),
+                    })
+                    .collect::<Result<_>>()?,
+            )),
+            _ => return Err(invalid_param(key, "it is * or a list of operation names")),
+        },
+        _ => return Err(invalid_param(key, "it is not a standard param")),
+    })
+}
+
+/// The standard rules that a Standard vault of `source` enforces on chain: the canonical
+/// checks that Core's derivation keeps on chain, in source order. A param that no kept check
+/// reads activates nothing.
+pub fn standard_rules(source: &str) -> Result<Vec<String>> {
+    let derived = allowit_core::policy_source::derive(source)
+        .map_err(|error| Error::usage(format!("The policy source cannot be derived: {error}")))?;
+    Ok(derived
+        .kept
+        .into_iter()
+        .filter(|check| STANDARD_PARAMS.contains(&check.as_str()))
+        .collect())
+}
+
+/// The rules and values that a Standard vault stores for `rules` (standard param names, in the
+/// owner's order) with their values in `params`. A rule without a value is refused, as the
+/// program refuses it; a param that no rule names stays off chain.
+pub fn standard_policy(
+    rules: &[String],
+    params: &BTreeMap<String, PolicyValue>,
+) -> Result<(Vec<u8>, Vec<Param>)> {
+    let mut indices = Vec::with_capacity(rules.len());
+    let mut values = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let index = STANDARD_PARAMS
+            .iter()
+            .position(|key| key == rule)
+            .ok_or_else(|| invalid_param(rule, "it is not a standard param"))?;
+        let index = u8::try_from(index).expect("nine standard params");
+        if indices.contains(&index) {
+            return Err(invalid_param(rule, "it is named twice"));
+        }
+        let value = params
+            .get(rule)
+            .ok_or_else(|| invalid_param(rule, "it has no value"))?;
+        values.push(param(index, rule, value)?);
+        indices.push(index);
+    }
+    // The program checks the stored values with Core before it takes them: so does the rail,
+    // before an owner signs a creation or an update that would fail on chain.
+    let mut stored = allowit_core::AllowitMap::new();
+    for rule in rules {
+        stored.insert(rule.as_str().into(), params[rule].0.clone());
+    }
+    allowit_core::check_params(&stored, allowit_core::AllowitTier::Standard).map_err(|error| {
+        Error::usage(format!(
+            "The vault refuses these params ({error:?}): correct them before deploying"
+        ))
+    })?;
+    Ok((indices, values))
+}
+
+/// The vault's refusal codes: Allowit's wallet error codes, the same on every rail.
+pub const ERRORS: &[(u32, &str, &str)] = &[
+    (
+        1,
+        "InvalidState",
+        "the state or token account is not this wallet's",
+    ),
+    (2, "InvalidParam", "the owner's rules or params are invalid"),
+    (
+        3,
+        "UnsupportedAsset",
+        "the mint is not a 6-decimal SPL Token mint",
+    ),
+    (
+        4,
+        "InvalidActor",
+        "a signer is not the wallet's owner, agent or server",
+    ),
+    (
+        5,
+        "StaleRequest",
+        "the request was built against another version, nonce or creation slot of the wallet",
+    ),
+    (6, "Paused", "the owner paused the wallet"),
+    (7, "Expired", "the request expired"),
+    (8, "InvalidAmount", "the amount is zero"),
+    (
+        9,
+        "InvalidRecipient",
+        "the destination is not a token account of the wallet's mint, or is the wallet's own",
+    ),
+    (11, "Overflow", "an amount overflowed"),
+    (
+        14,
+        "InsufficientFunds",
+        "the wallet's balance is below the amount",
+    ),
+    (
+        16,
+        "UnsupportedOperation",
+        "the wallet does not run this operation",
+    ),
+    (
+        17,
+        "InvalidInvocation",
+        "the accounts do not fit the instruction",
+    ),
+    (
+        18,
+        "PolicyDenied",
+        "a standard rule of the wallet denied the request",
+    ),
+];
+
+/// The name and meaning of a vault refusal code.
+pub fn error(code: u32) -> Option<(&'static str, &'static str)> {
+    ERRORS
+        .iter()
+        .find(|(known, _, _)| *known == code)
+        .map(|(_, name, meaning)| (*name, *meaning))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use allowit_core::Address as CoreAddress;
+
+    fn key(byte: u8) -> Address {
+        Address::new_from_array([byte; 32])
+    }
+
+    fn vault() -> Vault {
+        Vault {
+            program: DEVNET_PROGRAM,
+            owner: key(11),
+            instance: [18; 32],
+            mint: key(14),
+        }
+    }
+
+    #[test]
+    fn the_addresses_are_the_programs_seeds() {
+        let v = vault();
+        let (state, bump) = v.state_and_bump();
+        assert_eq!(
+            Address::create_program_address(
+                &[VAULT_SEED, v.owner.as_ref(), &v.instance, &[bump]],
+                &DEVNET_PROGRAM
+            )
+            .unwrap(),
+            state
+        );
+        assert_eq!(v.token_account(), associated_token_account(&state, &v.mint));
+        assert_ne!(v.token_account(), v.owner_token_account());
+        assert_eq!(program(crate::networks::DEVNET).unwrap(), DEVNET_PROGRAM);
+    }
+
+    #[test]
+    fn instructions_name_their_accounts_in_the_documented_order() {
+        let v = vault();
+        let execute = v.execute(
+            &key(12),
+            &key(13),
+            &key(15),
+            5,
+            Bound {
+                nonce: 1,
+                version: 2,
+                created_slot: 3,
+            },
+            100,
+            None,
+        );
+        let order: Vec<_> = execute.accounts.iter().map(|m| m.pubkey).collect();
+        assert_eq!(
+            order,
+            [
+                v.state(),
+                key(12),
+                key(13),
+                v.mint,
+                v.token_account(),
+                key(15),
+                TOKEN_PROGRAM
+            ]
+        );
+        assert!(execute.accounts[1].is_signer && execute.accounts[2].is_signer);
+        assert!(!execute.accounts.iter().any(|m| m.pubkey == v.owner));
+        let stop = v.stop(4);
+        assert_eq!(stop.accounts[4].pubkey, v.owner_token_account());
+        assert!(stop.accounts[1].is_signer && stop.accounts[1].is_writable);
+        let pause = v.set_pause(true, 1);
+        assert_eq!(pause.accounts.len(), 2);
+        assert_eq!(
+            VaultInstruction::try_from_slice(&pause.data).unwrap(),
+            VaultInstruction::SetPause {
+                paused: true,
+                version: 1
+            }
+        );
+    }
+
+    #[test]
+    fn standard_params_take_the_programs_types_in_the_owners_order() {
+        let mut params = BTreeMap::new();
+        params.insert("payment_limit".into(), PolicyValue(AllowitValue::Int(5)));
+        params.insert(
+            "destinations".into(),
+            PolicyValue(AllowitValue::List(
+                vec![AllowitValue::Addr(CoreAddress::new(key(9).to_string()))].into(),
+            )),
+        );
+        params.insert(
+            "operations".into(),
+            PolicyValue(AllowitValue::Str("*".into())),
+        );
+        params.insert("note".into(), PolicyValue(AllowitValue::Int(1)));
+        let rules = ["destinations", "payment_limit", "operations"].map(String::from);
+        let (indices, values) = standard_policy(&rules, &params).unwrap();
+        assert_eq!(indices, [5, 0, 8]);
+        assert_eq!(
+            values,
+            [
+                Param::Addresses(vec![[9; 32]]),
+                Param::Amount(5),
+                Param::Operations(Operations::Any)
+            ]
+        );
+        // A rule without a value, an unknown rule, a rule named twice and a wrong type.
+        assert!(standard_policy(&["call_limit".into()], &params).is_err());
+        assert!(standard_policy(&["note".into()], &params).is_err());
+        assert!(
+            standard_policy(&["payment_limit".into(), "payment_limit".into()], &params).is_err()
+        );
+        params.insert("call_limit".into(), PolicyValue(AllowitValue::Int(-1)));
+        assert!(standard_policy(&["call_limit".into()], &params).is_err());
+    }
+
+    #[test]
+    fn every_refusal_code_has_a_name() {
+        assert_eq!(error(18).unwrap().0, "PolicyDenied");
+        assert_eq!(error(5).unwrap().0, "StaleRequest");
+        assert!(error(10).is_none());
+        assert_eq!(
+            kind_of(kind_byte(WalletKind::Standard).unwrap()).unwrap(),
+            WalletKind::Standard
+        );
+        assert!(kind_byte(WalletKind::Native).is_err());
+    }
+}

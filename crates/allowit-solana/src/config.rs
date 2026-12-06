@@ -1,15 +1,18 @@
-//! The installation of a Native wallet: the document that binds one wallet to its owner, agent,
+//! The installation of a wallet: the document that binds one wallet to its owner, agent,
 //! server, asset and policy, and the rail-neutral configuration that hosts read from it.
 //!
-//! The wallet's address is not free: it is the token account that the owner, the mint and the
-//! agent derive ([`Wallet::token_account`]), so a document cannot name another wallet's account
-//! with these roles, and a change of the agent or the mint is another wallet.
-use crate::native::{Wallet, fee};
+//! The wallet's address is not free. A Native wallet is the token account that the owner, the
+//! mint and the agent derive ([`Wallet::token_account`]); a vault wallet (Simple, Standard) is
+//! the state PDA that the vault program, the owner and the policy instance derive
+//! ([`Vault::state`]). So a document cannot name another wallet's account with these roles.
+use crate::native::{Address, Wallet, fee};
 use crate::networks;
+use crate::vault::{self, StoredPolicy, Vault};
 use allowit_core::{
     policy::PolicyValue,
     vendor::{
         error::{Error, Result},
+        kinds::WalletKind,
         runtime::{
             Tier,
             owner::{Configuration, ConfigurationInfo, Custody, FeeBounds, PolicyIdentity},
@@ -53,12 +56,15 @@ pub mod hex32 {
     }
 }
 
-/// Where the policy of a wallet is enforced. The Native wallet is the only route of this rail:
-/// the server evaluates the policy, and SPL Token checks the two signatures and the allowance.
+/// What holds the funds of a wallet. `Native`: the owner's token account, which a 2-of-2
+/// delegate of agent and server spends; the server evaluates the policy and SPL Token checks the
+/// signatures and the allowance. `Vault`: the token account of a vault program state, which runs
+/// the agent's and the server's transfer and, for Standard, the standard rules on chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Route {
     Native,
+    Vault,
 }
 
 /// The installation document of a Native wallet.
@@ -74,6 +80,12 @@ pub struct WalletConfig {
     pub agent: String,
     pub server: String,
     pub route: Route,
+    /// The tier of a vault: Simple or Standard (`common`). A Native wallet has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<Tier>,
+    /// The standard params that a Standard vault enforces on chain, in the owner's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
     pub mint: String,
     pub asset_symbol: String,
     pub decimals: u8,
@@ -111,9 +123,54 @@ impl WalletConfig {
         })
     }
 
+    /// The vault of a vault document; `None` for a Native wallet.
+    pub fn vault(&self) -> Result<Option<Vault>> {
+        if self.route != Route::Vault {
+            return Ok(None);
+        }
+        let roles = self.roles()?;
+        Ok(Some(Vault {
+            program: vault::program(&self.network)?,
+            owner: roles.owner,
+            instance: self.policy_instance,
+            mint: roles.mint,
+        }))
+    }
+
+    /// The token account that the wallet's payments debit.
+    pub fn token_account(&self) -> Result<Address> {
+        Ok(match self.vault()? {
+            Some(vault) => vault.token_account(),
+            None => self.roles()?.token_account(),
+        })
+    }
+
+    /// The wallet kind of the document.
+    pub fn kind(&self) -> WalletKind {
+        match (self.route, self.tier) {
+            (Route::Vault, Some(Tier::Standard)) => WalletKind::Standard,
+            (Route::Vault, Some(Tier::Custom)) => WalletKind::Custom,
+            (Route::Vault, _) => WalletKind::Simple,
+            (Route::Native, _) => WalletKind::Native,
+        }
+    }
+
+    /// The policy that the vault of this document stores: its source hash and, for Standard,
+    /// its rules with their values. No check program: Custom is not served yet.
+    pub fn stored_policy(&self) -> Result<StoredPolicy> {
+        let (rules, params) = vault::standard_policy(&self.rules, &self.params)?;
+        Ok(StoredPolicy {
+            source_hash: self.source_hash,
+            check_program: [0; 32],
+            rules,
+            params,
+        })
+    }
+
     /// Check the document by itself: a known network, three keys that can sign, the wallet that
     /// they derive, the token that the network lists, the source that the hash names and a fee
-    /// bound within the rail's range.
+    /// bound within the rail's range. A vault document also names its tier, and a Standard one
+    /// rules that the vault can store.
     pub fn validate(&self) -> Result<Wallet> {
         let network = networks::network(&self.network)?.id;
         if network != self.network {
@@ -121,10 +178,56 @@ impl WalletConfig {
         }
         let wallet = self.roles()?;
         wallet.check()?;
-        if wallet.token_account().to_string() != self.wallet {
-            return Err(invalid(
-                "the wallet is not the token account of its owner, mint and agent",
-            ));
+        match self.route {
+            Route::Native => {
+                if self.tier.is_some() || !self.rules.is_empty() {
+                    return Err(invalid("a Native wallet has no tier and no rules"));
+                }
+                if wallet.token_account().to_string() != self.wallet {
+                    return Err(invalid(
+                        "the wallet is not the token account of its owner, mint and agent",
+                    ));
+                }
+            }
+            Route::Vault => {
+                match self.tier {
+                    Some(Tier::Simple) if self.rules.is_empty() => {}
+                    Some(Tier::Standard) if !self.rules.is_empty() => {}
+                    Some(Tier::Custom) => {
+                        return Err(Error::unsupported(
+                            "The Solana rail does not serve Custom wallets yet",
+                        ));
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "a vault is Simple without rules or Standard with its rules",
+                        ));
+                    }
+                }
+                self.stored_policy()
+                    .map_err(|_| invalid("its rules cannot be stored by the vault"))?;
+                // The rules are the checks that Core's derivation keeps on chain, in source
+                // order: never a list that the document chose.
+                if self.tier == Some(Tier::Standard)
+                    && vault::standard_rules(&self.policy_source)? != self.rules
+                {
+                    return Err(invalid(
+                        "its rules are not the standard checks that its source keeps on chain",
+                    ));
+                }
+                let vault = self.vault()?.expect("a vault route");
+                if vault.state().to_string() != self.wallet {
+                    return Err(invalid(
+                        "the wallet is not the vault of its owner and policy instance",
+                    ));
+                }
+                if self.decimals != vault::DECIMALS {
+                    return Err(invalid("a vault holds a mint of 6 decimals"));
+                }
+                if self.module_digest != vault::program_digest(&self.network)? {
+                    return Err(invalid("the code is not the network's vault program"));
+                }
+            }
         }
         let token = networks::tokens(network)
             .iter()
@@ -151,23 +254,25 @@ impl WalletConfig {
     }
 }
 
-/// How a custody is written in a document of this rail. Only the Native wallet exists here.
+/// How a custody is written in a document of this rail: the route.
 pub fn custody_encoding(custody: Custody) -> Result<Value> {
     match custody {
         Custody::Owner => Ok(json!("native")),
-        Custody::Policy | Custody::Retired => Err(Error::unsupported(
-            "The Solana rail installs Native wallets only",
-        )),
+        Custody::Policy => Ok(json!("vault")),
+        Custody::Retired => Err(Error::unsupported("The Solana rail has no retired wallets")),
     }
 }
 
-/// How a tier is written: a Native wallet has none.
+/// How a tier is written: a Native wallet has none; a vault is `simple` or `common`.
 pub fn tier_encoding(tier: Option<Tier>) -> Result<Value> {
     match tier {
         None => Ok(Value::Null),
-        Some(_) => Err(Error::unsupported(
-            "A Native wallet of the Solana rail has no tier",
+        Some(Tier::Custom) => Err(Error::unsupported(
+            "The Solana rail does not serve Custom wallets yet",
         )),
+        Some(tier) => {
+            serde_json::to_value(tier).map_err(|_| Error::config("Cannot encode the tier"))
+        }
     }
 }
 
@@ -184,6 +289,10 @@ pub fn fee_bounds() -> FeeBounds {
 }
 
 fn configured(config: &WalletConfig, document: Box<RawValue>) -> Result<Configuration> {
+    let custody = match config.route {
+        Route::Native => Custody::Owner,
+        Route::Vault => Custody::Policy,
+    };
     let info = ConfigurationInfo {
         network: config.network.clone(),
         wallet: config.wallet.clone(),
@@ -192,9 +301,10 @@ fn configured(config: &WalletConfig, document: Box<RawValue>) -> Result<Configur
         server: config.server.clone(),
         source: config.policy_source.clone(),
         source_hash: config.source_hash,
-        // No on-chain part binds a source prefix: the server evaluates the whole source.
+        // No on-chain part binds a source prefix: the server evaluates the whole source, and a
+        // Standard vault stores the values of its rules beside the source's hash.
         binding_hash: [0; 32],
-        rules: Vec::new(),
+        rules: config.rules.clone(),
         is_retired: false,
         module_digest: config.module_digest,
         policy_instance: config.policy_instance,
@@ -206,10 +316,10 @@ fn configured(config: &WalletConfig, document: Box<RawValue>) -> Result<Configur
         fee_decimals: 9,
         payment_asset_decimals: u32::from(config.decimals),
         params: config.params.clone(),
-        custody: Custody::Owner,
-        custody_encoding: custody_encoding(Custody::Owner)?,
-        tier_encoding: Value::Null,
-        tier: None,
+        custody,
+        custody_encoding: custody_encoding(custody)?,
+        tier_encoding: tier_encoding(config.tier)?,
+        tier: config.tier,
     };
     Ok(Configuration::new(info, document))
 }
@@ -240,10 +350,120 @@ pub fn encode(config: &WalletConfig) -> Result<Configuration> {
     configured(config, raw)
 }
 
+/// The vault installation of `config` with `update` applied to its params: the same vault,
+/// roles, source and rules.
+pub fn with_params_of(
+    config: &WalletConfig,
+    update: &allowit_core::vendor::runtime::ParamsUpdate,
+) -> Result<WalletConfig> {
+    if config.route != Route::Vault {
+        return Err(Error::unsupported(
+            "A Native wallet's params are the server's: the owner approves a new policy",
+        ));
+    }
+    let mut next = config.clone();
+    next.params = update.apply(&config.params)?;
+    next.validate()?;
+    Ok(next)
+}
+
+/// The configuration `c` after its confirmed params update.
+pub fn with_params(
+    c: &Configuration,
+    update: &allowit_core::vendor::runtime::ParamsUpdate,
+) -> Result<Configuration> {
+    encode(&with_params_of(&WalletConfig::decode(c.bytes())?, update)?)
+}
+
+/// A vault installation of the server's portable installation `i`: the vault of its owner and
+/// policy instance, which holds the listed token. A Standard vault stores the canonical checks
+/// that Core's derivation keeps on chain, with their values.
+pub fn vault_installation(
+    i: &allowit_core::vendor::runtime::PolicyInstallation,
+) -> Result<WalletConfig> {
+    use allowit_core::vendor::input::asset::Asset;
+    let d = &i.description;
+    let network = networks::network(&d.network)?.id;
+    // The code that the server's template names is the network's vault program, or nothing.
+    if !d.module_digest.is_empty()
+        && d.module_digest != hex32::encode(&vault::program_digest(network)?)
+    {
+        return Err(Error::config(
+            "The template's wallet code is not this network's vault program",
+        ));
+    }
+    let mint = match &i.asset {
+        Asset::Token {
+            issuer: Some(mint), ..
+        }
+        | Asset::Contract(mint) => mint.clone(),
+        Asset::Installed => d.asset.clone(),
+        _ => {
+            return Err(Error::usage(
+                "A vault holds a listed SPL token, named by its mint",
+            ));
+        }
+    };
+    let token = networks::tokens(network)
+        .iter()
+        .find(|token| token.issuer == Some(mint.as_str()))
+        .ok_or_else(|| invalid("the network does not list the mint"))?;
+    let rules = match i.tier {
+        Tier::Simple => Vec::new(),
+        Tier::Standard => {
+            let rules = vault::standard_rules(&d.source)?;
+            if rules.is_empty() {
+                return Err(Error::usage(
+                    "A Standard vault enforces at least one standard rule of its source on chain; this source keeps none: choose Simple",
+                ));
+            }
+            rules
+        }
+        Tier::Custom => {
+            return Err(Error::unsupported(
+                "The Solana rail does not serve Custom wallets yet",
+            ));
+        }
+    };
+    let mut config = WalletConfig {
+        network: network.into(),
+        policy_instance: i.policy_instance,
+        wallet: String::new(),
+        owner: d.owner.clone(),
+        agent: d.agent.clone(),
+        server: d.server.clone(),
+        route: Route::Vault,
+        tier: Some(i.tier),
+        rules,
+        mint,
+        asset_symbol: token.code.into(),
+        decimals: token.decimals,
+        policy_source: d.source.clone(),
+        source_hash: source_hash(&d.source),
+        module_digest: vault::program_digest(network)?,
+        params: d.params.clone(),
+        max_fee_lamports: i.max_fee_units,
+    };
+    config.wallet = config.vault()?.expect("a vault route").state().to_string();
+    if !d.wallet.is_empty() && d.wallet != config.wallet {
+        return Err(Error::usage(
+            "The installation names another wallet than the vault of its owner and policy instance",
+        ));
+    }
+    config.validate()?;
+    Ok(config)
+}
+
 /// The installation `c` with the policy that the owner approved. The wallet stays the same
-/// account, so the owner, the mint and the agent stay: another agent is another wallet.
+/// account, so the owner, the mint and the agent stay: another agent is another wallet. A
+/// vault's policy is on the ledger: it changes by an owner step, not by an approval.
 pub fn with_policy(c: &Configuration, identity: PolicyIdentity) -> Result<Configuration> {
     let mut config = WalletConfig::decode(c.bytes())?;
+    if config.route == Route::Vault {
+        return Err(Error::unsupported(
+            "A vault's policy is on the ledger: the owner changes its params by an owner step",
+        ));
+    }
     if identity.asset != config.mint
         || identity.asset_symbol != config.asset_symbol
         || identity.asset_issuer.as_deref() != Some(config.mint.as_str())
@@ -291,6 +511,8 @@ pub(crate) mod tests {
             agent: address(2),
             server: address(3),
             route: Route::Native,
+            tier: None,
+            rules: Vec::new(),
             mint: USDC_DEVNET.into(),
             asset_symbol: "USDC".into(),
             decimals: 6,
@@ -400,13 +622,100 @@ pub(crate) mod tests {
         assert!(with_policy(&c, identity(&|i| i.policy_instance = [0; 32])).is_err());
     }
 
+    /// A Standard vault of the sample's roles with a payment limit.
+    pub(crate) fn vault_sample(tier: Tier) -> WalletConfig {
+        let mut config = sample();
+        config.route = Route::Vault;
+        config.tier = Some(tier);
+        config.module_digest = crate::vault::DEVNET_PROGRAM_SHA256;
+        if tier == Tier::Standard {
+            let source = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])?;
+    Ok(())
+}
+";
+            config.policy_source = source.into();
+            config.source_hash = source_hash(source);
+            config.rules = vec!["payment_limit".into()];
+            config.params.insert(
+                "payment_limit".into(),
+                PolicyValue(allowit_core::AllowitValue::Int(5_000_000)),
+            );
+        }
+        config.wallet = config.vault().unwrap().unwrap().state().to_string();
+        config
+    }
+
     #[test]
-    fn the_rail_writes_only_the_native_custody_and_no_tier() {
+    fn a_vault_document_is_the_vault_of_its_owner_and_instance() {
+        for tier in [Tier::Simple, Tier::Standard] {
+            let config = vault_sample(tier);
+            let bytes = document(&config);
+            let c = configuration(DEVNET, &bytes).unwrap();
+            assert_eq!(c.bytes(), bytes);
+            assert_eq!((c.custody, c.tier), (Custody::Policy, Some(tier)));
+            assert_eq!(c.custody_encoding, json!("vault"));
+            assert_eq!(c.rules, config.rules);
+            assert_ne!(config.token_account().unwrap().to_string(), config.wallet);
+        }
+        assert_eq!(vault_sample(Tier::Simple).kind(), WalletKind::Simple);
+        assert_eq!(vault_sample(Tier::Standard).kind(), WalletKind::Standard);
+        assert_eq!(sample().kind(), WalletKind::Native);
+        // A Native document keeps its bytes: no tier and no rules are written.
+        let native: Value = serde_json::to_value(sample()).unwrap();
+        assert!(native.get("tier").is_none() && native.get("rules").is_none());
+        let change = |tier: Tier, edit: &dyn Fn(&mut WalletConfig)| {
+            let mut config = vault_sample(tier);
+            edit(&mut config);
+            configuration(DEVNET, &document(&config)).is_err()
+        };
+        // Another instance or owner is another vault; the agent does not name it.
+        assert!(change(Tier::Standard, &|c| c.policy_instance = [6; 32]));
+        assert!(change(Tier::Standard, &|c| c.owner = address(9)));
+        assert!(!change(Tier::Standard, &|c| c.agent = address(9)));
+        assert!(change(Tier::Standard, &|c| c.wallet =
+            c.token_account().unwrap().to_string()));
+        // Simple has no rules; Standard has rules whose values the vault can store.
+        assert!(change(Tier::Simple, &|c| c.rules = vec!["payment_limit".into()]));
+        assert!(change(Tier::Standard, &|c| c.rules.clear()));
+        assert!(change(Tier::Standard, &|c| c
+            .rules
+            .push("call_limit".into())));
+        assert!(change(Tier::Standard, &|c| c.rules = vec!["note".into()]));
+        assert!(change(Tier::Standard, &|c| c.tier = Some(Tier::Custom)));
+        assert!(change(Tier::Standard, &|c| c.tier = None));
+        // A negative limit is refused before any owner signs it, as the vault refuses it.
+        assert!(change(Tier::Standard, &|c| {
+            c.params.insert(
+                "payment_limit".into(),
+                PolicyValue(allowit_core::AllowitValue::Int(-1)),
+            );
+        }));
+        // The rules are the source's kept checks: a source that keeps none is no Standard vault.
+        assert!(change(Tier::Standard, &|c| {
+            c.policy_source =
+                "pub fn execute(ctx: &AllowitContext) -> allowit::Result { Ok(()) }".into();
+            c.source_hash = source_hash(&c.policy_source);
+        }));
+        // A Native document with a tier or rules is refused.
+        let mut native = sample();
+        native.tier = Some(Tier::Simple);
+        assert!(configuration(DEVNET, &document(&native)).is_err());
+    }
+
+    #[test]
+    fn the_rail_writes_its_routes_and_vault_tiers() {
         assert_eq!(custody_encoding(Custody::Owner).unwrap(), json!("native"));
-        assert!(custody_encoding(Custody::Policy).is_err());
+        assert_eq!(custody_encoding(Custody::Policy).unwrap(), json!("vault"));
         assert!(custody_encoding(Custody::Retired).is_err());
         assert_eq!(tier_encoding(None).unwrap(), Value::Null);
-        assert!(tier_encoding(Some(Tier::Standard)).is_err());
+        assert_eq!(tier_encoding(Some(Tier::Simple)).unwrap(), json!("simple"));
+        assert_eq!(
+            tier_encoding(Some(Tier::Standard)).unwrap(),
+            json!("common")
+        );
+        assert!(tier_encoding(Some(Tier::Custom)).is_err());
         let bounds = fee_bounds();
         assert_eq!(
             (bounds.minimum, bounds.default_execution, bounds.decimals),

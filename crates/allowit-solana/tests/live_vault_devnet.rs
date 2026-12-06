@@ -1,0 +1,495 @@
+//! A Standard vault's whole life on Solana Devnet, against the immutable vault program, through
+//! the rail's runtime only. Ignored by default: it needs a Devnet RPC endpoint and an owner key
+//! that holds Devnet SOL and at least 0.2 Devnet USDC in its associated token account.
+//!
+//! ```sh
+//! ALLOWIT_LIVE_RPC=https://api.devnet.solana.com \
+//! ALLOWIT_LIVE_OWNER_SEED=<file with the owner's 32-byte seed as 64 hex characters> \
+//!   cargo test -p allowit-solana --test live_vault_devnet -- --ignored --nocapture
+//! ```
+//!
+//! The agent's and the server's keys derive from the owner's seed. The server installs a
+//! Standard vault with a payment limit of 0.1 USDC; the owner creates it with 0.15 USDC and
+//! deposits 0.05 USDC more; the agent
+//! and the server pay 0.05 USDC back to the owner; a payment of 0.15 USDC, which the rail signs
+//! without evaluating the policy, is refused by the vault in the RPC's simulation and lapses;
+//! the owner pauses it, and no payment is prepared; the owner closes it and every token and
+//! lamport returns. Every transaction is printed with its link.
+use allowit_core::vendor::plugin::RailPlugin as _;
+use allowit_core::{
+    AllowitValue,
+    policy::PolicyValue,
+    vendor::{
+        KeyProvider as _, RuntimeProvider as _,
+        config::ServerAuthority,
+        input::asset::Asset,
+        profiles::Description,
+        runtime::{
+            Accounting, Action, Installation, OwnerAction, OwnerPacket, PolicyInstallation,
+            Signer as _, Status, Terms, Tier, Validity,
+        },
+    },
+};
+use allowit_solana::{
+    DEVNET, KEYS, KeySigner, PLUGIN, USDC_DEVNET,
+    config::WalletConfig,
+    native::{Address, TOKEN_PROGRAM},
+    owner::Ledger as _,
+    rpc::Rpc,
+    runtime::{Bundle, Consent, Runtime, consent_message, consent_payload},
+    vault::{self, VaultState},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
+use solana_address::address;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_message::Message;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const SYSTEM_PROGRAM: Address = address!("11111111111111111111111111111111");
+const USDC: u64 = 1_000_000;
+const SOURCE: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])?;
+    Ok(())
+}
+";
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn tx_link(signature: &[u8]) -> String {
+    format!(
+        "https://explorer.solana.com/tx/{}?cluster=devnet",
+        bs58::encode(signature).into_string()
+    )
+}
+
+/// `read` again after a pause while the public RPC refuses it, as it does under its rate limit.
+fn retry<T>(mut read: impl FnMut() -> allowit_core::vendor::error::Result<T>) -> T {
+    for _ in 0..8 {
+        match read() {
+            Ok(value) => return value,
+            Err(error) => {
+                println!("RPC: {} - again in 5 s", error.message);
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        }
+    }
+    read().unwrap()
+}
+
+fn tokens(ledger: &Rpc, at: &Address) -> u64 {
+    retry(|| ledger.account(at))
+        .filter(|a| a.owner == TOKEN_PROGRAM && a.data.len() == 165)
+        .map_or(0, |a| {
+            u64::from_le_bytes(a.data[64..72].try_into().unwrap())
+        })
+}
+
+/// The owner signs `packet` alone; the runtime sends it and reads its receipt.
+fn owner_step(runtime: &Runtime, owner: &KeySigner, packet: &OwnerPacket, what: &str) -> Status {
+    let info = packet.0.provider().owner_info(&packet.0).unwrap();
+    let message = STANDARD
+        .decode(String::from_utf8(info.signing_payload).unwrap())
+        .unwrap();
+    let signature = owner.sign_bytes(&message).unwrap();
+    let mut wire = vec![1u8];
+    wire.extend_from_slice(&signature);
+    wire.extend_from_slice(&message);
+    let signed = runtime
+        .read_owner_signed(packet, STANDARD.encode(wire).as_bytes())
+        .unwrap();
+    runtime.broadcast_owner(&signed, None, now()).unwrap();
+    for _ in 0..60 {
+        if let Some(receipt) = retry(|| runtime.observe_owner(&signed)) {
+            let status = receipt
+                .0
+                .provider()
+                .receipt_info(&receipt.0)
+                .unwrap()
+                .status;
+            println!("{what}: {status:?} {}", tx_link(&signature));
+            return status;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    panic!("{what} was not finalized within two minutes");
+}
+
+/// The agent and the server pay `units` to the wallet address `to` through the runtime, into
+/// its associated token account; the receipt's status.
+fn pay(
+    runtime: &Runtime,
+    installed: &Installation,
+    agent: &KeySigner,
+    server: &KeySigner,
+    to: &Address,
+    units: u64,
+    id: &str,
+) -> Status {
+    let accounting = Accounting::default();
+    let request = retry(|| {
+        runtime.request(
+            installed,
+            Sha256::digest(id).into(),
+            Action::Transfer {
+                recipient: to.to_string(),
+                units: i128::from(units),
+            },
+            Some(&accounting),
+        )
+    });
+    // Preparing and revalidating only read the ledger: they are asked again under a rate limit.
+    let t = now();
+    let prepared = retry(|| {
+        runtime.prepare(
+            installed,
+            &request,
+            &Terms::default(),
+            Some(&accounting),
+            Validity {
+                now: t,
+                expires_at: t + 60,
+            },
+        )
+    });
+    retry(|| runtime.revalidate(installed, &prepared, t));
+    // Signing reads the vault first: a read that the public RPC refuses is asked again.
+    let signatures = [
+        retry(|| runtime.sign(installed, &prepared, agent, t)),
+        retry(|| runtime.sign(installed, &prepared, server, t)),
+    ];
+    let signed = runtime
+        .authorize(installed, &prepared, &signatures, t)
+        .unwrap();
+    runtime.broadcast(&signed, t).unwrap();
+    for _ in 0..90 {
+        match retry(|| runtime.status(&signed)) {
+            // The RPC simulates before it takes a transaction: one that the vault refuses never
+            // reaches the ledger and costs nothing. It lapses with its blockhash.
+            Status::Prepared => {
+                println!("{id}: refused before the ledger, lapsed with its blockhash");
+                return Status::Prepared;
+            }
+            status @ (Status::Confirmed | Status::Failed) => {
+                let receipt = retry(|| runtime.observe(&signed)).expect("a receipt");
+                let info = receipt.0.provider().receipt_info(&receipt.0).unwrap();
+                let wire = STANDARD
+                    .decode(
+                        serde_json::from_str::<serde_json::Value>(receipt.0.document().get())
+                            .unwrap()["wire"]
+                            .as_str()
+                            .unwrap_or_default(),
+                    )
+                    .unwrap_or_default();
+                println!(
+                    "{id}: {status:?}, fee {} lamports {}",
+                    info.fee.native_units,
+                    wire.get(1..65).map(tx_link).unwrap_or_default()
+                );
+                return status;
+            }
+            _ => std::thread::sleep(Duration::from_secs(2)),
+        }
+    }
+    panic!("{id} was neither finalized nor lapsed within three minutes");
+}
+
+/// The Standard vault of the run `run`: a payment limit of 0.1 USDC, an instance of its own.
+fn installation(
+    owner: &KeySigner,
+    agent: &KeySigner,
+    server: &KeySigner,
+    run: u64,
+) -> PolicyInstallation {
+    PolicyInstallation {
+        description: Description {
+            network: DEVNET.into(),
+            wallet: String::new(),
+            agent: agent.identity().into(),
+            policy_id: format!("live-vault-{run}"),
+            owner: owner.identity().into(),
+            server: server.identity().into(),
+            asset: USDC_DEVNET.into(),
+            asset_symbol: "USDC".into(),
+            source: SOURCE.into(),
+            source_hash: String::new(),
+            module_digest: String::new(),
+            params: [(
+                "payment_limit".to_string(),
+                PolicyValue(AllowitValue::Int(i128::from(USDC / 10))),
+            )]
+            .into(),
+        },
+        policy_instance: Sha256::digest(format!("live-vault-{run}")).into(),
+        tier: Tier::Standard,
+        asset: Asset::Token {
+            code: "USDC".into(),
+            issuer: Some(USDC_DEVNET.into()),
+        },
+        max_fee_units: 20_000,
+    }
+}
+
+#[test]
+#[ignore = "live: needs ALLOWIT_LIVE_RPC and ALLOWIT_LIVE_OWNER_SEED with Devnet SOL and USDC"]
+fn a_standard_vault_lives_its_whole_life_on_devnet() {
+    let endpoint = std::env::var("ALLOWIT_LIVE_RPC").expect("ALLOWIT_LIVE_RPC");
+    let seed_file = std::env::var("ALLOWIT_LIVE_OWNER_SEED").expect("ALLOWIT_LIVE_OWNER_SEED");
+    let text = std::fs::read_to_string(seed_file).unwrap();
+    let seed: [u8; 32] = (0..32)
+        .map(|i| u8::from_str_radix(&text.trim()[2 * i..2 * i + 2], 16).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let derive =
+        |role: &str| -> [u8; 32] { Sha256::digest([&seed[..], role.as_bytes()].concat()).into() };
+    let owner = KeySigner(KEYS.derive(&seed).unwrap());
+    let agent = KeySigner(KEYS.derive(&derive("agent")).unwrap());
+    let server = KeySigner(KEYS.derive(&derive("server")).unwrap());
+    let key = |s: &KeySigner| -> Address { s.identity().parse().unwrap() };
+    let transport = PLUGIN.connect(DEVNET, &endpoint).unwrap();
+    let ledger = Rpc(transport.clone());
+    let runtime = Runtime::new(DEVNET, Arc::new(Rpc(transport))).unwrap();
+    let owner_ata = vault::associated_token_account(&key(&owner), &USDC_DEVNET.parse().unwrap());
+    let held = tokens(&ledger, &owner_ata);
+    assert!(
+        held >= USDC / 5,
+        "the owner {} needs 0.2 Devnet USDC in {owner_ata}: https://faucet.circle.com (it holds {held} units)",
+        owner.identity()
+    );
+
+    // The server pays the vault payments' fees: give it some SOL from the owner if it has little.
+    let server_lamports = ledger
+        .account(&key(&server))
+        .unwrap()
+        .map_or(0, |a| a.lamports);
+    if server_lamports < 5_000_000 {
+        let mut data = vec![2u8, 0, 0, 0];
+        data.extend_from_slice(&10_000_000u64.to_le_bytes());
+        let ix = Instruction::new_with_bytes(
+            SYSTEM_PROGRAM,
+            &data,
+            vec![
+                AccountMeta::new(key(&owner), true),
+                AccountMeta::new(key(&server), false),
+            ],
+        );
+        let recent = ledger.recent().unwrap();
+        let message = Message::new_with_blockhash(&[ix], Some(&key(&owner)), &recent.blockhash);
+        let bytes = message.serialize();
+        let signature = owner.sign_bytes(&bytes).unwrap();
+        let mut wire = vec![1u8];
+        wire.extend_from_slice(&signature);
+        wire.extend_from_slice(&bytes);
+        ledger.submit(&wire).unwrap();
+        std::thread::sleep(Duration::from_secs(20));
+        println!("server funded: {}", tx_link(&signature));
+    }
+
+    // The server installs a Standard vault of a new instance.
+    let run = now();
+    let installed = PLUGIN
+        .install(installation(&owner, &agent, &server, run))
+        .unwrap();
+    let config = WalletConfig::decode(installed.native_document()).unwrap();
+    let v = config.vault().unwrap().unwrap();
+    println!("run    {run}");
+    println!("owner  {}", owner.identity());
+    println!("agent  {}", agent.identity());
+    println!("server {}", server.identity());
+    println!("vault  {} (token account {})", v.state(), v.token_account());
+    assert!(runtime.resources(&installed).unwrap().code_present);
+
+    // The owner creates it with 0.15 USDC in one transaction.
+    let create = runtime
+        .prepare_owner(
+            &installed,
+            OwnerAction::Create {
+                wasm: vec![],
+                units: i128::from(USDC * 3 / 20),
+                fee_asset_units: 0,
+            },
+            10_000,
+            now(),
+        )
+        .unwrap();
+    assert_eq!(
+        owner_step(&runtime, &owner, &create, "create"),
+        Status::Confirmed
+    );
+    assert_eq!(tokens(&ledger, &v.token_account()), USDC * 3 / 20);
+    // A deposit of 0.05 USDC more: the vault's check of its own state, then the transfer.
+    let fund = runtime
+        .prepare_owner(
+            &installed,
+            OwnerAction::Fund {
+                units: i128::from(USDC / 20),
+            },
+            10_000,
+            now(),
+        )
+        .unwrap();
+    assert_eq!(
+        owner_step(&runtime, &owner, &fund, "fund"),
+        Status::Confirmed
+    );
+    assert_eq!(tokens(&ledger, &v.token_account()), USDC / 5);
+
+    // The server imports it as the owner consented to its source.
+    let payload = consent_payload(
+        &config,
+        &format!("live-vault-{run}"),
+        1,
+        "",
+        "portable",
+        &["payment_limit".into()],
+        &serde_json::json!({}),
+        "",
+    );
+    let signature = owner
+        .sign_bytes(consent_message(&payload).unwrap().as_bytes())
+        .unwrap();
+    let bundle = serde_json::to_vec(&Bundle {
+        version: 1,
+        policy_id: format!("live-vault-{run}"),
+        config: config.clone(),
+        consent: Consent {
+            payload,
+            signature: bs58::encode(signature).into_string(),
+        },
+    })
+    .unwrap();
+    let authority =
+        ServerAuthority::validated(DEVNET, "https://allowit.example", server.identity()).unwrap();
+    let imported = runtime.import(&authority, &bundle).unwrap();
+
+    // The agent and the server pay 0.05 USDC back to the owner.
+    let before = tokens(&ledger, &owner_ata);
+    let paid = pay(
+        &runtime,
+        &imported,
+        &agent,
+        &server,
+        &key(&owner),
+        USDC / 20,
+        &format!("pay-{run}"),
+    );
+    assert_eq!(paid, Status::Confirmed);
+    assert_eq!(tokens(&ledger, &owner_ata), before + USDC / 20);
+    // Over the vault's payment limit: the vault refuses it, so the RPC's simulation keeps it
+    // off the ledger, and it lapses. Nothing moves and nobody pays a fee.
+    let over = pay(
+        &runtime,
+        &imported,
+        &agent,
+        &server,
+        &key(&owner),
+        USDC * 3 / 20,
+        &format!("over-{run}"),
+    );
+    assert_eq!(over, Status::Prepared);
+    assert_eq!(tokens(&ledger, &v.token_account()), USDC * 3 / 20);
+
+    // The owner pauses it: no payment is prepared.
+    let pause = runtime
+        .prepare_owner(
+            &imported,
+            OwnerAction::SetPause { paused: true },
+            10_000,
+            now(),
+        )
+        .unwrap();
+    assert_eq!(
+        owner_step(&runtime, &owner, &pause, "pause"),
+        Status::Confirmed
+    );
+    let state = VaultState::decode(&ledger.account(&v.state()).unwrap().unwrap().data).unwrap();
+    assert!(state.paused);
+    assert!(
+        runtime
+            .request(
+                &imported,
+                Sha256::digest(format!("paused-{run}")).into(),
+                Action::Transfer {
+                    recipient: key(&owner).to_string(),
+                    units: 1,
+                },
+                Some(&Accounting::default()),
+            )
+            .is_err()
+    );
+
+    // The owner closes it: the balance and every lamport return.
+    let close = runtime.prepare_close(&imported, 10_000, now()).unwrap();
+    assert_eq!(
+        owner_step(&runtime, &owner, &close, "close"),
+        Status::Confirmed
+    );
+    assert!(retry(|| runtime.wallet_closed(&imported, 0)).is_some());
+    // The 0.05 paid back and the 0.15 that the close returned: all 0.2 of the creation.
+    assert_eq!(tokens(&ledger, &owner_ata), before + USDC / 5);
+}
+
+/// Close the vault that an interrupted run left: `ALLOWIT_LIVE_VAULT_RUN` names the run, as the
+/// run prints it, or `ALLOWIT_LIVE_VAULT` names the vault's address, and the run of the last day
+/// that made it is found. Its balance and lamports return to the owner.
+#[test]
+#[ignore = "live: needs ALLOWIT_LIVE_RPC, ALLOWIT_LIVE_OWNER_SEED and ALLOWIT_LIVE_VAULT_RUN or ALLOWIT_LIVE_VAULT"]
+fn the_vault_of_an_interrupted_run_closes() {
+    let endpoint = std::env::var("ALLOWIT_LIVE_RPC").expect("ALLOWIT_LIVE_RPC");
+    let seed_file = std::env::var("ALLOWIT_LIVE_OWNER_SEED").expect("ALLOWIT_LIVE_OWNER_SEED");
+    let text = std::fs::read_to_string(seed_file).unwrap();
+    let seed: [u8; 32] = (0..32)
+        .map(|i| u8::from_str_radix(&text.trim()[2 * i..2 * i + 2], 16).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let derive =
+        |role: &str| -> [u8; 32] { Sha256::digest([&seed[..], role.as_bytes()].concat()).into() };
+    let owner = KeySigner(KEYS.derive(&seed).unwrap());
+    let agent = KeySigner(KEYS.derive(&derive("agent")).unwrap());
+    let server = KeySigner(KEYS.derive(&derive("server")).unwrap());
+    let runtime = Runtime::new(
+        DEVNET,
+        Arc::new(Rpc(PLUGIN.connect(DEVNET, &endpoint).unwrap())),
+    )
+    .unwrap();
+    let install = |run: u64| {
+        PLUGIN
+            .install(installation(&owner, &agent, &server, run))
+            .unwrap()
+    };
+    let run: u64 = match std::env::var("ALLOWIT_LIVE_VAULT_RUN") {
+        Ok(run) => run.parse().unwrap(),
+        Err(_) => {
+            let vault = std::env::var("ALLOWIT_LIVE_VAULT")
+                .expect("ALLOWIT_LIVE_VAULT_RUN or ALLOWIT_LIVE_VAULT");
+            let end = now();
+            (end - 86_400..=end)
+                .rev()
+                .find(|run| {
+                    let config = WalletConfig::decode(install(*run).native_document()).unwrap();
+                    config.vault().unwrap().unwrap().state().to_string() == vault
+                })
+                .expect("no run of the last day made this vault")
+        }
+    };
+    let installed = install(run);
+    if retry(|| runtime.wallet_closed(&installed, 0)).is_some() {
+        println!("the vault of run {run} is closed already");
+        return;
+    }
+    let close = runtime.prepare_close(&installed, 10_000, now()).unwrap();
+    assert_eq!(
+        owner_step(&runtime, &owner, &close, "close"),
+        Status::Confirmed
+    );
+    assert!(retry(|| runtime.wallet_closed(&installed, 0)).is_some());
+}

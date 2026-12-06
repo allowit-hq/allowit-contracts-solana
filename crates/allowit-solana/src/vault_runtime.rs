@@ -1,0 +1,495 @@
+//! The runtime of a vault wallet (Simple, Standard): what differs from a Native wallet.
+//!
+//! The server evaluates the whole policy before it prepares, as for a Native wallet, and the
+//! vault program runs the transfer: it checks the agent's and the server's signatures, the
+//! pause, the state's nonce, version and creation slot, the expiry and, for Standard, the stored
+//! standard rules again. A vault payment names the payee's wallet address, and that address is
+//! the recipient that a policy evaluates: the vault's rules read the owner of the destination
+//! token account on chain. The destination is the address's associated token account of the
+//! wallet's mint, so the request alone fixes both, and no ledger read stands between what the
+//! policy evaluated and what the payment credits.
+//!
+//! A prepared payment binds the vault's nonce. The vault takes one payment per nonce, so a second
+//! payment prepared against the same state fails on chain as stale; it is refused before signing
+//! when the state already moved.
+use crate::config::{self, MIN_FEE_LAMPORTS, WalletConfig, hex32};
+use crate::native::{
+    Address, MEMO_PROGRAM, Prepared as NativePrepared, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM,
+};
+use crate::packets::{
+    self, OwnerDoc, PreparedDoc, Request, SnapshotDoc, VaultBinding, VaultSeen, message_hash,
+    packet, payment_message, request_hash,
+};
+use crate::runtime::{MAX_VALIDITY_SECS, OPERATION_REFUSED, Runtime, day_end};
+use crate::vault::{self, VaultState};
+use allowit_core::vendor::{
+    error::{Error, Result},
+    runtime::{
+        Accounting, OwnerAction, OwnerPacket, ParamsUpdate, Prepared, Resources, Snapshot, Validity,
+    },
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
+use solana_instruction::Instruction;
+
+/// A vault as the finalized bank holds it: its state and its token account's balance.
+pub(crate) struct Held {
+    pub state: VaultState,
+    pub balance: u64,
+}
+
+fn differs(what: &str) -> Error {
+    Error::config(format!(
+        "The vault on the ledger differs from the installation: {what}. The owner changed it; import the wallet again"
+    ))
+}
+
+impl Runtime {
+    /// The vault of `config` as the finalized bank holds it; `None` when it is closed. A state
+    /// that names other roles, another mint, kind or policy than the installation is refused.
+    pub(crate) fn vault_held(&self, config: &WalletConfig) -> Result<Option<Held>> {
+        let vault = config
+            .vault()?
+            .ok_or_else(|| Error::config("A Native wallet has no vault"))?;
+        let Some(account) = self.chain.account(&vault.state())? else {
+            return Ok(None);
+        };
+        if account.owner != vault.program {
+            return Err(Error::config(
+                "The wallet's address holds an account of another program than the vault",
+            ));
+        }
+        let state = VaultState::decode(&account.data)?;
+        let roles = config.roles()?;
+        let key = |address: &Address| address.to_bytes();
+        if state.owner != key(&roles.owner) || state.mint != key(&roles.mint) {
+            return Err(differs("its owner or mint"));
+        }
+        if state.instance_id != config.policy_instance {
+            return Err(differs("its policy instance"));
+        }
+        if state.agent != key(&roles.agent) || state.server != key(&roles.server) {
+            return Err(differs("its agent or server"));
+        }
+        let policy = config.stored_policy()?;
+        if vault::kind_of(state.kind)? != config.kind()
+            || state.source_hash != policy.source_hash
+            || state.check_program != policy.check_program
+            || state.rules != policy.rules
+            || state.params != policy.params
+        {
+            return Err(differs("its kind or policy"));
+        }
+        let token = self
+            .chain
+            .account(&vault.token_account())?
+            .ok_or_else(|| differs("its token account is closed"))?;
+        let data = &token.data;
+        if token.owner != TOKEN_PROGRAM
+            || data.len() != TOKEN_ACCOUNT_LEN as usize
+            || data[0..32] != roles.mint.to_bytes()
+            || data[32..64] != vault.state().to_bytes()
+        {
+            return Err(differs("its token account"));
+        }
+        let balance = u64::from_le_bytes(data[64..72].try_into().expect("8 bytes"));
+        Ok(Some(Held { state, balance }))
+    }
+
+    fn vault_live(&self, config: &WalletConfig) -> Result<Held> {
+        self.vault_held(config)?
+            .ok_or_else(|| Error::config("The wallet's vault is closed"))
+    }
+
+    /// The snapshot of a vault: the ledger's state and balance. The server's own account of
+    /// the wallet's usage stays the accounting that it evaluates; the vault keeps its own
+    /// figures for its rules.
+    pub(crate) fn vault_observed(
+        &self,
+        config: &WalletConfig,
+        accounting: Option<&Accounting>,
+    ) -> Result<Snapshot> {
+        let accounting = accounting.cloned().ok_or_else(|| {
+            Error::config("A vault wallet requires the server's own account of its usage")
+        })?;
+        let bank = self.chain.bank()?;
+        let held = self.vault_live(config)?;
+        let evidence = SnapshotDoc {
+            config: config.clone(),
+            observed_height: bank.height,
+            observed_at: bank.time,
+            delegate: None,
+            allowance: 0,
+            balance: held.balance,
+            vault: Some(VaultSeen {
+                version: held.state.version,
+                nonce: held.state.nonce,
+                paused: held.state.paused,
+            }),
+        };
+        Ok(Snapshot {
+            accounting,
+            observed_height: bank.height,
+            paused: held.state.paused,
+            params: config.params.clone(),
+            state: Default::default(),
+            evidence: packet(self.network, &evidence)?,
+        })
+    }
+
+    /// The token account that a vault payment to the wallet address `recipient` credits: the
+    /// address's associated token account of the wallet's mint.
+    pub(crate) fn vault_destination(config: &WalletConfig, recipient: &str) -> Result<Address> {
+        let payee: Address = recipient
+            .parse()
+            .map_err(|_| Error::usage("The recipient is not a Solana address"))?;
+        Ok(vault::associated_token_account(
+            &payee,
+            &config.roles()?.mint,
+        ))
+    }
+
+    /// Whether the wallet address `recipient` owns its destination, which is what the vault's
+    /// rules read on chain. The destination must be a ready token account of the mint: any
+    /// other state is refused. The payee's own account is read only when its destination is
+    /// not ready, to name a token account that stands in place of the wallet address.
+    pub(crate) fn vault_recipient_owns(
+        &self,
+        config: &WalletConfig,
+        recipient: &str,
+    ) -> Result<bool> {
+        let wallet = config.roles()?;
+        let destination = Self::vault_destination(config, recipient)?;
+        let payee: Address = recipient.parse().expect("parsed above");
+        match self.recipient_ready(&wallet, &destination.to_string()) {
+            Ok(owner) => Ok(owner == payee),
+            Err(error) => {
+                let token_account = self.chain.account(&payee).ok().flatten().is_some_and(|a| {
+                    a.owner == TOKEN_PROGRAM && a.data.len() == TOKEN_ACCOUNT_LEN as usize
+                });
+                Err(if token_account {
+                    Self::vault_recipient_refused(
+                        recipient,
+                        &destination,
+                        "is a token account. A payment from this wallet names the payee's wallet address and goes to that address's associated token account",
+                    )
+                } else {
+                    error
+                })
+            }
+        }
+    }
+
+    fn vault_recipient_refused(recipient: &str, destination: &Address, what: &str) -> Error {
+        Error::coded(
+            OPERATION_REFUSED,
+            format!("The recipient {recipient} {what}. Nothing was signed."),
+        )
+        .with_details(serde_json::json!({
+            "reason": "recipient_token_account",
+            "recipient": recipient,
+            "destination": destination.to_string(),
+        }))
+    }
+
+    /// A vault is present while its state is; its code is the program, immutable.
+    pub(crate) fn vault_resources(&self, config: &WalletConfig) -> Result<Resources> {
+        let vault = config.vault()?.expect("a vault document");
+        let code_present = self
+            .chain
+            .account(&vault.program)?
+            .is_some_and(|program| !program.data.is_empty());
+        Ok(Resources {
+            code_present,
+            wallet_present: self.vault_held(config)?.is_some(),
+            lifetime: None,
+        })
+    }
+
+    /// Build the vault payment of `request` against the vault's current state. Nothing is
+    /// signed. The vault refuses it from its expiry on, which is also the payment's.
+    pub(crate) fn vault_prepare(
+        &self,
+        config: &WalletConfig,
+        request: Request,
+        accounting: Option<&Accounting>,
+        v: Validity,
+    ) -> Result<Prepared> {
+        let wallet = config.roles()?;
+        let snapshot = self.vault_observed(config, accounting)?;
+        if snapshot.paused {
+            return Err(Error::usage("The owner paused this wallet"));
+        }
+        let held = self.vault_live(config)?;
+        if held.balance < request.units {
+            return Err(Error::usage(format!(
+                "The wallet holds {} base units, less than the payment",
+                held.balance
+            )));
+        }
+        if !self.vault_recipient_owns(config, &request.recipient)? {
+            return Err(Self::vault_recipient_refused(
+                &request.recipient,
+                &Self::vault_destination(config, &request.recipient)?,
+                "does not own its associated token account: the account has another owner",
+            ));
+        }
+        let recipient_owner = request.recipient.clone();
+        let recent = self.chain.recent()?;
+        let expires_at = v.expires_at.min(v.now + MAX_VALIDITY_SECS);
+        let binding = VaultBinding {
+            nonce: held.state.nonce,
+            version: held.state.version,
+            created_slot: held.state.created_slot,
+            expires_at,
+            recipient_owner,
+        };
+        let message = payment_message(&wallet, config, &request, recent.blockhash, Some(&binding))?;
+        packets::prepared(&PreparedDoc {
+            version: 1,
+            request_hash: request_hash(&request)?,
+            message: STANDARD.encode(message.message_bytes()),
+            transaction_hash: message_hash(message.message_bytes()),
+            last_valid_block_height: recent.last_valid_height,
+            observed_height: snapshot.observed_height,
+            created_at: v.now,
+            expires_at,
+            config: config.clone(),
+            request,
+            vault: Some(binding),
+        })
+    }
+
+    /// Before anyone signs a vault payment: in time, on a live blockhash, the vault still at
+    /// the nonce, version and creation slot that the payment binds, not paused, with the balance
+    /// for it, and the destination still ready and owned by the recipient that the request names.
+    pub(crate) fn vault_revalidate(&self, doc: &PreparedDoc, now: u64) -> Result<()> {
+        if now >= doc.expires_at || self.chain.bank()?.height > doc.last_valid_block_height {
+            return Err(Error::usage("The prepared payment expired"));
+        }
+        day_end(now)?;
+        let binding = doc
+            .vault
+            .as_ref()
+            .ok_or_else(|| Error::config("A vault payment binds its vault"))?;
+        let held = self
+            .vault_held(&doc.config)?
+            .ok_or_else(|| Error::uncertain("The wallet's vault closed before signing"))?;
+        if vault::Bound::from(&held.state) != binding.bound() || held.state.paused {
+            return Err(Error::uncertain(
+                "The vault changed before signing: another payment or an owner step moved it, or the owner paused it",
+            ));
+        }
+        if held.balance < doc.request.units {
+            return Err(Error::uncertain(
+                "The vault's balance no longer covers the payment",
+            ));
+        }
+        if binding.recipient_owner != doc.request.recipient {
+            return Err(Error::config(
+                "The prepared payment binds another recipient than its request",
+            ));
+        }
+        if !self.vault_recipient_owns(&doc.config, &doc.request.recipient)? {
+            return Err(Error::uncertain(
+                "The payee's token account changed its owner before signing",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Runtime {
+    /// The owner's step `action` of instructions `ixs`: one transaction that the owner signs and
+    /// pays alone, tagged so that the same step prepared twice on one blockhash differs.
+    fn vault_owner_packet(
+        &self,
+        config: &WalletConfig,
+        action: &str,
+        mut ixs: Vec<Instruction>,
+        now: u64,
+    ) -> Result<OwnerPacket> {
+        let owner: Address = config
+            .owner
+            .parse()
+            .map_err(|_| Error::config("The owner is not an address"))?;
+        let tag = format!(
+            "allowit:owner:{}",
+            hex32::encode(&Sha256::digest(format!("{action}:{now}:{}", config.wallet)).into())
+        );
+        ixs.push(Instruction::new_with_bytes(
+            MEMO_PROGRAM,
+            tag.as_bytes(),
+            vec![],
+        ));
+        let recent = self.chain.recent()?;
+        let message = NativePrepared::new(&ixs, &owner, recent.blockhash)?;
+        packets::owner_packet(&OwnerDoc {
+            network: self.network.into(),
+            action: action.into(),
+            owner: config.owner.clone(),
+            message: STANDARD.encode(message.message_bytes()),
+            transaction_hash: message_hash(message.message_bytes()),
+            last_valid_block_height: recent.last_valid_height,
+            expires_at: now + MAX_VALIDITY_SECS,
+        })
+    }
+
+    /// The owner's steps of a vault, each at the state's next version where the vault binds
+    /// one: create (with its first deposit), fund, pause, resume, withdraw and close. The vault
+    /// takes them from its owner alone; the agent and the server sign none.
+    pub(crate) fn vault_prepare_owner(
+        &self,
+        config: &WalletConfig,
+        a: OwnerAction,
+        fee_limit: u64,
+        now: u64,
+    ) -> Result<OwnerPacket> {
+        if fee_limit < MIN_FEE_LAMPORTS {
+            return Err(Error::usage(
+                "The fee limit is below the fee of one owner signature",
+            ));
+        }
+        let vault = config.vault()?.expect("a vault document");
+        if let OwnerAction::Create {
+            wasm,
+            units,
+            fee_asset_units,
+        } = &a
+        {
+            if self.vault_held(config)?.is_some() {
+                return Err(Error::usage("The vault exists already"));
+            }
+            if !wasm.is_empty() && <[u8; 32]>::from(Sha256::digest(wasm)) != config.module_digest {
+                return Err(Error::usage(
+                    "The reviewed code is not the vault program that the installation names",
+                ));
+            }
+            if *fee_asset_units != 0 {
+                return Err(Error::usage(
+                    "A vault repays no network fee: the server pays its payments' fees",
+                ));
+            }
+            let roles = config.roles()?;
+            let mut ixs = vec![vault.initialize(
+                config.kind(),
+                &roles.agent,
+                &roles.server,
+                &config.stored_policy()?,
+            )?];
+            if *units != 0 {
+                ixs.push(vault.deposit(positive(*units)?));
+            }
+            return self.vault_owner_packet(config, "create_wallet", ixs, now);
+        }
+        let held = self
+            .vault_held(config)?
+            .ok_or_else(|| Error::usage("The wallet's vault is closed"))?;
+        let next = held
+            .state
+            .version
+            .checked_add(1)
+            .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
+        let recipient = |text: &str| -> Result<Address> {
+            text.parse()
+                .map_err(|_| Error::usage("The recipient is not a token account address"))
+        };
+        let (action, ixs) = match a {
+            // The deposit is a token transfer, which the vault's program does not see. The
+            // check before it fails when the vault closed after this preparation.
+            OwnerAction::Fund { units } => (
+                "fund",
+                vec![vault.holds_state(), vault.deposit(positive(units)?)],
+            ),
+            OwnerAction::SetPause { paused } => {
+                if held.state.paused == paused {
+                    return Err(Error::usage(if paused {
+                        "The wallet is paused already"
+                    } else {
+                        "The wallet is not paused"
+                    }));
+                }
+                (
+                    if paused { "pause" } else { "resume" },
+                    vec![vault.set_pause(paused, next)],
+                )
+            }
+            OwnerAction::Recover {
+                units,
+                recipient: Some(to),
+            } => {
+                let amount = match units {
+                    Some(units) => positive(units)?,
+                    None if held.balance == 0 => {
+                        return Err(Error::usage("The wallet holds nothing to return"));
+                    }
+                    None => held.balance,
+                };
+                ("withdraw", vec![vault.recover(amount, &recipient(&to)?)])
+            }
+            OwnerAction::Recover {
+                units: None,
+                recipient: None,
+            } => (
+                "close",
+                vec![vault.open_owner_token_account(), vault.close(next)],
+            ),
+            OwnerAction::Recover { .. } => {
+                return Err(Error::usage("A withdrawal names its recipient"));
+            }
+            OwnerAction::Extend => {
+                return Err(Error::unsupported(
+                    "A Solana vault has no lifetime to extend: its accounts stay while they hold their deposits",
+                ));
+            }
+            OwnerAction::Create { .. } => unreachable!("handled above"),
+        };
+        self.vault_owner_packet(config, action, ixs, now)
+    }
+
+    /// The owner's step that writes `update` into the vault at its next version. The roles,
+    /// the source and the recorded usage stay; the vault refuses the update when another step
+    /// moved its version first.
+    pub(crate) fn vault_prepare_params_update(
+        &self,
+        config: &WalletConfig,
+        update: &ParamsUpdate,
+        fee_limit: u64,
+        now: u64,
+    ) -> Result<OwnerPacket> {
+        if fee_limit < MIN_FEE_LAMPORTS {
+            return Err(Error::usage(
+                "The fee limit is below the fee of one owner signature",
+            ));
+        }
+        let held = self
+            .vault_held(config)?
+            .ok_or_else(|| Error::usage("The wallet's vault is closed"))?;
+        if update
+            .expected_revision
+            .is_some_and(|revision| revision != u64::from(held.state.version))
+        {
+            return Err(Error::usage(
+                "The vault is at another revision than the one that the owner reviewed",
+            ));
+        }
+        let next = held
+            .state
+            .version
+            .checked_add(1)
+            .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
+        let updated = config::with_params_of(config, update)?;
+        let vault = updated.vault()?.expect("a vault document");
+        let roles = updated.roles()?;
+        let ix = vault.update_policy(next, &roles.agent, &roles.server, &updated.stored_policy()?);
+        self.vault_owner_packet(config, "update_params", vec![ix], now)
+    }
+}
+
+/// A positive amount in base units.
+fn positive(units: i128) -> Result<u64> {
+    u64::try_from(units)
+        .ok()
+        .filter(|units| *units > 0)
+        .ok_or_else(|| Error::usage("An amount is a positive count of base units"))
+}

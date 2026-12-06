@@ -466,7 +466,8 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    fn new(instructions: &[Instruction], payer: &Address, blockhash: Hash) -> Result<Self> {
+    /// The message of `instructions` paid by `payer` on `blockhash`, within the size limit.
+    pub fn new(instructions: &[Instruction], payer: &Address, blockhash: Hash) -> Result<Self> {
         let message = Message::new_with_blockhash(instructions, Some(payer), &blockhash);
         let bytes = message.serialize();
         let prepared = Self { message, bytes };
@@ -621,13 +622,13 @@ fn open(owner: &Address, new: &Address, seed: &str, space: u64, found: Found) ->
     }
 }
 
-fn compute_unit_limit(units: u32) -> Instruction {
+pub(crate) fn compute_unit_limit(units: u32) -> Instruction {
     let mut data = vec![2u8];
     data.extend_from_slice(&units.to_le_bytes());
     Instruction::new_with_bytes(COMPUTE_BUDGET_PROGRAM, &data, vec![])
 }
 
-fn compute_unit_price(micro_lamports: u64) -> Instruction {
+pub(crate) fn compute_unit_price(micro_lamports: u64) -> Instruction {
     let mut data = vec![3u8];
     data.extend_from_slice(&micro_lamports.to_le_bytes());
     Instruction::new_with_bytes(COMPUTE_BUDGET_PROGRAM, &data, vec![])

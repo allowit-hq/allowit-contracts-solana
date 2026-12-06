@@ -88,11 +88,54 @@ exact text that the server writes, a title line and one line of JSON. `holds` ch
 that the owner reviewed and the wallet. `signedBy` verifies the signature over the message itself, which the rail
 keeps by the step's hash while the page lives.
 
+### Vault wallet
+
+`vault.ts` reads the owner's steps of a Simple or Standard vault (the vault program ABI 3, `docs/vault-abi3.md`): create
+with its first deposit, fund, pause, resume, withdraw, close and update params. The server prepares each step; the
+owner signs and pays it alone. `owner-sign` shows such a step only when all of this holds:
+
+- `vaultStepOf` makes exactly the step's bytes again for the wallet of `data.expected`, the installation of the
+  request: the vault's state address, its token account and the owner's own are then the only accounts beside the
+  programs, and the message holds the step and its memo and nothing else;
+- the step is the action of the request (`step.action`), so a pause is never signed as a resume;
+- a creation or an update writes the agent and the server of `data.expected` and the source hash of the reviewed
+  policy, `data.expected.sourceHash`: without that hash neither is shown;
+- a creation or an update stores exactly the reviewed rules with the reviewed values: `data.expected.rules` names the
+  standard rules by Core's canonical names, in the policy's order, and `data.expected.params` gives the value of each
+  by its name (base units, counts and times as decimal text, lists as arrays, `*` for any operation). A value that
+  names no stored rule, a missing value and another value each hold nothing. The source hash names the reviewed
+  source, not what the vault stores of it, so the hash alone is not enough;
+- a creation is of the reviewed kind, `data.expected.kind` (`simple` or `standard`), and deposits the reviewed amount,
+  `data.expected.amount` in base units (`0` for none);
+- a deposit moves `data.expected.amount`, and carries the vault's own check of its state (see below);
+- its policy is one that the vault takes: no check program and no Custom kind (the rail serves none), no rules on a
+  Simple wallet, and each rule a standard param, named once, with a value of its type;
+- a withdrawal goes to `data.expected.recipient` and moves `data.expected.amount` when the host states them;
+- the step is in the token `data.expected.mint` when the host states one.
+
+A funding step is two instructions: the vault program's return of nothing to the owner's token account, then the
+SPL Token transfer into the vault's token account. The first one loads the vault's state at the address of this owner
+and instance and fails when no such state exists, so the network refuses the whole deposit for a vault that closed
+after the owner reviewed it. A token transfer alone is not read as a funding step.
+
+Right before the wallet signs a step on an existing vault, the element reads the vault's state from the finalized bank
+(`vaultStepRefusal`). It refuses with `wallet_mismatch` unless the vault program holds an ABI 3 state there of the
+step's owner and token, of the Simple or Standard kind, whose agent and server are the ones shown (an update writes
+them and is not held to the stored ones). A step that names a version must be for the vault's next version, a pause
+finds the vault active and a resume finds it paused, a Simple vault takes no rules, and the vault is of the kind
+`data.expected.kind` when the host states one. A node that cannot be read is an error, and nothing is signed.
+A funding step needs this most: it names only the vault's token account, which anyone can open while no vault exists.
+
+The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
+each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple` or
+`standard`. `walletKinds` still lists `native` only: a host offers a vault on Solana once the hosts serve one.
+
 ## Agreement with the rail crate
 
 `tests/vectors.json` is written by the crate's test `tests/npm_vectors.rs`, which fails when the crate no longer makes
 the file. The package's tests compare with it byte for byte: the seeds and addresses of a wallet, the setup message for
-every state of the two accounts, the refill step, the installation document and the approval text with its signature.
+every state of the two accounts, the refill step, the installation document and the approval text with its signature,
+and the addresses of a vault with each of its owner steps.
 
 ## Build and test
 
@@ -103,6 +146,9 @@ pnpm run test:browser    # node --test tests/*.test.mjs, against dist
 ```
 
 ## Not covered
+
+- The reviewed kind, rules, values and amount of a vault's step are what the host states in `data.expected`. The
+  element holds the step to them and shows what the step stores; it does not read the reviewed policy itself.
 
 - No transaction of this package has been sent to a network, and no browser wallet has signed one: the tests use a fake
   RPC node and a fake Wallet Standard wallet.

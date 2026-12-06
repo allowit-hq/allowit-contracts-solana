@@ -9,9 +9,10 @@
 //! A Solana transaction is named by its first signature, 64 bytes, which exists only once the
 //! fee payer signed. Where Core names a transaction by 32 bytes, the rail gives the SHA-256 of
 //! the message: one message, one hash, and the signature is read from the signed bytes.
-use crate::config::{self, WalletConfig, hex32};
-use crate::native::{Address, Budget, Prepared as Message, Wallet};
+use crate::config::{self, Route, WalletConfig, hex32};
+use crate::native::{self, Address, Budget, Prepared as Message, Wallet};
 use crate::payment;
+use crate::vault::Bound;
 use allowit_core::vendor::{
     error::{Error, Result},
     input::asset::units_decimal,
@@ -61,6 +62,30 @@ pub struct Request {
     pub units: u64,
 }
 
+/// What a vault payment binds of the vault, as the server read it before preparing: the
+/// state's nonce, version and creation slot, the time from which the vault refuses it, and the
+/// payee that the request names: the owner of the destination token account, which is the
+/// recipient that the policy evaluates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VaultBinding {
+    pub nonce: u64,
+    pub version: u32,
+    pub created_slot: u64,
+    pub expires_at: u64,
+    pub recipient_owner: String,
+}
+
+impl VaultBinding {
+    pub fn bound(&self) -> Bound {
+        Bound {
+            nonce: self.nonce,
+            version: self.version,
+            created_slot: self.created_slot,
+        }
+    }
+}
+
 /// A payment that the server built and nobody signed yet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -78,6 +103,9 @@ pub struct PreparedDoc {
     pub observed_height: u64,
     pub created_at: u64,
     pub expires_at: u64,
+    /// What a vault payment binds of the vault; `None` for a Native payment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<VaultBinding>,
 }
 
 /// A payment with both signatures: the bytes that the ledger accepts.
@@ -152,6 +180,18 @@ pub struct SnapshotDoc {
     pub allowance: u64,
     #[serde(with = "dec")]
     pub balance: u64,
+    /// What the ledger held of a vault's state; `None` for a Native wallet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<VaultSeen>,
+}
+
+/// A vault's state as a snapshot saw it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VaultSeen {
+    pub version: u32,
+    pub nonce: u64,
+    pub paused: bool,
 }
 
 fn bad(what: &str) -> Error {
@@ -179,22 +219,88 @@ pub const PAYMENT_BUDGET: Budget = Budget {
     micro_lamports_per_unit: 1,
 };
 
+/// The compute budget of a vault payment: the vault's `Execute` with a Standard vault's rules,
+/// its `TransferChecked` by the PDA and the memo: the ledger tests run such a payment within it. The fee
+/// is the same as a Native payment's: the priority fee rounds up to one lamport.
+pub const VAULT_PAYMENT_BUDGET: Budget = Budget {
+    units: 200_000,
+    micro_lamports_per_unit: 1,
+};
+
+/// The compute budget of a payment of `config`'s wallet.
+pub fn payment_budget(config: &WalletConfig) -> Budget {
+    match config.route {
+        Route::Native => PAYMENT_BUDGET,
+        Route::Vault => VAULT_PAYMENT_BUDGET,
+    }
+}
+
 /// The memo of a payment: its operation id, so that two operations are never one transaction.
 fn memo(request: &Request) -> String {
     format!("allowit:{}", hex32::encode(&request.nonce))
 }
 
 /// The message of `request` from `config`'s wallet on `blockhash`, paid by the wallet's server.
+/// A vault payment also needs what it binds of the vault.
 pub fn payment_message(
     wallet: &Wallet,
     config: &WalletConfig,
     request: &Request,
     blockhash: solana_hash::Hash,
+    binding: Option<&VaultBinding>,
 ) -> Result<Message> {
     let recipient: Address = request
         .recipient
         .parse()
         .map_err(|_| bad("the recipient is not an address"))?;
+    if let Some(vault) = config.vault()? {
+        let binding = binding.ok_or_else(|| bad("a vault payment names what it binds"))?;
+        // A vault payment names the payee's wallet address. Its destination is that address's
+        // associated token account of the wallet's mint, and the policy evaluates the address.
+        let destination = crate::vault::associated_token_account(&recipient, &wallet.mint);
+        if destination == vault.token_account()
+            || recipient == vault.state()
+            || recipient == vault.token_account()
+        {
+            return Err(Error::usage(
+                "A payment goes to another account than the wallet's own",
+            ));
+        }
+        if request.units == 0 {
+            return Err(Error::usage("A payment moves a positive amount"));
+        }
+        if binding.recipient_owner != request.recipient {
+            return Err(bad("the payment binds another recipient than its request"));
+        }
+        let expires_at =
+            i64::try_from(binding.expires_at).map_err(|_| bad("the vault's expiry"))?;
+        let budget = VAULT_PAYMENT_BUDGET;
+        let ixs = [
+            native::compute_unit_limit(budget.units),
+            native::compute_unit_price(budget.micro_lamports_per_unit),
+            // The policy evaluated the payee's wallet address. This instruction fails, and the
+            // payment with it, unless that address owns the credited account at execution.
+            vault.payee_owns(&wallet.agent, &recipient),
+            vault.execute(
+                &wallet.agent,
+                &wallet.server,
+                &destination,
+                request.units,
+                binding.bound(),
+                expires_at,
+                None,
+            ),
+            solana_instruction::Instruction::new_with_bytes(
+                native::MEMO_PROGRAM,
+                memo(request).as_bytes(),
+                vec![],
+            ),
+        ];
+        return Message::new(&ixs, &wallet.server, blockhash);
+    }
+    if binding.is_some() {
+        return Err(bad("a Native payment binds no vault"));
+    }
     wallet.payment(
         &recipient,
         request.units,
@@ -204,6 +310,26 @@ pub fn payment_message(
         &wallet.server,
         blockhash,
     )
+}
+
+/// Refuse a request that cannot become a payment of `config`'s wallet. A vault payment is
+/// built with a stand-in for what it binds of the vault, which only the server reads.
+pub fn check_request(wallet: &Wallet, config: &WalletConfig, request: &Request) -> Result<()> {
+    let stand_in = config.vault()?.map(|_| VaultBinding {
+        nonce: 0,
+        version: 0,
+        created_slot: 0,
+        expires_at: 0,
+        recipient_owner: request.recipient.clone(),
+    });
+    payment_message(
+        wallet,
+        config,
+        request,
+        solana_hash::Hash::default(),
+        stand_in.as_ref(),
+    )
+    .map(|_| ())
 }
 
 /// The canonical hash of a request: what both signers and the receipt are bound to.
@@ -230,11 +356,17 @@ impl PreparedDoc {
         if message_hash(&message) != self.transaction_hash {
             return Err(bad("the message is not the one that the hash names"));
         }
+        if let Some(binding) = &self.vault
+            && binding.expires_at != self.expires_at
+        {
+            return Err(bad("the vault's expiry is not the payment's"));
+        }
         let expected = payment_message(
             &wallet,
             &self.config,
             &self.request,
             payment::blockhash(&message)?,
+            self.vault.as_ref(),
         )?;
         if expected.message_bytes() != message {
             return Err(bad("the message is not the requested payment"));
@@ -366,9 +498,14 @@ impl PacketProvider for Packets {
             transaction_hash: prepared.transaction_hash,
             debit_units: i128::from(prepared.request.units),
             request_hash: prepared.request_hash,
+            // The recipient that the policy evaluated: a vault's is the payee's wallet address,
+            // the owner of the destination, which is also what its request names.
             debit: debit(
                 &prepared.config,
-                &prepared.request.recipient,
+                prepared
+                    .vault
+                    .as_ref()
+                    .map_or(&prepared.request.recipient, |vault| &vault.recipient_owner),
                 prepared.request.units,
             ),
             seller_settles: false,
@@ -448,7 +585,7 @@ impl PacketProvider for Packets {
     /// The same authority: the same installation with the same delegate on the account.
     fn same_snapshot(&self, a: &Snapshot, b: &Snapshot) -> Result<bool> {
         let (a, b) = (snapshot(a)?, snapshot(b)?);
-        Ok(a.config == b.config && a.delegate == b.delegate)
+        Ok(a.config == b.config && a.delegate == b.delegate && a.vault == b.vault)
     }
 
     /// `r` is the receipt of the transaction of `p`: a payment, signed or not, or an owner step.
@@ -625,8 +762,14 @@ pub(crate) mod tests {
         let config = sample();
         let request = request(&config, units);
         let wallet = config.roles().unwrap();
-        let message =
-            payment_message(&wallet, &config, &request, Hash::new_from_array([3; 32])).unwrap();
+        let message = payment_message(
+            &wallet,
+            &config,
+            &request,
+            Hash::new_from_array([3; 32]),
+            None,
+        )
+        .unwrap();
         let doc = PreparedDoc {
             version: 1,
             request_hash: request_hash(&request).unwrap(),
@@ -638,6 +781,7 @@ pub(crate) mod tests {
             expires_at: 1_800_000_060,
             config,
             request,
+            vault: None,
         };
         (doc, message)
     }
@@ -918,6 +1062,7 @@ pub(crate) mod tests {
             delegate: Some(config.roles().unwrap().delegate().to_string()),
             allowance: 5_000_000,
             balance: 10_000_000,
+            vault: None,
         };
         let snapshot = |doc: &SnapshotDoc| Snapshot {
             accounting: Default::default(),

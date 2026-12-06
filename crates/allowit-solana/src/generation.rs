@@ -22,14 +22,25 @@ use allowit_core::{
 use serde_json::{Value, json};
 
 /// The source profile and the operation of a generated policy: transfers.
-const SOURCE_PROFILE: &str = "allowit-transfer-v1";
-const OPERATION: &str = "allowit::transfer";
+pub(crate) const SOURCE_PROFILE: &str = "allowit-transfer-v1";
+pub(crate) const OPERATION: &str = "allowit::transfer";
 /// The kind of a wallet whose owner holds it, as the server's discovery names it.
 const OWNER_WALLET: &str = "owner-wallet";
 
 /// The server advertises exactly one wallet of `profile` on `network` that generates transfer
 /// policies for an owner-held wallet. Returns its network as the server spells it.
 pub fn advertised(discovery: &Value, network: &str, profile: &str) -> Result<String> {
+    advertised_kind(discovery, network, profile, OWNER_WALLET)
+}
+
+/// [`advertised`] for a wallet of `kind` as the server's discovery names it: `owner-wallet` or
+/// `contract-wallet`.
+pub fn advertised_kind(
+    discovery: &Value,
+    network: &str,
+    profile: &str,
+    kind: &str,
+) -> Result<String> {
     let names = |list: &Value, name: &str| {
         list.as_array()
             .is_some_and(|items| items.iter().any(|item| item == name))
@@ -41,7 +52,7 @@ pub fn advertised(discovery: &Value, network: &str, profile: &str) -> Result<Str
         .iter()
         .filter(|w| {
             w["profile"] == profile
-                && w["kind"] == OWNER_WALLET
+                && w["kind"] == kind
                 && w["capabilities"]["generate"] == true
                 && names(&w["sourceProfiles"], SOURCE_PROFILE)
                 && names(&w["operations"], OPERATION)
@@ -174,9 +185,9 @@ pub fn preflight(r: &GenerateRequest, signer_network: &str) -> Result<&'static s
             "The owner key belongs to another network than the policy",
         ));
     }
-    if r.wallet_kind.is_some_and(|kind| kind != WalletKind::Native) {
-        return Err(Error::usage(
-            "The Solana rail generates policies for the Native wallet kind only",
+    if r.wallet_kind == Some(WalletKind::Custom) {
+        return Err(Error::unsupported(
+            "The Solana rail does not serve Custom wallets yet: choose Native, Simple or Standard",
         ));
     }
     Ok(network)
@@ -202,8 +213,12 @@ pub fn generate(cx: &GenerateContext<'_>, r: &GenerateRequest) -> Result<Generat
     session.authenticate("wallet", (cx.clock)()?, |challenge| {
         crate::owner_client::sign_in_signature(cx.signer, cx.origin, &challenge.message)
     })?;
-    let id = target(r)?;
     let now = (cx.clock)()?;
+    // A vault is drafted from the network's template and created by its deployment.
+    if let Some(kind @ (WalletKind::Simple | WalletKind::Standard)) = r.wallet_kind {
+        return crate::vault_client::generate(&session, r, network, kind, now);
+    }
+    let id = target(r)?;
     let discovery: Value =
         session.owner_request(Method::Get, "/api/micro/runtime", None, now, false)?;
     let advertised_network = advertised(&discovery, network, &r.profile)?;
@@ -346,7 +361,10 @@ mod tests {
             "{}",
             refused.message
         );
-        let kind = request(Target::Installation(id), Some(WalletKind::Standard));
-        assert!(preflight(&kind, DEVNET).is_err());
+        // A vault kind passes; Custom is not served yet.
+        let kind = request(Target::Installation(id.clone()), Some(WalletKind::Standard));
+        preflight(&kind, DEVNET).unwrap();
+        let custom = request(Target::Installation(id), Some(WalletKind::Custom));
+        assert!(preflight(&custom, DEVNET).is_err());
     }
 }

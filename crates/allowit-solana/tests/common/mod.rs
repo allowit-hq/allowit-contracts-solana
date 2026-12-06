@@ -299,6 +299,8 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
         agent: wallet.agent.to_string(),
         server: wallet.server.to_string(),
         route: Route::Native,
+        tier: None,
+        rules: Vec::new(),
         mint: USDC_DEVNET.into(),
         asset_symbol: "USDC".into(),
         decimals: DECIMALS,

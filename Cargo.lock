@@ -133,7 +133,9 @@ version = "0.1.0"
 dependencies = [
  "agave-reserved-account-keys",
  "allowit-core 0.22.0",
+ "allowit-vault",
  "base64 0.22.1",
+ "borsh",
  "bs58",
  "curve25519-dalek",
  "ed25519-dalek",
@@ -145,6 +147,7 @@ dependencies = [
  "sha2 0.10.9",
  "solana-account",
  "solana-address 2.7.0",
+ "solana-clock 3.2.1",
  "solana-hash",
  "solana-instruction 3.5.1",
  "solana-message",
@@ -3310,6 +3313,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ea8442b67a58dd54d5497bfc6cd3106b00f9fe6f6877d33c271c3ec4672eedc"
 dependencies = [
  "bincode",
+ "borsh",
  "serde",
  "solana-define-syscall 5.4.0",
  "solana-pubkey 4.3.0",

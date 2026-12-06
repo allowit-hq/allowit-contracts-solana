@@ -5,6 +5,7 @@ import { APPROVE_POLICY, SET_UP_WALLET, approvalMessage, installationOf, message
 import { reviewAnswer } from '../review-answer.js';
 import { signInAccount } from '../sign-in.js';
 import { remember } from '../signatures.js';
+import { describeVaultStep, vaultStepHolds, vaultStepOf, vaultStepRefusal } from '../vault.js';
 import { base, emit, expiry, h } from './base.js';
 import { formatUnits, link } from './display.js';
 const failure = (error, code) => ({ code: String(error?.code ?? code), message: error instanceof Error ? error.message : String(error) });
@@ -174,6 +175,8 @@ export function ownerSignElement() {
                 invalid();
                 return;
             }
+            /** A check of the network that a step needs right before the wallet signs it; it throws to refuse. */
+            let before = null;
             if (step.action === SET_UP_WALLET) {
                 // The owner reads what this step sets up before the wallet opens: the agent's wallet, its delegate, the token
                 // that it holds and the allowance. Any other transaction under this action is refused.
@@ -196,15 +199,42 @@ export function ownerSignElement() {
                 // agent and its server must be the installation of the request, `data.expected`: the memo's own roles prove
                 // nothing, since the wallet's address leaves the server out.
                 const steps = ownerStepsOf(tx.bytes, tx.parsed, id);
-                if (!steps || !stepsHold(steps, data.expected)) {
+                // A vault's step is read for the wallet of the request only, and must be the action of the request: the
+                // creation and the update also write the agent and the server, which must be the installation's.
+                const stated = installationOf(data.expected);
+                const expected = data.expected && typeof data.expected === 'object' ? data.expected : null;
+                const vault = steps || !stated ? null : vaultStepOf(tx.bytes, tx.parsed, id, stated.wallet, typeof expected?.mint === 'string' ? expected.mint : null);
+                if (steps && stepsHold(steps, data.expected)) {
+                    rows.push(h('dt', {}, 'Wallet'), h('dd', {}, link(id, 'address', steps.wallet, steps.wallet)));
+                    rows.push(h('dt', {}, 'Agent'), h('dd', {}, link(id, 'address', steps.agent, steps.agent)));
+                    rows.push(h('dt', {}, 'Server'), h('dd', {}, link(id, 'address', steps.server, steps.server)));
+                    rows.push(h('dt', {}, 'What you sign'), h('dd', {}, h('ul', {}, ...describe(steps, id).map(line => h('li', {}, line)))));
+                    rows.push(h('dt', {}, 'You pay'), h('dd', {}, `The network fee of ${sol(5000n)}.`));
+                }
+                else if (vault && stated && vaultStepHolds(vault, step.action, stated, expected)) {
+                    rows.push(h('dt', {}, 'Wallet'), h('dd', {}, link(id, 'address', vault.wallet, vault.wallet)));
+                    rows.push(h('dt', {}, 'Agent'), h('dd', {}, link(id, 'address', stated.agent, stated.agent)));
+                    rows.push(h('dt', {}, 'Server'), h('dd', {}, link(id, 'address', stated.server, stated.server)));
+                    rows.push(h('dt', {}, 'What you sign'), h('dd', {}, h('ul', {}, ...[...describeVaultStep(vault, id), 'A note that names this request.'].map(line => h('li', {}, line)))));
+                    if (vault.step.kind === 'create_wallet' || vault.step.kind === 'update_params')
+                        rows.push(h('dt', {}, 'Policy source hash'), h('dd', { class: 'mono' }, vault.step.policy.sourceHash));
+                    rows.push(h('dt', {}, 'You pay'), h('dd', {}, vault.step.kind === 'create_wallet'
+                        ? `The deposits that the network locks in the wallet's two accounts, and the network fee of ${sol(5000n)}. Closing the wallet returns the deposits.`
+                        : vault.step.kind === 'update_params'
+                            ? `The network fee of ${sol(5000n)}. Rules and values that take more room than the stored ones also add to the deposit of the wallet's account, and ones that take less return part of it.`
+                            : `The network fee of ${sol(5000n)}.`));
+                    // A step on an existing vault is signed only for the vault that the network holds: of this owner and
+                    // token, with the agent and the server that are shown.
+                    before = async () => {
+                        const refusal = await vaultStepRefusal(id, vault, stated, undefined, expected?.kind);
+                        if (refusal)
+                            throw Object.assign(new Error(`${refusal} Nothing was signed.`), { code: 'wallet_mismatch' });
+                    };
+                }
+                else {
                     invalid();
                     return;
                 }
-                rows.push(h('dt', {}, 'Wallet'), h('dd', {}, link(id, 'address', steps.wallet, steps.wallet)));
-                rows.push(h('dt', {}, 'Agent'), h('dd', {}, link(id, 'address', steps.agent, steps.agent)));
-                rows.push(h('dt', {}, 'Server'), h('dd', {}, link(id, 'address', steps.server, steps.server)));
-                rows.push(h('dt', {}, 'What you sign'), h('dd', {}, h('ul', {}, ...describe(steps, id).map(line => h('li', {}, line)))));
-                rows.push(h('dt', {}, 'You pay'), h('dd', {}, `The network fee of ${sol(5000n)}.`));
             }
             rows.push(h('dt', {}, 'Expires'), h('dd', {}, expiry(step.expiresAt)));
             const sign = signer('Sign in wallet', async () => {
@@ -212,6 +242,8 @@ export function ownerSignElement() {
                 const owner = named ?? await connectWallet(id);
                 if (owner !== tx.owner)
                     throw Object.assign(new Error('The wallet account is not the owner of this step. Nothing was signed.'), { code: 'wallet_wrong_account' });
+                if (before)
+                    await before();
                 const signedPayload = await signWalletTransaction(tx.bytes, owner, id);
                 const signed = readWire(unbase64(signedPayload) ?? new Uint8Array());
                 if (signed)
