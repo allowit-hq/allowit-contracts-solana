@@ -522,9 +522,9 @@ impl Runtime {
 
     /// A vault is present while its state is, and a Custom vault once the ledger also holds the
     /// owner's values in its check state: the owner writes them in the transactions of the
-    /// creation after the first, and the wallet pays nothing before that. Its code is the program, immutable,
-    /// and for a Custom vault also its check program. Before a Custom vault is created, its
-    /// code is also present while the owner holds the buffer with the code that the
+    /// creation after the first, and the wallet pays nothing before that. Its code is the
+    /// program, immutable, and for a Custom vault also its check program. Before a Custom vault
+    /// is created, its code is also present while the owner holds the buffer with the code that the
     /// installation names: the creation deploys the program from it, so the server has nothing
     /// left to upload. A caller uploads while the code is not present, one code transaction at
     /// a time.
@@ -867,11 +867,14 @@ impl Runtime {
                 .chain
                 .account(&staging)?
                 .filter(|account| account.owner == vault.check_program());
+            let id = vault::staging_id(&values);
             let written = held
                 .as_ref()
                 .and_then(|account| vault::staged(&account.data))
-                .filter(|(len, part)| *len == values.len() && values.starts_with(part))
-                .map_or(0, |(_, part)| part.len());
+                .filter(|(of, len, part)| {
+                    *of == id && *len == values.len() && values.starts_with(part)
+                })
+                .map_or(0, |(_, _, part)| part.len());
             if written < values.len() {
                 let end = values.len().min(written + vault::STAGED_PART);
                 let mut ixs = Vec::new();
@@ -888,6 +891,7 @@ impl Runtime {
                     }
                 }
                 ixs.push(vault.stage_check_values(
+                    &id,
                     total,
                     u16::try_from(written).expect("less than the whole length"),
                     &values[written..end],
@@ -911,7 +915,7 @@ impl Runtime {
             ));
         }
         ixs.push(if values.len() > vault::DIRECT_VALUES {
-            vault.commit_check_values()
+            vault.commit_check_values(&vault::staging_id(&values))
         } else {
             vault.set_check_values(&values)
         });
@@ -958,7 +962,8 @@ impl Runtime {
         // A transaction that only stages a part of the new values updates nothing yet: it has
         // an action of its own, so that a host does not take it for the update. The host
         // prepares the update again after it, until the step is the update itself.
-        let action = if Self::stages_a_part(&ixs) {
+        let check_program = updated.vault()?.expect("a vault document").check_program();
+        let action = if Self::stages_a_part(&ixs, &check_program) {
             STAGE_PARAMS
         } else {
             UPDATE_PARAMS
@@ -994,7 +999,7 @@ impl Runtime {
         // Values that do not fit one transaction are staged first. A staged part changes
         // nothing that a payment reads, so its transaction leaves the vault's version. The
         // last transaction moves the version and commits the staged values together.
-        if Self::stages_a_part(&ixs) {
+        if Self::stages_a_part(&ixs, &vault.check_program()) {
             return Ok(ixs);
         }
         ixs.insert(ixs.len() - 1, ix);
@@ -1003,9 +1008,10 @@ impl Runtime {
 
     /// Whether the transaction of the instructions `ixs` stages a part of a wallet's values:
     /// its last instruction is the stage, not the write or the commit.
-    pub(crate) fn stages_a_part(ixs: &[Instruction]) -> bool {
-        ixs.last()
-            .is_some_and(|ix| ix.data.first() == Some(&vault::STAGE_CHECK_VALUES))
+    pub(crate) fn stages_a_part(ixs: &[Instruction], check_program: &Address) -> bool {
+        ixs.last().is_some_and(|ix| {
+            ix.program_id == *check_program && ix.data.first() == Some(&vault::STAGE_CHECK_VALUES)
+        })
     }
 }
 

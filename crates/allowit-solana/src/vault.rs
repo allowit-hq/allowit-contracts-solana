@@ -318,13 +318,21 @@ impl Vault {
         )
         .0
     }
-    /// The owner stages `part` of the stored values of `total` bytes at `offset`. A part at
-    /// offset 0 starts the staging again; another part continues where the last one ended.
-    /// The owner funds the staging account for the whole values before the first part, in the
+    /// The owner stages `part` of the stored values of `total` bytes at `offset`, under the id
+    /// `id` of the whole values ([`staging_id`]). A part at offset 0 starts the staging again
+    /// under its id; another part continues where the last one of the same id ended. The
+    /// owner funds the staging account for the whole values before the first part, in the
     /// same transaction.
-    pub fn stage_check_values(&self, total: u16, offset: u16, part: &[u8]) -> Instruction {
+    pub fn stage_check_values(
+        &self,
+        id: &[u8; 32],
+        total: u16,
+        offset: u16,
+        part: &[u8],
+    ) -> Instruction {
         let mut data = Vec::with_capacity(1 + CHECK_STAGING_HEAD + part.len());
         data.push(STAGE_CHECK_VALUES);
+        data.extend_from_slice(id);
         data.extend_from_slice(&total.to_le_bytes());
         data.extend_from_slice(&offset.to_le_bytes());
         data.extend_from_slice(part);
@@ -339,14 +347,17 @@ impl Vault {
             ],
         )
     }
-    /// The owner commits the staged values: the check program writes them to the check state
-    /// as [`Self::set_check_values`] writes its data, closes the staging account and gives its
-    /// lamports to the owner. The owner funds the check state for its size before this
-    /// instruction in the same transaction.
-    pub fn commit_check_values(&self) -> Instruction {
+    /// The owner commits the staged values of the id `id`: the check program writes them to
+    /// the check state as [`Self::set_check_values`] writes its data, closes the staging
+    /// account and gives its lamports to the owner. It takes only a staging of that id, so
+    /// the owner's signature of the commit is for exactly the values of the id. The owner
+    /// funds the check state for its size before this instruction in the same transaction.
+    pub fn commit_check_values(&self, id: &[u8; 32]) -> Instruction {
+        let mut data = vec![COMMIT_CHECK_VALUES];
+        data.extend_from_slice(id);
         Instruction::new_with_bytes(
             self.check_program(),
-            &[COMMIT_CHECK_VALUES],
+            &data,
             vec![
                 r(self.state()),
                 ws(self.owner),
@@ -598,26 +609,37 @@ pub const STAGE_CHECK_VALUES: u8 = 1;
 pub const COMMIT_CHECK_VALUES: u8 = 2;
 /// The seed of a wallet's staging account, after the vault state's address.
 pub const CHECK_STAGING_SEED: &[u8] = b"staging";
-/// The bytes of a staging account before the values: the length of the whole values and the
-/// bytes written so far, each as `u16`.
-pub const CHECK_STAGING_HEAD: usize = 4;
+/// The bytes of a staging account before the values: the id of the staging, then the length of
+/// the whole values and the bytes written so far, each as `u16`.
+pub const CHECK_STAGING_HEAD: usize = 36;
 /// The most stored bytes of values that the owner writes with one instruction
 /// ([`Vault::set_check_values`]): they fit the creation's transaction and an update's. More
 /// are staged in parts and committed.
 pub const DIRECT_VALUES: usize = 600;
 /// The most bytes of one staged part: a part, its deposit and the owner's tag fit one packet.
-pub const STAGED_PART: usize = 800;
+pub const STAGED_PART: usize = 760;
 
-/// The staged values of the staging account bytes `data`: the length of the whole values and
-/// the part that is written so far.
-pub fn staged(data: &[u8]) -> Option<(usize, &[u8])> {
+/// The id of the staging of the stored values `values`: their SHA-256. Every part and the
+/// commit name it, and the check program commits only a staging of the id that the commit
+/// names. The owner's client signs a part or a commit only with the id of the installation's
+/// own values, so no part that the owner signed for other values is committed with them.
+pub fn staging_id(values: &[u8]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(values).into()
+}
+
+/// The staged values of the staging account bytes `data`: the id of the staging, the length of
+/// the whole values and the part that is written so far.
+pub fn staged(data: &[u8]) -> Option<([u8; 32], usize, &[u8])> {
     let head = data.get(..CHECK_STAGING_HEAD)?;
-    let total = usize::from(u16::from_le_bytes([head[0], head[1]]));
-    let written = usize::from(u16::from_le_bytes([head[2], head[3]]));
+    let id: [u8; 32] = head[..32].try_into().ok()?;
+    let total = usize::from(u16::from_le_bytes([head[32], head[33]]));
+    let written = usize::from(u16::from_le_bytes([head[34], head[35]]));
     if written > total || data.len() != CHECK_STAGING_HEAD + total {
         return None;
     }
     Some((
+        id,
         total,
         &data[CHECK_STAGING_HEAD..CHECK_STAGING_HEAD + written],
     ))

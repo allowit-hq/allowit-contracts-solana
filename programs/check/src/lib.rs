@@ -21,7 +21,7 @@
 //! The owner's values are not in the program: the code is built from the source alone. They are
 //! in the wallet's check state, the account of this program at the address that the vault
 //! derives from its state account and passes on every payment. Only this program writes that
-//! account, and only by its owner's [`set_values`] or [`commit_values`]. A program is
+//! account, and only by the wallet owner's [`set_values`] or [`commit_values`]. A program is
 //! not called in the slot of its deployment, so the owner writes the values in a transaction
 //! after the wallet's creation. Until then the wallet pays nothing: a check without the values
 //! of this wallet is refused.
@@ -30,7 +30,10 @@
 //! the wallet's staging account ([`stage_values`]), an account of this program that no check
 //! reads, and then commits them ([`commit_values`]): the commit writes the staged values to the
 //! check state as [`set_values`] writes its data, in one instruction, and closes the staging
-//! account. The values that a check reads change only by a whole write.
+//! account. The values that a check reads change only by a whole write. Every part and the
+//! commit name one id of 32 bytes, which the owner's client derives from the whole values: a
+//! commit takes only a staging of its own id, so a part that the owner signed for other values
+//! never reaches the check state through it.
 use allowit::{
     Address, AllowitArgs, AllowitContext, AllowitEnv, AllowitMap, AllowitOperation, AllowitParams,
     AllowitRequest, AllowitStandardState, AllowitTier,
@@ -52,9 +55,11 @@ const STAGE_VALUES: u8 = 1;
 const COMMIT_VALUES: u8 = 2;
 /// The seed of the wallet's staging account, after the vault state's address.
 const STAGING_SEED: &[u8] = b"staging";
-/// A staging account: the length of the whole values and the bytes written so far, each as
-/// `u16`; then the values.
-const STAGING_HEAD: usize = 4;
+/// The bytes of the id that every part of one staging and its commit name.
+const STAGING_ID: usize = 32;
+/// A staging account: the id of the staging; the length of the whole values and the bytes
+/// written so far, each as `u16`; then the values.
+const STAGING_HEAD: usize = STAGING_ID + 4;
 /// The first byte of a check state that this program wrote.
 const VALUES_LAYOUT: u8 = 2;
 /// A check state: its layout byte, the vault state's address and the length of the stored
@@ -99,7 +104,7 @@ fn process_instruction(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) 
     match data.split_first() {
         Some((&SET_VALUES, values)) => set_values(program, accounts, values),
         Some((&STAGE_VALUES, part)) => stage_values(program, accounts, part),
-        Some((&COMMIT_VALUES, [])) => commit_values(program, accounts),
+        Some((&COMMIT_VALUES, id)) => commit_values(program, accounts, id),
         _ => check(program, accounts, data),
     }
 }
@@ -217,11 +222,12 @@ fn allocate<'a>(
 /// The owner stages a part of the values of the wallet `vault`.
 ///
 /// Accounts: the vault's state, the owner (signer), the staging account (writable) and the
-/// System program. The data after the first byte is the length of the whole values and the
-/// offset of this part, each as `u16`, and the part. A part at offset 0 starts the staging
-/// again, whatever the account held; another part continues exactly where the last one
-/// ended. The owner funds the staging account for the whole values before the first part, in
-/// the same transaction. Nothing here is read by a check.
+/// System program. The data after the first byte is the id of the staging, the length of the
+/// whole values and the offset of this part, each as `u16`, and the part. A part at offset 0
+/// starts the staging again under its id, whatever the account held; another part continues
+/// exactly where the last one of the same id ended. The owner funds the staging account for
+/// the whole values before the first part, in the same transaction. Nothing here is read by
+/// a check.
 fn stage_values(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     let [vault, owner, staging, system] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -232,8 +238,10 @@ fn stage_values(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Prog
         return Err(bad);
     }
     let (head, part) = data.split_at(STAGING_HEAD);
-    let total = usize::from(u16::from_le_bytes([head[0], head[1]]));
-    let offset = usize::from(u16::from_le_bytes([head[2], head[3]]));
+    // The id and the whole length, as the account keeps them, and the offset of this part.
+    let (kept, at) = head.split_at(STAGING_ID + 2);
+    let total = usize::from(u16::from_le_bytes([kept[STAGING_ID], kept[STAGING_ID + 1]]));
+    let offset = usize::from(u16::from_le_bytes([at[0], at[1]]));
     let end = offset + part.len();
     if part.is_empty() || end > total {
         return Err(bad);
@@ -265,19 +273,20 @@ fn stage_values(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Prog
         }
         let mut staged = staging.try_borrow_mut_data()?;
         staged.fill(0);
-        staged[..2].copy_from_slice(&head[..2]);
+        staged[..kept.len()].copy_from_slice(kept);
     } else if staging.owner != program {
         return Err(ProgramError::UninitializedAccount);
     }
     let mut staged = staging.try_borrow_mut_data()?;
+    let written = STAGING_ID + 2;
     if staged.len() != len
-        || staged[..2] != head[..2]
-        || usize::from(u16::from_le_bytes([staged[2], staged[3]])) != offset
+        || staged[..written] != *kept
+        || usize::from(u16::from_le_bytes([staged[written], staged[written + 1]])) != offset
     {
         return Err(ProgramError::InvalidAccountData);
     }
     staged[STAGING_HEAD + offset..STAGING_HEAD + end].copy_from_slice(part);
-    staged[2..4].copy_from_slice(&(end as u16).to_le_bytes());
+    staged[written..STAGING_HEAD].copy_from_slice(&(end as u16).to_le_bytes());
     Ok(())
 }
 
@@ -285,10 +294,11 @@ fn stage_values(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Prog
 /// state as [`set_values`] writes its data, and the staging account closes.
 ///
 /// Accounts: the vault's state, the owner (signer, writable), the check state (writable), the
-/// System program and the staging account (writable). The staging must hold the whole values.
+/// System program and the staging account (writable). The data after the first byte is the id
+/// of the staging. The staging must be of that id and hold the whole values.
 /// The owner funds the check state for its size before this instruction in the same
 /// transaction, and takes the lamports of the staging account.
-fn commit_values(program: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+fn commit_values(program: &Pubkey, accounts: &[AccountInfo], id: &[u8]) -> ProgramResult {
     let [vault, owner, check_state, system, staging] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -301,8 +311,10 @@ fn commit_values(program: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         let staged = staging.try_borrow_data()?;
         let bad = ProgramError::InvalidAccountData;
         let head = staged.get(..STAGING_HEAD).ok_or(bad.clone())?;
-        // Every part is written: the bytes written are the whole values.
-        if head[..2] != head[2..4] {
+        // The staging is the one that this commit names, and every part of it is written: the
+        // bytes written are the whole values.
+        let (of, lengths) = head.split_at(STAGING_ID);
+        if of != id || lengths[..2] != lengths[2..] {
             return Err(bad);
         }
         staged[STAGING_HEAD..].to_vec()

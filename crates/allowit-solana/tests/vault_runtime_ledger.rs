@@ -2967,7 +2967,11 @@ fn a_stopped_staging_goes_on_and_other_values_start_it_again() {
         let stored = vault::check_values(&d.f.config.params).unwrap();
         assert_eq!(
             vault::staged(&staged.data),
-            Some((stored.len(), &stored[..vault::STAGED_PART]))
+            Some((
+                vault::staging_id(&stored),
+                stored.len(),
+                &stored[..vault::STAGED_PART]
+            ))
         );
         assert_eq!(values_on_the_ledger(&d.f), None);
         assert!(!d.f.runtime.resources(&server.i).unwrap().wallet_present);
@@ -3033,13 +3037,21 @@ fn the_check_program_takes_staged_values_only_whole_and_only_from_the_owner() {
             payer,
         )
     };
-    let stage = |offset: usize, end: usize| {
+    let id = vault::staging_id(&stored);
+    // Another id: the one of other values of the same length.
+    let other_id = vault::staging_id(&stored.iter().rev().copied().collect::<Vec<_>>());
+    let stage_of = |id: &[u8; 32], offset: usize, end: usize| {
         f.vault
-            .stage_check_values(total, offset as u16, &stored[offset..end])
+            .stage_check_values(id, total, offset as u16, &stored[offset..end])
     };
+    let stage = |offset: usize, end: usize| stage_of(&id, offset, end);
     let staged_now = || {
-        account_on_the_ledger(&f, &staging)
-            .and_then(|held| vault::staged(&held.data).map(|(len, part)| (len, part.to_vec())))
+        account_on_the_ledger(&f, &staging).and_then(|held| {
+            vault::staged(&held.data).map(|(of, len, part)| {
+                assert_eq!(of, id);
+                (len, part.to_vec())
+            })
+        })
     };
     // Another key than the owner's stages nothing.
     let mut by_server = stage(0, half);
@@ -3057,7 +3069,8 @@ fn the_check_program_takes_staged_values_only_whole_and_only_from_the_owner() {
         &f.owner
     ));
     let mut long = stage(0, half);
-    long.data[1..3].copy_from_slice(&((half - 1) as u16).to_le_bytes());
+    // The whole length follows the first byte and the id.
+    long.data[33..35].copy_from_slice(&((half - 1) as u16).to_le_bytes());
     assert!(!try_send(
         &f.chain,
         &[fund_staging(&f.owner), long],
@@ -3073,8 +3086,15 @@ fn the_check_program_takes_staged_values_only_whole_and_only_from_the_owner() {
     assert_eq!(staged_now(), Some((stored.len(), stored[..half].to_vec())));
     // Nothing is committed before the staging is whole, and a part that leaves a gap is
     // refused.
-    let commit = || vec![fund_state(&f.owner), f.vault.commit_check_values()];
+    let commit_of = |id: &[u8; 32]| vec![fund_state(&f.owner), f.vault.commit_check_values(id)];
+    let commit = || commit_of(&id);
     assert!(!try_send(&f.chain, &commit(), &f.owner));
+    // A part of another id continues no staging of this one.
+    assert!(!try_send(
+        &f.chain,
+        &[stage_of(&other_id, half, stored.len())],
+        &f.owner
+    ));
     assert!(!try_send(
         &f.chain,
         &[stage(half + 1, stored.len())],
@@ -3085,6 +3105,14 @@ fn the_check_program_takes_staged_values_only_whole_and_only_from_the_owner() {
     assert_eq!(staged_now(), Some((stored.len(), stored[..1].to_vec())));
     assert!(try_send(&f.chain, &[stage(1, stored.len())], &f.owner));
     assert_eq!(staged_now(), Some((stored.len(), stored.clone())));
+    assert_eq!(values_on_the_ledger(&f), None);
+    // A commit takes only the staging that it names: the owner's signature of a commit is for
+    // the values of its id, whatever parts reached the account before it. A commit without an
+    // id is no commit.
+    assert!(!try_send(&f.chain, &commit_of(&other_id), &f.owner));
+    let mut bare = commit();
+    bare[1].data.truncate(1);
+    assert!(!try_send(&f.chain, &bare, &f.owner));
     assert_eq!(values_on_the_ledger(&f), None);
     // The server commits nothing.
     let mut by_server = commit();
@@ -3254,7 +3282,9 @@ fn a_wallet_of_the_papers_sample_pays_and_refuses_on_the_ledger() {
 /// An update of an installed Custom wallet to values that do not fit one transaction: the owner
 /// first stages the parts, in steps that are not the update and move no version, and the
 /// wallet pays on with its earlier values. The last step is the update: it moves the version
-/// and commits the staged values together.
+/// and commits the staged values together. It commits only the values that the owner signed it
+/// for: where parts of other values reach the staging account before it, it fails and moves
+/// nothing.
 #[test]
 fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
     use allowit_solana::vault_runtime::{STAGE_PARAMS, UPDATE_PARAMS};
@@ -3323,8 +3353,17 @@ fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
     };
     let mut approved = f.config.clone();
     approved.params = changes.clone();
+    // Other values of the same length, which the owner signed parts for at another time: a
+    // server that kept those transactions back can send them again.
+    let mut abandoned = changes.clone();
+    for at in 0..8 {
+        abandoned.insert(format!("note_{at}"), note("x".repeat(100)));
+    }
+    let abandoned = vault::check_values(&abandoned).unwrap();
+    assert_eq!(abandoned.len(), stored.len());
+    let mut replayed = false;
     let mut actions = Vec::new();
-    for round in 0..5u8 {
+    for round in 0..8u8 {
         let step = f
             .runtime
             .prepare_params_update(&i, &update, 10_000, NOW)
@@ -3340,6 +3379,35 @@ fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
         )
         .unwrap();
         actions.push(info.action.clone());
+        if info.action == UPDATE_PARAMS && !replayed {
+            // The update is prepared and checked. Before it is sent, the parts of the
+            // abandoned values reach the staging account, whole. The update commits only the
+            // staging of the values that it names: it fails, the version stays, and the
+            // wallet keeps its earlier values.
+            replayed = true;
+            let id = vault::staging_id(&abandoned);
+            let total = abandoned.len() as u16;
+            for (from, to) in [
+                (0, vault::STAGED_PART),
+                (vault::STAGED_PART, abandoned.len()),
+            ] {
+                let part =
+                    f.vault
+                        .stage_check_values(&id, total, from as u16, &abandoned[from..to]);
+                assert!(try_send(&f.chain, &[part], &f.owner));
+            }
+            let signed = owner_signs(&f, &step);
+            let _ = f.runtime.broadcast_owner(&signed, None, NOW);
+            assert_eq!(
+                account_on_the_ledger(&f, &f.vault.check_staging())
+                    .and_then(|held| vault::staged(&held.data).map(|(of, _, _)| of)),
+                Some(id)
+            );
+            assert_eq!(f.state().version, 0);
+            assert_eq!(values_on_the_ledger(&f), Some(first.clone()));
+            // The rail stages the approved values again from the start.
+            continue;
+        }
         assert_eq!(owner_step(&f, &step), Status::Confirmed);
         if info.action == UPDATE_PARAMS {
             break;
@@ -3353,7 +3421,17 @@ fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
             assert_eq!(pay(&i, 1, 2), Status::Confirmed);
         }
     }
-    assert_eq!(actions, [STAGE_PARAMS, STAGE_PARAMS, UPDATE_PARAMS]);
+    assert_eq!(
+        actions,
+        [
+            STAGE_PARAMS,
+            STAGE_PARAMS,
+            UPDATE_PARAMS,
+            STAGE_PARAMS,
+            STAGE_PARAMS,
+            UPDATE_PARAMS
+        ]
+    );
     assert_eq!(f.state().version, 1);
     assert_eq!(values_on_the_ledger(&f), Some(stored));
     assert!(account_on_the_ledger(&f, &f.vault.check_staging()).is_none());

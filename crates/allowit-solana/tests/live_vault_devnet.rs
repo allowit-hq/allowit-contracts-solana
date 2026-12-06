@@ -639,7 +639,10 @@ fn a_custom_vault_is_deployed_from_the_servers_buffer_and_pays_on_devnet() {
     println!("the server sent {sent} transactions");
     // A run that goes on after the owner's first transaction finds the program on the ledger
     // and the buffer spent.
-    let resumed = retry(|| runtime.resources(&installed)).code_present;
+    let resumed = {
+        use allowit_solana::runtime::Chain as _;
+        retry(|| ledger.program(&v.check_program())).is_some()
+    };
     if !resumed {
         let held = retry(|| runtime_buffer(&ledger, &buffer_at));
         assert_eq!(held.authority, Some(key(&owner)));

@@ -133,38 +133,44 @@ A program is not called in the slot of its deployment. So the creation of a Cust
 transactions of the owner: the first deploys the check program and creates the vault with its first deposit, and
 the next writes the values. Between them the wallet pays nothing: the check program refuses a check without the
 values of its wallet, and the rail prepares no payment and reads the wallet as not present. An update of the
-values is one transaction that also moves the vault to its next version (UpdatePolicy), so a payment that was
-prepared with the earlier values does not run with the new ones.
+values moves the vault to its next version (UpdatePolicy) in the transaction that writes or commits them, so a
+payment that was prepared with the earlier values does not run with the new ones. Larger values take
+transactions before that one, which stage them (below).
 
 The owner writes values of at most 600 stored bytes with the one instruction above: the ledger test holds that at
 least 750 bytes fit the second transaction of the creation, and at least 600 an update. Larger values do not fit
 one transaction, so the owner stages them in parts and commits them. The staging account of a wallet is the
-account of the check program at `find_program_address([state, "staging"], check_program)`. It holds the length of
-the whole values and the bytes written so far, each as `u16`, and then the values. No check reads it.
+account of the check program at `find_program_address([state, "staging"], check_program)`. It holds the id of the
+staging (32 bytes), the length of the whole values and the bytes written so far, each as `u16`, and then the
+values. No check reads it. The id of a staging is the SHA-256 of the whole stored values. The program does not
+compute it: it takes a part only with the id of the staging that the part continues, and a commit only for a
+staging of the id that the commit names. The owner's client signs a part or a commit only with the id of the
+values that the owner approved. So a part that the owner once signed for other values, sent again later, starts
+or continues a staging of another id, which the commit of the approved values refuses.
 
-- Stage, first data byte 1: the length of the whole values and the offset of the part, each as `u16`, then the
-  part. Accounts: state PDA (read-only), owner (signer), staging account (writable), System. A part at offset 0
-  starts the staging again, whatever the account held. Another part must start where the last one ended. The
-  owner funds the staging account for the whole values before the first part, in the same transaction. The rail
-  stages at most 800 bytes a transaction.
-- Commit, first data byte 2 and no more data. Accounts: state PDA (read-only), owner (signer, writable), check
-  state (writable), System, staging account (writable). The staging account must hold the whole values. The
-  program writes them to the check state as the one instruction above writes its data, closes the staging account
-  and gives its lamports to the owner. The owner funds the check state before the commit, in the same
-  transaction.
+- Stage, first data byte 1: the id, then the length of the whole values and the offset of the part, each as
+  `u16`, then the part. Accounts: state PDA (read-only), owner (signer), staging account (writable), System. A
+  part at offset 0 starts the staging again under its id, whatever the account held. Another part must name the
+  id of the staging and start where its last part ended. The owner funds the staging account for the whole
+  values before the first part, in the same transaction. The rail stages at most 760 bytes a transaction.
+- Commit, first data byte 2, then the id. Accounts: state PDA (read-only), owner (signer, writable), check
+  state (writable), System, staging account (writable). The staging account must be of that id and hold the
+  whole values. The program writes them to the check state as the one instruction above writes its data, closes
+  the staging account and gives its lamports to the owner. The owner funds the check state before the commit, in
+  the same transaction.
 
 The program takes both only from the owner that the vault's state names. The values that a check reads change
 only by a whole write, so a wallet whose values are staged and not committed still pays nothing after its
 creation. The rail reads the staging account to find the part that is due: the one after the bytes that the
-account holds of exactly the installation's values, from the start when it holds none or holds other bytes. The
+account holds of exactly the installation's values, from the start when it holds none or holds other bytes.
+
 An update to values of more than 600 stored bytes is several transactions too. The rail first prepares the
-transactions that stage the parts, each as an owner step with the action `stage_params`: they move no version, and
-the wallet pays on with its earlier values. The step after the last part has the action `update_params`: it moves
-the vault to its next version (UpdatePolicy) and commits the staged values in one transaction. A host prepares the
-update again after each `stage_params` step and records the update only for `update_params`. Only a commit closes
-a staging account. Where the owner stages parts and then
-installs values that fit the one instruction, the staging account stays with its deposit until the owner stages
-and commits again.
+transactions that stage the parts, each as an owner step with the action `stage_params`: they move no version,
+and the wallet pays on with its earlier values. The step after the last part has the action `update_params`: it
+moves the vault to its next version (UpdatePolicy) and commits the staged values in one transaction. A host
+prepares the update again after each `stage_params` step and records the update only for `update_params`. Only
+a commit closes a staging account. Where the owner stages parts and then installs values that fit the one
+instruction, the staging account stays with its deposit until the owner stages and commits again.
 
 ## Build of a check program
 The check program of a Custom wallet is the crate `programs/check` with the on-chain part of the owner's policy
