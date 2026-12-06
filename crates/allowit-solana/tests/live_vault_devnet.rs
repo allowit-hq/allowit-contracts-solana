@@ -233,11 +233,29 @@ fn installation_of(
             source: SOURCE.into(),
             source_hash: String::new(),
             module_digest: code_hash.into(),
-            params: [(
-                "payment_limit".to_string(),
-                PolicyValue(AllowitValue::Int(i128::from(USDC / 10))),
-            )]
-            .into(),
+            params: match tier {
+                // The values that the check program of `sbf-tests/programs/authored-policy`
+                // reads from the wallet's check state: the day's two limits and the cap of
+                // one payment. The installation's own source reads `payment_limit`.
+                Tier::Custom => [
+                    ("payment_limit", 5 * USDC),
+                    ("daily_spending_limit", 5 * USDC),
+                    ("daily_volume_limit", 6 * USDC),
+                    ("payment_cap", 3 * USDC),
+                ]
+                .map(|(key, units)| {
+                    (
+                        key.to_string(),
+                        PolicyValue(AllowitValue::Int(i128::from(units))),
+                    )
+                })
+                .into(),
+                _ => [(
+                    "payment_limit".to_string(),
+                    PolicyValue(AllowitValue::Int(i128::from(USDC / 10))),
+                )]
+                .into(),
+            },
         },
         policy_instance: Sha256::digest(format!("live-vault-{run}")).into(),
         tier,
@@ -486,20 +504,23 @@ fn send(
 }
 
 /// A Custom wallet's deployment and first payments on Solana Devnet, through the rail's runtime
-/// only: `ALLOWIT_LIVE_CHECK_PROGRAM` names the built check program, the `daily-limits` fixture
-/// of `sbf-tests/programs/custom-policy` (at most 5 USDC a day). The owner needs 7 Devnet USDC
-/// and about 0.4 SOL: the program's deposit, about 0.18 SOL for the fixture's 70,560 bytes on
-/// 2026-12-06, stays on the ledger for good, since the program is immutable, and the server's
-/// deposit for the buffer returns to it.
+/// only: `ALLOWIT_LIVE_CHECK_PROGRAM` names the built check program of
+/// `sbf-tests/programs/authored-policy` (`authored_policy.so`: at most 5 USDC a day and 3 USDC a
+/// payment, from the owner's values in the wallet's check state). The owner needs 7 Devnet USDC
+/// and about 0.5 SOL: the program's deposit stays on the ledger for good, since the program is
+/// immutable, and so does the small deposit of the check state; the server's deposit for the
+/// buffer returns to it. A program that keeps its values in its code, such as the fixtures of
+/// `sbf-tests/programs/custom-policy`, does not pass this test: it takes no write of the values.
 ///
 /// The server, a key that derives from the owner's seed, installs the wallet, creates the
-/// buffer, writes the code in about seventy transactions and hands the buffer to the owner. The
-/// owner creates the wallet with 7 USDC in one transaction that deploys the program from the
-/// buffer, makes it immutable and returns the buffer's deposit to the server. The agent and the
-/// server pay 3 USDC back to the owner through the check program; 3 USDC more are over the
-/// day's 5, so the check program refuses them in the RPC's simulation and the payment lapses.
-/// The owner closes the wallet and every token returns. The run is not repeated for a wallet:
-/// each run is a new policy instance and a new program.
+/// buffer, writes the code in about ninety transactions and hands the buffer to the owner. The
+/// owner creates the wallet with 7 USDC in two transactions. The first deploys the program
+/// from the buffer, makes it immutable, returns the buffer's deposit to the server and creates
+/// the vault; the wallet is not present yet. The second writes the owner's values to the check
+/// state. The agent and the server pay 3 USDC back to the owner through the check program;
+/// 3 USDC more are over the day's 5, so the check program refuses them in the RPC's simulation
+/// and the payment lapses. The owner closes the wallet and every token returns. The run is not
+/// repeated for a wallet: each run is a new policy instance and a new program.
 #[test]
 #[ignore = "live: needs ALLOWIT_LIVE_RPC, ALLOWIT_LIVE_OWNER_SEED and ALLOWIT_LIVE_CHECK_PROGRAM; leaves the deposit of an immutable program on the ledger"]
 fn a_custom_vault_is_deployed_from_the_servers_buffer_and_pays_on_devnet() {
@@ -602,23 +623,25 @@ fn a_custom_vault_is_deployed_from_the_servers_buffer_and_pays_on_devnet() {
         server_start - server_uploaded
     );
 
-    // The owner's one transaction: the program account, the deployment, no upgrade authority,
+    // The owner's first transaction: the program account, the deployment, no upgrade authority,
     // the deposit back to the server, the vault, 7 USDC.
     let owner_before = lamports(&key(&owner));
-    let create = retry(|| {
-        runtime.prepare_owner(
-            &installed,
-            OwnerAction::Create {
-                wasm: code.clone(),
-                units: i128::from(7 * USDC),
-                fee_asset_units: 0,
-            },
-            10_000,
-            now(),
-        )
-    });
+    let prepare_creation = || {
+        retry(|| {
+            runtime.prepare_owner(
+                &installed,
+                OwnerAction::Create {
+                    wasm: code.clone(),
+                    units: i128::from(7 * USDC),
+                    fee_asset_units: 0,
+                },
+                10_000,
+                now(),
+            )
+        })
+    };
     assert_eq!(
-        owner_step(&runtime, &owner, &create, "create"),
+        owner_step(&runtime, &owner, &prepare_creation(), "create"),
         Status::Confirmed
     );
     assert_eq!(lamports(&key(&server)), server_uploaded + buffer_lamports);
@@ -627,8 +650,24 @@ fn a_custom_vault_is_deployed_from_the_servers_buffer_and_pays_on_devnet() {
         owner_before - lamports(&key(&owner))
     );
     assert_eq!(tokens(&ledger, &v.token_account()), 7 * USDC);
-    assert!(retry(|| runtime.resources(&installed)).code_present);
     assert!(retry(|| runtime.check_buffer_upload(&config, &code)).is_empty());
+    // The ledger holds the program and the vault and not yet the owner's values: the wallet is
+    // not present, and the creation goes on with the owner's second transaction, which writes
+    // them through the program that the first one deployed. It moves no tokens.
+    let resources = retry(|| runtime.resources(&installed));
+    assert!(resources.code_present && !resources.wallet_present);
+    let owner_between = lamports(&key(&owner));
+    assert_eq!(
+        owner_step(&runtime, &owner, &prepare_creation(), "write the values"),
+        Status::Confirmed
+    );
+    println!(
+        "the values cost the owner {} lamports, the deposit of the check state {} among them",
+        owner_between - lamports(&key(&owner)),
+        lamports(&v.check_state())
+    );
+    assert_eq!(tokens(&ledger, &v.token_account()), 7 * USDC);
+    assert!(retry(|| runtime.resources(&installed)).wallet_present);
 
     // The server imports it as the owner consented to its source.
     let payload = consent_payload(

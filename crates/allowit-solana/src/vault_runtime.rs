@@ -790,7 +790,7 @@ impl Runtime {
     /// The owner's instructions that write the values of the Custom installation `config` to the
     /// check state of `vault`: the deposit of the check state for its new size, which the owner
     /// pays, when the account holds less, and then the write. The write is the last instruction.
-    fn check_values_write(
+    pub(crate) fn check_values_write(
         &self,
         config: &WalletConfig,
         vault: &vault::Vault,
@@ -850,25 +850,37 @@ impl Runtime {
             .checked_add(1)
             .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
         let updated = config::with_params_of(config, update)?;
+        let ixs = self.params_update_instructions(config, &updated, next)?;
+        self.vault_owner_packet(config, "update_params", ixs, now)
+    }
+
+    /// The owner's instructions that move the vault of `config` to the version `next` with the
+    /// params of `updated`, the same installation with other values. A Standard vault stores
+    /// them itself. A Custom vault stores no values: its check program reads them from the
+    /// wallet's check state, which only the owner writes, through the check program. The same
+    /// transaction moves the vault to its next version, as the update of another vault does,
+    /// so a payment that was prepared with the earlier values does not run with the new ones.
+    pub(crate) fn params_update_instructions(
+        &self,
+        config: &WalletConfig,
+        updated: &WalletConfig,
+        next: u32,
+    ) -> Result<Vec<Instruction>> {
         let vault = updated.vault()?.expect("a vault document");
         let roles = updated.roles()?;
         let ix = vault.update_policy(next, &roles.agent, &roles.server, &updated.stored_policy()?);
         if config.kind() != WalletKind::Custom {
-            return self.vault_owner_packet(config, "update_params", vec![ix], now);
+            return Ok(vec![ix]);
         }
-        // A Custom vault stores no values. Its check program reads them from the wallet's check
-        // state, which only the owner writes, through the check program. The same transaction
-        // moves the vault to its next version, as the update of another vault does, so a
-        // payment that was prepared with the earlier values does not run with the new ones.
         self.check_program_ready(config)?;
         if self.check_values_held(config)?.is_none() {
             return Err(Error::usage(
                 "The wallet's creation is not complete: the owner has not written its values to the ledger yet",
             ));
         }
-        let mut ixs = self.check_values_write(&updated, &vault)?;
+        let mut ixs = self.check_values_write(updated, &vault)?;
         ixs.insert(ixs.len() - 1, ix);
-        self.vault_owner_packet(config, "update_params", ixs, now)
+        Ok(ixs)
     }
 }
 
