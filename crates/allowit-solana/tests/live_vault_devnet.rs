@@ -49,6 +49,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SYSTEM_PROGRAM: Address = address!("11111111111111111111111111111111");
 const USDC: u64 = 1_000_000;
+/// The sample policy of `programs/check`, which `authored_policy.so` is built from.
+const CHECK_SOURCE: &str = include_str!("../../../programs/check/policy/policy.rs");
 const SOURCE: &str = "use allowit::prelude::*;
 pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])?;
@@ -230,18 +232,23 @@ fn installation_of(
             server: server.identity().into(),
             asset: USDC_DEVNET.into(),
             asset_symbol: "USDC".into(),
-            source: SOURCE.into(),
+            source: match tier {
+                // The policy that the check program was built from: its state keys size the
+                // wallet's check state.
+                Tier::Custom => CHECK_SOURCE.into(),
+                _ => SOURCE.into(),
+            },
             source_hash: String::new(),
             module_digest: code_hash.into(),
             params: match tier {
                 // The values that the check program of `programs/check`, with its sample policy,
-                // reads from the wallet's check state: the day's two limits and the cap of
-                // one payment. The installation's own source reads `payment_limit`.
+                // reads from the wallet's check state: the day's two limits, the cap of one
+                // payment and the most payments of a day.
                 Tier::Custom => [
-                    ("payment_limit", 5 * USDC),
                     ("daily_spending_limit", 5 * USDC),
                     ("daily_volume_limit", 6 * USDC),
                     ("payment_cap", 3 * USDC),
+                    ("day_payments", 3),
                 ]
                 .map(|(key, units)| {
                     (
@@ -505,11 +512,12 @@ fn send(
 
 /// A Custom wallet's deployment and first payments on Solana Devnet, through the rail's runtime
 /// only: `ALLOWIT_LIVE_CHECK_PROGRAM` names the built check program of `programs/check` with
-/// its sample policy (`authored_policy.so`: at most 5 USDC a day and 3 USDC a payment, from
-/// the owner's values in the wallet's check state). The owner needs 7 Devnet USDC
-/// and about 0.5 SOL: the program's deposit stays on the ledger for good, since the program is
-/// immutable, and so does the small deposit of the check state; the server's deposit for the
-/// buffer returns to it. A program that keeps its values in its code, such as the fixtures of
+/// its sample policy (`authored_policy.so`: at most 5 USDC a day, 3 USDC a payment and 3
+/// payments a day, from the owner's values in the wallet's check state; it keeps the day's
+/// count and the largest payment there). The owner needs 7 Devnet USDC and about 0.6 SOL: the
+/// program's deposit, about 0.27 SOL for 102,632 bytes at the Devnet rent of 2026-12-07, stays
+/// on the ledger for good, since the program is immutable, and so does the small deposit of the
+/// check state; the server's deposit for the buffer, which the owner lends it, returns. A program that keeps its values in its code, such as the fixtures of
 /// `sbf-tests/programs/custom-policy`, does not pass this test: it takes no write of the values.
 ///
 /// The server, a key that derives from the owner's seed, installs the wallet, creates the

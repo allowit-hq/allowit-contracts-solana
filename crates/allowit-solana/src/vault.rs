@@ -555,8 +555,9 @@ pub const CHECK_STATE_HEAD: usize = 35;
 pub const MAX_STATE_VALUE: usize = 64;
 /// The most state keys that a check program keeps.
 pub const MAX_KEPT_KEYS: usize = 8;
-/// The most bytes of a check state: the head, the values of one transaction and the room of
-/// eight state keys of 32 bytes.
+/// The most bytes of a check state that the rail writes and reads. The head, the kept state's
+/// two lengths and the room of eight keys of 32 bytes are 879 bytes, so the values of one
+/// transaction fit beside them; [`check_state_len`] refuses what does not.
 pub const MAX_CHECK_STATE: usize = 2_048;
 
 /// The state keys that the check program of the policy `source` keeps on chain, in key order,
@@ -583,17 +584,24 @@ pub fn kept_keys(source: &str) -> Result<Vec<(String, bool)>> {
 /// The bytes of the check state of a wallet of the policy `source` that holds `values` stored
 /// bytes of the owner's values: the head, the values, and the room of the policy's kept state.
 pub fn check_state_len(source: &str, values: usize) -> Result<usize> {
-    let room: usize = kept_keys(source)?
-        .iter()
-        .map(|(key, _)| 1 + key.len() + 8 + MAX_STATE_VALUE)
-        .sum();
-    let len = CHECK_STATE_HEAD + values + 2 + 2 + room;
+    let keys = kept_keys(source)?;
+    let len = CHECK_STATE_HEAD + values + 2 + kept_room(keys.iter().map(|(key, _)| key.as_str()));
     if len > MAX_CHECK_STATE {
         return Err(Error::usage(format!(
             "The wallet's values and state need {len} bytes of check state; the rail holds at most {MAX_CHECK_STATE}"
         )));
     }
     Ok(len)
+}
+
+/// The bytes of the stored form of the kept state of the state keys `keys` with every key
+/// present and every value at its bound: the room that a check program allocates for it, after
+/// the kept state's length.
+pub fn kept_room<'a>(keys: impl IntoIterator<Item = &'a str>) -> usize {
+    2 + keys
+        .into_iter()
+        .map(|key| 1 + key.len() + 8 + MAX_STATE_VALUE)
+        .sum::<usize>()
 }
 
 /// The owner's values and the policy's kept state of the check state bytes `data` of the vault
@@ -615,7 +623,8 @@ pub fn check_state_parts<'a>(data: &'a [u8], state: &Address) -> Option<(&'a [u8
 /// The kept state of its stored form `kept`: each state key with the last second of its window
 /// (0 for a lasting key) and its value. The form is the check program's: `count: u16`, then the
 /// entries in ascending key order, each `key length: u8`, the key, the end as `u64` and a
-/// stored value ([`check_values`]).
+/// stored value ([`check_values`]) of at most [`MAX_STATE_VALUE`] bytes. As the check program,
+/// it reads nothing from bytes that are not that form.
 pub fn kept_state(kept: &[u8]) -> Option<BTreeMap<String, (u64, AllowitValue)>> {
     let mut rest = kept;
     let count = u16::from_le_bytes(take(&mut rest, 2)?.try_into().ok()?);
@@ -626,11 +635,17 @@ pub fn kept_state(kept: &[u8]) -> Option<BTreeMap<String, (u64, AllowitValue)>> 
     for _ in 0..count {
         let len = usize::from(take(&mut rest, 1)?[0]);
         let key = std::str::from_utf8(take(&mut rest, len)?).ok()?.to_owned();
-        if out.last_key_value().is_some_and(|(last, _)| *last >= key) {
+        let symbol = (1..=32).contains(&key.len())
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !symbol || out.last_key_value().is_some_and(|(last, _)| *last >= key) {
             return None;
         }
         let end = u64::from_le_bytes(take(&mut rest, 8)?.try_into().ok()?);
+        let before = rest.len();
         let value = get_check_value(&mut rest, 0)?;
+        if before - rest.len() > MAX_STATE_VALUE || allowit_core::check_value(&value).is_err() {
+            return None;
+        }
         out.insert(key, (end, value));
     }
     rest.is_empty().then_some(out)

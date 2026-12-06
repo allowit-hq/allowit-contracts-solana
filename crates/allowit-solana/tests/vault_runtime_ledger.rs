@@ -1452,6 +1452,62 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
     assert_eq!(f.balance(&f.payee), 7 * TOKEN);
 }
 
+/// The rail sizes a check state as the check program allocates it, and reads the kept state as
+/// the program writes it: the bounds and the room are the on-chain binding's own.
+#[test]
+fn the_rail_sizes_and_reads_a_check_state_as_the_check_program_does() {
+    use allowit_onchain::values;
+    assert_eq!(vault::MAX_STATE_VALUE, values::MAX_STATE_VALUE);
+    assert_eq!(vault::MAX_KEPT_KEYS, values::MAX_KEPT_KEYS);
+    let source = include_str!("../../../programs/check/policy/policy.rs");
+    let keys = vault::kept_keys(source).unwrap();
+    let names = || keys.iter().map(|(key, _)| key.as_str());
+    assert_eq!(vault::kept_room(names()), values::kept_room(names()));
+    // The head, the values, the kept state's length and its room.
+    assert_eq!(
+        vault::check_state_len(source, 100).unwrap(),
+        vault::CHECK_STATE_HEAD + 100 + 2 + values::kept_room(names())
+    );
+    // What the program encodes, the rail reads; what the program would not read, neither.
+    let kept: values::Kept = vec![
+        (
+            "day_count".into(),
+            NOW + 86_399,
+            allowit_onchain::AllowitValue::Int(2),
+        ),
+        ("largest".into(), 0, allowit_onchain::AllowitValue::Int(3)),
+    ];
+    let stored = values::encode_kept(&kept).unwrap();
+    assert_eq!(
+        vault::kept_state(&stored).unwrap(),
+        BTreeMap::from([
+            (
+                "day_count".to_string(),
+                (NOW + 86_399, AllowitValue::Int(2))
+            ),
+            ("largest".to_string(), (0, AllowitValue::Int(3))),
+        ])
+    );
+    let entry = |key: &str, value: &[u8]| {
+        let mut bytes = vec![1, 0, key.len() as u8];
+        bytes.extend_from_slice(key.as_bytes());
+        bytes.extend_from_slice(&[0; 8]);
+        bytes.extend_from_slice(value);
+        bytes
+    };
+    let mut long = vec![2, 80, 0];
+    long.extend_from_slice(&[b'x'; 80]);
+    for bytes in [
+        entry("no key", &[1, 1]),
+        entry("k", &long),
+        entry("k", &[1, 2]),
+    ] {
+        assert!(vault::kept_state(&bytes).is_none());
+        assert!(values::decode_kept(&bytes).is_none());
+    }
+    assert!(vault::kept_state(&entry("k", &[1, 1])).is_some());
+}
+
 /// The stored form of a Custom wallet's values is the one that the rail's on-chain binding
 /// reads: Core checks the values first, and an address is stored only as the ledger writes it.
 #[test]

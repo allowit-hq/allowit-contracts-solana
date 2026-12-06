@@ -133,6 +133,7 @@ version = "0.1.0"
 dependencies = [
  "agave-reserved-account-keys",
  "allowit-core 0.22.0",
+ "allowit-solana-policy",
  "allowit-vault",
  "base64 0.22.1",
  "borsh",
