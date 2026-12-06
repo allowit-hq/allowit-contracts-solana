@@ -303,7 +303,7 @@ export function ownerSignElement() {
           // The code of the check program and the deposits are not in the bytes: the network must hold the reviewed
           // code, in the buffer that this step deploys or in the program that the wallet pins.
           before = async () => {
-            const refusal = await customStepRefusal(id, custom, stated, expected);
+            const refusal = await customStepRefusal(id, custom, stated, expected, step.action);
             if (refusal) throw Object.assign(new Error(`${refusal} Nothing was signed.`), {code: 'wallet_mismatch'});
           };
         } else {invalid(); return;}

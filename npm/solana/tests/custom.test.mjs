@@ -144,13 +144,14 @@ test('a step is signed only for the code and the wallet that the network holds',
     getMinimumBalanceForRentExemption: ([length]) => length === 36 ? rent : 20_000_000,
   });
   const whole = (changes = {}) => ({[custom.checkProgram]: program, [dataAt]: programData(), [vault.wallet]: state(), ...changes});
-  const refusal = (at, accounts, rent) => customStepRefusal(v.network, facts(at), installation, reviewed, ledger(accounts, rent));
+  const ACTIONS = ['create_wallet', 'create_wallet', 'create_wallet', 'create_wallet', 'create_wallet', 'create_wallet', 'update_params', 'update_params', 'stage_params'];
+  const refusal = (at, accounts, rent, action = ACTIONS[at]) => customStepRefusal(v.network, facts(at), installation, reviewed, action, ledger(accounts, rent));
 
   // A creation that deploys: the buffer is the owner's, with the reviewed code and exactly the lamports that return.
   const deploying = facts(0);
   const fits = {holder: v.owner, held: new Uint8Array(107_944)};
   const withCode = {...reviewed, codeHash: hex(sha256(fits.held))};
-  const deploy = (accounts, rent, expected = withCode) => customStepRefusal(v.network, deploying, installation, expected, ledger(accounts, rent));
+  const deploy = (accounts, rent, expected = withCode) => customStepRefusal(v.network, deploying, installation, expected, 'create_wallet', ledger(accounts, rent));
   assert.equal(await deploy({[custom.buffer]: buffer(fits)}), null);
   assert.match(await deploy({}), /has not written/);
   assert.match(await deploy({[custom.buffer]: buffer({...fits, tag: 3})}), /has not written/);
@@ -161,7 +162,16 @@ test('a step is signed only for the code and the wallet that the network holds',
   assert.match(await deploy({[custom.buffer]: buffer(fits)}, 1_141_441), /another deposit/);
 
   // Every other step: the program at the wallet's own address, immutable, with the reviewed code.
-  for (const at of [1, 2, 5, 6, 8]) assert.equal(await refusal(at, whole()), null, `step ${at}`);
+  // The check state with the owner's values: an account of the check program.
+  const values = {[custom.checkState]: account(custom.checkProgram, new Uint8Array(300))};
+  for (const at of [1, 2, 3, 4, 5]) assert.equal(await refusal(at, whole()), null, `step ${at}`);
+  for (const at of [6, 7, 8]) assert.equal(await refusal(at, whole(values)), null, `step ${at}`);
+  // A transaction of the creation that writes, stages or commits values is not signed for a wallet that has its
+  // values: it would replace them without moving the vault's version. A part of an update needs them.
+  for (const at of [2, 3, 4, 5]) assert.match(await refusal(at, whole(values)), /has its values already/, `step ${at}`);
+  assert.match(await refusal(8, whole()), /not complete/);
+  // Lamports that someone sent to the check state's address are no values.
+  assert.equal(await refusal(2, whole({[custom.checkState]: account('11111111111111111111111111111111', new Uint8Array(0))})), null);
   assert.match(await refusal(2, whole({[custom.checkProgram]: undefined})), /not on the network/);
   assert.match(await refusal(2, whole({[dataAt]: programData({authority: true})})), /upgrade authority/);
   assert.match(await refusal(2, whole({[dataAt]: programData({held: code.subarray(1)})})), /not the code that was reviewed/);
@@ -174,7 +184,7 @@ test('a step is signed only for the code and the wallet that the network holds',
   assert.match(await refusal(2, whole({[vault.wallet]: state({agent: v.recipient})})), /agent or the server/);
   assert.match(await refusal(6, whole({[vault.wallet]: state({version: 5})})), /another state of the wallet/);
   // The lamports that a step sends are at most the account's deposit.
-  const rich = customStepRefusal(v.network, facts(2), installation, reviewed, node({
+  const rich = customStepRefusal(v.network, facts(2), installation, reviewed, 'create_wallet', node({
     getAccountInfo: ([at]) => whole()[at] ?? {value: null}, getMinimumBalanceForRentExemption: 1_499_999}));
   assert.match(await rich, /more lamports/);
   // A node that cannot be read.

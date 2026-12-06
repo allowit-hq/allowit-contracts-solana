@@ -201,8 +201,10 @@ deploys finds the buffer in the owner's hands with exactly the reviewed code, re
 and pays the program account's deposit as the network asks; every other step finds the program at the wallet's own
 address, without an upgrade authority and with exactly the reviewed code; a step after the creation finds a Custom
 vault of this owner and token that pins that program, with the agent and the server shown, at the version before
-an update's; and the lamports that a step sends to the check state or the staging account are at most the deposit
-of that account. The read of a buffer or a program is the whole account, up to 390,000 bytes of code.
+an update's; a transaction of the creation that writes or stages values finds no values in the check state (with
+values there it would replace them without moving the vault's version), and a part under `stage_params` finds
+them; and the lamports that a step sends to the check state or the staging account are at most the deposit of that
+account. The read of a buffer or a program is the whole account, up to 390,000 bytes of code.
 
 ## Agreement with the rail crate
 

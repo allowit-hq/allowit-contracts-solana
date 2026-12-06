@@ -359,10 +359,14 @@ async function wholeAccount(network, at, send) {
  * the deposit that the network asks. A creation without a deployment, and every other step, is held to the program
  * on the network: at the wallet's own address, with no upgrade authority and exactly the reviewed code. A step after
  * the creation is also held to the vault's state: a Custom vault of this owner and token that pins that program,
- * with the agent and the server of the installation, at the version before an update's. The lamports that a step
- * sends to the check state or the staging account are at most the deposit that the network asks for the account.
+ * with the agent and the server of the installation, at the version before an update's. A transaction of the
+ * creation that writes or stages values (`action` is `create_wallet`) is signed only while the check state holds no
+ * values: with values there it would replace them without moving the vault's version, so a payment that was
+ * prepared with the earlier values would run with the new ones. A part under `stage_params` needs those values. The
+ * lamports that a step sends to the check state or the staging account are at most the deposit that the network
+ * asks for the account.
  */
-export async function customStepRefusal(network, facts, installation, expected, send) {
+export async function customStepRefusal(network, facts, installation, expected, action, send) {
     const step = facts.step, code = typeof expected.codeHash === 'string' ? expected.codeHash : '';
     const otherCode = 'The check program on the network is not the code that was reviewed.';
     if (step.kind === 'create_wallet' && step.deployment) {
@@ -412,6 +416,15 @@ export async function customStepRefusal(network, facts, installation, expected, 
         return 'The agent or the server of this wallet on the network differs from the ones shown.';
     if (step.kind === 'update_params' && step.version !== readU32(state.data, 4) + 1)
         return 'This step was prepared for another state of the wallet than the network holds now.';
+    if (step.kind !== 'update_params') {
+        // The check state is an account of the check program once the owner's values are written.
+        const values = await wholeAccount(network, checkStateOf(facts.wallet, facts.checkProgram), send);
+        const written = !!values && values.owner === facts.checkProgram;
+        if (action === 'create_wallet' && written)
+            return 'This wallet has its values already: they change only by an update.';
+        if (action !== 'create_wallet' && !written)
+            return 'The creation of this wallet is not complete: it has no values to update yet.';
+    }
     // The owner's lamports stay in the account that the step writes: no more of them than the account's deposit.
     const stores = step.kind === 'stage_values' ? STAGING_HEAD + step.total : MAX_CHECK_STATE;
     if (step.funding > await rentOf(network, stores, send))

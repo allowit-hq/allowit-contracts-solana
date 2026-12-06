@@ -133,12 +133,16 @@ export declare function customStepHolds(facts: CustomStepFacts, action: string, 
  * the deposit that the network asks. A creation without a deployment, and every other step, is held to the program
  * on the network: at the wallet's own address, with no upgrade authority and exactly the reviewed code. A step after
  * the creation is also held to the vault's state: a Custom vault of this owner and token that pins that program,
- * with the agent and the server of the installation, at the version before an update's. The lamports that a step
- * sends to the check state or the staging account are at most the deposit that the network asks for the account.
+ * with the agent and the server of the installation, at the version before an update's. A transaction of the
+ * creation that writes or stages values (`action` is `create_wallet`) is signed only while the check state holds no
+ * values: with values there it would replace them without moving the vault's version, so a payment that was
+ * prepared with the earlier values would run with the new ones. A part under `stage_params` needs those values. The
+ * lamports that a step sends to the check state or the staging account are at most the deposit that the network
+ * asks for the account.
  */
 export declare function customStepRefusal(network: string, facts: CustomStepFacts, installation: {
     agent: string;
     server: string;
-}, expected: CustomExpected, send?: Send): Promise<string | null>;
+}, expected: CustomExpected, action: string, send?: Send): Promise<string | null>;
 /** What a step of a Custom wallet does, in the owner's words, for a step that `customStepOf` read. */
 export declare function describeCustomStep(facts: CustomStepFacts, network: string): string[];
