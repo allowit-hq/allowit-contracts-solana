@@ -234,7 +234,7 @@ fn installation_of(
             source_hash: String::new(),
             module_digest: code_hash.into(),
             params: match tier {
-                // The values that the check program of `sbf-tests/programs/authored-policy`
+                // The values that the check program of `programs/check`, with its sample policy,
                 // reads from the wallet's check state: the day's two limits and the cap of
                 // one payment. The installation's own source reads `payment_limit`.
                 Tier::Custom => [
@@ -504,9 +504,9 @@ fn send(
 }
 
 /// A Custom wallet's deployment and first payments on Solana Devnet, through the rail's runtime
-/// only: `ALLOWIT_LIVE_CHECK_PROGRAM` names the built check program of
-/// `sbf-tests/programs/authored-policy` (`authored_policy.so`: at most 5 USDC a day and 3 USDC a
-/// payment, from the owner's values in the wallet's check state). The owner needs 7 Devnet USDC
+/// only: `ALLOWIT_LIVE_CHECK_PROGRAM` names the built check program of `programs/check` with
+/// its sample policy (`authored_policy.so`: at most 5 USDC a day and 3 USDC a payment, from
+/// the owner's values in the wallet's check state). The owner needs 7 Devnet USDC
 /// and about 0.5 SOL: the program's deposit stays on the ledger for good, since the program is
 /// immutable, and so does the small deposit of the check state; the server's deposit for the
 /// buffer returns to it. A program that keeps its values in its code, such as the fixtures of
