@@ -876,12 +876,19 @@ impl Deployment<'_> {
 }
 
 /// The server's reply that it installed the vault that this client derived. Any other reply
-/// leaves the deployment uncertain: the creation may be on the ledger.
+/// leaves the deployment uncertain: the creation may be on the ledger. The answer to a
+/// preparation states the installation itself. The answer to a signed step that the server
+/// sent states the step's receipt, and the same statement of the installation under
+/// `installation`.
 fn installed(mut reply: Value, config: &WalletConfig) -> Result<Value> {
-    if reply["installed"] != true
-        || reply["installation"]["wallet"] != config.wallet.as_str()
-        || reply["installation"]["policyInstance"]
-            != hex32::encode(&config.policy_instance).as_str()
+    let said = if reply.get("installed").is_some() {
+        &reply
+    } else {
+        &reply["installation"]
+    };
+    if said["installed"] != true
+        || said["installation"]["wallet"] != config.wallet.as_str()
+        || said["installation"]["policyInstance"] != hex32::encode(&config.policy_instance).as_str()
     {
         return Err(Error::uncertain(
             "The server did not say that it installed the vault of this draft; run the deployment again with the same request ID, or inspect the owner workspace",
@@ -1019,9 +1026,19 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             "installation": {"wallet": config.wallet, "policyInstance": "07".repeat(32)}});
         let done = installed(reply.clone(), &config).unwrap();
         assert_eq!(done["configuration"]["wallet"], json!(config.wallet));
+        // The answer to a signed step that the server sent: the receipt, and the installation
+        // under `installation`.
+        let sent = json!({"policyId": "policy-1", "transactionHash": "ab", "installation": reply});
+        let done = installed(sent.clone(), &config).unwrap();
+        assert_eq!(done["wallet"], json!(config.wallet));
         for other in [
             json!({}),
             json!({"installed": false, "installation": reply["installation"]}),
+            // A step that settled while the creation goes on installs nothing, whatever else
+            // the reply holds.
+            json!({"installed": false, "installation": reply}),
+            json!({"policyId": "policy-1", "installation": {"installed": false,
+                "installation": reply["installation"]}}),
             json!({"installed": true, "installation": {"wallet": address(9), "policyInstance": "07".repeat(32)}}),
             json!({"installed": true, "wallet": config.wallet}),
         ] {
