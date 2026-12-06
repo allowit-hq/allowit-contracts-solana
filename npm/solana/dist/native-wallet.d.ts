@@ -206,6 +206,47 @@ export interface Installation {
 }
 /** The installation in `value`, or null for anything else: a wallet address and two different keys that can sign. */
 export declare function installationOf(value: unknown): Installation | null;
+/**
+ * Whether `value` states an installation, valid or not: a host that names a wallet, an agent or a server states one,
+ * also with an empty value. Such a value is then held to `installationOf` and never left to the network.
+ */
+export declare function statesInstallation(value: unknown): boolean;
+/** An installation as the network holds it, with the owner and the mint of its token account. */
+export interface HeldInstallation extends Installation {
+    owner: string;
+    mint: string;
+}
+/**
+ * The installation of `wallet` as the finalized bank holds it, or null when the bank does not establish one. The
+ * wallet is a token account that names its delegate; the delegate is a two-of-two SPL Token multisig, whose signers
+ * are the agent and the server. They are the wallet's roles only when the rail's own addresses of the account's owner
+ * and mint with that agent and server are this wallet and this delegate: any other delegate is not the wallet's.
+ * A wallet without a delegate (never approved, or stopped) names no server, and the bank establishes nothing for it.
+ * An unreadable node throws.
+ */
+export declare function installationOnChain(network: string, wallet: string, send?: Send): Promise<HeldInstallation | null>;
+/**
+ * What the finalized bank holds at a wallet's address: nothing (`absent`), an account that is not a wallet's token
+ * account as the rail knows it (`foreign`), or the token account with its owner, its mint, whether it names a delegate
+ * and the installation that this delegate establishes (`installationOnChain`). A delegate that is not the rail's
+ * multisig of an agent and a server establishes none: `delegated` is then true and `installation` null.
+ * An unreadable node throws.
+ */
+export type HeldWallet = 'absent' | 'foreign' | {
+    owner: string;
+    mint: string;
+    delegated: boolean;
+    installation: HeldInstallation | null;
+};
+/**
+ * Whether the delegate address of `roles` is free for them: no account sits there, or the rail's two-of-two multisig
+ * of exactly their agent and server. An approval names the delegate by its address alone, so an account there with
+ * other signers would get the allowance. An unreadable node throws.
+ */
+export declare function delegateIsTheirs(network: string, roles: Roles, send?: Send): Promise<boolean>;
+/** Whether `facts` are the owner steps of the action `action` of the request. */
+export declare function stepsAre(facts: OwnerStepsFacts, action: string): boolean;
+export declare function walletOnChain(network: string, wallet: string, send?: Send): Promise<HeldWallet>;
 /** Whether owner steps act on the wallet of `installation`, with its agent and server: their delegate is then its delegate. */
 export declare function stepsHold(facts: OwnerStepsFacts, installation: unknown): boolean;
 /**

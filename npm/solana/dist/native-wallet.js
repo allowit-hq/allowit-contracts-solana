@@ -334,6 +334,69 @@ export function installationOf(value) {
     return typeof wallet === 'string' && address(wallet) && canSign(agent) && canSign(server) && agent !== server
         ? { wallet, agent: agent, server: server } : null;
 }
+/**
+ * Whether `value` states an installation, valid or not: a host that names a wallet, an agent or a server states one,
+ * also with an empty value. Such a value is then held to `installationOf` and never left to the network.
+ */
+export function statesInstallation(value) {
+    return object(value) && ['wallet', 'agent', 'server'].some(key => key in value);
+}
+/**
+ * The installation of `wallet` as the finalized bank holds it, or null when the bank does not establish one. The
+ * wallet is a token account that names its delegate; the delegate is a two-of-two SPL Token multisig, whose signers
+ * are the agent and the server. They are the wallet's roles only when the rail's own addresses of the account's owner
+ * and mint with that agent and server are this wallet and this delegate: any other delegate is not the wallet's.
+ * A wallet without a delegate (never approved, or stopped) names no server, and the bank establishes nothing for it.
+ * An unreadable node throws.
+ */
+export async function installationOnChain(network, wallet, send) {
+    const held = await walletOnChain(network, wallet, send);
+    return typeof held === 'object' ? held.installation : null;
+}
+/**
+ * Whether the delegate address of `roles` is free for them: no account sits there, or the rail's two-of-two multisig
+ * of exactly their agent and server. An approval names the delegate by its address alone, so an account there with
+ * other signers would get the allowance. An unreadable node throws.
+ */
+export async function delegateIsTheirs(network, roles, send) {
+    const held = await account(network, walletOf(roles).delegate, send);
+    return !held || (held.owner === TOKEN_PROGRAM && isDelegate(held.data, roles.agent, roles.server));
+}
+/**
+ * The owner steps that each action of the rail's runtime makes: one step, of one kind. A transaction under one of
+ * these actions that does anything else is not that action.
+ */
+const NATIVE_ACTIONS = { fund: 'approve', pause: 'stop', withdraw: 'recover', close: 'close' };
+/** Whether `facts` are the owner steps of the action `action` of the request. */
+export function stepsAre(facts, action) {
+    return Object.hasOwn(NATIVE_ACTIONS, action) && facts.steps.length === 1 && facts.steps[0].kind === NATIVE_ACTIONS[action];
+}
+export async function walletOnChain(network, wallet, send) {
+    if (!address(wallet))
+        return 'foreign';
+    const held = await account(network, wallet, send);
+    if (!held)
+        return 'absent';
+    if (held.owner !== TOKEN_PROGRAM || held.data.length !== TOKEN_ACCOUNT_LEN)
+        return 'foreign';
+    const [mint, owner, delegate] = [base58(held.data.subarray(0, 32)), base58(held.data.subarray(32, 64)), base58(held.data.subarray(76, 108))];
+    // The wallet's token account as the rail knows it: initialized, not frozen, and closable by its owner alone.
+    if (!isTokenAccount(held.data, mint, owner))
+        return 'foreign';
+    const delegated = equal(held.data.subarray(72, 76), Uint8Array.of(1, 0, 0, 0));
+    const none = { owner, mint, delegated, installation: null };
+    if (!delegated)
+        return none;
+    const signers = await account(network, delegate, send);
+    if (!signers || signers.owner !== TOKEN_PROGRAM || signers.data.length !== MULTISIG_LEN
+        || signers.data[0] !== 2 || signers.data[1] !== 2 || signers.data[2] !== 1)
+        return none;
+    const [agent, server] = [base58(signers.data.subarray(3, 35)), base58(signers.data.subarray(35, 67))];
+    if (!canSign(agent) || !canSign(server) || agent === server)
+        return none;
+    const own = walletOf({ owner, mint, agent, server });
+    return own.tokenAccount === wallet && own.delegate === delegate ? { ...none, installation: { wallet, agent, server, owner, mint } } : none;
+}
 /** Whether owner steps act on the wallet of `installation`, with its agent and server: their delegate is then its delegate. */
 export function stepsHold(facts, installation) {
     const stated = installationOf(installation);
