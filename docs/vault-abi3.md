@@ -102,14 +102,26 @@ Custom wallet. The rail names the check state in every payment of a Custom walle
 Only the check program writes the check state, by the owner's instruction: first data byte 0, then the stored
 values. Accounts: state PDA (read-only), owner (signer), check state (writable), System. The program takes it
 only from the owner that the vault's state names, for a Custom vault that pins this program. The owner funds the
-account for its size in the same transaction, before the instruction. A later write replaces the values.
+account for its size in the same transaction, before the instruction. A later write replaces the values and
+keeps the policy's kept state.
 
-A check state is one layout byte (1), the 32 bytes of the state PDA and the stored values. The stored values are
-canonical. All integers are little-endian: `count u16`, then the entries in ascending key order, each
+A check state is one layout byte (2), the 32 bytes of the state PDA, the length of the stored values as `u16`,
+the stored values, and the policy's kept state. The stored values are canonical. All integers are little-endian: `count u16`, then the entries in ascending key order, each
 `key length u8`, the key and a value. A value is a tag and its body: 0 an `i128`, 1 a flag byte, 2 a text
 (`length u16`, UTF-8), 3 an address (`length u8`, its text), 4 a list (`count u16`, its values; at most four
 lists deep). The bounds are Core's bounds of params. The rail stores an address as the base58 text of the ledger's
 address; the check program takes 1 to 64 letters and digits and compares the text.
+
+The kept state is the policy's own state that Core gives the chain: the value of each state key that a statement
+of the on-chain part uses and no statement outside it writes. It is `length u16`, then `count u16` and the
+entries in ascending key order, each `key length u8`, the key, the end of its window as `u64` and a stored value
+of at most 64 bytes. The end is the last second of the window of a daily key (a key that starts with `day_`), and 0
+for a lasting key. A daily value whose window has ended reads as absent, on the ledger and to the server. A payment
+that the policy allows writes what the policy wrote, by Core's rule of the window: an unchanged value keeps its
+end, a changed value keeps a window that is still open, and a write after the window ended opens one of 86,400
+seconds from the payment's time. A payment that the ledger refuses leaves nothing. The check state has the room of
+every key at that bound from the owner's first write on, since a payment cannot pay for more room. A check program
+keeps at most 8 state keys, and a check state is at most 2,048 bytes.
 
 A program is not called in the slot of its deployment. So the creation of a Custom wallet is two transactions of
 the owner: the first deploys the check program and creates the vault with its first deposit, and the second
@@ -122,9 +134,10 @@ least 600 an update.
 
 ## Build of a check program
 The check program of a Custom wallet is the crate `programs/check` with the on-chain part of the owner's policy
-source in `programs/check/policy/policy.rs`. Core derives that part from the source. The rail's build hook
+source in `programs/check/policy/policy.rs` and the state keys that the program keeps in `state.rs` beside it, a
+constant of the keys in key order, each with whether it is daily. Core derives both from the source. The rail's build hook
 (`custom_wallet_build`, `crates/allowit-solana/src/custom_build.rs`) writes the crate, the rail's on-chain policy
-binding (`crates/policy`), the root manifest, the toolchain file and that file to a folder, at the paths that they
+binding (`crates/policy`), the root manifest, the toolchain file and those two files to a folder, at the paths that they
 have in this repository, with the manifests of the other workspace members and an empty library for each, and runs
 `cargo build-sbf` there in the pinned image of `scripts/build-sbf.sh`. The image fixes the operating system, the
 tools and the paths, so the owner's device and the server build the same bytes from the same source. The hash of
@@ -133,11 +146,11 @@ program on the ledger before every payment.
 
 The build needs Docker and the network (crates.io, GitHub and the image's registry). `ALLOWIT_DOCKER_BIN` names
 the Docker binary; `SBF_TOOLS_CACHE` names a host folder that keeps the downloaded platform tools between builds.
-A build is stopped after one hour, and its refusal says so. The image builds as root; before it leaves, it opens the files that it wrote
-to every user, so that the caller can remove the folder.
+A build is stopped after one hour, and its refusal says so. The image builds as root; before it leaves, it opens
+the files that it wrote to every user, so that the caller can remove the folder.
 The build refuses, before it runs, a source over 262,144 bytes, a source whose on-chain part does not pass Core's
-portable gate or holds `unsafe`, `include!`, `include_str!`, `include_bytes!` or `#[path`, and a source whose
-on-chain part keeps a state key of its own: the wallet stores no state of a policy's own. The five texts are
+portable gate or holds `unsafe`, `include!`, `include_str!`, `include_bytes!` or `#[path`, and a source that
+keeps more than 8 state keys on chain. The five texts are
 matched as plain text, anywhere in the part, a name or a comment included.
 
 The file in the repository is a sample policy. `scripts/build-sbf.sh` builds the crate with it as

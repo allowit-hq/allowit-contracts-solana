@@ -159,7 +159,10 @@ impl Runtime {
             observed_height: bank.height,
             paused: held.state.paused,
             params: config.params.clone(),
-            state: Default::default(),
+            // The policy's own state that the chain keeps, read as a statement reads it at the
+            // time of this bank. A node that states no time dates nothing: no daily value is
+            // read as open then.
+            state: self.check_state_kept(config, bank.time.unwrap_or(u64::MAX))?,
             evidence: packet(self.network, &evidence)?,
         })
     }
@@ -254,13 +257,48 @@ impl Runtime {
         else {
             return Ok(None);
         };
-        let head = account.data.get(..vault::CHECK_STATE_HEAD);
-        if head.is_none_or(|head| head[0] != 1 || head[1..] != *vault.state().as_ref()) {
-            return Err(Error::config(
-                "The wallet's check state is not in the form that its check program writes",
-            ));
+        let (values, _) = vault::check_state_parts(&account.data, &vault.state())
+            .ok_or_else(Self::check_state_unread)?;
+        Ok(Some(values.to_vec()))
+    }
+
+    fn check_state_unread() -> Error {
+        Error::config("The wallet's check state is not in the form that its check program writes")
+    }
+
+    /// The policy's own state of a Custom wallet as the ledger holds it in the wallet's check
+    /// state, as a statement of the policy reads it at the time `at`, in Unix seconds: the value
+    /// of each state key that the check program keeps. A daily value whose window has ended
+    /// reads as absent, as the check program reads it. Empty before the owner wrote the values,
+    /// and for another kind.
+    pub(crate) fn check_state_kept(
+        &self,
+        config: &WalletConfig,
+        at: u64,
+    ) -> Result<std::collections::BTreeMap<String, allowit_core::policy::PolicyValue>> {
+        let mut state = std::collections::BTreeMap::new();
+        if config.kind() != WalletKind::Custom {
+            return Ok(state);
         }
-        Ok(Some(account.data[vault::CHECK_STATE_HEAD..].to_vec()))
+        let vault = config.vault()?.expect("a vault document");
+        let Some(account) = self
+            .chain
+            .account(&vault.check_state())?
+            .filter(|account| account.owner == vault.check_program())
+        else {
+            return Ok(state);
+        };
+        let kept = vault::check_state_parts(&account.data, &vault.state())
+            .and_then(|(_, kept)| vault::kept_state(kept))
+            .ok_or_else(Self::check_state_unread)?;
+        for (key, daily) in vault::kept_keys(&config.policy_source)? {
+            if let Some((end, value)) = kept.get(&key)
+                && (!daily || allowit_core::daily_window_open(*end, at))
+            {
+                state.insert(key, allowit_core::policy::PolicyValue(value.clone()));
+            }
+        }
+        Ok(state)
     }
 
     /// A Custom vault's check program reads the owner's values from the wallet's check state.
@@ -789,7 +827,8 @@ impl Runtime {
 
     /// The owner's instructions that write the values of the Custom installation `config` to the
     /// check state of `vault`: the deposit of the check state for its new size, which the owner
-    /// pays, when the account holds less, and then the write. The write is the last instruction.
+    /// pays, when the account holds less, and then the write. The size holds the room of the
+    /// state keys that the policy keeps on chain. The write is the last instruction.
     pub(crate) fn check_values_write(
         &self,
         config: &WalletConfig,
@@ -800,7 +839,7 @@ impl Runtime {
         let check_state = vault.check_state();
         let deposit = self
             .chain
-            .deposit((vault::CHECK_STATE_HEAD + values.len()) as u64)?;
+            .deposit(vault::check_state_len(&config.policy_source, values.len())? as u64)?;
         let lamports = self
             .chain
             .account(&check_state)?

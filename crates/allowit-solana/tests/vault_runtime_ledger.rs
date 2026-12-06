@@ -105,9 +105,17 @@ fn mint_to_vault(chain: &Svm, vault: &Vault, owner: &KeySigner, balance: u64) {
 /// of `vault`, as its check program writes them. The fixtures of `custom-policy` keep their
 /// values in the code and write no check state.
 fn hold_values(chain: &Svm, vault: &Vault, config: &WalletConfig) {
-    let mut data = vec![1u8];
+    let values = vault::check_values(&config.params).unwrap();
+    let mut data = vec![vault::CHECK_STATE_LAYOUT];
     data.extend_from_slice(vault.state().as_ref());
-    data.extend_from_slice(&vault::check_values(&config.params).unwrap());
+    data.extend_from_slice(&(values.len() as u16).to_le_bytes());
+    data.extend_from_slice(&values);
+    // No kept state yet: its length, then the form of no entries, in the policy's room.
+    data.extend_from_slice(&[2, 0, 0, 0]);
+    data.resize(
+        vault::check_state_len(&config.policy_source, values.len()).unwrap(),
+        0,
+    );
     let mut state = chain.0.lock().unwrap();
     let lamports = state.svm.minimum_balance_for_rent_exemption(data.len());
     let held = Account {
@@ -145,6 +153,8 @@ thread_local! {
     /// check state from the start. The fixtures of `custom-policy` keep their values in the code
     /// and write no check state, so the fixture puts the account there for them.
     static VALUES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The policy source of this test's installation.
+    static SOURCE: std::cell::Cell<&'static str> = const { std::cell::Cell::new(STANDARD_SOURCE) };
 }
 
 /// A Devnet USDC Custom vault that holds `balance`. Its check program is the `daily-limits`
@@ -195,7 +205,7 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
     let payee = vault::associated_token_account(&payee_owner, &mint);
     let account = token_account(&svm, &mint, &payee_owner);
     svm.set_account(payee, account).unwrap();
-    let source = STANDARD_SOURCE;
+    let source = SOURCE.get();
     let mut config = WalletConfig {
         network: DEVNET.into(),
         policy_instance: [5; 32],
@@ -1101,18 +1111,23 @@ fn a_signed_vault_payment_fails_on_the_ledger_when_the_payee_no_longer_owns_its_
 fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
     CHECK.set("authored_policy.so");
     VALUES.set(false);
+    // The installation's source is the policy that the program was built from: its state keys
+    // size the wallet's check state.
+    SOURCE.set(include_str!("../../../programs/check/policy/policy.rs"));
     let int = |units: u64| allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(units)));
     let text = |text: &str| {
         allowit_core::policy::PolicyValue(AllowitValue::Str(allowit_core::String::from(text)))
     };
-    // The owner's values of the policy: the day's two limits, the policy's own cap and a text
-    // that the policy does not read. The server's own limit of five a payment stays.
+    // The owner's values of the policy: the day's two limits, the policy's own cap, the most
+    // payments of a day and a text that the policy does not read. The server's own limit of
+    // five a payment stays.
     let values = |day: u64, cap: u64| {
         BTreeMap::from([
             ("payment_limit".to_string(), int(5 * TOKEN)),
             ("daily_spending_limit".to_string(), int(day * TOKEN)),
             ("daily_volume_limit".to_string(), int((day + 1) * TOKEN)),
             ("payment_cap".to_string(), int(cap * TOKEN)),
+            ("day_payments".to_string(), int(3)),
             ("note".to_string(), text("a")),
         ])
     };
@@ -1147,7 +1162,7 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
     let funded = |write: Instruction, stored: usize, payer: &KeySigner| {
         let deposit = f
             .chain
-            .deposit((vault::CHECK_STATE_HEAD + stored) as u64)
+            .deposit(vault::check_state_len(&f.config.policy_source, stored).unwrap() as u64)
             .unwrap();
         let fund =
             allowit_solana::loader::transfer(&address(payer), &f.vault.check_state(), deposit);
@@ -1159,8 +1174,20 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
             .svm
             .get_account(&f.vault.check_state())
             .filter(|account| account.owner == f.vault.check_program())
-            .map(|account| account.data[vault::CHECK_STATE_HEAD..].to_vec())
+            .map(|account| {
+                let (values, _) =
+                    vault::check_state_parts(&account.data, &f.vault.state()).unwrap();
+                values.to_vec()
+            })
     };
+    // The policy's own state as the check state keeps it: each key with the end of its window.
+    let kept = || {
+        let state = f.chain.0.lock().unwrap();
+        let account = state.svm.get_account(&f.vault.check_state()).unwrap();
+        let (_, kept) = vault::check_state_parts(&account.data, &f.vault.state()).unwrap();
+        vault::kept_state(kept).unwrap()
+    };
+    let amount = |units: u64| AllowitValue::Int(i128::from(units * TOKEN));
     let update = |changes: BTreeMap<String, allowit_core::policy::PolicyValue>| {
         allowit_core::vendor::runtime::ParamsUpdate {
             policy_id: "policy-1".into(),
@@ -1252,7 +1279,9 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
             &address(&f.owner),
             &f.vault.check_state(),
             f.chain
-                .deposit((vault::CHECK_STATE_HEAD + first.len()) as u64)
+                .deposit(
+                    vault::check_state_len(&f.config.policy_source, first.len()).unwrap() as u64,
+                )
                 .unwrap()
                 + 1_000_000,
         )];
@@ -1270,7 +1299,9 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
             &address(&f.owner),
             &f.vault.check_state(),
             f.chain
-                .deposit((vault::CHECK_STATE_HEAD + first.len()) as u64)
+                .deposit(
+                    vault::check_state_len(&f.config.policy_source, first.len()).unwrap() as u64,
+                )
                 .unwrap(),
         );
         let exact =
@@ -1309,6 +1340,24 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
     // Two more are within the day.
     assert_eq!(pay(&i, 6, 2), Status::Confirmed);
     assert_eq!(f.balance(&f.payee), 5 * TOKEN);
+    // The wallet keeps the policy's own state: the day's count of the two payments that ran,
+    // in a window of one day from the first of them, and the largest payment, which lasts. A
+    // payment that the ledger refused left nothing. The server reads the same values.
+    let window = NOW + 86_399;
+    assert_eq!(
+        kept(),
+        BTreeMap::from([
+            ("day_count".to_string(), (window, AllowitValue::Int(2))),
+            ("largest".to_string(), (0, amount(3))),
+        ])
+    );
+    let seen = f
+        .runtime
+        .snapshot(&i, Some(&Accounting::default()))
+        .unwrap()
+        .state;
+    assert_eq!(seen["day_count"].0, AllowitValue::Int(2));
+    assert_eq!(seen["largest"].0, amount(3));
 
     // The owner writes other values, of another size: a day of twenty tokens, a cap of one and
     // a longer text. The installation that names the earlier values prepares no payment then.
@@ -1356,10 +1405,51 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
             .unwrap(),
         ..i
     };
+    // The update moved the values and kept the policy's state.
+    assert_eq!(kept()["day_count"], (window, AllowitValue::Int(2)));
     assert_eq!(pay(&i, 8, 2), Status::Failed);
     assert_eq!(pay(&i, 9, 1), Status::Confirmed);
     assert_eq!(f.balance(&f.payee), 6 * TOKEN);
     assert_eq!(f.balance(&f.vault.token_account()), 34 * TOKEN);
+    // That was the third payment of the day, and the owner allows three: the policy's own
+    // count refuses a fourth, which changes nothing.
+    assert_eq!(kept()["day_count"], (window, AllowitValue::Int(3)));
+    assert_eq!(pay(&i, 10, 1), Status::Failed);
+    assert_eq!(kept()["day_count"], (window, AllowitValue::Int(3)));
+    assert_eq!(f.balance(&f.payee), 6 * TOKEN);
+    // A count whose window has ended reads as absent, on the ledger and to the server: the next
+    // payment passes and opens a window from its own time. The lasting value stays.
+    {
+        let mut state = f.chain.0.lock().unwrap();
+        let mut account = state.svm.get_account(&f.vault.check_state()).unwrap();
+        let ended = (NOW - 1).to_le_bytes();
+        let at = account
+            .data
+            .windows(8)
+            .position(|bytes| bytes == window.to_le_bytes())
+            .unwrap();
+        account.data[at..at + 8].copy_from_slice(&ended);
+        state
+            .svm
+            .set_account(f.vault.check_state(), account)
+            .unwrap();
+    }
+    assert_eq!(kept()["day_count"], (NOW - 1, AllowitValue::Int(3)));
+    let seen = f
+        .runtime
+        .snapshot(&i, Some(&Accounting::default()))
+        .unwrap()
+        .state;
+    assert!(!seen.contains_key("day_count") && seen["largest"].0 == amount(3));
+    assert_eq!(pay(&i, 11, 1), Status::Confirmed);
+    assert_eq!(
+        kept(),
+        BTreeMap::from([
+            ("day_count".to_string(), (window, AllowitValue::Int(1))),
+            ("largest".to_string(), (0, amount(3))),
+        ])
+    );
+    assert_eq!(f.balance(&f.payee), 7 * TOKEN);
 }
 
 /// The stored form of a Custom wallet's values is the one that the rail's on-chain binding

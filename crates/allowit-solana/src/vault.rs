@@ -545,9 +545,137 @@ impl From<&VaultState> for Bound {
 
 /// The first byte of the instruction that writes a Custom wallet's values to its check state.
 pub const SET_CHECK_VALUES: u8 = 0;
-/// The bytes of a check state before the stored values: its layout byte and the vault state's
-/// address.
-pub const CHECK_STATE_HEAD: usize = 33;
+/// The first byte of a check state that a check program wrote.
+pub const CHECK_STATE_LAYOUT: u8 = 2;
+/// The bytes of a check state before the stored values: its layout byte, the vault state's
+/// address and the length of the stored values as `u16`. After the values comes the policy's
+/// kept state, its length as `u16` first, in a room for every state key at its bound.
+pub const CHECK_STATE_HEAD: usize = 35;
+/// The most bytes of the stored form of one state value that a check program keeps.
+pub const MAX_STATE_VALUE: usize = 64;
+/// The most state keys that a check program keeps.
+pub const MAX_KEPT_KEYS: usize = 8;
+/// The most bytes of a check state: the head, the values of one transaction and the room of
+/// eight state keys of 32 bytes.
+pub const MAX_CHECK_STATE: usize = 2_048;
+
+/// The state keys that the check program of the policy `source` keeps on chain, in key order,
+/// each with whether its value lives one daily window: the keys that Core's derivation gives
+/// the chain. A source with more of them than a check program keeps is refused.
+pub fn kept_keys(source: &str) -> Result<Vec<(String, bool)>> {
+    let derived = allowit_core::policy_source::derive(source)
+        .map_err(|error| Error::usage(format!("The policy source cannot be derived: {error}")))?;
+    let keys: Vec<(String, bool)> = derived
+        .state
+        .into_iter()
+        .filter(|entry| entry.keeper == allowit_core::policy_source::Keeper::Chain)
+        .map(|entry| (entry.key, entry.daily))
+        .collect();
+    if keys.len() > MAX_KEPT_KEYS {
+        return Err(Error::usage(format!(
+            "The policy keeps {} state keys on chain, and a Custom wallet on Solana keeps at most {MAX_KEPT_KEYS}",
+            keys.len()
+        )));
+    }
+    Ok(keys)
+}
+
+/// The bytes of the check state of a wallet of the policy `source` that holds `values` stored
+/// bytes of the owner's values: the head, the values, and the room of the policy's kept state.
+pub fn check_state_len(source: &str, values: usize) -> Result<usize> {
+    let room: usize = kept_keys(source)?
+        .iter()
+        .map(|(key, _)| 1 + key.len() + 8 + MAX_STATE_VALUE)
+        .sum();
+    let len = CHECK_STATE_HEAD + values + 2 + 2 + room;
+    if len > MAX_CHECK_STATE {
+        return Err(Error::usage(format!(
+            "The wallet's values and state need {len} bytes of check state; the rail holds at most {MAX_CHECK_STATE}"
+        )));
+    }
+    Ok(len)
+}
+
+/// The owner's values and the policy's kept state of the check state bytes `data` of the vault
+/// at `state`, each in its stored form, or `None` when the bytes are not what a check program
+/// writes for that vault.
+pub fn check_state_parts<'a>(data: &'a [u8], state: &Address) -> Option<(&'a [u8], &'a [u8])> {
+    let head = data.get(..CHECK_STATE_HEAD)?;
+    if head[0] != CHECK_STATE_LAYOUT || head[1..33] != *state.as_ref() {
+        return None;
+    }
+    let values_end = CHECK_STATE_HEAD + usize::from(u16::from_le_bytes([head[33], head[34]]));
+    let values = data.get(CHECK_STATE_HEAD..values_end)?;
+    let len = data.get(values_end..values_end + 2)?;
+    let kept_at = values_end + 2;
+    let kept = data.get(kept_at..kept_at + usize::from(u16::from_le_bytes([len[0], len[1]])))?;
+    Some((values, kept))
+}
+
+/// The kept state of its stored form `kept`: each state key with the last second of its window
+/// (0 for a lasting key) and its value. The form is the check program's: `count: u16`, then the
+/// entries in ascending key order, each `key length: u8`, the key, the end as `u64` and a
+/// stored value ([`check_values`]).
+pub fn kept_state(kept: &[u8]) -> Option<BTreeMap<String, (u64, AllowitValue)>> {
+    let mut rest = kept;
+    let count = u16::from_le_bytes(take(&mut rest, 2)?.try_into().ok()?);
+    if usize::from(count) > MAX_KEPT_KEYS {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    for _ in 0..count {
+        let len = usize::from(take(&mut rest, 1)?[0]);
+        let key = std::str::from_utf8(take(&mut rest, len)?).ok()?.to_owned();
+        if out.last_key_value().is_some_and(|(last, _)| *last >= key) {
+            return None;
+        }
+        let end = u64::from_le_bytes(take(&mut rest, 8)?.try_into().ok()?);
+        let value = get_check_value(&mut rest, 0)?;
+        out.insert(key, (end, value));
+    }
+    rest.is_empty().then_some(out)
+}
+
+/// The next `len` bytes of `rest`.
+fn take<'a>(rest: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+    if rest.len() < len {
+        return None;
+    }
+    let (head, tail) = rest.split_at(len);
+    *rest = tail;
+    Some(head)
+}
+
+/// One stored value, as [`put_check_value`] writes it.
+fn get_check_value(rest: &mut &[u8], depth: u8) -> Option<AllowitValue> {
+    Some(match take(rest, 1)?[0] {
+        0 => AllowitValue::Int(i128::from_le_bytes(take(rest, 16)?.try_into().ok()?)),
+        1 => AllowitValue::Bool(match take(rest, 1)?[0] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        }),
+        2 => {
+            let len = usize::from(u16::from_le_bytes(take(rest, 2)?.try_into().ok()?));
+            AllowitValue::Str(std::str::from_utf8(take(rest, len)?).ok()?.into())
+        }
+        3 => {
+            let len = usize::from(take(rest, 1)?[0]);
+            AllowitValue::Addr(allowit_core::Address::new(
+                std::str::from_utf8(take(rest, len)?).ok()?,
+            ))
+        }
+        4 if depth < 4 => {
+            let count = u16::from_le_bytes(take(rest, 2)?.try_into().ok()?);
+            let mut items = Vec::new();
+            for _ in 0..count {
+                items.push(get_check_value(rest, depth + 1)?);
+            }
+            AllowitValue::List(items.into_iter().collect())
+        }
+        _ => return None,
+    })
+}
 
 /// The stored form of the owner's values of a Custom wallet, as its check program reads them
 /// from the check state: canonical, so one set of values has one form. All integers are

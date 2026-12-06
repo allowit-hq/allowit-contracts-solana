@@ -90,3 +90,58 @@ fn values_beyond_the_bounds_have_no_stored_form() {
     stored.extend_from_slice(&[1, 1]);
     assert!(values::decode(&stored).is_none());
 }
+
+#[test]
+fn kept_state_values_come_back_and_only_from_their_canonical_form() {
+    let kept: values::Kept = vec![
+        ("day_count".into(), 1_800_086_399, AllowitValue::Int(2)),
+        ("largest".into(), 0, AllowitValue::Int(3_000_000)),
+        ("seen".into(), 0, AllowitValue::Bool(true)),
+    ];
+    let stored = values::encode_kept(&kept).unwrap();
+    assert_eq!(values::decode_kept(&stored).unwrap(), kept);
+    assert_eq!(
+        values::kept_value(&kept, "largest"),
+        Some((0, &AllowitValue::Int(3_000_000)))
+    );
+    assert_eq!(values::kept_value(&kept, "other"), None);
+    // The room of the check state holds every key at its value's bound.
+    assert!(stored.len() <= values::kept_room(["day_count", "largest", "seen"]));
+    assert_eq!(values::kept_room([]), 2);
+    assert_eq!(
+        values::kept_room(["k"]),
+        2 + 1 + 1 + 8 + values::MAX_STATE_VALUE
+    );
+    assert_eq!(values::encode_kept(&values::Kept::new()).unwrap(), [0, 0]);
+    // A byte more, a byte less, keys out of order.
+    let mut longer = stored.clone();
+    longer.push(0);
+    assert!(values::decode_kept(&longer).is_none());
+    assert!(values::decode_kept(&stored[..stored.len() - 1]).is_none());
+    let entry = |key: &str| {
+        let mut bytes = vec![key.len() as u8];
+        bytes.extend_from_slice(key.as_bytes());
+        bytes.extend_from_slice(&7u64.to_le_bytes());
+        bytes.extend_from_slice(&[1, 1]);
+        bytes
+    };
+    assert!(values::decode_kept(&[vec![2, 0], entry("a"), entry("b")].concat()).is_some());
+    assert!(values::decode_kept(&[vec![2, 0], entry("b"), entry("a")].concat()).is_none());
+    let unordered: values::Kept = vec![
+        ("b".into(), 0, AllowitValue::Bool(true)),
+        ("a".into(), 0, AllowitValue::Bool(true)),
+    ];
+    assert!(values::encode_kept(&unordered).is_none());
+    // A value over its bound, and more keys than a check program keeps, have no stored form.
+    let text = "x".repeat(values::MAX_STATE_VALUE);
+    let long: values::Kept = vec![(
+        "note".into(),
+        0,
+        AllowitValue::Str(String::from(text.as_str())),
+    )];
+    assert!(values::encode_kept(&long).is_none());
+    let many: values::Kept = (0..=values::MAX_KEPT_KEYS)
+        .map(|i| (format!("k{i}"), 0, AllowitValue::Bool(true)))
+        .collect();
+    assert!(values::encode_kept(&many).is_none());
+}
