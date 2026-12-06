@@ -1222,11 +1222,14 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
     };
     // The bytes of an owner step on the wire, and how many bytes of stored values fit beside
     // the rest of it in one packet.
-    let room = |step: &OwnerPacket, stored: usize| {
+    let message_of = |step: &OwnerPacket| {
         let info = step.0.provider().owner_info(&step.0).unwrap();
-        let message = STANDARD
+        STANDARD
             .decode(String::from_utf8(info.signing_payload).unwrap())
-            .unwrap();
+            .unwrap()
+    };
+    let room = |step: &OwnerPacket, stored: usize| {
+        let message = message_of(step);
         assert_eq!(message[0], 1, "one required signature");
         let wire = 1 + 64 + message.len();
         assert!(wire <= 1_232, "{wire} bytes");
@@ -1234,7 +1237,55 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
     };
     let second = create().unwrap();
     assert!(room(&second, first.len()) >= 750);
+    // The owner's client signs only the write that it builds itself from its own installation
+    // and its own endpoint's ledger: the server chooses neither a value nor the deposit.
+    {
+        use allowit_solana::vault_client::check_custom_values;
+        let message = message_of(&second);
+        check_custom_values(&f.runtime, &f.config, &message).unwrap();
+        let mut other = f.config.clone();
+        other.params = values(5, 4);
+        let refused = check_custom_values(&f.runtime, &other, &message).unwrap_err();
+        assert!(refused.message.contains("differ"), "{}", refused.message);
+        // A write that sends the check state more lamports than its deposit is another message.
+        let mut ixs = vec![allowit_solana::loader::transfer(
+            &address(&f.owner),
+            &f.vault.check_state(),
+            f.chain
+                .deposit((vault::CHECK_STATE_HEAD + first.len()) as u64)
+                .unwrap()
+                + 1_000_000,
+        )];
+        ixs.push(f.vault.set_check_values(&first));
+        ixs.push(Instruction::new_with_bytes(
+            allowit_solana::native::MEMO_PROGRAM,
+            format!("allowit:owner:{}", "0".repeat(64)).as_bytes(),
+            vec![],
+        ));
+        let more = Message::new_with_blockhash(&ixs, Some(&address(&f.owner)), &Default::default());
+        let refused = check_custom_values(&f.runtime, &f.config, &more.serialize()).unwrap_err();
+        assert!(refused.message.contains("differ"), "{}", refused.message);
+        // The same message with the deposit alone is the rail's own.
+        ixs[0] = allowit_solana::loader::transfer(
+            &address(&f.owner),
+            &f.vault.check_state(),
+            f.chain
+                .deposit((vault::CHECK_STATE_HEAD + first.len()) as u64)
+                .unwrap(),
+        );
+        let exact =
+            Message::new_with_blockhash(&ixs, Some(&address(&f.owner)), &Default::default());
+        check_custom_values(&f.runtime, &f.config, &exact.serialize()).unwrap();
+    }
     assert_eq!(owner_step(&f, &second), Status::Confirmed);
+    // The ledger holds the values now: no second write of the creation is signed.
+    let refused = allowit_solana::vault_client::check_custom_values(
+        &f.runtime,
+        &f.config,
+        &message_of(&second),
+    )
+    .unwrap_err();
+    assert!(refused.message.contains("already"), "{}", refused.message);
     assert_eq!(stored_values(), Some(first));
     assert_eq!(f.state().version, 0);
     assert_eq!(f.balance(&f.vault.token_account()), 40 * TOKEN);
@@ -1268,6 +1319,24 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
         .prepare_params_update(&i, &update(changes.clone()), 10_000, NOW)
         .unwrap();
     assert!(room(&step, vault::check_values(&changes).unwrap().len()) >= 600);
+    // The owner's client signs only the update that it builds itself: to exactly the values
+    // that the owner approved, of the same installation.
+    {
+        use allowit_solana::vault_client::check_custom_update;
+        let message = message_of(&step);
+        let mut approved = f.config.clone();
+        approved.params = changes.clone();
+        check_custom_update(&f.runtime, &f.config, &approved, &message).unwrap();
+        let mut other = approved.clone();
+        other
+            .params
+            .insert("payment_cap".to_string(), int(9 * TOKEN));
+        assert!(check_custom_update(&f.runtime, &f.config, &other, &message).is_err());
+        let mut moved = approved.clone();
+        moved.agent = f.config.server.clone();
+        let refused = check_custom_update(&f.runtime, &f.config, &moved, &message).unwrap_err();
+        assert!(refused.message.contains("more of the installation"));
+    }
     assert_eq!(owner_step(&f, &step), Status::Confirmed);
     assert_eq!(f.state().version, 1);
     assert_eq!(

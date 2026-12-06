@@ -1,6 +1,8 @@
 //! The owner's client of a vault (Simple, Standard): the draft of a new vault and its
-//! deployment. Of a Custom vault it has the check of the creation only
-//! ([`check_custom_creation`]); the draft and the deployment of one are not built.
+//! deployment. Of a Custom vault it has the checks only: of the creation's first transaction
+//! ([`check_custom_creation`]), of its second one, which writes the owner's values
+//! ([`check_custom_values`]), and of an update of the values ([`check_custom_update`]). The
+//! draft and the deployment of one are not built, so nothing calls these checks yet.
 //!
 //! A vault does not exist before its policy: the server drafts it from the network's template
 //! of the vault program, and the deployment creates it. The owner's client trusts the draft it
@@ -254,20 +256,90 @@ pub fn check_custom_creation(
     units: u64,
     message: &[u8],
 ) -> Result<()> {
+    custom_on(runtime, config)?;
+    creation_is(
+        config,
+        units,
+        message,
+        runtime.check_program_deployment(config)?,
+    )
+}
+
+/// The guards of a check that reads the ledger of the owner's own endpoint (`runtime`) for the
+/// Custom installation `config`: the runtime is of the installation's network, and its endpoint
+/// is asked for its network before any read.
+fn custom_on(runtime: &crate::runtime::Runtime, config: &WalletConfig) -> Result<()> {
     if config.kind() != WalletKind::Custom {
-        return Err(Error::usage("Only a Custom wallet deploys a check program"));
+        return Err(Error::usage("Only a Custom wallet has a check program"));
     }
     if config.network != runtime.network {
         return Err(Error::config(
             "The installation belongs to another network than this runtime",
         ));
     }
-    runtime.endpoint_network()?;
-    creation_is(
+    runtime.endpoint_network()
+}
+
+/// `message` is the second transaction of the creation of `config`'s Custom vault, exactly as
+/// this rail builds it from the ledger of the owner's own endpoint (`runtime`): the deposit of
+/// the wallet's check state for the size of the installation's values, where the account holds
+/// less, and the write of exactly those values through the check program that the installation
+/// names. The owner's client takes the values from its own installation and reads the check
+/// state and the program itself, so the server chooses neither the values nor an amount: the
+/// deposit stays in the check state. A wallet whose values the ledger already holds takes no
+/// such transaction.
+pub fn check_custom_values(
+    runtime: &crate::runtime::Runtime,
+    config: &WalletConfig,
+    message: &[u8],
+) -> Result<()> {
+    custom_on(runtime, config)?;
+    runtime.check_program_ready(config)?;
+    if runtime.check_values_held(config)?.is_some() {
+        return Err(Error::usage(
+            "The ledger holds the values of this wallet already: its creation is complete. Nothing was signed.",
+        ));
+    }
+    let vault = config.vault()?.expect("a vault document");
+    message_is(
         config,
-        units,
         message,
-        runtime.check_program_deployment(config)?,
+        runtime.check_values_write(config, &vault)?,
+        "wallet creation",
+    )
+}
+
+/// `message` is the update of `config`'s Custom vault to the values of `updated`, the same
+/// installation with other params, exactly as this rail builds it from the ledger of the
+/// owner's own endpoint (`runtime`): the deposit of the check state for the new size where it
+/// holds less, the vault's move to the version after the one that the ledger holds, and the
+/// write of exactly the values of `updated`.
+pub fn check_custom_update(
+    runtime: &crate::runtime::Runtime,
+    config: &WalletConfig,
+    updated: &WalletConfig,
+    message: &[u8],
+) -> Result<()> {
+    custom_on(runtime, config)?;
+    let mut same = updated.clone();
+    same.params = config.params.clone();
+    if same != *config {
+        return Err(Error::usage(
+            "The update changes more of the installation than its params. Nothing was signed.",
+        ));
+    }
+    let next = runtime
+        .vault_held(config)?
+        .ok_or_else(|| Error::usage("The wallet's vault is closed"))?
+        .state
+        .version
+        .checked_add(1)
+        .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
+    message_is(
+        config,
+        message,
+        runtime.params_update_instructions(config, updated, next)?,
+        "params update",
     )
 }
 
@@ -279,21 +351,9 @@ fn creation_is(
     message: &[u8],
     deployment: Vec<Instruction>,
 ) -> Result<()> {
-    let refused = |what: &str| {
-        Error::usage(format!(
-            "The server's wallet creation is not the vault of this draft: {what}. Nothing was signed."
-        ))
-    };
-    let (program, memo) = crate::x402::last_instruction(message)
-        .map_err(|_| refused("it is not a legacy message"))?;
-    let tag = std::str::from_utf8(&memo)
-        .ok()
-        .and_then(|text| text.strip_prefix("allowit:owner:"))
-        .filter(|hex| hex32::decode(hex).is_some());
-    if program != MEMO_PROGRAM || tag.is_none() {
-        return Err(refused("it ends with no owner tag"));
-    }
-    let vault = config.vault()?.ok_or_else(|| refused("not a vault"))?;
+    let vault = config
+        .vault()?
+        .ok_or_else(|| Error::usage("The installation is not a vault. Nothing was signed."))?;
     let roles = config.roles()?;
     let mut ixs = deployment;
     ixs.push(vault.initialize(
@@ -305,6 +365,32 @@ fn creation_is(
     if units != 0 {
         ixs.push(vault.deposit(units));
     }
+    message_is(config, message, ixs, "wallet creation")
+}
+
+/// `message` is the owner's step `what` of exactly the instructions `ixs`, then the server's
+/// tag memo, on the message's own blockhash: the owner of `config` pays and signs alone.
+fn message_is(
+    config: &WalletConfig,
+    message: &[u8],
+    mut ixs: Vec<Instruction>,
+    what: &str,
+) -> Result<()> {
+    let refused = |why: &str| {
+        Error::usage(format!(
+            "The server's {what} is not the vault of this draft: {why}. Nothing was signed."
+        ))
+    };
+    let (program, memo) = crate::x402::last_instruction(message)
+        .map_err(|_| refused("it is not a legacy message"))?;
+    let tag = std::str::from_utf8(&memo)
+        .ok()
+        .and_then(|text| text.strip_prefix("allowit:owner:"))
+        .filter(|hex| hex32::decode(hex).is_some());
+    if program != MEMO_PROGRAM || tag.is_none() {
+        return Err(refused("it ends with no owner tag"));
+    }
+    let roles = config.roles()?;
     ixs.push(Instruction::new_with_bytes(MEMO_PROGRAM, &memo, vec![]));
     let expected = Prepared::new(
         &ixs,
