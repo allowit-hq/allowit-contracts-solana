@@ -1,0 +1,144 @@
+import { type Message } from './message.js';
+import { type Send } from './rpc.js';
+/** The upgradeable loader, which owns a check program, its data account and the buffer of its code. */
+export declare const UPGRADEABLE_LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
+/** The check program of the Custom wallet of `owner` and `instance`: an account of the owner's key and a seed of the instance. */
+export declare const checkProgramOf: (owner: string, instance: Uint8Array) => string;
+/** The buffer that holds the check program's code before the owner deploys it: an account of the server's key. */
+export declare const checkBufferOf: (owner: string, server: string, instance: Uint8Array) => string;
+/** The check state of a wallet, which holds the owner's values, and its staging account. */
+export declare const checkStateOf: (wallet: string, checkProgram: string) => string;
+export declare const checkStagingOf: (wallet: string, checkProgram: string) => string;
+/**
+ * The stored form of the owner's values, as the rail writes them to the check state: `params` is the policy's params
+ * as Core states them, each value one of `{Int: decimal text}`, `{Bool}`, `{Str}`, `{Addr}`, `{List: [...]}`. The
+ * form is canonical: the count, then the entries in ascending order of the keys' bytes.
+ */
+export declare function storedValues(params: unknown): Uint8Array;
+/** The deployment of a check program in the transaction that creates its wallet. */
+export interface Deployment {
+    /** The lamports of the program account, of the returned buffer deposit, and the bytes of the code. */
+    programDeposit: bigint;
+    bufferDeposit: bigint;
+    codeLength: bigint;
+}
+/** How a step writes the owner's values: with the one instruction, or by the commit of the staging of `id`. */
+export type ValuesWrite = {
+    values: Uint8Array;
+} | {
+    commit: string;
+};
+/** What one step of a Custom wallet does. `funding` is the lamports that the owner sends to the account that the step writes. */
+export type CustomStep = 
+/** Create the vault, with the deployment of its check program before it when the ledger does not hold the program. */
+{
+    kind: 'create_wallet';
+    instance: string;
+    agent: string;
+    server: string;
+    sourceHash: string;
+    deposit: bigint;
+    deployment: Deployment | null;
+}
+/** Write the owner's values to the check state with one instruction. */
+ | {
+    kind: 'write_values';
+    funding: bigint;
+    values: Uint8Array;
+}
+/** Stage a part of the values in the staging account. */
+ | {
+    kind: 'stage_values';
+    funding: bigint;
+    id: string;
+    total: number;
+    offset: number;
+    part: Uint8Array;
+}
+/** Commit the staged values of `id` to the check state. */
+ | {
+    kind: 'commit_values';
+    funding: bigint;
+    id: string;
+}
+/** Move the vault to `version` and write the values in the same transaction. */
+ | {
+    kind: 'update_params';
+    version: number;
+    agent: string;
+    server: string;
+    sourceHash: string;
+    funding: bigint;
+    write: ValuesWrite;
+};
+/** The wallet that a step acts on: the vault program, the state address, the owner, the mint and the check program. */
+export interface CustomIds {
+    program: string;
+    wallet: string;
+    owner: string;
+    mint: string;
+    checkProgram: string;
+}
+export interface CustomStepFacts extends CustomIds {
+    step: CustomStep;
+}
+/** The message of one step: its instructions, then the memo `tag`. Only the owner signs, and the owner pays the fee. */
+export declare function customStepMessage(ids: CustomIds, step: CustomStep, tag: string, blockhash: string): Message;
+/**
+ * Reads the step of the Custom wallet `wallet` on `network`. The fee payer is the owner. A step that names no mint
+ * acts on the wallet whatever it holds; `mint` is then the listed token that the caller states, or the first listed
+ * token. The bytes are a step only when `customStepMessage` makes exactly them from what was read. The check program
+ * of a step that does not create the wallet is the one that its bytes name: `customStepRefusal` holds it to the
+ * program that the wallet pins on the network.
+ */
+export declare function customStepOf(messageBytesIn: Uint8Array, parsed: Message, network: string, wallet: string, mint?: string | null): CustomStepFacts | null;
+/** What the host states of the request beside the installation: the review that the step is held to. */
+export interface CustomExpected {
+    /** The reviewed kind: `custom`. */
+    kind?: unknown;
+    sourceHash?: unknown;
+    /** The SHA-256 of the check program that the owner's build of the source gave, as hexadecimal text. */
+    codeHash?: unknown;
+    /** The reviewed params, as Core states them (`storedValues`). */
+    params?: unknown;
+    /** A creation's first deposit in base units (0 for none). */
+    amount?: unknown;
+    mint?: unknown;
+}
+/**
+ * Whether the step is the one that the request asked for: its action, and what the host states of the request in
+ * `expected`. Nothing here is optional:
+ *
+ * - `create_wallet` is the creation of the reviewed kind `custom` with the agent and the server of the installation,
+ *   the source hash `expected.sourceHash` and the first deposit `expected.amount`; or, after it, a transaction of
+ *   the creation that writes the values: the one write of exactly the reviewed params, a staged part of exactly
+ *   them at its place, or the commit of their id;
+ * - `stage_params` is a staged part of exactly the reviewed params at its place;
+ * - `update_params` moves the vault's version with the same roles and source hash and writes exactly the reviewed
+ *   params, by the one write or by the commit of their id.
+ *
+ * The code of the check program is not in the bytes: `customStepRefusal` compares it on the network.
+ */
+export declare function customStepHolds(facts: CustomStepFacts, action: string, installation: {
+    wallet: string;
+    agent: string;
+    server: string;
+} | null, expected?: CustomExpected | null): boolean;
+/**
+ * Why a step of a Custom wallet must not be signed, or null: read from the finalized bank right before the wallet
+ * signs. An unreadable node throws: nothing is signed then.
+ *
+ * A creation that deploys the check program is held to the buffer: an account of the loader that the owner holds,
+ * with exactly the reviewed code, whose lamports are the ones that return to the server, and a program account with
+ * the deposit that the network asks. A creation without a deployment, and every other step, is held to the program
+ * on the network: at the wallet's own address, with no upgrade authority and exactly the reviewed code. A step after
+ * the creation is also held to the vault's state: a Custom vault of this owner and token that pins that program,
+ * with the agent and the server of the installation, at the version before an update's. The lamports that a step
+ * sends to the check state or the staging account are at most the deposit that the network asks for the account.
+ */
+export declare function customStepRefusal(network: string, facts: CustomStepFacts, installation: {
+    agent: string;
+    server: string;
+}, expected: CustomExpected, send?: Send): Promise<string | null>;
+/** What a step of a Custom wallet does, in the owner's words, for a step that `customStepOf` read. */
+export declare function describeCustomStep(facts: CustomStepFacts, network: string): string[];

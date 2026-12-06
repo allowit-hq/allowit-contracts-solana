@@ -1,5 +1,6 @@
 /**
- * The owner's steps of a vault wallet (Simple, Standard) on Solana: the vault program ABI 3 as the rail crate speaks
+ * The owner's steps of a vault wallet on Solana, for a Simple or Standard wallet all of them and for a Custom wallet
+ * the ones that write no policy (`custom.ts` has the others): the vault program ABI 3 as the rail crate speaks
  * it (`crates/allowit-solana/src/vault.rs`, `docs/vault-abi3.md`).
  *
  * The server prepares each owner step as one transaction that the owner signs and pays alone. This module reads such a
@@ -29,8 +30,8 @@ export const VAULT_DECIMALS = 6;
  * Core's canonical functions: this module states none of its own.
  */
 export const STANDARD_PARAMS: readonly CanonicalFunctionName[] = Object.freeze(canonicalFunctions.map(fn => fn.name));
-/** The actions of a vault's owner steps, as the rail's runtime names them. */
-export const VAULT_ACTIONS = Object.freeze(['create_wallet', 'fund', 'pause', 'resume', 'withdraw', 'close', 'update_params'] as const);
+/** The actions of a vault's owner steps, as the rail's runtime names them. Only a Custom wallet has `stage_params`. */
+export const VAULT_ACTIONS = Object.freeze(['create_wallet', 'fund', 'pause', 'resume', 'withdraw', 'close', 'update_params', 'stage_params'] as const);
 export type VaultAction = typeof VAULT_ACTIONS[number];
 /** The memo of an owner step: a tag that tells two preparations of one step apart. */
 const OWNER_TAG = /^allowit:owner:[0-9a-f]{64}$/;
@@ -188,9 +189,9 @@ function readPolicy(reader: Reader): StoredPolicy {
 /** The type of the value that the vault stores for the rule of each index. */
 const RULE_TYPES: readonly VaultParam['type'][] = ['amount', 'amount', 'amount', 'amount', 'count', 'addresses', 'addresses', 'expiry', 'operations'];
 /**
- * Whether the vault takes `policy` for a wallet of `kind` (null: an update, whose kind the bytes do not name). This
- * package shows no step of a Custom wallet, so a check program is refused: the vault would call it on every payment.
- * A Simple vault stores no rules. Each rule is a standard param, named once, with a value of its type.
+ * Whether the vault takes `policy` for a wallet of `kind` (null: an update, whose kind the bytes do not name). A
+ * creation and an update of a Custom wallet name a check program, which the vault would call on every payment:
+ * they are no step of this module (`custom.ts` reads them). A Simple vault stores no rules. Each rule is a standard param, named once, with a value of its type.
  */
 function policyFits(kind: VaultKind | null, policy: StoredPolicy): boolean {
   if (kind === 'custom' || policy.checkProgram !== NO_CHECK_PROGRAM || policy.rules.length !== policy.params.length) return false;
@@ -424,8 +425,9 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
   // The state's fixed head: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
   if (!state || state.owner !== facts.program || state.data.length < 136 || state.data[0] !== 3) return 'This wallet does not exist on the network.';
   const at = (offset: number) => base58(state.data.subarray(offset, offset + 32));
-  // This package shows no step of a Custom wallet: such a vault calls its check program on every payment.
-  if (state.data[2] !== KIND_BYTES.simple && state.data[2] !== KIND_BYTES.standard) return 'This wallet is of a kind that this page does not show.';
+  // A Custom vault takes the steps of every vault that write no policy: they never call its check program. Its
+  // creation, the write of its values and their update are other transactions, which `custom.ts` reads.
+  if (kindOf(state.data[2]) === null || (state.data[2] === KIND_BYTES.custom && facts.step.kind === 'update_params')) return 'This wallet is of a kind that this step does not fit.';
   // The kind that the host reviewed is the kind of the vault: an update names none, the state does.
   if (kind !== undefined && kind !== null && KIND_BYTES[kind as VaultKind] !== state.data[2]) return 'This wallet is of another kind than the one that was reviewed.';
   if (at(8) !== facts.owner) return 'This wallet belongs to another owner.';

@@ -1,5 +1,6 @@
 /**
- * The owner's steps of a vault wallet (Simple, Standard) on Solana: the vault program ABI 3 as the rail crate speaks
+ * The owner's steps of a vault wallet on Solana, for a Simple or Standard wallet all of them and for a Custom wallet
+ * the ones that write no policy (`custom.ts` has the others): the vault program ABI 3 as the rail crate speaks
  * it (`crates/allowit-solana/src/vault.rs`, `docs/vault-abi3.md`).
  *
  * The server prepares each owner step as one transaction that the owner signs and pays alone. This module reads such a
@@ -20,8 +21,8 @@ export declare const VAULT_DECIMALS = 6;
  * Core's canonical functions: this module states none of its own.
  */
 export declare const STANDARD_PARAMS: readonly CanonicalFunctionName[];
-/** The actions of a vault's owner steps, as the rail's runtime names them. */
-export declare const VAULT_ACTIONS: readonly ["create_wallet", "fund", "pause", "resume", "withdraw", "close", "update_params"];
+/** The actions of a vault's owner steps, as the rail's runtime names them. Only a Custom wallet has `stage_params`. */
+export declare const VAULT_ACTIONS: readonly ["create_wallet", "fund", "pause", "resume", "withdraw", "close", "update_params", "stage_params"];
 export type VaultAction = typeof VAULT_ACTIONS[number];
 /**
  * The program address of `seeds` under `program`, with its bump: the first bump from 255 down to 1 that is off the

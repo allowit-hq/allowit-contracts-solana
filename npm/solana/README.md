@@ -147,9 +147,9 @@ owner signs and pays it alone. `owner-sign` shows such a step only when all of t
 - a creation is of the reviewed kind, `data.expected.kind` (`simple` or `standard`), and deposits the reviewed amount,
   `data.expected.amount` in base units (`0` for none);
 - a deposit moves `data.expected.amount`, and carries the vault's own check of its state (see below);
-- its policy is one that the vault takes: no check program and no Custom kind (this package shows no step of a
-  Custom wallet), no rules on a Simple wallet, and each rule a standard param, named once, with a value of its
-  type;
+- its policy is one that the vault takes: no check program and no Custom kind (a Custom wallet's creation and
+  update are read by `custom.ts`, see below), no rules on a Simple wallet, and each rule a standard param, named
+  once, with a value of its type;
 - a withdrawal goes to `data.expected.recipient` and moves `data.expected.amount` when the host states them;
 - the step is in the token `data.expected.mint` when the host states one.
 
@@ -169,6 +169,40 @@ A funding step needs this most: it names only the vault's token account, which a
 The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
 each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple` or
 `standard`. `walletKinds` still lists `native` only: a host offers a vault on Solana once the hosts serve one.
+
+### Custom wallet
+
+A Custom wallet pays through a check program that is built from its policy source. Its pause, resume, deposit,
+withdrawal and close are the steps of every vault. Its creation, the write of its owner's values and their update
+are transactions of their own, which `custom.ts` reads (`customStepOf`), with the same rule: bytes are a step only
+when the module makes exactly them from what it read, for the wallet of `data.expected`.
+
+The creation is two or more steps with the action `create_wallet`. The first creates the vault and, where the
+network does not hold the check program yet, deploys it from the buffer that the server wrote: the program account
+at the address of the owner and the instance, the deployment, the removal of the upgrade authority and the return of
+the buffer's lamports to the server. The next write the owner's values to the wallet's check state: one write for
+values of at most 600 stored bytes, or staged parts and a commit for larger ones. An update is the step
+`update_params`, which moves the vault's version and writes the values in one transaction, after steps with the
+action `stage_params` where the values are staged first.
+
+`customStepHolds` holds each step to what the host states in `data.expected`:
+
+- `kind` is `custom`, and `codeHash` is the SHA-256 of the check program that the owner's build gave, as
+  hexadecimal text;
+- a creation writes the agent and the server of the installation and the source hash `sourceHash`, and deposits
+  `amount`;
+- a step that writes values writes exactly `params`, the policy's params as Core states them (`{Int}`, `{Bool}`,
+  `{Str}`, `{Addr}`, `{List}`), in the rail's stored form (`storedValues`): the one write holds those bytes, a staged
+  part is those bytes at its offset under the id of the whole values, and a commit names that id.
+
+The code of a check program and the lamports of a step are not in what the bytes prove. Right before the wallet
+signs, `customStepRefusal` reads the finalized bank and refuses with `wallet_mismatch` unless: a creation that
+deploys finds the buffer in the owner's hands with exactly the reviewed code, returns exactly the buffer's lamports
+and pays the program account's deposit as the network asks; every other step finds the program at the wallet's own
+address, without an upgrade authority and with exactly the reviewed code; a step after the creation finds a Custom
+vault of this owner and token that pins that program, with the agent and the server shown, at the version before
+an update's; and the lamports that a step sends to the check state or the staging account are at most the deposit
+of that account. The read of a buffer or a program is the whole account, up to 390,000 bytes of code.
 
 ## Agreement with the rail crate
 

@@ -6,6 +6,7 @@ import {APPROVE_POLICY, SET_UP_WALLET, approvalMessage, delegateIsTheirs, instal
 import {reviewAnswer} from '../review-answer.js';
 import {signInAccount} from '../sign-in.js';
 import {remember} from '../signatures.js';
+import {customStepHolds, customStepOf, customStepRefusal, describeCustomStep} from '../custom.js';
 import {describeVaultStep, vaultStepHolds, vaultStepOf, vaultStepRefusal} from '../vault.js';
 import {base, emit, expiry, h, type Data} from './base.js';
 import {formatUnits, link} from './display.js';
@@ -263,6 +264,8 @@ export function ownerSignElement() {
         const stated = given ? installationOf(data.expected) : null;
         const expected = data.expected && typeof data.expected === 'object' ? data.expected as Record<string, unknown> : null;
         const vault = steps || !stated ? null : vaultStepOf(tx.bytes, tx.parsed, id, stated.wallet, typeof expected?.mint === 'string' ? expected.mint : null);
+        // A Custom wallet's creation, the write of its values and their update are transactions of their own.
+        const custom = steps || vault || !stated ? null : customStepOf(tx.bytes, tx.parsed, id, stated.wallet, typeof expected?.mint === 'string' ? expected.mint : null);
         // The steps must be the action of the request: a return of tokens is never signed as a refill.
         if (steps && stepsAre(steps, step.action) && (!given || stepsHold(steps, data.expected))) {
           before = given ? ownedBy(steps.wallet, steps.agent, steps.server, steps.mint, false) : heldBy(steps.wallet, steps.agent, steps.server, steps.mint);
@@ -287,6 +290,20 @@ export function ownerSignElement() {
           // token, with the agent and the server that are shown.
           before = async () => {
             const refusal = await vaultStepRefusal(id, vault, stated, undefined, expected?.kind);
+            if (refusal) throw Object.assign(new Error(`${refusal} Nothing was signed.`), {code: 'wallet_mismatch'});
+          };
+        } else if (custom && stated && expected && customStepHolds(custom, step.action, stated, expected)) {
+          rows.push(h('dt', {}, 'Wallet'), h('dd', {}, link(id, 'address', custom.wallet, custom.wallet)));
+          rows.push(h('dt', {}, 'Agent'), h('dd', {}, link(id, 'address', stated.agent, stated.agent)));
+          rows.push(h('dt', {}, 'Server'), h('dd', {}, link(id, 'address', stated.server, stated.server)));
+          rows.push(h('dt', {}, 'What you sign'), h('dd', {}, h('ul', {}, ...[...describeCustomStep(custom, id), 'A note that names this request.'].map(line => h('li', {}, line)))));
+          if (custom.step.kind === 'create_wallet' || custom.step.kind === 'update_params') rows.push(h('dt', {}, 'Policy source hash'), h('dd', {class: 'mono'}, custom.step.sourceHash));
+          rows.push(h('dt', {}, 'Check program code hash'), h('dd', {class: 'mono'}, String(expected.codeHash)));
+          rows.push(h('dt', {}, 'You pay'), h('dd', {}, `The deposits that this step names, and the network fee of ${sol(5_000n)}.`));
+          // The code of the check program and the deposits are not in the bytes: the network must hold the reviewed
+          // code, in the buffer that this step deploys or in the program that the wallet pins.
+          before = async () => {
+            const refusal = await customStepRefusal(id, custom, stated, expected);
             if (refusal) throw Object.assign(new Error(`${refusal} Nothing was signed.`), {code: 'wallet_mismatch'});
           };
         } else {invalid(); return;}

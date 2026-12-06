@@ -1,0 +1,450 @@
+/**
+ * The owner's steps of a Custom wallet on Solana that the other vault kinds do not have: the creation that deploys
+ * the wallet's check program, the write of the owner's values to the wallet's check state, and the update of those
+ * values (`crates/allowit-solana/src/vault.rs`, `loader.rs`, `docs/vault-abi3.md`, "Check state of a Custom wallet").
+ * A pause, a resume, a deposit, a withdrawal and a close of a Custom wallet are the steps of every vault
+ * (`vault.ts`): they never call the check program.
+ *
+ * The server prepares each step as one transaction that the owner signs and pays alone. This module reads such a
+ * transaction back and tells what it does. Bytes are a step only when `customStepMessage` makes exactly them from
+ * what was read, for the wallet of the request. What the bytes cannot prove, the ledger must: `customStepRefusal`
+ * reads the buffer or the deployed program and compares its code with the code hash that the host reviewed, and
+ * every deposit with what the network asks. `tests/vectors.json` holds what the crate makes.
+ */
+import {Reader, base58, concat, equal, hex, readU32, readU64, sha256, u32, u64, utf8} from './bytes.js';
+import {address, compile, instructionsOf, messageBytes, withSeed, type AccountMeta, type Instruction, type Message} from './message.js';
+import {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} from './native-wallet.js';
+import {assets} from './networks.js';
+import {call, deposit as rentOf, type Account, type Send} from './rpc.js';
+import {ASSOCIATED_TOKEN_PROGRAM, VAULT_DECIMALS, associatedTokenAccount, programAddress, vaultProgram, vaultState} from './vault.js';
+import {unbase64} from './bytes.js';
+
+/** The upgradeable loader, which owns a check program, its data account and the buffer of its code. */
+export const UPGRADEABLE_LOADER = 'BPFLoaderUpgradeab1e11111111111111111111111';
+const RENT_SYSVAR = 'SysvarRent111111111111111111111111111111111';
+const CLOCK_SYSVAR = 'SysvarC1ock11111111111111111111111111111111';
+/** The bytes of a program account, of a buffer before its code and of a program data account before its code. */
+const PROGRAM_LEN = 36, BUFFER_HEAD = 37, PROGRAM_DATA_HEAD = 45;
+/** The most code bytes of a check program that the rail deploys. */
+const MAX_CODE = 390_000;
+/** The most bytes of a check state, and of the stored values that one instruction writes and that one part stages. */
+const MAX_CHECK_STATE = 2_048, DIRECT_VALUES = 600, STAGED_PART = 760;
+/** The bytes of a staging account before the values: the id, the whole length and the written length. */
+const STAGING_HEAD = 36;
+const OWNER_TAG = /^allowit:owner:[0-9a-f]{64}$/;
+const CUSTOM_KIND = 3;
+
+const w = (at: string): AccountMeta => ({address: at, signer: false, writable: true});
+const r = (at: string): AccountMeta => ({address: at, signer: false, writable: false});
+const ws = (at: string): AccountMeta => ({address: at, signer: true, writable: true});
+const rs = (at: string): AccountMeta => ({address: at, signer: true, writable: false});
+const key = (text: string): Uint8Array => {
+  const bytes = address(text);
+  if (!bytes) throw new Error('The step names an invalid address.');
+  return bytes;
+};
+const hash32 = (text: string): Uint8Array => {
+  if (!/^[0-9a-f]{64}$/.test(text)) throw new Error('The step names an invalid hash.');
+  return Uint8Array.from(text.match(/../g)!, byte => parseInt(byte, 16));
+};
+const u16 = (value: number): Uint8Array => {
+  if (!Number.isInteger(value) || value < 0 || value > 0xffff) throw new Error('The length is out of range.');
+  return Uint8Array.of(value & 0xff, value >> 8);
+};
+const seedOf = (label: string, ...parts: Uint8Array[]): string => hex(sha256(concat(utf8(label), [0], ...parts)).subarray(0, 16));
+
+/** The check program of the Custom wallet of `owner` and `instance`: an account of the owner's key and a seed of the instance. */
+export const checkProgramOf = (owner: string, instance: Uint8Array): string => withSeed(owner, seedOf('allowit-check-v1', instance), UPGRADEABLE_LOADER);
+/** The buffer that holds the check program's code before the owner deploys it: an account of the server's key. */
+export const checkBufferOf = (owner: string, server: string, instance: Uint8Array): string =>
+  withSeed(server, seedOf('allowit-check-buffer-v1', key(owner), instance), UPGRADEABLE_LOADER);
+/** The check state of a wallet, which holds the owner's values, and its staging account. */
+export const checkStateOf = (wallet: string, checkProgram: string): string => programAddress([key(wallet)], checkProgram).address;
+export const checkStagingOf = (wallet: string, checkProgram: string): string => programAddress([key(wallet), utf8('staging')], checkProgram).address;
+const programDataOf = (program: string): string => programAddress([key(program)], UPGRADEABLE_LOADER).address;
+
+/** A signed integer of 16 bytes, little-endian. */
+function i128(value: bigint): Uint8Array {
+  if (value < -(1n << 127n) || value >= 1n << 127n) throw new Error('A value is out of range.');
+  let rest = BigInt.asUintN(128, value);
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i++, rest >>= 8n) out[i] = Number(rest & 0xffn);
+  return out;
+}
+/** One value in its stored form: a tag and its body, as the check program reads it. */
+function storedValue(value: unknown, depth: number): Uint8Array {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 1) throw new Error('A value is unreadable.');
+  const [type, body] = Object.entries(value as Record<string, unknown>)[0];
+  switch (type) {
+    case 'Int': {
+      if (typeof body !== 'string' || !/^-?(0|[1-9][0-9]{0,39})$/.test(body)) throw new Error('A number is unreadable.');
+      return concat([0], i128(BigInt(body)));
+    }
+    case 'Bool':
+      if (typeof body !== 'boolean') throw new Error('A flag is unreadable.');
+      return Uint8Array.of(1, body ? 1 : 0);
+    case 'Str': {
+      if (typeof body !== 'string') throw new Error('A text is unreadable.');
+      const text = utf8(body);
+      return concat([2], u16(text.length), text);
+    }
+    case 'Addr': {
+      // The check program compares an address by its text: only the one text that the ledger's address has is stored.
+      const bytes = address(body);
+      if (typeof body !== 'string' || !bytes || base58(bytes) !== body) throw new Error('An address is unreadable.');
+      return concat([3], [body.length], utf8(body));
+    }
+    case 'List':
+      if (!Array.isArray(body) || depth === 4) throw new Error('A list is unreadable.');
+      // The list is walked by its length: `map` of an array with holes skips them.
+      return concat([4], u16(body.length), ...Array.from({length: body.length}, (_, i) => storedValue(body[i], depth + 1)));
+    default: throw new Error('A value has an unknown type.');
+  }
+}
+/**
+ * The stored form of the owner's values, as the rail writes them to the check state: `params` is the policy's params
+ * as Core states them, each value one of `{Int: decimal text}`, `{Bool}`, `{Str}`, `{Addr}`, `{List: [...]}`. The
+ * form is canonical: the count, then the entries in ascending order of the keys' bytes.
+ */
+export function storedValues(params: unknown): Uint8Array {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error('The values are unreadable.');
+  const entries = Object.entries(params as Record<string, unknown>).map(([name, value]) => ({name: utf8(name), value}));
+  const order = (a: Uint8Array, b: Uint8Array) => {
+    for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] - b[i];
+    return a.length - b.length;
+  };
+  entries.sort((a, b) => order(a.name, b.name));
+  if (entries.some(entry => entry.name.length > 255)) throw new Error('A key is too long.');
+  return concat(u16(entries.length), ...entries.flatMap(entry => [Uint8Array.of(entry.name.length), entry.name, storedValue(entry.value, 0)]));
+}
+
+/** The deployment of a check program in the transaction that creates its wallet. */
+export interface Deployment {
+  /** The lamports of the program account, of the returned buffer deposit, and the bytes of the code. */
+  programDeposit: bigint;
+  bufferDeposit: bigint;
+  codeLength: bigint;
+}
+/** How a step writes the owner's values: with the one instruction, or by the commit of the staging of `id`. */
+export type ValuesWrite = {values: Uint8Array} | {commit: string};
+/** What one step of a Custom wallet does. `funding` is the lamports that the owner sends to the account that the step writes. */
+export type CustomStep =
+  /** Create the vault, with the deployment of its check program before it when the ledger does not hold the program. */
+  | {kind: 'create_wallet'; instance: string; agent: string; server: string; sourceHash: string; deposit: bigint; deployment: Deployment | null}
+  /** Write the owner's values to the check state with one instruction. */
+  | {kind: 'write_values'; funding: bigint; values: Uint8Array}
+  /** Stage a part of the values in the staging account. */
+  | {kind: 'stage_values'; funding: bigint; id: string; total: number; offset: number; part: Uint8Array}
+  /** Commit the staged values of `id` to the check state. */
+  | {kind: 'commit_values'; funding: bigint; id: string}
+  /** Move the vault to `version` and write the values in the same transaction. */
+  | {kind: 'update_params'; version: number; agent: string; server: string; sourceHash: string; funding: bigint; write: ValuesWrite};
+
+/** The wallet that a step acts on: the vault program, the state address, the owner, the mint and the check program. */
+export interface CustomIds {program: string; wallet: string; owner: string; mint: string; checkProgram: string}
+export interface CustomStepFacts extends CustomIds {step: CustomStep}
+
+const transfer = (from: string, to: string, lamports: bigint): Instruction =>
+  ({program: SYSTEM_PROGRAM, data: concat(u32(2), u64(lamports)), accounts: [ws(from), w(to)]});
+/** The stored policy of a Custom vault: its source hash and its check program, and no rule. */
+const customPolicy = (sourceHash: string, checkProgram: string): Uint8Array => concat(hash32(sourceHash), key(checkProgram), u32(0), u32(0));
+
+/** The instructions of `step` on the wallet of `ids`, as the crate's `Vault`, `loader` and runtime make them. */
+function stepInstructions(ids: CustomIds, step: CustomStep): Instruction[] {
+  const checkState = checkStateOf(ids.wallet, ids.checkProgram), staging = checkStagingOf(ids.wallet, ids.checkProgram);
+  const check = (data: Uint8Array, accounts: AccountMeta[]): Instruction => ({program: ids.checkProgram, accounts, data});
+  const funded = (to: string, lamports: bigint, ixs: Instruction[]) => lamports === 0n ? ixs : [transfer(ids.owner, to, lamports), ...ixs];
+  const write = (how: ValuesWrite): Instruction => 'values' in how
+    ? check(concat([0], how.values), [r(ids.wallet), ws(ids.owner), w(checkState), r(SYSTEM_PROGRAM)])
+    : check(concat([2], hash32(how.commit)), [r(ids.wallet), ws(ids.owner), w(checkState), r(SYSTEM_PROGRAM), w(staging)]);
+  switch (step.kind) {
+    case 'create_wallet': {
+      const instance = hash32(step.instance);
+      if (vaultState(ids.program, ids.owner, instance) !== ids.wallet || checkProgramOf(ids.owner, instance) !== ids.checkProgram) {
+        throw new Error('The wallet is not the one of its owner and instance.');
+      }
+      const tokenAccount = associatedTokenAccount(ids.wallet, ids.mint);
+      const ixs: Instruction[] = [];
+      if (step.deployment) {
+        const seed = seedOf('allowit-check-v1', instance), buffer = checkBufferOf(ids.owner, step.server, instance), data = programDataOf(ids.checkProgram);
+        ixs.push(
+          // System `CreateAccountWithSeed`: the program account, of the owner's key and the seed, under the loader.
+          {program: SYSTEM_PROGRAM, accounts: [ws(ids.owner), w(ids.checkProgram), rs(ids.owner)],
+            data: concat(u32(3), key(ids.owner), u64(BigInt(seed.length)), utf8(seed), u64(step.deployment.programDeposit), u64(BigInt(PROGRAM_LEN)), key(UPGRADEABLE_LOADER))},
+          // Loader `DeployWithMaxDataLen`, then `SetAuthority` with no new authority: the code cannot change again.
+          {program: UPGRADEABLE_LOADER, data: concat(u32(2), u64(step.deployment.codeLength)),
+            accounts: [ws(ids.owner), w(data), w(ids.checkProgram), w(buffer), r(RENT_SYSVAR), r(CLOCK_SYSVAR), r(SYSTEM_PROGRAM), rs(ids.owner)]},
+          {program: UPGRADEABLE_LOADER, data: u32(4), accounts: [w(data), rs(ids.owner)]},
+          // The loader gives the buffer's lamports to the owner: they return to the server, which paid them.
+          transfer(ids.owner, step.server, step.deployment.bufferDeposit));
+      }
+      ixs.push({program: ids.program,
+        data: concat([0], instance, [CUSTOM_KIND], key(step.agent), key(step.server), customPolicy(step.sourceHash, ids.checkProgram)),
+        accounts: [w(ids.wallet), ws(ids.owner), r(ids.mint), w(tokenAccount), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM), r(ASSOCIATED_TOKEN_PROGRAM)]});
+      if (step.deposit > 0n) {
+        ixs.push({program: TOKEN_PROGRAM, data: concat([12], u64(step.deposit), [VAULT_DECIMALS]),
+          accounts: [w(associatedTokenAccount(ids.owner, ids.mint)), r(ids.mint), w(tokenAccount), rs(ids.owner)]});
+      }
+      return ixs;
+    }
+    case 'write_values': return funded(checkState, step.funding, [write({values: step.values})]);
+    case 'stage_values': return funded(staging, step.funding, [
+      check(concat([1], hash32(step.id), u16(step.total), u16(step.offset), step.part), [r(ids.wallet), ws(ids.owner), w(staging), r(SYSTEM_PROGRAM)])]);
+    case 'commit_values': return funded(checkState, step.funding, [write({commit: step.id})]);
+    case 'update_params': {
+      if (!Number.isInteger(step.version) || step.version < 0 || step.version > 0xffff_ffff) throw new Error('The version is out of range.');
+      return funded(checkState, step.funding, [
+        {program: ids.program, accounts: [w(ids.wallet), ws(ids.owner), r(SYSTEM_PROGRAM)],
+          data: concat([5], u32(step.version), key(step.agent), key(step.server), customPolicy(step.sourceHash, ids.checkProgram))},
+        write(step.write)]);
+    }
+  }
+}
+
+/** The message of one step: its instructions, then the memo `tag`. Only the owner signs, and the owner pays the fee. */
+export function customStepMessage(ids: CustomIds, step: CustomStep, tag: string, blockhash: string): Message {
+  if (!OWNER_TAG.test(tag)) throw new Error('The step has no owner tag.');
+  return compile([...stepInstructions(ids, step), {program: MEMO_PROGRAM, accounts: [], data: utf8(tag)}], ids.owner, blockhash);
+}
+
+const isTransfer = (ix: Instruction | undefined): ix is Instruction => !!ix && ix.program === SYSTEM_PROGRAM && ix.data.length === 12 && readU32(ix.data, 0) === 2 && ix.accounts.length === 2;
+/** How an instruction of a check program writes the values, or null: the one write (0) or the commit (2). */
+function writeOf(ix: Instruction): ValuesWrite | null {
+  if (ix.data[0] === 0) return {values: ix.data.subarray(1)};
+  return ix.data[0] === 2 && ix.data.length === 33 ? {commit: hex(ix.data.subarray(1))} : null;
+}
+/** The stored policy of a Custom vault at `reader`: its source hash and its check program, with no rule and no value. */
+function readCustomPolicy(reader: Reader): {sourceHash: string; checkProgram: string} | null {
+  const sourceHash = hex(reader.take(32)), checkProgram = base58(reader.take(32));
+  return readU32(reader.take(4), 0) === 0 && readU32(reader.take(4), 0) === 0 && reader.done ? {sourceHash, checkProgram} : null;
+}
+
+/** The step that the instructions before the memo state, with the check program that they name, or null. The caller rebuilds and compares. */
+function readStep(body: Instruction[], program: string): {step: CustomStep; checkProgram: string; mint: string | null} | null {
+  const vaultAt = body.findIndex(ix => ix.program === program);
+  const first = body[vaultAt];
+  if (vaultAt >= 0 && first.data[0] === 0) {
+    // A creation: the deployment's four instructions or none, the vault's creation, then its deposit or none.
+    const reader = new Reader(first.data.subarray(1));
+    const instance = hex(reader.take(32));
+    if (reader.byte() !== CUSTOM_KIND) return null;
+    const agent = base58(reader.take(32)), server = base58(reader.take(32)), policy = readCustomPolicy(reader);
+    const after = body.slice(vaultAt + 1);
+    if (!policy || first.accounts.length !== 7 || after.length > 1 || (vaultAt !== 0 && vaultAt !== 4)) return null;
+    const paid = after[0];
+    if (paid && !(paid.program === TOKEN_PROGRAM && paid.data.length === 10 && paid.data[0] === 12)) return null;
+    let deployment: Deployment | null = null;
+    if (vaultAt === 4) {
+      const [create, deploy, , back] = body;
+      if (create.program !== SYSTEM_PROGRAM || create.data.length !== 124 || deploy.program !== UPGRADEABLE_LOADER || deploy.data.length !== 12 || !isTransfer(back)) return null;
+      deployment = {programDeposit: readU64(create.data, 76), codeLength: readU64(deploy.data, 4), bufferDeposit: readU64(back.data, 4)};
+    }
+    return {step: {kind: 'create_wallet', instance, agent, server, sourceHash: policy.sourceHash, deposit: paid ? readU64(paid.data, 1) : 0n, deployment},
+      checkProgram: policy.checkProgram, mint: first.accounts[2].address};
+  }
+  // Every other step: the owner's lamports for the account that the step writes, or none; then the step.
+  const funding = isTransfer(body[0]) ? readU64(body[0].data, 4) : 0n;
+  const rest = isTransfer(body[0]) ? body.slice(1) : body;
+  if (rest.length === 2 && rest[0].program === program && rest[0].data[0] === 5) {
+    const reader = new Reader(rest[0].data.subarray(1));
+    const version = readU32(reader.take(4), 0), agent = base58(reader.take(32)), server = base58(reader.take(32)), policy = readCustomPolicy(reader);
+    const write = writeOf(rest[1]);
+    return policy && write && rest[1].program === policy.checkProgram
+      ? {step: {kind: 'update_params', version, agent, server, sourceHash: policy.sourceHash, funding, write}, checkProgram: policy.checkProgram, mint: null} : null;
+  }
+  if (rest.length !== 1 || rest[0].program === program) return null;
+  const [ix] = rest, write = writeOf(ix);
+  if (ix.data[0] === 1 && ix.data.length > 1 + STAGING_HEAD) {
+    const total = ix.data[33] | ix.data[34] << 8, offset = ix.data[35] | ix.data[36] << 8;
+    return {step: {kind: 'stage_values', funding, id: hex(ix.data.subarray(1, 33)), total, offset, part: ix.data.subarray(37)}, checkProgram: ix.program, mint: null};
+  }
+  if (!write) return null;
+  return {step: 'values' in write ? {kind: 'write_values', funding, values: write.values} : {kind: 'commit_values', funding, id: write.commit}, checkProgram: ix.program, mint: null};
+}
+
+/**
+ * Reads the step of the Custom wallet `wallet` on `network`. The fee payer is the owner. A step that names no mint
+ * acts on the wallet whatever it holds; `mint` is then the listed token that the caller states, or the first listed
+ * token. The bytes are a step only when `customStepMessage` makes exactly them from what was read. The check program
+ * of a step that does not create the wallet is the one that its bytes name: `customStepRefusal` holds it to the
+ * program that the wallet pins on the network.
+ */
+export function customStepOf(messageBytesIn: Uint8Array, parsed: Message, network: string, wallet: string, mint?: string | null): CustomStepFacts | null {
+  try {
+    const program = vaultProgram(network);
+    const ixs = instructionsOf(parsed);
+    const memo = ixs.at(-1), body = ixs.slice(0, -1);
+    if (!program || !address(wallet) || parsed.signers !== 1 || !memo || memo.program !== MEMO_PROGRAM || memo.accounts.length !== 0
+      || body.length === 0 || body.length > 6) return null;
+    const tag = new TextDecoder('utf-8', {fatal: true}).decode(memo.data);
+    const read = readStep(body, program);
+    if (!read) return null;
+    const tokens = assets(network).filter(asset => asset.symbol !== 'SOL' && asset.decimals === VAULT_DECIMALS);
+    const named = read.mint ?? mint ?? tokens[0]?.id;
+    if (!named || !tokens.some(asset => asset.id === named)) return null;
+    const ids: CustomIds = {program, wallet, owner: parsed.keys[0], mint: named, checkProgram: read.checkProgram};
+    if (!equal(messageBytes(customStepMessage(ids, read.step, tag, parsed.blockhash)), messageBytesIn)) return null;
+    return {...ids, step: read.step};
+  } catch {
+    return null;
+  }
+}
+
+/** What the host states of the request beside the installation: the review that the step is held to. */
+export interface CustomExpected {
+  /** The reviewed kind: `custom`. */
+  kind?: unknown;
+  sourceHash?: unknown;
+  /** The SHA-256 of the check program that the owner's build of the source gave, as hexadecimal text. */
+  codeHash?: unknown;
+  /** The reviewed params, as Core states them (`storedValues`). */
+  params?: unknown;
+  /** A creation's first deposit in base units (0 for none). */
+  amount?: unknown;
+  mint?: unknown;
+}
+const statedUnits = (value: unknown): bigint | null => typeof value === 'bigint' ? (value >= 0n ? value : null)
+  : typeof value === 'number' ? (Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null)
+  : typeof value === 'string' && /^(0|[1-9][0-9]{0,38})$/.test(value) ? BigInt(value) : null;
+/** The stored form of the reviewed params, or null when the host states none that this module reads. */
+function reviewedValues(expected?: CustomExpected | null): Uint8Array | null {
+  try {
+    return expected?.params === undefined || expected.params === null ? null : storedValues(expected.params);
+  } catch {
+    return null;
+  }
+}
+/** Whether a write of the values writes exactly `stored`: the bytes themselves, or the commit of their id. */
+const writes = (write: ValuesWrite, stored: Uint8Array): boolean => 'values' in write
+  ? stored.length <= DIRECT_VALUES && equal(write.values, stored)
+  : stored.length > DIRECT_VALUES && write.commit === hex(sha256(stored));
+
+/**
+ * Whether the step is the one that the request asked for: its action, and what the host states of the request in
+ * `expected`. Nothing here is optional:
+ *
+ * - `create_wallet` is the creation of the reviewed kind `custom` with the agent and the server of the installation,
+ *   the source hash `expected.sourceHash` and the first deposit `expected.amount`; or, after it, a transaction of
+ *   the creation that writes the values: the one write of exactly the reviewed params, a staged part of exactly
+ *   them at its place, or the commit of their id;
+ * - `stage_params` is a staged part of exactly the reviewed params at its place;
+ * - `update_params` moves the vault's version with the same roles and source hash and writes exactly the reviewed
+ *   params, by the one write or by the commit of their id.
+ *
+ * The code of the check program is not in the bytes: `customStepRefusal` compares it on the network.
+ */
+export function customStepHolds(facts: CustomStepFacts, action: string, installation: {wallet: string; agent: string; server: string} | null,
+  expected?: CustomExpected | null): boolean {
+  if (!installation || installation.wallet !== facts.wallet || expected?.kind !== 'custom') return false;
+  if (expected.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint) return false;
+  if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash)) return false;
+  const step = facts.step, stored = reviewedValues(expected);
+  const part = (staged: Extract<CustomStep, {kind: 'stage_values'}>) => !!stored && stored.length > DIRECT_VALUES && staged.total === stored.length
+    && staged.id === hex(sha256(stored)) && staged.part.length > 0 && staged.part.length <= STAGED_PART
+    && equal(staged.part, stored.subarray(staged.offset, staged.offset + staged.part.length));
+  switch (step.kind) {
+    case 'create_wallet':
+      // The vault refuses an owner that is also its agent or its server, and one key in both roles.
+      return action === 'create_wallet' && step.agent !== facts.owner && step.server !== facts.owner && step.agent !== step.server
+        && step.agent === installation.agent && step.server === installation.server
+        && typeof expected.sourceHash === 'string' && expected.sourceHash === step.sourceHash && statedUnits(expected.amount) === step.deposit;
+    case 'write_values': return action === 'create_wallet' && !!stored && writes({values: step.values}, stored);
+    case 'commit_values': return action === 'create_wallet' && !!stored && writes({commit: step.id}, stored);
+    case 'stage_values': return (action === 'create_wallet' || action === 'stage_params') && part(step);
+    case 'update_params':
+      return action === 'update_params' && step.agent === installation.agent && step.server === installation.server
+        && typeof expected.sourceHash === 'string' && expected.sourceHash === step.sourceHash && !!stored && writes(step.write, stored);
+  }
+}
+
+/** The account at `at` in the finalized bank, whole: a buffer and a program's code are far larger than a wallet's accounts. */
+async function wholeAccount(network: string, at: string, send?: Send): Promise<Account | null> {
+  const result = await call(network, 'getAccountInfo', [at, {encoding: 'base64', commitment: 'finalized'}], send, 30_000) as {value?: unknown} | null;
+  if (!result || typeof result !== 'object' || !('value' in result)) throw new Error('The Solana RPC node gave no account answer.');
+  if (result.value === null) return null;
+  const value = result.value as {lamports?: unknown; owner?: unknown; data?: unknown};
+  const data = Array.isArray(value.data) && value.data[1] === 'base64' ? unbase64(value.data[0], 4 * (PROGRAM_DATA_HEAD + MAX_CODE)) : null;
+  if (typeof value.lamports !== 'number' || !Number.isSafeInteger(value.lamports) || value.lamports < 0 || !address(value.owner) || !data) {
+    throw new Error('The Solana RPC node gave an unreadable account.');
+  }
+  return {lamports: BigInt(value.lamports), owner: value.owner as string, data};
+}
+
+/**
+ * Why a step of a Custom wallet must not be signed, or null: read from the finalized bank right before the wallet
+ * signs. An unreadable node throws: nothing is signed then.
+ *
+ * A creation that deploys the check program is held to the buffer: an account of the loader that the owner holds,
+ * with exactly the reviewed code, whose lamports are the ones that return to the server, and a program account with
+ * the deposit that the network asks. A creation without a deployment, and every other step, is held to the program
+ * on the network: at the wallet's own address, with no upgrade authority and exactly the reviewed code. A step after
+ * the creation is also held to the vault's state: a Custom vault of this owner and token that pins that program,
+ * with the agent and the server of the installation, at the version before an update's. The lamports that a step
+ * sends to the check state or the staging account are at most the deposit that the network asks for the account.
+ */
+export async function customStepRefusal(network: string, facts: CustomStepFacts, installation: {agent: string; server: string}, expected: CustomExpected, send?: Send): Promise<string | null> {
+  const step = facts.step, code = typeof expected.codeHash === 'string' ? expected.codeHash : '';
+  const otherCode = 'The check program on the network is not the code that was reviewed.';
+  if (step.kind === 'create_wallet' && step.deployment) {
+    const instance = hash32(step.instance);
+    const buffer = await wholeAccount(network, checkBufferOf(facts.owner, step.server, instance), send);
+    if (!buffer || buffer.owner !== UPGRADEABLE_LOADER || buffer.data.length <= BUFFER_HEAD || readU32(buffer.data, 0) !== 1) return 'The server has not written the check program of this wallet yet.';
+    if (buffer.data[4] !== 1 || base58(buffer.data.subarray(5, 37)) !== facts.owner) return 'The code of the check program could still change: its buffer is not yours.';
+    const held = buffer.data.subarray(BUFFER_HEAD);
+    if (held.length > MAX_CODE || hex(sha256(held)) !== code) return otherCode;
+    if (step.deployment.codeLength !== BigInt(held.length) || step.deployment.bufferDeposit !== buffer.lamports) return 'This step does not deploy the code as the network holds it.';
+    if (step.deployment.programDeposit !== await rentOf(network, PROGRAM_LEN, send)) return 'This step pays another deposit for the check program than the network asks.';
+    return null;
+  }
+  // The program at the wallet's own address: immutable, with exactly the reviewed code.
+  const program = await wholeAccount(network, facts.checkProgram, send);
+  if (!program || program.owner !== UPGRADEABLE_LOADER || program.data.length !== PROGRAM_LEN || readU32(program.data, 0) !== 2) return 'The check program of this wallet is not on the network.';
+  const dataAt = base58(program.data.subarray(4));
+  if (dataAt !== programDataOf(facts.checkProgram)) return 'The check program of this wallet is not on the network.';
+  const data = await wholeAccount(network, dataAt, send);
+  if (!data || data.owner !== UPGRADEABLE_LOADER || data.data.length <= PROGRAM_DATA_HEAD || readU32(data.data, 0) !== 3) return 'The check program of this wallet is not on the network.';
+  if (data.data[12] !== 0) return 'The code of the check program can still change: it has an upgrade authority.';
+  if (hex(sha256(data.data.subarray(PROGRAM_DATA_HEAD))) !== code) return otherCode;
+  if (step.kind === 'create_wallet') return null;
+  // The vault's state: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
+  const state = await wholeAccount(network, facts.wallet, send);
+  if (!state || state.owner !== facts.program || state.data.length < 240 || state.data[0] !== 3) return 'This wallet does not exist on the network.';
+  const at = (offset: number) => base58(state.data.subarray(offset, offset + 32));
+  if (state.data[2] !== CUSTOM_KIND || at(208) !== facts.checkProgram) return 'This wallet is of another kind or program than the one that was reviewed.';
+  if (at(8) !== facts.owner) return 'This wallet belongs to another owner.';
+  if (at(104) !== facts.mint) return 'This wallet holds another token than this step names.';
+  if (at(40) !== installation.agent || at(72) !== installation.server) return 'The agent or the server of this wallet on the network differs from the ones shown.';
+  if (step.kind === 'update_params' && step.version !== readU32(state.data, 4) + 1) return 'This step was prepared for another state of the wallet than the network holds now.';
+  // The owner's lamports stay in the account that the step writes: no more of them than the account's deposit.
+  const stores = step.kind === 'stage_values' ? STAGING_HEAD + step.total : MAX_CHECK_STATE;
+  if (step.funding > await rentOf(network, stores, send)) return 'This step sends more lamports to the wallet than its deposit asks.';
+  return null;
+}
+
+/** Lamports as SOL, in decimal text. */
+function sol(lamports: bigint): string {
+  const fraction = (lamports % 1_000_000_000n).toString().padStart(9, '0').replace(/0+$/, '');
+  return `${lamports / 1_000_000_000n}${fraction ? `.${fraction}` : ''} SOL`;
+}
+/** What a step of a Custom wallet does, in the owner's words, for a step that `customStepOf` read. */
+export function describeCustomStep(facts: CustomStepFacts, network: string): string[] {
+  const symbol = assets(network).find(asset => asset.id === facts.mint)?.symbol ?? `base units of the token ${facts.mint}`;
+  const step = facts.step, sent = (lamports: bigint) => lamports > 0n ? [`Pay ${sol(lamports)} of deposit for the account that holds your values.`] : [];
+  const checked = `The wallet enforces your policy on every payment through its check program ${facts.checkProgram}, which nobody can change.`;
+  switch (step.kind) {
+    case 'create_wallet': return [
+      `Create the Custom wallet ${facts.wallet} for your agent ${step.agent}. It pays only when the agent and the server ${step.server} sign together.`,
+      `The wallet holds ${symbol} (mint ${facts.mint}) and no other token; this cannot be changed later.`,
+      checked,
+      ...(step.deployment ? [`Deploy that check program from the code that the server wrote: you pay its deposit, which does not return, and ${sol(step.deployment.bufferDeposit)} go back to the server for the code's buffer.`] : []),
+      'The wallet pays nothing until a next step writes your values.',
+      ...(step.deposit > 0n ? [`Move ${step.deposit} base units of ${symbol} from your token account into the wallet.`] : []),
+    ];
+    case 'write_values': return [`Write your policy's values to the wallet ${facts.wallet}: ${step.values.length} bytes, exactly the values that you reviewed.`, ...sent(step.funding)];
+    case 'stage_values': return [`Prepare bytes ${step.offset} to ${step.offset + step.part.length} of the ${step.total} bytes of your policy's values for the wallet ${facts.wallet}. Nothing that the wallet enforces changes yet.`, ...sent(step.funding)];
+    case 'commit_values': return [`Write the prepared values of your policy to the wallet ${facts.wallet}: exactly the values that you reviewed.`, ...sent(step.funding)];
+    case 'update_params': return [
+      `Replace the values of the wallet ${facts.wallet} with exactly the values that you reviewed. After this step its agent is ${step.agent} and its server is ${step.server}; what it recorded of earlier payments stays.`,
+      'A payment that was prepared before this step is refused by the wallet.', ...sent(step.funding)];
+  }
+}

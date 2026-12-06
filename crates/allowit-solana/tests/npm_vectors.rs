@@ -200,6 +200,119 @@ fn vectors() -> Value {
             vec![held.update_policy(5, &address(&agent), &address(&server), &updated)],
         ),
     ];
+    // The owner's steps of a Custom vault: the creation with the deployment of its check program
+    // and without it, the write of the owner's values with one instruction, in staged parts and
+    // by the commit, and an update. The values hold every type of a stored value.
+    let check_program = held.check_program();
+    let buffer = held.check_buffer(&address(&server));
+    let custom = StoredPolicy {
+        source_hash: [6; 32],
+        check_program: check_program.to_bytes(),
+        rules: vec![],
+        params: vec![],
+    };
+    let value = allowit_core::policy::PolicyValue;
+    let at = |key: &Address| {
+        allowit_core::AllowitValue::Addr(allowit_core::Address::new(key.to_string().as_str()))
+    };
+    let values: std::collections::BTreeMap<String, allowit_core::policy::PolicyValue> = [
+        (
+            "daily_spending_limit",
+            value(allowit_core::AllowitValue::Int(5_000_000)),
+        ),
+        ("flag", value(allowit_core::AllowitValue::Bool(true))),
+        (
+            "note",
+            value(allowit_core::AllowitValue::Str(allowit_core::String::from(
+                "a note",
+            ))),
+        ),
+        ("payee", value(at(&recipient))),
+        (
+            "sellers",
+            value(allowit_core::AllowitValue::List(
+                vec![at(&recipient), at(&address(&agent))].into(),
+            )),
+        ),
+        (
+            "tiers",
+            value(allowit_core::AllowitValue::List(
+                vec![allowit_core::AllowitValue::List(
+                    vec![allowit_core::AllowitValue::Int(-1)].into(),
+                )]
+                .into(),
+            )),
+        ),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value))
+    .collect();
+    let stored = vault::check_values(&values).unwrap();
+    let id = vault::staging_id(&stored);
+    let (total, half) = (stored.len() as u16, stored.len() / 2);
+    let lamports = allowit_solana::loader::transfer;
+    let create_custom = || create(WalletKind::Custom, &custom);
+    let update_custom = || held.update_policy(5, &address(&agent), &address(&server), &custom);
+    let custom_steps = vec![
+        step(
+            "create_wallet",
+            vec![
+                allowit_solana::loader::create_program_account(
+                    &held.owner,
+                    &check_program,
+                    &held.check_program_seed(),
+                    1_141_440,
+                ),
+                allowit_solana::loader::deploy(&held.owner, &check_program, &buffer, 107_944),
+                allowit_solana::loader::make_immutable(&held.owner, &check_program),
+                lamports(&held.owner, &address(&server), 752_147_520),
+                create_custom(),
+                held.deposit(200_000),
+            ],
+        ),
+        step("create_wallet", vec![create_custom()]),
+        step(
+            "create_wallet",
+            vec![
+                lamports(&held.owner, &held.check_state(), 1_500_000),
+                held.set_check_values(&stored),
+            ],
+        ),
+        step(
+            "create_wallet",
+            vec![
+                lamports(&held.owner, &held.check_staging(), 2_000_000),
+                held.stage_check_values(&id, total, 0, &stored[..half]),
+            ],
+        ),
+        step(
+            "create_wallet",
+            vec![held.stage_check_values(&id, total, half as u16, &stored[half..])],
+        ),
+        step(
+            "create_wallet",
+            vec![
+                lamports(&held.owner, &held.check_state(), 1_500_000),
+                held.commit_check_values(&id),
+            ],
+        ),
+        step(
+            "update_params",
+            vec![update_custom(), held.set_check_values(&stored)],
+        ),
+        step(
+            "update_params",
+            vec![
+                lamports(&held.owner, &held.check_state(), 7),
+                update_custom(),
+                held.commit_check_values(&id),
+            ],
+        ),
+        step(
+            "stage_params",
+            vec![held.stage_check_values(&id, total, half as u16, &stored[half..])],
+        ),
+    ];
     json!({
         "network": DEVNET,
         "owner": owner.identity(),
@@ -234,6 +347,17 @@ fn vectors() -> Value {
             "tag": owner_tag,
             "sourceHash": hex(&[6; 32]),
             "steps": vault_steps,
+        },
+        "custom": {
+            "checkProgram": check_program.to_string(),
+            "buffer": buffer.to_string(),
+            "checkState": held.check_state().to_string(),
+            "staging": held.check_staging().to_string(),
+            "params": values,
+            "stored": hex(&stored),
+            "stagingId": hex(&id),
+            "half": half,
+            "steps": custom_steps,
         },
     })
 }
