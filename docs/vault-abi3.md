@@ -107,16 +107,18 @@ account for its size in the same transaction, before the instruction. A later wr
 A check state is one layout byte (1), the 32 bytes of the state PDA and the stored values. The stored values are
 canonical. All integers are little-endian: `count u16`, then the entries in ascending key order, each
 `key length u8`, the key and a value. A value is a tag and its body: 0 an `i128`, 1 a flag byte, 2 a text
-(`length u16`, UTF-8), 3 an address (`length u8`, base58 text), 4 a list (`count u16`, its values; at most four
-lists deep). The bounds are Core's bounds of params.
+(`length u16`, UTF-8), 3 an address (`length u8`, its text), 4 a list (`count u16`, its values; at most four
+lists deep). The bounds are Core's bounds of params. The rail stores an address as the base58 text of the ledger's
+address; the check program takes 1 to 64 letters and digits and compares the text.
 
 A program is not called in the slot of its deployment. So the creation of a Custom wallet is two transactions of
 the owner: the first deploys the check program and creates the vault with its first deposit, and the second
 writes the values. Between them the wallet pays nothing: the check program refuses a check without the values of
 its wallet, and the rail prepares no payment and reads the wallet as not present. An update of the values is one
 transaction that also moves the vault to its next version (UpdatePolicy), so a payment that was prepared with the
-earlier values does not run with the new ones. About 830 bytes of stored values fit the second transaction of the
-creation, and about 650 an update; the rail refuses values that do not fit one transaction.
+earlier values does not run with the new ones. The rail refuses values that do not fit one transaction: the
+ledger test holds that at least 750 bytes of stored values fit the second transaction of the creation, and at
+least 600 an update.
 
 ## Params
 Each value follows the type of its rule in Core: amounts and counts as i128 or u64, `expires_at` as i64,
