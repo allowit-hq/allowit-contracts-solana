@@ -333,11 +333,13 @@ pub fn check_custom_values(
     )
 }
 
-/// `message` is the update of `config`'s Custom vault to the values of `updated`, the same
-/// installation with other params, exactly as this rail builds it from the ledger of the
-/// owner's own endpoint (`runtime`): the deposit of the check state for the new size where it
-/// holds less, the vault's move to the version after the one that the ledger holds, and the
-/// write of exactly the values of `updated`.
+/// `message` is the step that is due of the update of `config`'s Custom vault to the values of
+/// `updated`, the same installation with other params, exactly as this rail builds it from the
+/// ledger of the owner's own endpoint (`runtime`): the deposit of the check state for the new
+/// size where it holds less, the vault's move to the version after the one that the ledger
+/// holds, and the write of exactly the values of `updated`. For values that do not fit one
+/// transaction the step is first the staged part that is due, which moves no version, and at
+/// last the move of the version with the commit of the staged values.
 pub fn check_custom_update(
     runtime: &crate::runtime::Runtime,
     config: &WalletConfig,

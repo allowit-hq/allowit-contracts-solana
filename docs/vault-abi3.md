@@ -157,8 +157,12 @@ The program takes both only from the owner that the vault's state names. The val
 only by a whole write, so a wallet whose values are staged and not committed still pays nothing after its
 creation. The rail reads the staging account to find the part that is due: the one after the bytes that the
 account holds of exactly the installation's values, from the start when it holds none or holds other bytes. The
-rail does not update an installed wallet to values of more than 600 stored bytes yet: an update of several
-transactions has no caller. Only a commit closes a staging account. Where the owner stages parts and then
+An update to values of more than 600 stored bytes is several transactions too. The rail first prepares the
+transactions that stage the parts, each as an owner step with the action `stage_params`: they move no version, and
+the wallet pays on with its earlier values. The step after the last part has the action `update_params`: it moves
+the vault to its next version (UpdatePolicy) and commits the staged values in one transaction. A host prepares the
+update again after each `stage_params` step and records the update only for `update_params`. Only a commit closes
+a staging account. Where the owner stages parts and then
 installs values that fit the one instruction, the staging account stays with its deposit until the owner stages
 and commits again.
 

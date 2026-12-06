@@ -659,6 +659,12 @@ impl Runtime {
     }
 }
 
+/// The action of the owner's step that updates a vault's params.
+pub const UPDATE_PARAMS: &str = "update_params";
+/// The action of an owner's step that stages a part of the new values of a Custom vault before
+/// the update: it changes nothing that a payment reads.
+pub const STAGE_PARAMS: &str = "stage_params";
+
 impl Runtime {
     /// The owner's step `action` of instructions `ixs`: one transaction that the owner signs and
     /// pays alone, tagged so that the same step prepared twice on one blockhash differs.
@@ -915,7 +921,10 @@ impl Runtime {
     /// The owner's step that writes `update` into the vault at its next version. The roles,
     /// the source and the recorded usage stay; the vault refuses the update when another step
     /// moved its version first. The values of a Custom vault go to its check state in the same
-    /// transaction.
+    /// transaction. Where they do not fit one transaction, the step is first a transaction that
+    /// stages a part of them, with the action [`STAGE_PARAMS`], once for each part: it moves no
+    /// version, and the wallet pays on with its earlier values. The step after the last part
+    /// is the update, [`UPDATE_PARAMS`]: it moves the version and commits the staged values.
     pub(crate) fn vault_prepare_params_update(
         &self,
         config: &WalletConfig,
@@ -946,7 +955,15 @@ impl Runtime {
             .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
         let updated = config::with_params_of(config, update)?;
         let ixs = self.params_update_instructions(config, &updated, next)?;
-        self.vault_owner_packet(config, "update_params", ixs, now)
+        // A transaction that only stages a part of the new values updates nothing yet: it has
+        // an action of its own, so that a host does not take it for the update. The host
+        // prepares the update again after it, until the step is the update itself.
+        let action = if Self::stages_a_part(&ixs) {
+            STAGE_PARAMS
+        } else {
+            UPDATE_PARAMS
+        };
+        self.vault_owner_packet(config, action, ixs, now)
     }
 
     /// The owner's instructions that move the vault of `config` to the version `next` with the
@@ -973,17 +990,22 @@ impl Runtime {
                 "The wallet's creation is not complete: the owner has not written its values to the ledger yet",
             ));
         }
-        // An update moves the vault's version and writes the values in one transaction.
-        // Staged values would take several, and no caller runs an update of several steps yet.
-        if vault::check_values(&updated.params)?.len() > vault::DIRECT_VALUES {
-            return Err(Error::unsupported(format!(
-                "The new values take more than {} stored bytes, and the rail does not update a Custom wallet to values of that size yet: shorten them, or install the policy for a new wallet",
-                vault::DIRECT_VALUES
-            )));
-        }
         let mut ixs = self.check_values_write(updated, &vault)?;
+        // Values that do not fit one transaction are staged first. A staged part changes
+        // nothing that a payment reads, so its transaction leaves the vault's version. The
+        // last transaction moves the version and commits the staged values together.
+        if Self::stages_a_part(&ixs) {
+            return Ok(ixs);
+        }
         ixs.insert(ixs.len() - 1, ix);
         Ok(ixs)
+    }
+
+    /// Whether the transaction of the instructions `ixs` stages a part of a wallet's values:
+    /// its last instruction is the stage, not the write or the commit.
+    pub(crate) fn stages_a_part(ixs: &[Instruction]) -> bool {
+        ixs.last()
+            .is_some_and(|ix| ix.data.first() == Some(&vault::STAGE_CHECK_VALUES))
     }
 }
 

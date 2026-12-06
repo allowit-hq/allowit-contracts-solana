@@ -3109,8 +3109,9 @@ const PAPER_SAMPLE: &str = include_str!("fixtures/sample-mandate.rs");
 /// The rail's build hook compiles the on-chain part of the white paper's sample policy, the
 /// owner's client deploys a wallet of it, and the wallet's check program enforces the owner's
 /// limits on the ledger: a payment to an approved seller within the limits passes, and a
-/// payment over the limit of one report, and one over the day's limit, fail on the ledger. The
-/// sample's values do not fit one transaction: the client stages and commits them.
+/// payment over the limit of one report, one over the day's limit, and one that the agent and
+/// the server did not sign, fail on the ledger. The sample's values do not fit one transaction:
+/// the client stages and commits them.
 ///
 /// It needs Docker and the network, so it runs only when asked (`cargo test -- --ignored`).
 #[test]
@@ -3232,4 +3233,138 @@ fn a_wallet_of_the_papers_sample_pays_and_refuses_on_the_ledger() {
     assert_eq!(pay(3, 2 * TOKEN), Status::Confirmed);
     assert_eq!(pay(4, 2 * TOKEN), Status::Failed);
     assert_eq!(f.balance(&f.payee), 4 * TOKEN);
+    // A request within every limit that the agent and the server did not sign fails on the
+    // ledger: the owner sends the vault's payment with neither signature.
+    let mut unsigned = f.vault.execute(
+        &address(&f.agent),
+        &address(&f.server),
+        &f.payee,
+        TOKEN / 2,
+        vault::Bound::from(&f.state()),
+        NOW as i64 + 60,
+        Some((&f.vault.check_program(), Some(&f.vault.check_state()))),
+    );
+    for at in [1, 2] {
+        unsigned.accounts[at].is_signer = false;
+    }
+    assert!(!try_send(&f.chain, &[unsigned], &f.owner));
+    assert_eq!(f.balance(&f.payee), 4 * TOKEN);
+}
+
+/// An update of an installed Custom wallet to values that do not fit one transaction: the owner
+/// first stages the parts, in steps that are not the update and move no version, and the
+/// wallet pays on with its earlier values. The last step is the update: it moves the version
+/// and commits the staged values together.
+#[test]
+fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
+    use allowit_solana::vault_runtime::{STAGE_PARAMS, UPDATE_PARAMS};
+    CHECK.set("authored_policy.so");
+    VALUES.set(false);
+    SOURCE.set(include_str!("../../../programs/check/policy/policy.rs"));
+    let int = |units: u64| allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(units)));
+    let mut f = custom_fixture(40 * TOKEN);
+    f.config.params = BTreeMap::from([
+        ("payment_limit".to_string(), int(5 * TOKEN)),
+        ("daily_spending_limit".to_string(), int(5 * TOKEN)),
+        ("daily_volume_limit".to_string(), int(6 * TOKEN)),
+        ("payment_cap".to_string(), int(3 * TOKEN)),
+        ("day_payments".to_string(), int(3)),
+    ]);
+    // Eight short texts that the policy does not read: an update changes the values of the
+    // installation's own params.
+    let note = |text: String| {
+        allowit_core::policy::PolicyValue(AllowitValue::Str(allowit_core::String::from(
+            text.as_str(),
+        )))
+    };
+    for at in 0..8 {
+        f.config
+            .params
+            .insert(format!("note_{at}"), note(format!("{at}")));
+    }
+    f.config.validate().unwrap();
+    let i = f.installed();
+    // The creation's second transaction writes the first values with one instruction.
+    let second = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Create {
+                wasm: Vec::new(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(owner_step(&f, &second), Status::Confirmed);
+    let first = vault::check_values(&f.config.params).unwrap();
+    assert!(first.len() <= vault::DIRECT_VALUES);
+    assert_eq!(values_on_the_ledger(&f), Some(first.clone()));
+    let pay = |i: &Installation, id: u8, units: u64| {
+        let (_, signed) = f.signed(i, id, units * TOKEN);
+        f.runtime.broadcast(&signed, NOW).unwrap();
+        f.runtime.status(&signed).unwrap()
+    };
+
+    // The new values: a cap of one token, and each text a hundred times as long.
+    let mut changes = f.config.params.clone();
+    changes.insert("payment_cap".to_string(), int(TOKEN));
+    for at in 0..8 {
+        changes.insert(format!("note_{at}"), note(format!("{at}").repeat(100)));
+    }
+    let stored = vault::check_values(&changes).unwrap();
+    assert!(stored.len() > vault::STAGED_PART);
+    let update = allowit_core::vendor::runtime::ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: Some(0),
+        changes: changes.clone(),
+    };
+    let mut approved = f.config.clone();
+    approved.params = changes.clone();
+    let mut actions = Vec::new();
+    for round in 0..5u8 {
+        let step = f
+            .runtime
+            .prepare_params_update(&i, &update, 10_000, NOW)
+            .unwrap();
+        let info = step.0.provider().owner_info(&step.0).unwrap();
+        let message = STANDARD
+            .decode(String::from_utf8(info.signing_payload).unwrap())
+            .unwrap();
+        assert!(1 + 64 + message.len() <= 1_232, "{} bytes", message.len());
+        // The owner's client signs each step only as the rail builds it for the approved values.
+        allowit_solana::vault_client::check_custom_update(
+            &f.runtime, &f.config, &approved, &message,
+        )
+        .unwrap();
+        actions.push(info.action.clone());
+        assert_eq!(owner_step(&f, &step), Status::Confirmed);
+        if info.action == UPDATE_PARAMS {
+            break;
+        }
+        // A staged part changes nothing that a payment reads: the version and the values stay,
+        // and the wallet pays with the earlier values.
+        assert_eq!(info.action, STAGE_PARAMS);
+        assert_eq!(f.state().version, 0);
+        assert_eq!(values_on_the_ledger(&f), Some(first.clone()));
+        if round == 0 {
+            assert_eq!(pay(&i, 1, 2), Status::Confirmed);
+        }
+    }
+    assert_eq!(actions, [STAGE_PARAMS, STAGE_PARAMS, UPDATE_PARAMS]);
+    assert_eq!(f.state().version, 1);
+    assert_eq!(values_on_the_ledger(&f), Some(stored));
+    assert!(account_on_the_ledger(&f, &f.vault.check_staging()).is_none());
+
+    // The wallet pays with the new values: two tokens are over the new cap of one.
+    let i = Installation {
+        config: serde_json::value::RawValue::from_string(serde_json::to_string(&approved).unwrap())
+            .unwrap(),
+        ..i
+    };
+    assert_eq!(pay(&i, 2, 2), Status::Failed);
+    assert_eq!(pay(&i, 3, 1), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), 3 * TOKEN);
 }
