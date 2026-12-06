@@ -2390,3 +2390,442 @@ fn the_server_closes_its_own_buffer_and_takes_the_deposit_back() {
             .is_err()
     );
 }
+
+/// The owner's key as the owner's client holds it.
+struct OwnerKey<'a>(&'a KeySigner, std::sync::atomic::AtomicUsize);
+impl OwnerKey<'_> {
+    /// How many messages the owner signed.
+    fn signed(&self) -> usize {
+        self.1.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+impl allowit_core::vendor::wallet::Signer for OwnerKey<'_> {
+    fn network(&self) -> &str {
+        DEVNET
+    }
+    fn address(&self) -> &str {
+        self.0.identity()
+    }
+    fn sign_hash(&self, message: &[u8]) -> Result<Vec<u8>> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.sign_bytes(message)
+    }
+}
+
+/// The owner's records of a deployment.
+#[derive(Default)]
+struct Kept(std::cell::RefCell<BTreeMap<String, serde_json::Value>>);
+impl allowit_solana::client::Records for Kept {
+    fn load(&self, name: &str) -> Result<Option<serde_json::Value>> {
+        Ok(self.0.borrow().get(name).cloned())
+    }
+    fn save(&self, name: &str, record: &serde_json::Value) -> Result<()> {
+        self.0.borrow_mut().insert(name.into(), record.clone());
+        Ok(())
+    }
+}
+
+/// What the test's server does wrong, if anything.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    /// The creation deposits one unit more than the owner asked for.
+    OtherDeposit,
+    /// The second step is the first one again.
+    FirstStepAgain,
+    /// The server fails before it sends the next signed transaction.
+    FailsBeforeSending,
+    /// The server refuses the next preparation.
+    RefusesPreparation,
+}
+
+/// A server that prepares each step of a Custom wallet's deployment with the rail's runtime, as
+/// the engine does: the creation while the ledger holds no wallet, and the rail's own next
+/// step while the wallet is not present. It sends what the owner signed and says that it
+/// installed the wallet only once the wallet is present.
+struct DeployServer<'a> {
+    f: &'a VaultFixture,
+    i: Installation,
+    pending: std::cell::RefCell<Option<OwnerPacket>>,
+    first: std::cell::RefCell<Option<serde_json::Value>>,
+    calls: std::cell::RefCell<Vec<&'static str>>,
+    fault: std::cell::Cell<Fault>,
+}
+
+impl DeployServer<'_> {
+    fn installed(&self) -> serde_json::Value {
+        let instance: String = self
+            .f
+            .config
+            .policy_instance
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        serde_json::json!({"installed": true, "policyId": "policy-1",
+            "installation": {"wallet": self.f.config.wallet, "policyInstance": instance}})
+    }
+
+    fn post(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+        assert_eq!(body["policyId"], "policy-1");
+        match path {
+            "/api/native/deploy/prepare" => {
+                self.calls.borrow_mut().push("prepare");
+                if self.fault.get() == Fault::RefusesPreparation {
+                    self.fault.set(Fault::None);
+                    return Err(Error::uncertain("The server is away"));
+                }
+                // The ledger moves on between the owner's steps: a program is not called in
+                // the slot of its deployment.
+                {
+                    let mut state = self.f.chain.0.lock().unwrap();
+                    let slot = state.svm.get_sysvar::<solana_clock::Clock>().slot;
+                    state.svm.warp_to_slot(slot + 2);
+                    let mut clock = state.svm.get_sysvar::<solana_clock::Clock>();
+                    clock.unix_timestamp = NOW as i64;
+                    state.svm.set_sysvar(&clock);
+                }
+                if self.f.runtime.resources(&self.i)?.wallet_present {
+                    return Ok(self.installed());
+                }
+                let tokens: u64 = body["amount"]
+                    .as_str()
+                    .map_or(0, |text| text.parse().unwrap());
+                let mut units = i128::from(tokens * TOKEN);
+                if self.fault.get() == Fault::OtherDeposit {
+                    units += 1;
+                }
+                let step = self.f.runtime.prepare_owner(
+                    &self.i,
+                    OwnerAction::Create {
+                        wasm: Vec::new(),
+                        units,
+                        fee_asset_units: 0,
+                    },
+                    10_000,
+                    NOW,
+                )?;
+                let info = step.0.provider().owner_info(&step.0)?;
+                let payload = String::from_utf8(info.signing_payload).unwrap();
+                let message = STANDARD.decode(&payload).unwrap();
+                let hash: String = allowit_solana::packets::message_hash(&message)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let reply = serde_json::json!({"policyId": "policy-1",
+                    "wallet": self.f.config.wallet,
+                    "step": {"action": "create_wallet", "network": DEVNET,
+                        "payload": payload, "transactionHash": hash}});
+                if self.first.borrow().is_none() {
+                    *self.first.borrow_mut() = Some(reply.clone());
+                } else if self.fault.get() == Fault::FirstStepAgain {
+                    return Ok(self.first.borrow().clone().unwrap());
+                }
+                *self.pending.borrow_mut() = Some(step);
+                Ok(reply)
+            }
+            "/api/native/owner/submit" => {
+                self.calls.borrow_mut().push("submit");
+                if self.fault.get() == Fault::FailsBeforeSending {
+                    self.fault.set(Fault::None);
+                    return Err(Error::uncertain("The server is away"));
+                }
+                let packet = self.pending.borrow_mut().take().expect("a prepared step");
+                let signed = self
+                    .f
+                    .runtime
+                    .read_owner_signed(&packet, body["payload"].as_str().unwrap().as_bytes())?;
+                self.f.runtime.validate_owner_signed(&signed, None, NOW)?;
+                self.f.runtime.broadcast_owner(&signed, None, NOW)?;
+                let receipt = self.f.runtime.observe_owner(&signed)?.expect("a receipt");
+                let status = receipt.0.provider().receipt_info(&receipt.0)?.status;
+                assert_eq!(status, Status::Confirmed);
+                if self.f.runtime.resources(&self.i)?.wallet_present {
+                    Ok(self.installed())
+                } else {
+                    // The engine's answer to a confirmed creation whose wallet it cannot install
+                    // yet.
+                    Err(Error::usage(
+                        "The wallet creation confirmed, but its verification failed. Prepare the deployment again to verify and install the wallet.",
+                    ))
+                }
+            }
+            other => panic!("the deployment asked {other}"),
+        }
+    }
+}
+
+/// A Custom wallet that nothing on the ledger holds yet, of the check program built from
+/// `programs/check` with its sample policy: the fixture, the program's code, the draft that the
+/// owner deploys, and the server.
+struct CustomDeployment {
+    f: VaultFixture,
+    code: Vec<u8>,
+    draft: Vec<u8>,
+}
+
+fn custom_deployment() -> CustomDeployment {
+    CHECK.set("authored_policy.so");
+    VALUES.set(false);
+    SOURCE.set(include_str!("../../../programs/check/policy/policy.rs"));
+    let int = |units: u64| allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(units)));
+    let mut f = fixture_of(Tier::Custom, 0, false);
+    f.config.params = BTreeMap::from([
+        ("payment_limit".to_string(), int(5 * TOKEN)),
+        ("daily_spending_limit".to_string(), int(5 * TOKEN)),
+        ("daily_volume_limit".to_string(), int(6 * TOKEN)),
+        ("payment_cap".to_string(), int(3 * TOKEN)),
+        ("day_payments".to_string(), int(3)),
+    ]);
+    f.config.validate().unwrap();
+    let code = std::fs::read(deployed("authored_policy.so")).unwrap();
+    // The owner holds 10 tokens for the first deposit.
+    {
+        let mut state = f.chain.0.lock().unwrap();
+        let mut account = token_account(&state.svm, &f.vault.mint, &address(&f.owner));
+        account.data[64..72].copy_from_slice(&(10 * TOKEN).to_le_bytes());
+        state
+            .svm
+            .set_account(f.vault.owner_token_account(), account)
+            .unwrap();
+    }
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let hash = hex(&f.config.source_hash);
+    let draft = serde_json::to_vec(&serde_json::json!({
+        "id": "policy-1", "revision": 1, "network": DEVNET, "code": f.config.policy_source,
+        "sourceHash": hash, "walletKind": "custom",
+        "runtime": {"instanceBinding": {"route": "policyWallet", "template": true,
+            "tier": "custom", "policyInstance": hex(&f.config.policy_instance),
+            "asset": USDC_DEVNET, "assetIssuer": USDC_DEVNET, "assetSymbol": "USDC",
+            "maxFeeUnits": 20_000,
+            "portable": {"sourceHash": hash, "unresolved": [], "params": f.config.params}}},
+    }))
+    .unwrap();
+    CustomDeployment { f, code, draft }
+}
+
+impl CustomDeployment {
+    fn server(&self) -> DeployServer<'_> {
+        DeployServer {
+            f: &self.f,
+            i: installed_before_creation(&self.f),
+            pending: Default::default(),
+            first: Default::default(),
+            calls: Default::default(),
+            fault: std::cell::Cell::new(Fault::None),
+        }
+    }
+
+    /// The buffer as the server leaves it after its upload: the owner holds it with the code.
+    fn hand_over_the_buffer(&self) {
+        let owner = address(&self.f.owner);
+        let mut data = vec![1, 0, 0, 0, 1];
+        data.extend(owner.to_bytes());
+        data.extend_from_slice(&self.code);
+        let mut state = self.f.chain.0.lock().unwrap();
+        let lamports = state.svm.minimum_balance_for_rent_exemption(data.len());
+        state
+            .svm
+            .set_account(
+                self.f.vault.check_buffer(&address(&self.f.server)),
+                Account {
+                    lamports,
+                    data,
+                    owner: vault::UPGRADEABLE_LOADER,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+    }
+
+    /// Run the owner's deployment of `tokens` under `request_id` through `server`.
+    fn deploy(
+        &self,
+        server: &DeployServer<'_>,
+        key: &OwnerKey<'_>,
+        kept: &Kept,
+        request_id: &str,
+        tokens: &str,
+        runtime: Option<&Runtime>,
+    ) -> Result<serde_json::Value> {
+        let post = |path: &str, body: &serde_json::Value| server.post(path, body);
+        allowit_solana::vault_client::deploy_with(
+            &allowit_solana::vault_client::Host {
+                server: &post,
+                records: kept,
+                signer: key,
+                runtime,
+            },
+            DEVNET,
+            &self.f.config.server,
+            allowit_core::vendor::owner::Deploy {
+                draft: &self.draft,
+                agent: &self.f.config.agent,
+                server: &self.f.config.server,
+                executable: &self.code,
+                request_id,
+                fee_limit: "10000",
+                amount: Some(tokens),
+                fee_asset_amount: None,
+            },
+        )
+    }
+}
+
+/// The owner's client deploys a Custom wallet in the two transactions of its creation. It tells
+/// them apart by its own endpoint's ledger and signs each only as the rail builds it: the
+/// first deploys the check program from the buffer and creates the vault with the deposit, the
+/// second writes the owner's values. The server's refusal after the first one does not stop
+/// the deployment, and the same request signs nothing twice.
+#[test]
+fn the_owners_client_deploys_a_custom_vault_in_two_transactions() {
+    let d = custom_deployment();
+    let f = &d.f;
+    // The client derives the server's installation from the draft and the built code.
+    let draft: serde_json::Value = serde_json::from_slice(&d.draft).unwrap();
+    assert_eq!(
+        allowit_solana::vault_client::installation(
+            &draft,
+            &f.config.owner,
+            &f.config.agent,
+            &f.config.server,
+            &d.code
+        )
+        .unwrap(),
+        f.config
+    );
+    let server = d.server();
+    let key = OwnerKey(&f.owner, Default::default());
+    let kept = Kept::default();
+    let run = |id: &str, tokens: &str| d.deploy(&server, &key, &kept, id, tokens, Some(&f.runtime));
+
+    // A Custom wallet's deployment reads the ledger: without the owner's endpoint nothing is
+    // asked of the server. Before the server wrote the buffer the server prepares nothing.
+    let error = d
+        .deploy(&server, &key, &kept, "deploy-1", "2", None)
+        .unwrap_err();
+    assert!(error.message.contains("RPC endpoint"), "{}", error.message);
+    assert!(server.calls.borrow().is_empty());
+    let error = run("deploy-1", "2").unwrap_err();
+    assert!(
+        error.message.contains("has not written"),
+        "{}",
+        error.message
+    );
+    assert_eq!((key.signed(), kept.0.borrow().len()), (0, 0));
+
+    d.hand_over_the_buffer();
+    server.calls.borrow_mut().clear();
+    let done = run("deploy-1", "2").unwrap();
+    assert_eq!(done["installed"], true);
+    assert_eq!(done["wallet"], f.config.wallet.as_str());
+    assert_eq!(
+        *server.calls.borrow(),
+        ["prepare", "submit", "prepare", "submit"]
+    );
+    assert_eq!((key.signed(), kept.0.borrow().len()), (2, 2));
+    // The ledger holds the program as the installation names it, the vault with the deposit,
+    // and the owner's values.
+    let program = f.chain.program(&f.vault.check_program()).unwrap().unwrap();
+    assert!(program.immutable);
+    assert_eq!(program.digest, f.config.module_digest);
+    assert_eq!(f.state().kind, vault::CUSTOM);
+    assert_eq!(f.balance(&f.vault.token_account()), 2 * TOKEN);
+    assert_eq!(f.balance(&f.vault.owner_token_account()), 8 * TOKEN);
+    assert!(f.runtime.resources(&server.i).unwrap().wallet_present);
+
+    // The same request again signs nothing: the server says that the wallet is installed. A
+    // new request finds the wallet whole as well.
+    for id in ["deploy-1", "deploy-2"] {
+        server.calls.borrow_mut().clear();
+        assert_eq!(run(id, "2").unwrap()["installed"], true);
+        assert_eq!(*server.calls.borrow(), ["prepare"]);
+    }
+    assert_eq!(key.signed(), 2);
+    // The request ID of this deployment deploys no other funding.
+    let error = run("deploy-1", "3").unwrap_err();
+    assert!(
+        error.message.contains("use a new request ID"),
+        "{}",
+        error.message
+    );
+}
+
+/// The owner signs neither a creation that differs from the rail's own nor, as the second
+/// transaction, anything but the write of the installation's values.
+#[test]
+fn the_owners_client_signs_no_other_step_of_a_custom_deployment() {
+    let d = custom_deployment();
+    let f = &d.f;
+    d.hand_over_the_buffer();
+    let server = d.server();
+    let key = OwnerKey(&f.owner, Default::default());
+    let kept = Kept::default();
+    let run = |id: &str| d.deploy(&server, &key, &kept, id, "2", Some(&f.runtime));
+
+    server.fault.set(Fault::OtherDeposit);
+    let error = run("deploy-1").unwrap_err();
+    assert!(
+        error.message.contains("Nothing was signed"),
+        "{}",
+        error.message
+    );
+    assert_eq!((key.signed(), kept.0.borrow().len()), (0, 0));
+    assert!(f.chain.program(&f.vault.check_program()).unwrap().is_none());
+    server.fault.set(Fault::FirstStepAgain);
+    *server.first.borrow_mut() = None;
+    let error = run("deploy-1").unwrap_err();
+    assert!(
+        error.message.contains("Nothing was signed"),
+        "{}",
+        error.message
+    );
+    // The creation ran, and the second step was refused: the wallet is not present.
+    assert_eq!((key.signed(), kept.0.borrow().len()), (1, 1));
+    assert_eq!(f.state().kind, vault::CUSTOM);
+    assert!(!f.runtime.resources(&server.i).unwrap().wallet_present);
+
+    // The deployment goes on with a new request ID: the creation is on the ledger.
+    server.fault.set(Fault::None);
+    server.calls.borrow_mut().clear();
+    assert_eq!(run("deploy-2").unwrap()["installed"], true);
+    assert_eq!(*server.calls.borrow(), ["prepare", "submit"]);
+    assert_eq!(key.signed(), 2);
+    assert!(f.runtime.resources(&server.i).unwrap().wallet_present);
+}
+
+/// A deployment that stopped goes on with the same request ID and sends the same signed
+/// transaction again: a server that failed before it sent the creation, and a server that
+/// refused the preparation of the second transaction.
+#[test]
+fn a_stopped_custom_deployment_goes_on_with_the_same_request() {
+    let d = custom_deployment();
+    let f = &d.f;
+    d.hand_over_the_buffer();
+    let server = d.server();
+    let key = OwnerKey(&f.owner, Default::default());
+    let kept = Kept::default();
+    let run = || d.deploy(&server, &key, &kept, "deploy-1", "2", Some(&f.runtime));
+
+    server.fault.set(Fault::FailsBeforeSending);
+    let error = run().unwrap_err();
+    assert!(error.message.contains("away"), "{}", error.message);
+    assert_eq!((key.signed(), kept.0.borrow().len()), (1, 1));
+    assert!(f.chain.program(&f.vault.check_program()).unwrap().is_none());
+
+    // The retained creation is sent again as it is, with no new preparation; then the server
+    // refuses the preparation of the second transaction.
+    server.fault.set(Fault::RefusesPreparation);
+    server.calls.borrow_mut().clear();
+    let error = run().unwrap_err();
+    assert!(error.message.contains("away"), "{}", error.message);
+    assert_eq!(*server.calls.borrow(), ["submit", "prepare"]);
+    assert_eq!((key.signed(), kept.0.borrow().len()), (1, 1));
+    assert_eq!(f.state().kind, vault::CUSTOM);
+
+    server.calls.borrow_mut().clear();
+    assert_eq!(run().unwrap()["installed"], true);
+    assert_eq!(*server.calls.borrow(), ["prepare", "submit"]);
+    assert_eq!(key.signed(), 2);
+    assert_eq!(f.balance(&f.vault.token_account()), 2 * TOKEN);
+}

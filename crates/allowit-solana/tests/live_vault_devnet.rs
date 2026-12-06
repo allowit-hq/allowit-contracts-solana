@@ -511,7 +511,7 @@ fn send(
 }
 
 /// A Custom wallet's deployment and first payments on Solana Devnet, through the rail's runtime
-/// only: `ALLOWIT_LIVE_CHECK_PROGRAM` names the built check program of `programs/check` with
+/// and, for the owner's creation, the owner's client ([`allowit_solana::vault_client::deploy_with`]): `ALLOWIT_LIVE_CHECK_PROGRAM` names the built check program of `programs/check` with
 /// its sample policy (`authored_policy.so`: at most 5 USDC a day, 3 USDC a payment and 3
 /// payments a day, from the owner's values in the wallet's check state; it keeps the day's
 /// count and the largest payment there). The owner needs 7 Devnet USDC and about 0.6 SOL: the
@@ -522,7 +522,8 @@ fn send(
 ///
 /// The server, a key that derives from the owner's seed, installs the wallet, creates the
 /// buffer, writes the code in about ninety transactions and hands the buffer to the owner. The
-/// owner creates the wallet with 7 USDC in two transactions. The first deploys the program
+/// owner's client creates the wallet with 7 USDC in two transactions, each prepared by the
+/// test's server and checked against this endpoint's ledger before the owner signs it. The first deploys the program
 /// from the buffer, makes it immutable, returns the buffer's deposit to the server and creates
 /// the vault; the wallet is not present yet. The second writes the owner's values to the check
 /// state. The agent and the server pay 3 USDC back to the owner through the check program;
@@ -631,51 +632,171 @@ fn a_custom_vault_is_deployed_from_the_servers_buffer_and_pays_on_devnet() {
         server_start - server_uploaded
     );
 
-    // The owner's first transaction: the program account, the deployment, no upgrade authority,
-    // the deposit back to the server, the vault, 7 USDC.
+    // The owner's client deploys the wallet with 7 USDC through a server that prepares each
+    // step with the runtime, as the engine does. The client tells the two transactions of the
+    // creation apart by this endpoint's ledger and signs each only as the rail builds it. The
+    // first: the program account, the deployment, no upgrade authority, the deposit back to
+    // the server, the vault, 7 USDC. The ledger then holds the program and the vault and not
+    // yet the owner's values: the wallet is not present, and the server installs nothing. The
+    // second writes the values through the program that the first one deployed. It moves no
+    // tokens.
     let owner_before = lamports(&key(&owner));
-    let prepare_creation = || {
-        retry(|| {
-            runtime.prepare_owner(
-                &installed,
-                OwnerAction::Create {
-                    wasm: code.clone(),
-                    units: i128::from(7 * USDC),
-                    fee_asset_units: 0,
-                },
-                10_000,
-                now(),
-            )
-        })
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let policy_id = format!("live-vault-{run}");
+    let draft = serde_json::to_vec(&serde_json::json!({
+        "id": policy_id, "revision": 1, "network": DEVNET, "code": config.policy_source,
+        "sourceHash": hex(&config.source_hash), "walletKind": "custom",
+        "runtime": {"instanceBinding": {"route": "policyWallet", "template": true,
+            "tier": "custom", "policyInstance": hex(&config.policy_instance),
+            "asset": USDC_DEVNET, "assetIssuer": USDC_DEVNET, "assetSymbol": "USDC",
+            "maxFeeUnits": config.max_fee_lamports,
+            "portable": {"sourceHash": hex(&config.source_hash), "unresolved": [],
+                "params": config.params}}},
+    }))
+    .unwrap();
+    let installed_reply = || {
+        serde_json::json!({"installed": true, "policyId": policy_id,
+            "installation": {"wallet": config.wallet,
+                "policyInstance": hex(&config.policy_instance)}})
     };
-    assert_eq!(
-        owner_step(&runtime, &owner, &prepare_creation(), "create"),
-        Status::Confirmed
-    );
-    assert_eq!(lamports(&key(&server)), server_uploaded + buffer_lamports);
+    let pending = std::cell::RefCell::new(None::<OwnerPacket>);
+    let server_lamports = std::cell::Cell::new(0u64);
+    let post = |path: &str,
+                body: &serde_json::Value|
+     -> allowit_core::vendor::error::Result<serde_json::Value> {
+        match path {
+            "/api/native/deploy/prepare" => {
+                let resources = retry(|| runtime.resources(&installed));
+                if resources.wallet_present {
+                    return Ok(installed_reply());
+                }
+                let step = runtime.prepare_owner(
+                    &installed,
+                    OwnerAction::Create {
+                        wasm: code.clone(),
+                        units: i128::from(7 * USDC),
+                        fee_asset_units: 0,
+                    },
+                    10_000,
+                    now(),
+                )?;
+                let info = step.0.provider().owner_info(&step.0)?;
+                let payload = String::from_utf8(info.signing_payload).unwrap();
+                let message = STANDARD.decode(&payload).unwrap();
+                *pending.borrow_mut() = Some(step);
+                Ok(
+                    serde_json::json!({"policyId": policy_id, "wallet": config.wallet,
+                    "step": {"action": "create_wallet", "network": DEVNET, "payload": payload,
+                        "transactionHash": hex(&allowit_solana::packets::message_hash(&message))}}),
+                )
+            }
+            "/api/native/owner/submit" => {
+                let packet = pending.borrow_mut().take().expect("a prepared step");
+                let text = body["payload"].as_str().unwrap();
+                let wire = STANDARD.decode(text).unwrap();
+                let signed = runtime.read_owner_signed(&packet, text.as_bytes())?;
+                runtime.broadcast_owner(&signed, None, now())?;
+                for _ in 0..60 {
+                    if let Some(receipt) = retry(|| runtime.observe_owner(&signed)) {
+                        let status = receipt.0.provider().receipt_info(&receipt.0)?.status;
+                        println!("the owner's step: {status:?} {}", tx_link(&wire[1..65]));
+                        assert_eq!(status, Status::Confirmed);
+                        let resources = retry(|| runtime.resources(&installed));
+                        if resources.wallet_present {
+                            return Ok(installed_reply());
+                        }
+                        // The first transaction: the server has its deposit back, and the
+                        // wallet is not present yet.
+                        assert!(resources.code_present);
+                        server_lamports.set(lamports(&key(&server)));
+                        return Err(allowit_core::vendor::error::Error::usage(
+                            "The wallet creation confirmed, but its verification failed. Prepare the deployment again to verify and install the wallet.",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                panic!("the owner's step was not finalized within two minutes");
+            }
+            other => panic!("the deployment asked {other}"),
+        }
+    };
+    struct OwnerKey<'a>(&'a KeySigner);
+    impl allowit_core::vendor::wallet::Signer for OwnerKey<'_> {
+        fn network(&self) -> &str {
+            DEVNET
+        }
+        fn address(&self) -> &str {
+            self.0.identity()
+        }
+        fn sign_hash(&self, message: &[u8]) -> allowit_core::vendor::error::Result<Vec<u8>> {
+            self.0.sign_bytes(message)
+        }
+    }
+    #[derive(Default)]
+    struct Kept(std::cell::RefCell<std::collections::BTreeMap<String, serde_json::Value>>);
+    impl allowit_solana::client::Records for Kept {
+        fn load(
+            &self,
+            name: &str,
+        ) -> allowit_core::vendor::error::Result<Option<serde_json::Value>> {
+            Ok(self.0.borrow().get(name).cloned())
+        }
+        fn save(
+            &self,
+            name: &str,
+            record: &serde_json::Value,
+        ) -> allowit_core::vendor::error::Result<()> {
+            self.0.borrow_mut().insert(name.into(), record.clone());
+            Ok(())
+        }
+    }
+    let kept = Kept::default();
+    // A read that the public RPC refuses stops the client; the same request ID goes on and
+    // signs nothing twice.
+    let mut attempts = 0;
+    let done = loop {
+        attempts += 1;
+        match allowit_solana::vault_client::deploy_with(
+            &allowit_solana::vault_client::Host {
+                server: &post,
+                records: &kept,
+                signer: &OwnerKey(&owner),
+                runtime: Some(&runtime),
+            },
+            DEVNET,
+            server.identity(),
+            allowit_core::vendor::owner::Deploy {
+                draft: &draft,
+                agent: agent.identity(),
+                server: server.identity(),
+                executable: &code,
+                request_id: &format!("live-deploy-{run}"),
+                fee_limit: "10000",
+                amount: Some("7"),
+                fee_asset_amount: None,
+            },
+        ) {
+            Ok(done) => break done,
+            Err(error) if attempts < 8 => {
+                println!("the deployment stopped: {} - again in 10 s", error.message);
+                std::thread::sleep(Duration::from_secs(10));
+            }
+            Err(error) => panic!("the deployment failed: {}", error.message),
+        }
+    };
+    assert_eq!(done["installed"], true);
+    assert_eq!(done["wallet"], config.wallet.as_str());
+    assert_eq!(kept.0.borrow().len(), 2, "two signed transactions");
+    assert_eq!(server_lamports.get(), server_uploaded + buffer_lamports);
     println!(
-        "the creation cost the owner {} lamports; the server has its deposit back",
-        owner_before - lamports(&key(&owner))
-    );
-    assert_eq!(tokens(&ledger, &v.token_account()), 7 * USDC);
-    assert!(retry(|| runtime.check_buffer_upload(&config, &code)).is_empty());
-    // The ledger holds the program and the vault and not yet the owner's values: the wallet is
-    // not present, and the creation goes on with the owner's second transaction, which writes
-    // them through the program that the first one deployed. It moves no tokens.
-    let resources = retry(|| runtime.resources(&installed));
-    assert!(resources.code_present && !resources.wallet_present);
-    let owner_between = lamports(&key(&owner));
-    assert_eq!(
-        owner_step(&runtime, &owner, &prepare_creation(), "write the values"),
-        Status::Confirmed
-    );
-    println!(
-        "the values cost the owner {} lamports, the deposit of the check state {} among them",
-        owner_between - lamports(&key(&owner)),
+        "the creation and the values cost the owner {} lamports, the deposit of the check state {} among them; the server has its deposit back",
+        owner_before - lamports(&key(&owner)),
         lamports(&v.check_state())
     );
     assert_eq!(tokens(&ledger, &v.token_account()), 7 * USDC);
-    assert!(retry(|| runtime.resources(&installed)).wallet_present);
+    assert!(retry(|| runtime.check_buffer_upload(&config, &code)).is_empty());
+    let resources = retry(|| runtime.resources(&installed));
+    assert!(resources.code_present && resources.wallet_present);
 
     // The server imports it as the owner consented to its source.
     let payload = consent_payload(
@@ -719,6 +840,11 @@ fn a_custom_vault_is_deployed_from_the_servers_buffer_and_pays_on_devnet() {
     );
     assert_eq!(paid, Status::Confirmed);
     assert_eq!(tokens(&ledger, &owner_ata), before + 3 * USDC);
+    // The check program kept the policy's own state on that payment, and the server reads it
+    // in the wallet's snapshot.
+    let snapshot = retry(|| runtime.snapshot(&imported, Some(&Accounting::default())));
+    println!("the policy's own state on the ledger: {:?}", snapshot.state);
+    assert!(!snapshot.state.is_empty());
     let over = pay(
         &runtime,
         &imported,
