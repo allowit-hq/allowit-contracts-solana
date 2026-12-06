@@ -22,26 +22,28 @@
 //! ledger's own list of recent blockhashes, and the offer's `expiresAt` is checked again right
 //! before the key signs.
 //!
-//! One payment settles once. The service keeps each payment that it signed, by the SHA-256 of
-//! its message, with the signed bytes and their signature, before it sends them. A second
-//! request for the same payment signs nothing: it answers the outcome of the first one as the
-//! ledger shows it now, with the same transaction. There is no one-at-a-time rule: a
-//! Solana message carries a blockhash, not an account sequence, so settlements of different
-//! payments run side by side.
+//! The service keeps nothing. The lasting record of what was admitted, signed and settled is the
+//! host's (`allowit_core::vendor::settlement_service`): before the fee payer's signature leaves
+//! its key, the host records the authorization that [`SettlementProvider::verify`] answered, the
+//! identity of the signed message and the signature. One payment settles once by that record: a
+//! host that holds a payment already asks [`SettlementProvider::observe`] for it and not for a
+//! second settlement. A second settlement of the same payment would sign the identical bytes,
+//! since a Solana message carries a blockhash and no account sequence, and the ledger takes one
+//! transaction once.
 //!
-//! A submission whose answer is lost is not a failure. The service reads the outcome by the
-//! signature and sends only the identical bytes again while their blockhash is valid; it never
-//! builds a new transaction for the payment. The fee payer's signature is deterministic for its
-//! message, so identical bytes are the only form the payment can take. The payment lapses when
-//! a finalized block height is above the last valid block height of its blockhash and the
-//! signature has no status: the reply then carries that lapse proof. After the submission no read failure is an error: the answer is pending
-//! and names the transaction, until the ledger shows the outcome or the lapse.
+//! A submission whose answer is lost is not a failure. The read rebuilds the payment from the
+//! request, the kept authorization and the kept signature, checks that the signature is the fee
+//! payer's signature of the request's message, and reads the ledger by it. It sends only the
+//! identical bytes again while the ledger can take them; it never builds a new transaction for
+//! the payment. After the submission no read failure is an error: the answer is pending and
+//! names the transaction, until the ledger shows the outcome or the lapse.
 //!
-//! What this module keeps, it keeps in the process: the payments that it signed are lost when
-//! the host restarts, and two hosts with one key do not share them. The lasting record of what
-//! was admitted, reserved and settled is the host's
-//! (`allowit_core::vendor::settlement_service`), and so are the fee budget and the bounds of
-//! what callers ask. This module is the rail's adapter under that record.
+//! The payment lapses only on the ledger's own evidence. The kept bound of the block heights at
+//! which the payment can land is the host's word, so a finalized height past it proves nothing by
+//! itself. The service states a lapse when a finalized height is past the kept bound, the
+//! finalized bank no longer accepts the payment's blockhash, and the signature has no status in
+//! a read after that: no later block can take the transaction then, and none took it. The reply
+//! carries that proof. A kept bound that is too low states nothing.
 use crate::{
     facilitator::{self, Policy},
     native::{Address, MAX_TRANSACTION_BYTES},
@@ -63,17 +65,10 @@ use allowit_core::vendor::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use solana_hash::Hash;
-use std::{
-    collections::HashMap,
-    sync::Mutex,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The x402 protocol version that this service reads.
 pub const VERSION: u64 = 2;
-/// How long the service keeps a payment that it signed. A blockhash lapses after 150 blocks,
-/// about 90 seconds, so a duplicate after this time can no longer land either.
-pub const KEEP_SECONDS: u64 = 3_600;
 /// How often a settlement reads the ledger while it waits.
 const POLL: Duration = Duration::from_secs(2);
 
@@ -90,8 +85,8 @@ pub const BLOCKHASH_EXPIRED: &str = "invalid_exact_svm_payload_blockhash_expired
 pub const SETTLEMENT_TIME: &str = "invalid_exact_svm_payload_settlement_time";
 /// The reason of a transaction whose simulation fails.
 pub const SIMULATION_FAILED: &str = "transaction_simulation_failed";
-/// The reason of a payment that this service already signed (x402 duplicate settlement
-/// mitigation).
+/// The reason of a payment that a host already holds (x402 duplicate settlement mitigation).
+/// The host's record decides it: this service keeps none and never answers this reason.
 pub const DUPLICATE: &str = "duplicate_settlement";
 /// The reason of a transaction that the ledger finalized as failed.
 pub const FAILED: &str = "settle_exact_svm_transaction_failed";
@@ -115,6 +110,9 @@ pub trait SettlementLedger: owner::Ledger + Receipts {
     /// Simulate `wire` without signature checks (the fee payer's place is empty). `Some` holds
     /// the reason when the simulation fails.
     fn simulate(&self, wire: &[u8]) -> Result<Option<String>>;
+    /// Whether the finalized bank no longer accepts `blockhash`: no block after it can hold a
+    /// transaction with that blockhash. A read that cannot tell is an error.
+    fn blockhash_expired(&self, blockhash: &Hash) -> Result<bool>;
 }
 
 impl SettlementLedger for Rpc {
@@ -186,6 +184,18 @@ impl SettlementLedger for Rpc {
                 .to_owned()
         }))
     }
+    /// `isBlockhashValid` of the finalized bank: a blockhash that it does not accept is
+    /// expired there, and so in every later bank.
+    fn blockhash_expired(&self, blockhash: &Hash) -> Result<bool> {
+        let reply = self.0.call(
+            "isBlockhashValid",
+            json!([blockhash.to_string(), {"commitment":"finalized"}]),
+        )?;
+        reply["value"]
+            .as_bool()
+            .map(|valid| !valid)
+            .ok_or_else(|| malformed("isBlockhashValid"))
+    }
 }
 
 /// Blocks added to a last valid height that was computed from a processed bank: more than the
@@ -201,41 +211,24 @@ fn malformed(method: &str) -> Error {
     ))
 }
 
-/// A payment that the service signed.
+/// A payment with the fee payer's signature: what a settlement signed, or what a read rebuilt
+/// from the request and the host's record.
 #[derive(Clone, Debug)]
-struct Kept {
+struct Signed {
+    /// The signed transaction.
     wire: Vec<u8>,
     signature: [u8; 64],
-    /// The upper bound of the last valid block height of its blockhash.
+    blockhash: Hash,
+    /// The upper bound of the last valid block height of its blockhash: the settlement's own
+    /// read of the ledger, or the host's kept one.
     bound: u64,
-    signed_at: u64,
     authorization: Authorization,
     destination: Address,
     mint: Address,
-    /// The requirements that the payment was admitted for: a retry answers these alone.
-    requirements: Value,
-    /// How the payment ended, once the ledger showed it. An open payment is never forgotten.
-    closed: Option<Closed>,
 }
 
-/// The end of a kept payment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Closed {
-    /// The ledger finalized it, paid or failed: every read gives the same answer again.
-    Finalized,
-    /// It lapsed, proven at this finalized block height.
-    Lapsed(u64),
-}
-
-#[derive(Default)]
-struct Book {
-    kept: HashMap<[u8; 32], Kept>,
-}
-
-/// The settlement service. [`SERVICE`] is the plugin's.
-pub struct Service {
-    book: Mutex<Option<Book>>,
-}
+/// The settlement service. [`SERVICE`] is the plugin's. It holds no state.
+pub struct Service;
 
 /// The rail's settlement service.
 pub static SERVICE: Service = Service::new();
@@ -453,80 +446,10 @@ fn refused(refusal: Refusal) -> Settled {
 }
 
 impl Service {
-    /// A service that keeps no payment yet.
+    /// The service.
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Self {
-        Self {
-            book: Mutex::new(None),
-        }
-    }
-
-    fn book<T>(&self, f: impl FnOnce(&mut Book) -> T) -> Result<T> {
-        let mut guard = self
-            .book
-            .lock()
-            .map_err(|_| Error::config("The settlement book is unavailable"))?;
-        Ok(f(guard.get_or_insert_with(Book::default)))
-    }
-
-    /// Keep `admitted` before anything is signed. The kept payment when the service keeps it
-    /// already: it is not kept again.
-    fn reserve(&self, admitted: &Admitted, now: u64) -> Result<Option<Box<Kept>>> {
-        self.book(|book| {
-            // Only a payment that ended is forgotten, an hour after it was signed. One that is
-            // being signed, or whose outcome the ledger has not shown, stays: forgetting it
-            // would let a retry sign it again.
-            book.kept.retain(|_, kept| {
-                kept.closed.is_none() || now.saturating_sub(kept.signed_at) < KEEP_SECONDS
-            });
-            if let Some(kept) = book.kept.get(&admitted.check.id) {
-                return Some(Box::new(kept.clone()));
-            }
-            book.kept.insert(
-                admitted.check.id,
-                Kept {
-                    wire: Vec::new(),
-                    signature: [0; 64],
-                    bound: admitted.bound,
-                    signed_at: now,
-                    authorization: admitted.authorization.clone(),
-                    destination: admitted.check.destination,
-                    mint: admitted.mint,
-                    requirements: admitted.requirements.clone(),
-                    closed: None,
-                },
-            );
-            None
-        })
-    }
-
-    /// The answer for a payment that the service keeps already. One that is signed answers its
-    /// outcome on the ledger now, or pending with its transaction; one that another request is
-    /// signing at this moment is a duplicate.
-    fn known(&self, ledger: &dyn SettlementLedger, kept: &Kept) -> Settled {
-        if kept.wire.is_empty() {
-            return refused(duplicate(kept));
-        }
-        match self.reconcile(ledger, &kept.authorization.id, kept) {
-            Ok(Some(settled)) => settled,
-            Ok(None) | Err(_) => pending(kept),
-        }
-    }
-
-    /// Record the end of `id`, once.
-    fn close(&self, id: &[u8; 32], end: Closed) -> Result<()> {
-        self.book(|book| {
-            if let Some(kept) = book.kept.get_mut(id).filter(|kept| kept.closed.is_none()) {
-                kept.closed = Some(end);
-            }
-        })
-    }
-
-    /// Forget `id`: nothing of it was signed.
-    fn release(&self, id: &[u8; 32]) -> Result<()> {
-        self.book(|book| {
-            book.kept.remove(id);
-        })
+        Self
     }
 
     /// [`SettlementProvider::verify`] on `ledger` at the Unix time `now`.
@@ -569,34 +492,10 @@ impl Service {
         poll: Duration,
     ) -> Result<Settled> {
         let started = Instant::now();
-        // A payment that this service already signed is never signed or built again. A second
-        // request for it answers what the ledger shows of the first one, with its transaction;
-        // one that arrives while the first is being signed is refused as a duplicate.
-        // Only for the requirements of the first request: the same payment under another
-        // seller's requirements is checked as any request, and that check refuses it.
-        if let Ok((requirements, wire)) = read(network, request)
-            && let Ok(message) = message_of(&wire)
-            && let Some(kept) = self.book(|book| {
-                book.kept
-                    .get(&crate::packets::message_hash(message))
-                    .cloned()
-            })?
-            && kept.requirements == requirements
-        {
-            return Ok(self.known(ledger, &kept));
-        }
         let admitted = match admit(ledger, network, signer.identity(), request, limits, now)? {
             Ok(admitted) => admitted,
             Err(refusal) => return Ok(refused(refusal)),
         };
-        if let Some(kept) = self.reserve(&admitted, now)? {
-            return Ok(if kept.requirements == admitted.requirements {
-                self.known(ledger, &kept)
-            } else {
-                refused(duplicate(&kept))
-            });
-        }
-        let id = admitted.check.id;
         // The ledger reads of the admission took time: the offer is checked again at the time
         // of the signature, so the key signs no payment of an offer that expired meanwhile.
         // `now` is a whole second and so is the time that passed: one second is added, so a
@@ -605,38 +504,29 @@ impl Service {
             &admitted.requirements,
             now.saturating_add(started.elapsed().as_secs() + 1),
         ) {
-            self.release(&id)?;
             return Ok(refused(Refusal(
                 reason,
                 message.to_owned(),
                 Some(admitted.authorization.payer.clone()),
             )));
         }
-        let signed = match sign(&admitted, signer) {
-            Ok(signed) => signed,
-            Err(error) => {
-                // Nothing was signed, so nothing can land: the payment may settle again.
-                self.release(&id)?;
-                return Err(error);
-            }
-        };
-        // Retained before it is sent: the signed bytes and their signature.
-        let kept = self.book(|book| {
-            book.kept.get_mut(&id).map(|kept| {
-                kept.signature = signed.1;
-                kept.wire = signed.0.clone();
-                kept.clone()
-            })
-        })?;
-        let Some(kept) = kept else {
-            return Err(Error::config("The settlement book lost a kept payment"));
+        // The host's signer records what it signs before the signature leaves it.
+        let (wire, signature) = sign(&admitted, signer)?;
+        let kept = Signed {
+            wire,
+            signature,
+            blockhash: admitted.check.blockhash,
+            bound: admitted.bound,
+            authorization: admitted.authorization,
+            destination: admitted.check.destination,
+            mint: admitted.mint,
         };
         // An error answer leaves the outcome unknown: the ledger is read by the signature. From
         // here on nothing is an error: the payment can land, so the answer names it.
         let _ = ledger.submit(&kept.wire);
         let deadline = Instant::now() + limits.wait;
         loop {
-            if let Ok(Some(settled)) = self.reconcile(ledger, &id, &kept) {
+            if let Some(settled) = reconcile(ledger, &kept) {
                 return Ok(settled);
             }
             if Instant::now() >= deadline {
@@ -646,124 +536,153 @@ impl Service {
         }
     }
 
-    /// [`SettlementProvider::observe`] on `ledger`.
+    /// [`SettlementProvider::observe`] on `ledger`: the outcome of the payment of `request` that
+    /// the host's key signed, from the request and the host's record alone.
+    ///
+    /// The record is the host's claim until it is checked: `transaction` must be the SHA-256 of
+    /// the request's message, `signature` the fee payer's signature of that message, and
+    /// `authorization` the one of this payment. A record that fails a check is an error, and
+    /// nothing is read or sent for it.
     pub fn observe_on(
         &self,
         ledger: &dyn SettlementLedger,
         network: &str,
         request: &Value,
+        authorization: &Authorization,
         transaction: &[u8; 32],
+        signature: &[u8],
     ) -> Result<Settled> {
-        let (_, wire) =
-            read(network, request).map_err(|Refusal(_, message, _)| Error::usage(message))?;
-        if message_of(&wire).map(crate::packets::message_hash).ok() != Some(*transaction) {
-            return Err(Error::usage(
-                "The transaction is not the settlement of this request",
-            ));
-        }
-        let kept = self.book(|book| book.kept.get(transaction).cloned())?;
-        let Some(kept) = kept else {
-            // Without the signature the ledger cannot be read for this payment.
-            return Ok(Settled {
-                reply: settle_reply(
-                    false,
-                    Some((
-                        PENDING,
-                        "This facilitator holds no signature for this payment any more; read the outcome by the transaction signature of the earlier reply.",
-                    )),
-                    None,
-                    None,
-                ),
-                outcome: Outcome::Pending,
-                authorization: None,
-                transaction: Some(*transaction),
-                fee_paid: None,
-            });
-        };
-        Ok(match self.reconcile(ledger, transaction, &kept)? {
-            Some(settled) => settled,
-            None => pending(&kept),
-        })
-    }
-
-    /// The outcome of `kept` as the ledger shows it now; `None` while it can still land.
-    fn reconcile(
-        &self,
-        ledger: &dyn SettlementLedger,
-        id: &[u8; 32],
-        kept: &Kept,
-    ) -> Result<Option<Settled>> {
-        if let Some(Closed::Lapsed(finalized_height)) = kept.closed {
-            return Ok(Some(lapsed(kept, finalized_height)));
-        }
-        // A failed read leaves the outcome unknown.
-        let Ok(Observation {
-            status,
-            finalized_height,
-        }) = ledger.observe(&kept.signature)
-        else {
-            return Ok(None);
-        };
-        let payer = Some(kept.authorization.payer.as_str());
-        let settled = |outcome, reply, fee_paid: Option<u64>| Settled {
-            reply,
-            outcome,
-            authorization: Some(kept.authorization.clone()),
-            transaction: Some(*id),
-            fee_paid: fee_paid.map(u128::from),
-        };
-        Ok(match status {
-            Status::Pending => None,
-            Status::Unknown if finalized_height <= kept.bound => {
-                // The identical bytes again while their blockhash is valid; never a new
-                // transaction. An error answer leaves the outcome unknown.
-                let _ = ledger.submit(&kept.wire);
-                None
-            }
-            Status::Unknown => {
-                // The lapse proof: a finalized height past the bound and no status. It is kept:
-                // a retry reads the same proof, and the fee goes back once.
-                self.close(id, Closed::Lapsed(finalized_height))?;
-                Some(lapsed(kept, finalized_height))
-            }
-            Status::Finalized { failed } => {
-                // A receipt that the node cannot give now is read again later: the transaction
-                // is on the ledger, and an error here would read as "nothing settled".
-                let Ok(Some(receipt)) = ledger.transaction(&kept.signature) else {
-                    return Ok(None);
-                };
-                // Settlement success reflects the ledger's effects, not the simulation.
-                let reason = if failed || receipt.failed {
-                    Some((
-                        FAILED,
-                        "The Solana ledger finalized the payment as failed; nothing was paid, the network fee was.",
-                    ))
-                } else if !paid(&receipt, kept) {
-                    Some((
-                        NOT_PAID,
-                        "The finalized transaction did not pay the payee the required amount.",
-                    ))
-                } else {
-                    None
-                };
-                self.close(id, Closed::Finalized)?;
-                Some(settled(
-                    if reason.is_none() {
-                        Outcome::Settled
-                    } else {
-                        Outcome::Refused
-                    },
-                    settle_reply(reason.is_none(), reason, payer, Some(&kept.signature)),
-                    Some(receipt.fee),
-                ))
-            }
-        })
+        let kept = rebuilt(network, request, authorization, transaction, signature)?;
+        Ok(reconcile(ledger, &kept).unwrap_or_else(|| pending(&kept)))
     }
 }
 
-/// The answer for a payment that lapsed, with its proof: a finalized height past the last valid
-/// height of its blockhash and no status of its signature.
-fn lapsed(kept: &Kept, finalized_height: u64) -> Settled {
+/// The signed payment of `request` as the host's record names it. See [`Service::observe_on`].
+fn rebuilt(
+    network: &str,
+    request: &Value,
+    authorization: &Authorization,
+    transaction: &[u8; 32],
+    signature: &[u8],
+) -> Result<Signed> {
+    let (requirements, wire) =
+        read(network, request).map_err(|Refusal(_, message, _)| Error::usage(message))?;
+    let message = message_of(&wire)?;
+    if crate::packets::message_hash(message) != *transaction {
+        return Err(Error::usage(
+            "The transaction is not the settlement of this request",
+        ));
+    }
+    let fee_payer = payment::account_keys(message)
+        .ok()
+        .and_then(|keys| keys.first().copied())
+        .ok_or_else(|| Error::usage("The payment names no fee payer"))?;
+    let signature: [u8; 64] = signature
+        .try_into()
+        .map_err(|_| Error::usage("The kept signature is not a Solana signature"))?;
+    payment::verify(&fee_payer, message, &signature).map_err(|_| {
+        Error::usage("The kept signature is not the fee payer's signature of this payment")
+    })?;
+    // The checks of the admission that need no ledger and no limit: the payment is the one
+    // that the requirements ask for, for this fee payer.
+    let check = facilitator::check(&wire, &requirements, &Policy::allowit(fee_payer), u64::MAX)?;
+    let mint: Address = requirements["asset"]
+        .as_str()
+        .and_then(|asset| asset.parse().ok())
+        .ok_or_else(|| Error::usage("The requirements name no mint"))?;
+    if authorization.id != check.id
+        || authorization.payer != check.source.to_string()
+        || requirements["payTo"] != authorization.pay_to.as_str()
+        || requirements["asset"] != authorization.asset.as_str()
+        || authorization.units != i128::from(check.units)
+    {
+        return Err(Error::usage(
+            "The kept authorization is not the one of this payment",
+        ));
+    }
+    let mut signed = wire;
+    signed[1..65].copy_from_slice(&signature);
+    Ok(Signed {
+        wire: signed,
+        signature,
+        blockhash: check.blockhash,
+        bound: authorization.expires_height,
+        authorization: authorization.clone(),
+        destination: check.destination,
+        mint,
+    })
+}
+
+/// The outcome of `kept` as the ledger shows it now; `None` while it can still land, and while
+/// a read fails: a failed read leaves the outcome unknown.
+fn reconcile(ledger: &dyn SettlementLedger, kept: &Signed) -> Option<Settled> {
+    let Observation {
+        status,
+        finalized_height,
+    } = ledger.observe(&kept.signature).ok()?;
+    let payer = Some(kept.authorization.payer.as_str());
+    match status {
+        Status::Pending => None,
+        Status::Unknown if finalized_height <= kept.bound => {
+            // The identical bytes again while their blockhash can be valid; never a new
+            // transaction. An error answer leaves the outcome unknown.
+            let _ = ledger.submit(&kept.wire);
+            None
+        }
+        Status::Unknown => {
+            // Past the kept bound, which is the host's word. The ledger's own evidence: the
+            // finalized bank no longer accepts the blockhash, so no later block takes the
+            // transaction, and a read after that still finds no status, so none took it.
+            if !ledger.blockhash_expired(&kept.blockhash).ok()? {
+                // The kept bound was too low: the payment can still land.
+                let _ = ledger.submit(&kept.wire);
+                return None;
+            }
+            match ledger.observe(&kept.signature).ok()? {
+                Observation {
+                    status: Status::Unknown,
+                    finalized_height,
+                } => Some(lapsed(kept, finalized_height)),
+                // It landed meanwhile: the next read gives its outcome.
+                _ => None,
+            }
+        }
+        Status::Finalized { failed } => {
+            // A receipt that the node cannot give now is read again later: the transaction
+            // is on the ledger, and an error here would read as "nothing settled".
+            let receipt = ledger.transaction(&kept.signature).ok()??;
+            // Settlement success reflects the ledger's effects, not the simulation.
+            let reason = if failed || receipt.failed {
+                Some((
+                    FAILED,
+                    "The Solana ledger finalized the payment as failed; nothing was paid, the network fee was.",
+                ))
+            } else if !paid(&receipt, kept) {
+                Some((
+                    NOT_PAID,
+                    "The finalized transaction did not pay the payee the required amount.",
+                ))
+            } else {
+                None
+            };
+            Some(Settled {
+                reply: settle_reply(reason.is_none(), reason, payer, Some(&kept.signature)),
+                outcome: if reason.is_none() {
+                    Outcome::Settled
+                } else {
+                    Outcome::Refused
+                },
+                authorization: Some(kept.authorization.clone()),
+                transaction: Some(kept.authorization.id),
+                fee_paid: Some(u128::from(receipt.fee)),
+            })
+        }
+    }
+}
+
+/// The answer for a payment that lapsed, with its proof: the finalized bank no longer accepts
+/// its blockhash, and at a finalized height past the kept bound its signature has no status.
+fn lapsed(kept: &Signed, finalized_height: u64) -> Settled {
     let mut reply = settle_reply(
         false,
         Some((
@@ -788,7 +707,7 @@ fn lapsed(kept: &Kept, finalized_height: u64) -> Settled {
 }
 
 /// Whether `receipt` credited the payee's token account with exactly the payment.
-fn paid(receipt: &Finalized, kept: &Kept) -> bool {
+fn paid(receipt: &Finalized, kept: &Signed) -> bool {
     let keys = message_of(&receipt.wire)
         .and_then(payment::account_keys)
         .unwrap_or_default();
@@ -800,15 +719,6 @@ fn paid(receipt: &Finalized, kept: &Kept) -> bool {
     })
 }
 
-/// The refusal of a payment that this service keeps.
-fn duplicate(kept: &Kept) -> Refusal {
-    Refusal(
-        DUPLICATE,
-        "This facilitator keeps this payment from another request; send that request again for its outcome.".to_owned(),
-        Some(kept.authorization.payer.clone()),
-    )
-}
-
 /// The message of a signed transaction: a one-byte signature count, then the signatures.
 fn message_of(wire: &[u8]) -> Result<&[u8]> {
     let count = usize::from(*wire.first().unwrap_or(&128));
@@ -817,7 +727,7 @@ fn message_of(wire: &[u8]) -> Result<&[u8]> {
         .ok_or_else(|| Error::usage("The transaction is not a signed Solana transaction"))
 }
 
-fn pending(kept: &Kept) -> Settled {
+fn pending(kept: &Signed) -> Settled {
     Settled {
         reply: settle_reply(
             false,
@@ -907,9 +817,18 @@ impl SettlementProvider for Service {
         network: &str,
         endpoint: &str,
         request: &Value,
+        authorization: &Authorization,
         transaction: &[u8; 32],
+        signature: &[u8],
     ) -> Result<Settled> {
-        self.observe_on(&connect(network, endpoint)?, network, request, transaction)
+        self.observe_on(
+            &connect(network, endpoint)?,
+            network,
+            request,
+            authorization,
+            transaction,
+            signature,
+        )
     }
 }
 
@@ -917,7 +836,7 @@ impl SettlementProvider for Service {
 mod tests {
     use super::*;
     use allowit_core::vendor::runtime::Transport;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     /// A transport that answers each method with a fixed reply and records the calls.
     struct Node(Vec<(&'static str, Value)>, Mutex<Vec<(String, Value)>>);
@@ -974,6 +893,24 @@ mod tests {
             json!({"context": {"slot": 77}, "value": null}),
         )]);
         assert!(odd.blockhash_heights(&wanted).is_err());
+    }
+
+    #[test]
+    fn the_rpc_reads_from_the_finalized_bank_whether_a_blockhash_is_expired() {
+        let blockhash = Hash::new_from_array([7; 32]);
+        for (value, expired) in [(json!(true), Some(false)), (json!(false), Some(true))] {
+            let (rpc, node) = rpc(vec![(
+                "isBlockhashValid",
+                json!({"context":{"slot":9},"value":value}),
+            )]);
+            assert_eq!(rpc.blockhash_expired(&blockhash).ok(), expired);
+            let calls = node.1.lock().unwrap();
+            assert_eq!(calls[0].1[0], blockhash.to_string());
+            assert_eq!(calls[0].1[1]["commitment"], "finalized");
+        }
+        // An answer that states no validity proves nothing.
+        let (rpc, _) = rpc(vec![("isBlockhashValid", json!({"context":{"slot":9}}))]);
+        assert!(rpc.blockhash_expired(&blockhash).is_err());
     }
 
     #[test]

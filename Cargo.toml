@@ -11,7 +11,7 @@ version = "0.1.0"
 # Allowit Core is the only git dependency. A package of this repository never depends on the SDK.
 # The rail crate takes this revision. The vault program names its own revision in its manifest:
 # its bytes are the deployed program's, and they change only with a new deployment.
-allowit-core = { git = "https://github.com/allowit-hq/allowit-core.git", rev = "93933d94e58cdd7bc75db6d23d26da6ec4ac97df", default-features = false, features = ["vendor"] }
+allowit-core = { git = "https://github.com/allowit-hq/allowit-core.git", rev = "b3adac7e415199e36fc0f2ea363d8249e139c62e", default-features = false, features = ["vendor"] }
 
 [profile.release]
 overflow-checks = true

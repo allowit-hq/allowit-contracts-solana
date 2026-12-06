@@ -1,7 +1,9 @@
 //! The Allowit facilitator's settlement service settles a Native wallet's x402 payment to a test
 //! seller on a ledger: LiteSVM runs the SPL Token, System, Compute Budget and Memo programs.
 mod common;
-use allowit_core::vendor::settlement_service::{Limits, Outcome, Settled, SettlementProvider};
+use allowit_core::vendor::settlement_service::{
+    Authorization, Limits, Outcome, Settled, SettlementProvider,
+};
 use allowit_solana::{
     native::Budget,
     settlement_service::{self as service, SERVICE, Service, SettlementLedger},
@@ -39,6 +41,30 @@ impl SettlementLedger for Svm {
         let failed = svm.simulate_transaction(tx).is_err();
         state.svm = svm.with_sigverify(true);
         Ok(failed.then(|| "simulation failed".to_owned()))
+    }
+    /// The fixture's blockhash is taken at height 1,000 and valid for 150 blocks.
+    fn blockhash_expired(&self, blockhash: &Hash) -> Result<bool> {
+        let state = self.0.lock().unwrap();
+        Ok(state.svm.latest_blockhash() != *blockhash || state.height > 1_150)
+    }
+}
+
+/// What a host records of a settlement before the signature leaves its key, and gives to a read:
+/// the authorization, the identity of the signed message and the signature.
+struct Record {
+    authorization: Authorization,
+    transaction: [u8; 32],
+    signature: Vec<u8>,
+}
+
+/// The host's record of the settlement that answered `settled`.
+fn record(settled: &Settled) -> Record {
+    Record {
+        authorization: settled.authorization.clone().unwrap(),
+        transaction: settled.transaction.unwrap(),
+        signature: bs58::decode(settled.reply["transaction"].as_str().unwrap())
+            .into_vec()
+            .unwrap(),
     }
 }
 
@@ -145,6 +171,17 @@ impl Seller {
     fn paid(&self) -> u64 {
         self.f.balance(&self.ata)
     }
+    /// A read by a service that kept nothing: every read is of a new one.
+    fn observe(&self, request: &Value, kept: &Record) -> Result<Settled> {
+        Service::new().observe_on(
+            &*self.f.chain,
+            DEVNET,
+            request,
+            &kept.authorization,
+            &kept.transaction,
+            &kept.signature,
+        )
+    }
 }
 
 fn reason(settled: &Settled) -> &str {
@@ -177,66 +214,99 @@ fn a_native_payment_settles_once_with_three_signatures() {
         &<[u8; 64]>::try_from(bs58::decode(&signature).into_vec().unwrap()).unwrap()
     ));
 
-    // The same payment again: nothing is signed or sent, and the answer is the outcome of the
-    // first settlement with its transaction.
+    // The service kept nothing. A read from the host's record alone gives the same outcome,
+    // with the same transaction, and sends nothing.
+    let kept = record(&settled);
     let submissions = s.f.chain.0.lock().unwrap().submissions;
-    let again = s.settle(&service, &request);
-    assert_eq!(again.outcome, Outcome::Settled, "{}", again.reply);
-    assert_eq!(again.reply["transaction"], signature.as_str());
-    assert_eq!(again.transaction, settled.transaction);
-    assert_eq!(again.fee_paid, Some(15_001));
+    let observed = s.observe(&request, &kept).unwrap();
+    assert_eq!(observed.outcome, Outcome::Settled, "{}", observed.reply);
+    assert_eq!(observed.reply["transaction"], signature.as_str());
+    assert_eq!(observed.transaction, settled.transaction);
+    assert_eq!(observed.fee_paid, Some(15_001));
     assert_eq!(s.f.chain.0.lock().unwrap().submissions, submissions);
     assert_eq!(s.paid(), 2 * TOKEN);
-    // Observing the settled transaction reads the same outcome.
-    let observed = service
-        .observe_on(&*s.f.chain, DEVNET, &request, &settled.transaction.unwrap())
-        .unwrap();
-    assert_eq!(observed.outcome, Outcome::Settled);
 }
 
 #[test]
-fn a_lost_answer_is_read_by_its_signature_and_only_the_same_bytes_are_sent_again() {
+fn a_lost_answer_is_read_by_the_kept_signature_and_only_the_same_bytes_are_sent_again() {
     let s = seller();
     let request = s.request(TOKEN, "order 2");
-    let service = Service::new();
     s.f.chain.0.lock().unwrap().lose = true;
-    let pending = s.settle(&service, &request);
+    let pending = s.settle(&Service::new(), &request);
     assert_eq!(pending.outcome, Outcome::Pending, "{}", pending.reply);
     assert_eq!(reason(&pending), service::PENDING);
-    let id = pending.transaction.unwrap();
-    // A retry of the seller builds no second transaction: it answers the first one, still
-    // pending, by the same signature.
-    let retried = s.settle(&service, &request);
-    assert_eq!(
-        (retried.outcome, reason(&retried)),
-        (Outcome::Pending, service::PENDING)
-    );
-    assert_eq!(retried.reply["transaction"], pending.reply["transaction"]);
-    assert_eq!(retried.transaction, pending.transaction);
+    let kept = record(&pending);
     s.f.chain.0.lock().unwrap().lose = false;
     // The first read finds no status and sends the identical bytes again; the next reads them.
-    let resent = service
-        .observe_on(&*s.f.chain, DEVNET, &request, &id)
-        .unwrap();
+    let resent = s.observe(&request, &kept).unwrap();
     assert_eq!(resent.outcome, Outcome::Pending);
-    let settled = service
-        .observe_on(&*s.f.chain, DEVNET, &request, &id)
-        .unwrap();
+    assert_eq!(resent.reply["transaction"], pending.reply["transaction"]);
+    let settled = s.observe(&request, &kept).unwrap();
     assert_eq!(settled.outcome, Outcome::Settled, "{}", settled.reply);
     // The transaction that landed is the one that the first answer named.
     assert_eq!(settled.reply["transaction"], pending.reply["transaction"]);
     assert_eq!(s.paid(), TOKEN);
-    // Another request's transaction is not this one's.
-    assert!(
-        service
-            .observe_on(&*s.f.chain, DEVNET, &request, &[0; 32])
-            .is_err()
+}
+
+#[test]
+fn a_read_takes_only_the_record_of_its_own_payment() {
+    let s = seller();
+    let request = s.request(TOKEN, "order 9");
+    s.f.chain.0.lock().unwrap().lose = true;
+    let pending = s.settle(&Service::new(), &request);
+    let kept = record(&pending);
+    let submissions = s.f.chain.0.lock().unwrap().submissions;
+    let refused = |kept: Record, what: &str| {
+        let error = s.observe(&request, &kept).err().unwrap();
+        assert!(error.message.contains(what), "{}", error.message);
+    };
+    // Another transaction than the request's.
+    refused(
+        Record {
+            transaction: [0; 32],
+            ..record(&pending)
+        },
+        "not the settlement of this request",
     );
-    // A retry after the settlement answers it, and pays nothing twice.
-    let after = s.settle(&service, &request);
-    assert_eq!(after.outcome, Outcome::Settled, "{}", after.reply);
-    assert_eq!(after.reply["transaction"], pending.reply["transaction"]);
-    assert_eq!(s.paid(), TOKEN);
+    // A signature that is not the fee payer's of this message: another key's, and one of
+    // another length.
+    let message = {
+        let wire = STANDARD
+            .decode(
+                request["paymentPayload"]["payload"]["transaction"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+        wire[1 + 64 * usize::from(wire[0])..].to_vec()
+    };
+    refused(
+        Record {
+            signature: s.f.agent.sign_bytes(&message).unwrap(),
+            ..record(&pending)
+        },
+        "not the fee payer's signature",
+    );
+    refused(
+        Record {
+            signature: kept.signature[..63].to_vec(),
+            ..record(&pending)
+        },
+        "not a Solana signature",
+    );
+    // An authorization of another payment: another amount, another payee.
+    for change in [
+        (|a: &mut Authorization| a.units += 1) as fn(&mut Authorization),
+        |a| a.pay_to = "11111111111111111111111111111111".into(),
+        |a| a.id = [1; 32],
+    ] {
+        let mut other = record(&pending);
+        change(&mut other.authorization);
+        refused(other, "not the one of this payment");
+    }
+    // Nothing was read or sent for a record that failed a check.
+    assert_eq!(s.f.chain.0.lock().unwrap().submissions, submissions);
+    assert_eq!(s.paid(), 0);
 }
 
 #[test]
@@ -281,56 +351,63 @@ fn a_payment_that_outlives_the_sellers_settlement_time_is_refused_before_it_is_s
 }
 
 #[test]
-fn a_lapsed_blockhash_gives_a_lapse_proof_that_a_retry_reads_again() {
+fn a_lapse_is_stated_only_on_the_ledgers_own_evidence() {
     let s = seller();
-    let service = Service::new();
     let request = s.request(TOKEN, "order 3");
     s.f.chain.0.lock().unwrap().lose = true;
-    let pending = s.settle(&service, &request);
+    let pending = s.settle(&Service::new(), &request);
     assert_eq!(pending.outcome, Outcome::Pending);
+    let kept = record(&pending);
+    assert_eq!(kept.authorization.expires_height, 1_150);
     // Still valid: no lapse yet.
-    let still = service
-        .observe_on(&*s.f.chain, DEVNET, &request, &pending.transaction.unwrap())
-        .unwrap();
+    let still = s.observe(&request, &kept).unwrap();
     assert_eq!(still.outcome, Outcome::Pending);
+    // A kept bound that is too low states nothing: the ledger still accepts the blockhash, so
+    // the payment can land, and the read sends the same bytes again.
+    let mut low = record(&pending);
+    low.authorization.expires_height = 0;
+    let submissions = s.f.chain.0.lock().unwrap().submissions;
+    let open = s.observe(&request, &low).unwrap();
+    assert_eq!(
+        (open.outcome, reason(&open)),
+        (Outcome::Pending, service::PENDING)
+    );
+    assert_eq!(s.f.chain.0.lock().unwrap().submissions, submissions + 1);
     {
         let mut state = s.f.chain.0.lock().unwrap();
         state.height += 151;
         state.lose = false;
     }
-    let lapsed = service
-        .observe_on(&*s.f.chain, DEVNET, &request, &pending.transaction.unwrap())
-        .unwrap();
-    assert_eq!(
-        (lapsed.outcome, reason(&lapsed)),
-        (Outcome::Refused, service::LAPSED)
-    );
-    assert_eq!(lapsed.reply["lapse"]["lastValidBlockHeight"], 1_150);
-    assert_eq!(lapsed.reply["lapse"]["finalizedBlockHeight"], 1_151);
+    // The finalized bank no longer accepts the blockhash, a finalized height is past the bound
+    // and the signature has no status: the lapse, with its proof. Every read gives it again,
+    // from a service that kept nothing.
+    for _ in 0..2 {
+        let lapsed = s.observe(&request, &kept).unwrap();
+        assert_eq!(
+            (lapsed.outcome, reason(&lapsed)),
+            (Outcome::Refused, service::LAPSED)
+        );
+        assert_eq!(lapsed.reply["lapse"]["lastValidBlockHeight"], 1_150);
+        assert_eq!(lapsed.reply["lapse"]["finalizedBlockHeight"], 1_151);
+        assert_eq!(lapsed.reply["transaction"], pending.reply["transaction"]);
+        assert_eq!(lapsed.transaction, None);
+    }
     assert_eq!(s.paid(), 0);
-    // A retry of the lapsed payment reads the same proof with the same transaction: it is
-    // not signed again.
-    let retried = s.settle(&service, &request);
-    assert_eq!(
-        (retried.outcome, reason(&retried)),
-        (Outcome::Refused, service::LAPSED)
-    );
-    assert_eq!(retried.reply["lapse"], lapsed.reply["lapse"]);
-    assert_eq!(retried.reply["transaction"], pending.reply["transaction"]);
     // Another payment settles beside it.
-    let next = s.settle(&service, &s.request(TOKEN, "order 5"));
+    let next = s.settle(&Service::new(), &s.request(TOKEN, "order 5"));
     assert_eq!(next.outcome, Outcome::Settled, "{}", next.reply);
 }
 
 #[test]
-fn a_retry_under_other_requirements_gets_no_answer_of_the_first_settlement() {
+fn the_same_payment_under_other_requirements_is_refused() {
     let s = seller();
     let service = Service::new();
     let request = s.request(TOKEN, "order 13");
     let settled = s.settle(&service, &request);
     assert_eq!(settled.outcome, Outcome::Settled, "{}", settled.reply);
     // The same signed payment under requirements that pay another seller: the service checks
-    // it as any request and refuses it. It gives that seller no success of this payment.
+    // it as any request and refuses it. It gives that seller no success of this payment, in a
+    // settlement or in a read with the first one's record.
     let mut other = request.clone();
     for at in ["/paymentRequirements", "/paymentPayload/accepted"] {
         other.pointer_mut(at).unwrap()["payTo"] = json!(address(&signer(9)).to_string());
@@ -339,37 +416,8 @@ fn a_retry_under_other_requirements_gets_no_answer_of_the_first_settlement() {
     assert_eq!(answered.outcome, Outcome::Refused, "{}", answered.reply);
     assert_eq!(answered.reply["success"], false);
     assert_ne!(answered.reply["transaction"], settled.reply["transaction"]);
+    assert!(s.observe(&other, &record(&settled)).is_err());
     assert_eq!(s.paid(), TOKEN);
-}
-
-#[test]
-fn an_open_payment_is_kept_however_long_its_outcome_takes() {
-    let s = seller();
-    let service = Service::new();
-    let settle_at = |request: &Value, now: u64| {
-        service
-            .settle_on(
-                &*s.f.chain,
-                DEVNET,
-                &s.facilitator,
-                request,
-                &LIMITS,
-                now,
-                Duration::ZERO,
-            )
-            .unwrap()
-    };
-    let request = s.request(TOKEN, "order 14");
-    s.f.chain.0.lock().unwrap().lose = true;
-    let pending = settle_at(&request, NOW);
-    assert_eq!(pending.outcome, Outcome::Pending);
-    // Two hours pass on the host's clock while the ledger stands still, and another payment
-    // is reserved: the open one is not forgotten, so its retry signs nothing new.
-    let other = settle_at(&s.request(TOKEN, "order 15"), NOW + 7_200);
-    assert_eq!(other.outcome, Outcome::Pending);
-    let retried = settle_at(&request, NOW + 7_200);
-    assert_eq!(retried.outcome, Outcome::Pending, "{}", retried.reply);
-    assert_eq!(retried.reply["transaction"], pending.reply["transaction"]);
 }
 
 #[test]
