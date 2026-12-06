@@ -147,8 +147,9 @@ owner signs and pays it alone. `owner-sign` shows such a step only when all of t
 - a creation is of the reviewed kind, `data.expected.kind` (`simple` or `standard`), and deposits the reviewed amount,
   `data.expected.amount` in base units (`0` for none);
 - a deposit moves `data.expected.amount`, and carries the vault's own check of its state (see below);
-- its policy is one that the vault takes: no check program and no Custom kind (the rail serves none), no rules on a
-  Simple wallet, and each rule a standard param, named once, with a value of its type;
+- its policy is one that the vault takes: no check program and no Custom kind (this package shows no step of a
+  Custom wallet), no rules on a Simple wallet, and each rule a standard param, named once, with a value of its
+  type;
 - a withdrawal goes to `data.expected.recipient` and moves `data.expected.amount` when the host states them;
 - the step is in the token `data.expected.mint` when the host states one.
 

@@ -129,13 +129,35 @@ its window ends. The owner can still pause the wallet, withdraw from it and clos
 kept state.
 
 A program is not called in the slot of its deployment. So the creation of a Custom wallet is two transactions of
-the owner: the first deploys the check program and creates the vault with its first deposit, and the second
-writes the values. Between them the wallet pays nothing: the check program refuses a check without the values of
-its wallet, and the rail prepares no payment and reads the wallet as not present. An update of the values is one
-transaction that also moves the vault to its next version (UpdatePolicy), so a payment that was prepared with
-the earlier values does not run with the new ones. The rail refuses values that do not fit one transaction: the
-ledger test holds that at least 750 bytes of stored values fit the second transaction of the creation, and at
-least 600 an update.
+the owner or more: the first deploys the check program and creates the vault with its first deposit, and the
+next writes the values. Between them the wallet pays nothing: the check program refuses a check without the
+values of its wallet, and the rail prepares no payment and reads the wallet as not present. An update of the
+values is one transaction that also moves the vault to its next version (UpdatePolicy), so a payment that was
+prepared with the earlier values does not run with the new ones.
+
+The owner writes values of at most 600 stored bytes with the one instruction above: the ledger test holds that at
+least 750 bytes fit the second transaction of the creation, and at least 600 an update. Larger values do not fit
+one transaction, so the owner stages them in parts and commits them. The staging account of a wallet is the
+account of the check program at `find_program_address([state, "staging"], check_program)`. It holds the length of
+the whole values and the bytes written so far, each as `u16`, and then the values. No check reads it.
+
+- Stage, first data byte 1: the length of the whole values and the offset of the part, each as `u16`, then the
+  part. Accounts: state PDA (read-only), owner (signer), staging account (writable), System. A part at offset 0
+  starts the staging again, whatever the account held. Another part must start where the last one ended. The
+  owner funds the staging account for the whole values before the first part, in the same transaction. The rail
+  stages at most 800 bytes a transaction.
+- Commit, first data byte 2 and no more data. Accounts: state PDA (read-only), owner (signer, writable), check
+  state (writable), System, staging account (writable). The staging account must hold the whole values. The
+  program writes them to the check state as the one instruction above writes its data, closes the staging account
+  and gives its lamports to the owner. The owner funds the check state before the commit, in the same
+  transaction.
+
+The program takes both only from the owner that the vault's state names. The values that a check reads change
+only by a whole write, so a wallet whose values are staged and not committed still pays nothing after its
+creation. The rail reads the staging account to find the part that is due: the one after the bytes that the
+account holds of exactly the installation's values, from the start when it holds none or holds other bytes. The
+rail does not update an installed wallet to values of more than 600 stored bytes yet: an update of several
+transactions has no caller.
 
 ## Build of a check program
 The check program of a Custom wallet is the crate `programs/check` with the on-chain part of the owner's policy

@@ -188,9 +188,9 @@ function readPolicy(reader: Reader): StoredPolicy {
 /** The type of the value that the vault stores for the rule of each index. */
 const RULE_TYPES: readonly VaultParam['type'][] = ['amount', 'amount', 'amount', 'amount', 'count', 'addresses', 'addresses', 'expiry', 'operations'];
 /**
- * Whether the vault takes `policy` for a wallet of `kind` (null: an update, whose kind the bytes do not name). The
- * rail serves no Custom wallet, so a check program is refused: the vault would call it on every payment. A Simple
- * vault stores no rules. Each rule is a standard param, named once, with a value of its type.
+ * Whether the vault takes `policy` for a wallet of `kind` (null: an update, whose kind the bytes do not name). This
+ * package shows no step of a Custom wallet, so a check program is refused: the vault would call it on every payment.
+ * A Simple vault stores no rules. Each rule is a standard param, named once, with a value of its type.
  */
 function policyFits(kind: VaultKind | null, policy: StoredPolicy): boolean {
   if (kind === 'custom' || policy.checkProgram !== NO_CHECK_PROGRAM || policy.rules.length !== policy.params.length) return false;
@@ -424,7 +424,7 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
   // The state's fixed head: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
   if (!state || state.owner !== facts.program || state.data.length < 136 || state.data[0] !== 3) return 'This wallet does not exist on the network.';
   const at = (offset: number) => base58(state.data.subarray(offset, offset + 32));
-  // The rail serves no Custom wallet: such a vault calls its check program on every payment, which no step here shows.
+  // This package shows no step of a Custom wallet: such a vault calls its check program on every payment.
   if (state.data[2] !== KIND_BYTES.simple && state.data[2] !== KIND_BYTES.standard) return 'This wallet is of a kind that this page does not show.';
   // The kind that the host reviewed is the kind of the vault: an update names none, the state does.
   if (kind !== undefined && kind !== null && KIND_BYTES[kind as VaultKind] !== state.data[2]) return 'This wallet is of another kind than the one that was reviewed.';

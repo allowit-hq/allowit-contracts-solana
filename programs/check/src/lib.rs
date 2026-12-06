@@ -25,6 +25,12 @@
 //! not called in the slot of its deployment, so the owner writes the values in a transaction
 //! after the wallet's creation. Until then the wallet pays nothing: a check without the values
 //! of this wallet is refused.
+//!
+//! Values that do not fit one transaction are written in parts. The owner stages the parts in
+//! the wallet's staging account ([`stage_values`]), an account of this program that no check
+//! reads, and then commits them ([`commit_values`]): the commit writes the staged values to the
+//! check state as [`set_values`] writes its data, in one instruction, and closes the staging
+//! account. The values that a check reads change only by a whole write.
 use allowit::{
     Address, AllowitArgs, AllowitContext, AllowitEnv, AllowitMap, AllowitOperation, AllowitParams,
     AllowitRequest, AllowitStandardState, AllowitTier,
@@ -40,6 +46,15 @@ const ABI: u8 = 3;
 /// The first byte of the owner's instruction that writes the values. A check starts with the
 /// vault's ABI byte, which is another one.
 const SET_VALUES: u8 = 0;
+/// The first byte of the owner's instruction that stages a part of the values.
+const STAGE_VALUES: u8 = 1;
+/// The first byte of the owner's instruction that commits the staged values.
+const COMMIT_VALUES: u8 = 2;
+/// The seed of the wallet's staging account, after the vault state's address.
+const STAGING_SEED: &[u8] = b"staging";
+/// A staging account: the length of the whole values and the bytes written so far, each as
+/// `u16`; then the values.
+const STAGING_HEAD: usize = 4;
 /// The first byte of a check state that this program wrote.
 const VALUES_LAYOUT: u8 = 2;
 /// A check state: its layout byte, the vault state's address and the length of the stored
@@ -83,6 +98,8 @@ solana_program_entrypoint::entrypoint!(process_instruction);
 fn process_instruction(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     match data.split_first() {
         Some((&SET_VALUES, values)) => set_values(program, accounts, values),
+        Some((&STAGE_VALUES, part)) => stage_values(program, accounts, part),
+        Some((&COMMIT_VALUES, [])) => commit_values(program, accounts),
         _ => check(program, accounts, data),
     }
 }
@@ -156,10 +173,163 @@ fn set_values(program: &Pubkey, accounts: &[AccountInfo], values: &[u8]) -> Prog
     let [vault, owner, check_state, system] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
+    owner_of(program, vault, owner)?;
+    write_values(program, vault, check_state, system, values)
+}
+
+/// `owner` signs, and it is the owner of the Custom vault `vault` that pins this program.
+fn owner_of(program: &Pubkey, vault: &AccountInfo, owner: &AccountInfo) -> ProgramResult {
     let header = vault_header(program, vault)?;
     if !owner.is_signer || owner.key.as_ref() != &header[8..40] {
         return Err(ProgramError::MissingRequiredSignature);
     }
+    Ok(())
+}
+
+/// Make the account `account` of the System program, which holds no data, an account of this
+/// program with `len` bytes of zeros: the System program's Allocate (8) and Assign (1), signed
+/// by the account's address of `seeds`.
+fn allocate<'a>(
+    program: &Pubkey,
+    account: &AccountInfo<'a>,
+    system: &AccountInfo<'a>,
+    len: usize,
+    seeds: &[&[u8]],
+) -> ProgramResult {
+    let mut allocate = 8u32.to_le_bytes().to_vec();
+    allocate.extend_from_slice(&(len as u64).to_le_bytes());
+    let mut assign = 1u32.to_le_bytes().to_vec();
+    assign.extend_from_slice(program.as_ref());
+    for data in [allocate, assign] {
+        invoke_signed(
+            &Instruction {
+                program_id: SYSTEM_PROGRAM,
+                accounts: vec![AccountMeta::new(*account.key, true)],
+                data,
+            },
+            &[account.clone(), system.clone()],
+            &[seeds],
+        )?;
+    }
+    Ok(())
+}
+
+/// The owner stages a part of the values of the wallet `vault`.
+///
+/// Accounts: the vault's state, the owner (signer), the staging account (writable) and the
+/// System program. The data after the first byte is the length of the whole values and the
+/// offset of this part, each as `u16`, and the part. A part at offset 0 starts the staging
+/// again, whatever the account held; another part continues exactly where the last one
+/// ended. The owner funds the staging account for the whole values before the first part, in
+/// the same transaction. Nothing here is read by a check.
+fn stage_values(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
+    let [vault, owner, staging, system] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    owner_of(program, vault, owner)?;
+    let bad = ProgramError::InvalidInstructionData;
+    if data.len() < STAGING_HEAD {
+        return Err(bad);
+    }
+    let (head, part) = data.split_at(STAGING_HEAD);
+    let total = usize::from(u16::from_le_bytes([head[0], head[1]]));
+    let offset = usize::from(u16::from_le_bytes([head[2], head[3]]));
+    let end = offset + part.len();
+    if part.is_empty() || end > total {
+        return Err(bad);
+    }
+    let (expected, bump) =
+        Pubkey::find_program_address(&[vault.key.as_ref(), STAGING_SEED], program);
+    if *staging.key != expected || !staging.is_writable {
+        return Err(ProgramError::InvalidSeeds);
+    }
+    let len = STAGING_HEAD + total;
+    if offset == 0 {
+        if staging.owner == program {
+            if staging.data_len() != len {
+                staging.resize(len)?;
+            }
+        } else if *staging.owner == SYSTEM_PROGRAM
+            && staging.data_is_empty()
+            && *system.key == SYSTEM_PROGRAM
+        {
+            allocate(
+                program,
+                staging,
+                system,
+                len,
+                &[vault.key.as_ref(), STAGING_SEED, &[bump]],
+            )?;
+        } else {
+            return Err(ProgramError::InvalidAccountOwner);
+        }
+        let mut staged = staging.try_borrow_mut_data()?;
+        staged.fill(0);
+        staged[..2].copy_from_slice(&head[..2]);
+    } else if staging.owner != program {
+        return Err(ProgramError::UninitializedAccount);
+    }
+    let mut staged = staging.try_borrow_mut_data()?;
+    if staged.len() != len
+        || staged[..2] != head[..2]
+        || usize::from(u16::from_le_bytes([staged[2], staged[3]])) != offset
+    {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    staged[STAGING_HEAD + offset..STAGING_HEAD + end].copy_from_slice(part);
+    staged[2..4].copy_from_slice(&(end as u16).to_le_bytes());
+    Ok(())
+}
+
+/// The owner commits the staged values of the wallet `vault`: they are written to the check
+/// state as [`set_values`] writes its data, and the staging account closes.
+///
+/// Accounts: the vault's state, the owner (signer, writable), the check state (writable), the
+/// System program and the staging account (writable). The staging must hold the whole values.
+/// The owner funds the check state for its size before this instruction in the same
+/// transaction, and takes the lamports of the staging account.
+fn commit_values(program: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    let [vault, owner, check_state, system, staging] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    owner_of(program, vault, owner)?;
+    let (expected, _) = Pubkey::find_program_address(&[vault.key.as_ref(), STAGING_SEED], program);
+    if *staging.key != expected || staging.owner != program || !staging.is_writable {
+        return Err(ProgramError::InvalidSeeds);
+    }
+    let values = {
+        let staged = staging.try_borrow_data()?;
+        let bad = ProgramError::InvalidAccountData;
+        let head = staged.get(..STAGING_HEAD).ok_or(bad.clone())?;
+        // Every part is written: the bytes written are the whole values.
+        if head[..2] != head[2..4] {
+            return Err(bad);
+        }
+        staged[STAGING_HEAD..].to_vec()
+    };
+    write_values(program, vault, check_state, system, &values)?;
+    // The staging account closes: its lamports go to the owner, and the ledger removes an
+    // account without lamports.
+    if !owner.is_writable {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    let lamports = staging.lamports();
+    **owner.try_borrow_mut_lamports()? += lamports;
+    **staging.try_borrow_mut_lamports()? = 0;
+    staging.resize(0)?;
+    staging.assign(&SYSTEM_PROGRAM);
+    Ok(())
+}
+
+/// Write `values`, the stored form of the owner's values, to the check state of the wallet
+/// `vault`, whose owner signed.
+fn write_values<'a>(
+    program: &Pubkey,
+    vault: &AccountInfo,
+    check_state: &AccountInfo<'a>,
+    system: &AccountInfo<'a>,
+    values: &[u8],
+) -> ProgramResult {
     let (expected, bump) = Pubkey::find_program_address(&[vault.key.as_ref()], program);
     if *check_state.key != expected || !check_state.is_writable {
         return Err(ProgramError::InvalidSeeds);
@@ -183,22 +353,13 @@ fn set_values(program: &Pubkey, accounts: &[AccountInfo], values: &[u8]) -> Prog
         && check_state.data_is_empty()
         && *system.key == SYSTEM_PROGRAM
     {
-        // The System program's Allocate (8) and Assign (1), signed by the check state's address.
-        let mut allocate = 8u32.to_le_bytes().to_vec();
-        allocate.extend_from_slice(&(len as u64).to_le_bytes());
-        let mut assign = 1u32.to_le_bytes().to_vec();
-        assign.extend_from_slice(program.as_ref());
-        for data in [allocate, assign] {
-            invoke_signed(
-                &Instruction {
-                    program_id: SYSTEM_PROGRAM,
-                    accounts: vec![AccountMeta::new(*check_state.key, true)],
-                    data,
-                },
-                &[check_state.clone(), system.clone()],
-                &[&[vault.key.as_ref(), &[bump]]],
-            )?;
-        }
+        allocate(
+            program,
+            check_state,
+            system,
+            len,
+            &[vault.key.as_ref(), &[bump]],
+        )?;
         vec![0, 0]
     } else {
         return Err(ProgramError::InvalidAccountOwner);

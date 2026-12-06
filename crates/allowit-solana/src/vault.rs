@@ -309,6 +309,53 @@ impl Vault {
             ],
         )
     }
+    /// The staging account of a Custom wallet: the account of its check program where the
+    /// owner stages values that do not fit one transaction, part by part. No check reads it.
+    pub fn check_staging(&self) -> Address {
+        Address::find_program_address(
+            &[self.state().as_ref(), CHECK_STAGING_SEED],
+            &self.check_program(),
+        )
+        .0
+    }
+    /// The owner stages `part` of the stored values of `total` bytes at `offset`. A part at
+    /// offset 0 starts the staging again; another part continues where the last one ended.
+    /// The owner funds the staging account for the whole values before the first part, in the
+    /// same transaction.
+    pub fn stage_check_values(&self, total: u16, offset: u16, part: &[u8]) -> Instruction {
+        let mut data = Vec::with_capacity(1 + CHECK_STAGING_HEAD + part.len());
+        data.push(STAGE_CHECK_VALUES);
+        data.extend_from_slice(&total.to_le_bytes());
+        data.extend_from_slice(&offset.to_le_bytes());
+        data.extend_from_slice(part);
+        Instruction::new_with_bytes(
+            self.check_program(),
+            &data,
+            vec![
+                r(self.state()),
+                ws(self.owner),
+                w(self.check_staging()),
+                r(SYSTEM_PROGRAM),
+            ],
+        )
+    }
+    /// The owner commits the staged values: the check program writes them to the check state
+    /// as [`Self::set_check_values`] writes its data, closes the staging account and gives its
+    /// lamports to the owner. The owner funds the check state for its size before this
+    /// instruction in the same transaction.
+    pub fn commit_check_values(&self) -> Instruction {
+        Instruction::new_with_bytes(
+            self.check_program(),
+            &[COMMIT_CHECK_VALUES],
+            vec![
+                r(self.state()),
+                ws(self.owner),
+                w(self.check_state()),
+                r(SYSTEM_PROGRAM),
+                w(self.check_staging()),
+            ],
+        )
+    }
     /// The owner's associated token account of the mint: where owner steps move tokens.
     pub fn owner_token_account(&self) -> Address {
         associated_token_account(&self.owner, &self.mint)
@@ -545,6 +592,36 @@ impl From<&VaultState> for Bound {
 
 /// The first byte of the instruction that writes a Custom wallet's values to its check state.
 pub const SET_CHECK_VALUES: u8 = 0;
+/// The first byte of the owner's instruction that stages a part of the values.
+pub const STAGE_CHECK_VALUES: u8 = 1;
+/// The first byte of the owner's instruction that commits the staged values.
+pub const COMMIT_CHECK_VALUES: u8 = 2;
+/// The seed of a wallet's staging account, after the vault state's address.
+pub const CHECK_STAGING_SEED: &[u8] = b"staging";
+/// The bytes of a staging account before the values: the length of the whole values and the
+/// bytes written so far, each as `u16`.
+pub const CHECK_STAGING_HEAD: usize = 4;
+/// The most stored bytes of values that the owner writes with one instruction
+/// ([`Vault::set_check_values`]): they fit the creation's transaction and an update's. More
+/// are staged in parts and committed.
+pub const DIRECT_VALUES: usize = 600;
+/// The most bytes of one staged part: a part, its deposit and the owner's tag fit one packet.
+pub const STAGED_PART: usize = 800;
+
+/// The staged values of the staging account bytes `data`: the length of the whole values and
+/// the part that is written so far.
+pub fn staged(data: &[u8]) -> Option<(usize, &[u8])> {
+    let head = data.get(..CHECK_STAGING_HEAD)?;
+    let total = usize::from(u16::from_le_bytes([head[0], head[1]]));
+    let written = usize::from(u16::from_le_bytes([head[2], head[3]]));
+    if written > total || data.len() != CHECK_STAGING_HEAD + total {
+        return None;
+    }
+    Some((
+        total,
+        &data[CHECK_STAGING_HEAD..CHECK_STAGING_HEAD + written],
+    ))
+}
 /// The first byte of a check state that a check program wrote.
 pub const CHECK_STATE_LAYOUT: u8 = 2;
 /// The bytes of a check state before the stored values: its layout byte, the vault state's

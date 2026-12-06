@@ -1,9 +1,10 @@
 //! The owner's client of a vault (Simple, Standard, Custom): the draft of a new vault and its
-//! deployment. The deployment of a Custom vault is two transactions of the owner. The first
-//! deploys the check program and creates the vault ([`check_custom_creation`]); the second
-//! writes the owner's values to the wallet's check state ([`check_custom_values`]). The client
-//! reads the ledger of the owner's own endpoint for both. [`check_custom_update`] checks an
-//! update of the values; nothing calls it yet.
+//! deployment. The deployment of a Custom vault is two transactions of the owner or more. The
+//! first deploys the check program and creates the vault ([`check_custom_creation`]). The
+//! next writes the owner's values to the wallet's check state; values that do not fit one
+//! transaction are staged in parts and committed ([`check_custom_values`] checks each). The
+//! client reads the ledger of the owner's own endpoint for all of them.
+//! [`check_custom_update`] checks an update of the values; nothing calls it yet.
 //!
 //! A vault does not exist before its policy: the server drafts it from the network's template
 //! of the vault program, and the deployment creates it. The owner's client trusts the draft it
@@ -299,11 +300,14 @@ fn custom_on(runtime: &crate::runtime::Runtime, config: &WalletConfig) -> Result
     runtime.endpoint_network()
 }
 
-/// `message` is the second transaction of the creation of `config`'s Custom vault, exactly as
-/// this rail builds it from the ledger of the owner's own endpoint (`runtime`): the deposit of
-/// the wallet's check state for the size of the installation's values, where the account holds
-/// less, and the write of exactly those values through the check program that the installation
-/// names. The owner's client takes the values from its own installation and reads the check
+/// `message` is the transaction of the creation of `config`'s Custom vault that writes its
+/// values and is due now, exactly as this rail builds it from the ledger of the owner's own
+/// endpoint (`runtime`). For values of one transaction: the deposit of the wallet's check
+/// state for the size of the installation's values, where the account holds less, and the
+/// write of exactly those values through the check program that the installation names. For
+/// larger values: the part of exactly those values after what the wallet's staging account
+/// holds of them, with the staging account's deposit before the first part; or, once the
+/// staging account holds them whole, the deposit of the check state and the commit. The owner's client takes the values from its own installation and reads the check
 /// state and the program itself, so the server chooses neither the values nor an amount: the
 /// deposit stays in the check state. A wallet whose values the ledger already holds takes no
 /// such transaction.
@@ -447,8 +451,11 @@ fn configuration_hash(config: &WalletConfig) -> Result<String> {
 
 /// The record of the creation that the request `request_id` signed.
 const CREATION_RECORD: &str = "vault-deploy";
-/// The record of the second transaction of a Custom vault's creation, which writes the values.
+/// The records of the transactions of a Custom vault's creation that write the values.
 const VALUES_RECORD: &str = "vault-values";
+/// The most transactions of the values that one run of a deployment sends: the staged parts of
+/// the largest values that a check state holds, and the commit.
+const MAX_VALUE_STEPS: usize = 5;
 
 fn record_name(record: &str, request_id: &str) -> Result<String> {
     if request_id.is_empty() || request_id.len() > 128 {
@@ -467,7 +474,9 @@ pub struct Host<'a> {
     /// A `POST` of the signed-in owner to the path `path` of the server with the body `body`:
     /// the server's reply.
     pub server: &'a dyn Fn(&str, &Value) -> Result<Value>,
+    /// The owner's records: each transaction that a request signed, under the request ID.
     pub records: &'a dyn Records,
+    /// The owner's key. It signs only a transaction that this client checked.
     pub signer: &'a dyn Signer,
     /// The runtime of the owner's own RPC endpoint. A Custom vault's deployment reads the
     /// buffer, the check program and the check state there; another kind reads nothing.
@@ -537,13 +546,18 @@ pub fn deploy(cx: &Context<'_>, r: Deploy<'_>) -> Result<Value> {
 /// called in the slot of its deployment. The first deploys the check program from the buffer
 /// that the server wrote and handed over, removes its upgrade authority and creates the vault
 /// with its first deposit. The second writes the owner's values to the wallet's check state;
-/// the wallet pays nothing before it. The client asks the server to prepare the deployment
-/// once for each, and tells the two apart by the ledger of the owner's own endpoint, not by
-/// the server's word: while that ledger holds no vault the step must be the first
-/// transaction, and while it holds the vault without its values the step must be the second.
-/// Each is checked byte for byte against what this rail builds from that ledger and the
-/// installation, and is retained under the request ID before it is sent. A deployment that
-/// stopped between the two goes on with the same request ID, or with a new one.
+/// the wallet pays nothing before it. Values that do not fit one transaction take more: the
+/// owner stages them in parts, and the last transaction commits them. The client asks the
+/// server to prepare the deployment once for each transaction, and tells them apart by the
+/// ledger of the owner's own endpoint, not by the server's word: while that ledger holds no
+/// vault the step must be the first transaction, and while it holds the vault without its
+/// values the step must be the write of the values that is due there. Each is checked byte
+/// for byte against what this rail builds from that ledger and the installation, and is
+/// retained under the request ID before it is sent. A deployment that stopped goes on with
+/// the same request ID, or with a new one. A new request ID signs a transaction that an earlier
+/// request signed and that is not final yet a second time: where both land, the owner pays that
+/// transaction's deposit twice, and the account keeps it. A retained transaction whose
+/// blockhash lapsed can no longer land: the deployment then goes on with a new request ID.
 pub fn deploy_with(
     host: &Host<'_>,
     network: &str,
@@ -603,7 +617,7 @@ pub fn deploy_with(
     };
     let creation = record_name(CREATION_RECORD, r.request_id)?;
     if config.kind() == WalletKind::Custom {
-        return deployment.custom(&creation, &record_name(VALUES_RECORD, r.request_id)?);
+        return deployment.custom(&creation, r.request_id);
     }
     // A creation that this request signed is sent again as it is: never a second one.
     let signed = match deployment.retained(&creation)? {
@@ -736,9 +750,28 @@ impl Deployment<'_> {
         )
     }
 
-    /// The two transactions of a Custom vault's creation ([`deploy_with`]), retained under
-    /// `creation` and `values`.
-    fn custom(&self, creation: &str, values: &str) -> Result<Value> {
+    /// The record of the transaction of the wallet's values that is due now, as the ledger of
+    /// the owner's endpoint says: the one write, a staged part at its offset, or the commit.
+    fn values_record(&self, runtime: &crate::runtime::Runtime, request_id: &str) -> Result<String> {
+        use sha2::Digest as _;
+        let vault = self.config.vault()?.expect("a vault document");
+        let mut due = sha2::Sha256::new();
+        for ix in runtime.check_values_write(self.config, &vault)? {
+            due.update(ix.program_id);
+            due.update((ix.data.len() as u64).to_le_bytes());
+            due.update(&ix.data);
+        }
+        let due: [u8; 32] = due.finalize().into();
+        record_name(
+            &format!("{VALUES_RECORD}-{}", &hex32::encode(&due)[..16]),
+            request_id,
+        )
+    }
+
+    /// The transactions of a Custom vault's creation ([`deploy_with`]): the creation, retained
+    /// under `creation`, and the transactions of the values, each retained under a record of
+    /// the request `request_id`.
+    fn custom(&self, creation: &str, request_id: &str) -> Result<Value> {
         let config = self.config;
         let runtime = self.host.runtime.ok_or_else(|| {
             Error::config(
@@ -773,8 +806,26 @@ impl Deployment<'_> {
                 }));
             }
         }
-        if runtime.check_values_held(config)?.is_none() {
-            let signed = match self.retained(values)? {
+        // The values take one transaction, or several when they are staged in parts. The
+        // ledger says which one is due, so each has a record of its own under the request ID.
+        let mut last: Option<(String, Option<Error>)> = None;
+        for _ in 0..MAX_VALUE_STEPS {
+            if runtime.check_values_held(config)?.is_some() {
+                break;
+            }
+            let name = self.values_record(runtime, request_id)?;
+            // The transaction that was sent last is due again: the owner's endpoint does not
+            // show it. It is not signed or sent a second time in this run.
+            if let Some((sent, refusal)) = last.take()
+                && sent == name
+            {
+                return Err(refusal.unwrap_or_else(|| {
+                    Error::uncertain(
+                        "The owner's endpoint does not show the last transaction of the wallet's values yet. Run the deployment again with the same request ID.",
+                    )
+                }));
+            }
+            let signed = match self.retained(&name)? {
                 Some((signed, message)) => {
                     check_custom_values(runtime, config, &message)?;
                     signed
@@ -783,11 +834,22 @@ impl Deployment<'_> {
                     Step::Installed(_) => return Err(self.not_on_this_ledger()),
                     Step::Sign(message) => {
                         check_custom_values(runtime, config, &message)?;
-                        self.sign(values, &message)?
+                        self.sign(&name, &message)?
                     }
                 },
             };
-            return installed(self.submit(&signed)?, config);
+            let sent = self.submit(&signed);
+            // The transaction that completes the values is the last one: the server installs
+            // the wallet with it. Before it the server installs nothing.
+            if runtime.check_values_held(config)?.is_some() {
+                return installed(sent?, config);
+            }
+            last = Some((name, sent.err()));
+        }
+        if runtime.check_values_held(config)?.is_none() {
+            return Err(Error::uncertain(
+                "The wallet's values are not whole on the ledger yet. Run the deployment again with the same request ID.",
+            ));
         }
         // The ledger holds the vault and its values: the server installs it on a preparation.
         match self.prepare()? {

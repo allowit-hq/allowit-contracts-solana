@@ -825,10 +825,23 @@ impl Runtime {
         self.vault_owner_packet(config, action, ixs, now)
     }
 
-    /// The owner's instructions that write the values of the Custom installation `config` to the
-    /// check state of `vault`: the deposit of the check state for its new size, which the owner
-    /// pays, when the account holds less, and then the write. The size holds the room of the
-    /// state keys that the policy keeps on chain. The write is the last instruction.
+    /// The owner's instructions of the next transaction that writes the values of the Custom
+    /// installation `config` to the check state of `vault`.
+    ///
+    /// Values of at most [`vault::DIRECT_VALUES`] stored bytes take one transaction: the
+    /// deposit of the check state for its new size, which the owner pays, when the account
+    /// holds less, and then the write. The size holds the room of the state keys that the
+    /// policy keeps on chain.
+    ///
+    /// Larger values do not fit one transaction. The owner stages them in the wallet's staging
+    /// account, at most [`vault::STAGED_PART`] bytes a transaction, and the last transaction
+    /// commits them: the deposit of the check state, then the commit, which writes the whole
+    /// values at once and returns the staging account's deposit. The ledger says what is
+    /// next: the part after the bytes that the staging account holds of exactly these values,
+    /// from the start when it holds none or holds others. A check reads the check state
+    /// only, so the wallet's values change by the commit alone.
+    ///
+    /// The write or the commit is the last instruction of its transaction.
     pub(crate) fn check_values_write(
         &self,
         config: &WalletConfig,
@@ -837,6 +850,44 @@ impl Runtime {
         let values = vault::check_values(&config.params)?;
         let roles = config.roles()?;
         let check_state = vault.check_state();
+        // Refused before anything is staged: values that the check state cannot hold.
+        vault::check_state_len(&config.policy_source, values.len())?;
+        if values.len() > vault::DIRECT_VALUES {
+            let total = u16::try_from(values.len())
+                .map_err(|_| Error::usage("The wallet's values are too long"))?;
+            let staging = vault.check_staging();
+            let held = self
+                .chain
+                .account(&staging)?
+                .filter(|account| account.owner == vault.check_program());
+            let written = held
+                .as_ref()
+                .and_then(|account| vault::staged(&account.data))
+                .filter(|(len, part)| *len == values.len() && values.starts_with(part))
+                .map_or(0, |(_, part)| part.len());
+            if written < values.len() {
+                let end = values.len().min(written + vault::STAGED_PART);
+                let mut ixs = Vec::new();
+                if written == 0 {
+                    let deposit = self
+                        .chain
+                        .deposit((vault::CHECK_STAGING_HEAD + values.len()) as u64)?;
+                    let lamports = self
+                        .chain
+                        .account(&staging)?
+                        .map_or(0, |account| account.lamports);
+                    if deposit > lamports {
+                        ixs.push(loader::transfer(&roles.owner, &staging, deposit - lamports));
+                    }
+                }
+                ixs.push(vault.stage_check_values(
+                    total,
+                    u16::try_from(written).expect("less than the whole length"),
+                    &values[written..end],
+                ));
+                return Ok(ixs);
+            }
+        }
         let deposit = self
             .chain
             .deposit(vault::check_state_len(&config.policy_source, values.len())? as u64)?;
@@ -852,7 +903,11 @@ impl Runtime {
                 deposit - lamports,
             ));
         }
-        ixs.push(vault.set_check_values(&values));
+        ixs.push(if values.len() > vault::DIRECT_VALUES {
+            vault.commit_check_values()
+        } else {
+            vault.set_check_values(&values)
+        });
         Ok(ixs)
     }
 
@@ -916,6 +971,14 @@ impl Runtime {
             return Err(Error::usage(
                 "The wallet's creation is not complete: the owner has not written its values to the ledger yet",
             ));
+        }
+        // An update moves the vault's version and writes the values in one transaction.
+        // Staged values would take several, and no caller runs an update of several steps yet.
+        if vault::check_values(&updated.params)?.len() > vault::DIRECT_VALUES {
+            return Err(Error::unsupported(format!(
+                "The new values take more than {} stored bytes, and the rail does not update a Custom wallet to values of that size yet: shorten them, or install the policy for a new wallet",
+                vault::DIRECT_VALUES
+            )));
         }
         let mut ixs = self.check_values_write(updated, &vault)?;
         ixs.insert(ixs.len() - 1, ix);
