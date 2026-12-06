@@ -1,0 +1,404 @@
+//! The "build custom wallet" hook: build the check program of a Custom wallet from the exact
+//! policy source, and hash wallet code. An owner's client that builds the same source gets the
+//! same bytes, and so the same hash, as the server that uploads the code.
+//!
+//! The build tree is the check program of this release (`programs/check`) with the rail's
+//! on-chain policy binding (`crates/policy`), embedded in the crate at the paths that they have
+//! in the repository. The on-chain part of the policy source, which Core derives, takes the
+//! place of `programs/check/policy/policy.rs`. The owner's values are no input: the program
+//! reads them from the wallet's check state, which the owner writes.
+//!
+//! The build runs `cargo build-sbf` in the pinned image of `scripts/build-sbf.sh`, with the
+//! tree at the same path. The image fixes the operating system, the tools and the paths, so
+//! every host gives the same bytes for the same source.
+use allowit_core::vendor::custom_build::{CustomWalletBuild, WalletCode, code, refusal};
+use allowit_core::vendor::error::{Error, Result};
+use sha2::{Digest as _, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+pub struct CustomBuild;
+pub static CUSTOM_BUILD: CustomBuild = CustomBuild;
+
+/// The image that builds a check program: the one of `scripts/build-sbf.sh`, by its digest.
+pub const BUILD_IMAGE: &str = "solanafoundation/solana-verifiable-build:4.3.0@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd";
+/// The platform tools of `cargo build-sbf`, as in `scripts/build-sbf.sh`.
+pub const PLATFORM_TOOLS: &str = "v1.57";
+/// The environment variable that names the Docker binary. The default is `docker` on `PATH`.
+pub const DOCKER_BIN: &str = "ALLOWIT_DOCKER_BIN";
+/// The environment variable that names a host folder which keeps the downloaded platform tools
+/// between builds. It only saves the download: the tools sit at the same path in the image.
+pub const TOOLS_CACHE: &str = "SBF_TOOLS_CACHE";
+/// The file of the build tree that holds the on-chain part of the owner's policy source.
+const POLICY_FILE: &str = "programs/check/policy/policy.rs";
+/// The program that the build writes, under the tree's target folder.
+const BUILT: &str = "target/check/allowit_check.so";
+/// The largest policy source that the build compiles.
+const MAX_SOURCE_BYTES: usize = 262_144;
+/// The text that the compiled part of a policy must not hold: a policy source is one safe file,
+/// which neither runs unsafe code nor reads another file.
+const FORBIDDEN_TEXT: [&str; 5] = [
+    "unsafe",
+    "include!",
+    "include_str!",
+    "include_bytes!",
+    "#[path",
+];
+
+macro_rules! tree {
+    ($($path:literal),* $(,)?) => {
+        &[$(($path, include_bytes!(concat!("../../../", $path)).as_slice())),*]
+    };
+}
+/// Every file that the check program compiles from, at the revision of this crate.
+static TREE: &[(&str, &[u8])] = tree![
+    "Cargo.toml",
+    "rust-toolchain.toml",
+    "crates/policy/Cargo.toml",
+    "crates/policy/build.rs",
+    "crates/policy/src/lib.rs",
+    "programs/check/Cargo.toml",
+    "programs/check/Cargo.lock",
+    "programs/check/src/lib.rs",
+];
+/// The other members of the repository's workspace. Cargo reads their manifests to load the
+/// workspace that `crates/policy` belongs to; the build compiles none of them, so each gets an
+/// empty library.
+static OTHER_MEMBERS: &[(&str, &[u8])] = tree![
+    "crates/allowit-solana/Cargo.toml",
+    "programs/vault/Cargo.toml",
+];
+
+/// The smallest bytes that the rail hashes as wallet code: the wallet code of the shared test
+/// fixtures. It holds no code and deploys no usable program.
+pub fn fixture_wallet_code() -> Vec<u8> {
+    let mut bytes = b"ELF".to_vec();
+    bytes.extend_from_slice(&[0; 60]);
+    bytes
+}
+
+fn toolchain_missing(message: impl Into<String>) -> Error {
+    refusal(code::TOOLCHAIN_MISSING, message)
+}
+fn build_failed(message: impl Into<String>) -> Error {
+    refusal(code::BUILD_FAILED, message)
+}
+/// A policy source that the source gate refuses: it needs a revised policy, not another build.
+fn source_rejected(message: impl Into<String>) -> Error {
+    refusal(code::SOURCE_REJECTED, message)
+}
+
+/// The on-chain part of `source` that the check program compiles, or the refusal of a source
+/// that a Custom wallet of this rail cannot hold: one over the build's size limit, one whose
+/// on-chain part does not pass Core's portable gate or holds a forbidden text, and one whose
+/// on-chain part keeps a state key of its own, which this rail's wallet does not store. The
+/// build and [`CustomWalletBuild::check`] make these checks alike; only the build compiles the
+/// part.
+pub fn onchain_part(source: &str) -> Result<String> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(Error::usage(
+            "The policy source exceeds the custom wallet build limit",
+        ));
+    }
+    let gate = |reason: String| {
+        source_rejected(format!(
+            "The policy source does not pass the policy source gate: {reason}. Draft the policy again."
+        ))
+    };
+    // Core derives the part, so every client builds the same code from the same source. Only a
+    // part that passes the portable gate is compiled: it cannot include a local file or run
+    // code at compile time.
+    let derived =
+        allowit_core::policy_source::derive(source).map_err(|error| gate(error.to_string()))?;
+    allowit_core::policy_source::source_shape(&derived.source)
+        .map_err(|error| gate(error.to_string()))?;
+    if let Some(text) = FORBIDDEN_TEXT
+        .iter()
+        .find(|text| derived.source.contains(*text))
+    {
+        return Err(gate(format!(
+            "a policy source is one safe file: it must not use `{text}`"
+        )));
+    }
+    if let Some(entry) = derived
+        .state
+        .iter()
+        .find(|entry| entry.keeper == allowit_core::policy_source::Keeper::Chain)
+    {
+        return Err(source_rejected(format!(
+            "The policy keeps the state key `{}` on chain, and a Custom wallet on Solana stores no state of a policy's own. Draft the policy without it.",
+            entry.key
+        )));
+    }
+    Ok(derived.source)
+}
+
+/// The SHA-256 of a check program's bytes: the hash that an installation names and that the
+/// rail compares with the program on the ledger. Bytes that the rail does not deploy are
+/// refused: no ELF file, or more code than [`crate::loader::MAX_CODE_LEN`].
+pub fn check_program_hash(code: &[u8]) -> Result<[u8; 32]> {
+    if !code.starts_with(b"\x7fELF") {
+        return Err(Error::usage("The wallet code is no program file"));
+    }
+    if code.len() as u64 > crate::loader::MAX_CODE_LEN {
+        return Err(Error::usage(format!(
+            "The wallet code has {} bytes; the rail deploys at most {}",
+            code.len(),
+            crate::loader::MAX_CODE_LEN
+        )));
+    }
+    Ok(Sha256::digest(code).into())
+}
+
+fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let failed = || Error::config("Cannot write the custom wallet build tree");
+    std::fs::create_dir_all(path.parent().ok_or_else(failed)?).map_err(|_| failed())?;
+    std::fs::write(path, bytes).map_err(|_| failed())
+}
+
+/// Write the build tree under `tree`, which must not exist, with the on-chain part `policy`.
+fn write_tree(tree: &Path, policy: &str) -> Result<()> {
+    for (path, bytes) in TREE {
+        write(&tree.join(path), bytes)?;
+    }
+    for (manifest, bytes) in OTHER_MEMBERS {
+        let manifest = tree.join(manifest);
+        write(&manifest, bytes)?;
+        write(&manifest.with_file_name("src").join("lib.rs"), b"")?;
+    }
+    write(&tree.join(POLICY_FILE), policy.as_bytes())
+}
+
+/// The last lines of a failed tool run, for the owner. Tool output is local build output.
+fn tail(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(12)..].join("\n")
+}
+
+/// A host folder as Docker takes it in `-v`: Windows gives a canonical path its verbatim prefix,
+/// which Docker does not read.
+fn mount(path: &Path) -> String {
+    let text = path.display().to_string();
+    text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+}
+
+/// Whether the output of a failed `docker run` says that Docker itself did not run the build:
+/// its engine is not running, or it could not get the image.
+fn docker_unavailable(stderr: &str) -> bool {
+    [
+        "Cannot connect to the Docker daemon",
+        "failed to connect to the docker API",
+        "docker daemon is not running",
+        "Unable to find image",
+        "pull access denied",
+        "manifest unknown",
+    ]
+    .iter()
+    .any(|text| stderr.contains(text))
+}
+
+/// Build the check program of `source` with the Docker binary `docker`.
+pub(crate) fn build_with(docker: &Path, source: &str, work: &Path) -> Result<WalletCode> {
+    let policy = onchain_part(source)?;
+    let unusable = || Error::config("Cannot prepare the custom wallet build folder");
+    std::fs::create_dir_all(work).map_err(|_| unusable())?;
+    let work = work.canonicalize().map_err(|_| unusable())?;
+    let tree = work.join("tree");
+    if tree.exists() {
+        std::fs::remove_dir_all(&tree).map_err(|_| unusable())?;
+    }
+    write_tree(&tree, &policy)?;
+    let version = Command::new(docker)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|text| text.lines().next().map(|line| line.trim().to_owned()))
+        .ok_or_else(|| {
+            toolchain_missing(format!(
+                "Docker is missing. The wallet code builds in a pinned image, so that every device gives the same code. Install Docker (https://docs.docker.com/get-docker/), or name its binary in {DOCKER_BIN}. Then run the build again."
+            ))
+        })?;
+    allowit_core::client::progress::report(
+        "Building the wallet code in the pinned image; a first build downloads the tools and takes some minutes",
+    );
+    let mut run = Command::new(docker);
+    run.args(["run", "--rm", "--platform", "linux/amd64", "-v"])
+        .arg(format!("{}:/build", mount(&tree)));
+    if let Some(cache) = std::env::var_os(TOOLS_CACHE).filter(|value| !value.is_empty()) {
+        run.arg("-v").arg(format!(
+            "{}:/root/.cache/solana",
+            mount(&PathBuf::from(cache))
+        ));
+    }
+    let output = run
+        .args(["-w", "/build", "-e", "CARGO_TARGET_DIR=/build/target"])
+        .arg(BUILD_IMAGE)
+        .args([
+            "cargo",
+            "build-sbf",
+            "--manifest-path",
+            "programs/check/Cargo.toml",
+            "--arch",
+            "v3",
+            "--optimize-size",
+            "--tools-version",
+            PLATFORM_TOOLS,
+            "--sbf-out-dir",
+            "target/check",
+            "--",
+            "--locked",
+        ])
+        .output()
+        .map_err(|_| toolchain_missing("Docker did not start. Install it again."))?;
+    if !output.status.success() {
+        let log = tail(&output.stderr);
+        if docker_unavailable(&String::from_utf8_lossy(&output.stderr)) {
+            return Err(toolchain_missing(format!(
+                "Docker did not run the build. Start Docker, check the network access to its registry, then build again.\n{log}"
+            )));
+        }
+        return Err(build_failed(format!(
+            "The wallet code did not build. Check the network access to crates.io and GitHub, then build again.\n{log}"
+        )));
+    }
+    let program = std::fs::read(tree.join(BUILT))
+        .map_err(|_| build_failed("The build wrote no wallet code. Build again."))?;
+    let code_hash = check_program_hash(&program)
+        .map_err(|reason| build_failed(format!("The built wallet code is invalid: {reason}")))?;
+    Ok(WalletCode {
+        code: program,
+        code_hash,
+        toolchain: format!("{version}; {BUILD_IMAGE}; platform tools {PLATFORM_TOOLS}"),
+    })
+}
+
+impl CustomWalletBuild for CustomBuild {
+    fn build(&self, network: &str, source: &str, work: &Path) -> Result<WalletCode> {
+        crate::networks::network(network)?;
+        let docker = std::env::var_os(DOCKER_BIN)
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| PathBuf::from("docker"), PathBuf::from);
+        build_with(&docker, source, work)
+    }
+    /// The SHA-256 of a check program, as an installation names it and the rail reads it from
+    /// the ledger.
+    fn code_hash(&self, network: &str, code: &[u8]) -> Result<[u8; 32]> {
+        crate::networks::network(network)?;
+        check_program_hash(code)
+    }
+    /// The build's own checks of `source`, without the build ([`onchain_part`]).
+    fn check(&self, network: &str, source: &str) -> Result<()> {
+        crate::networks::network(network)?;
+        onchain_part(source).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use allowit_core::vendor::custom_build::check_code_hash;
+
+    const NETWORK: &str = crate::DEVNET;
+    const SOURCE: &str = include_str!("../../../programs/check/policy/policy.rs");
+
+    fn refused(error: Error) -> String {
+        error.api_code.unwrap_or_default()
+    }
+
+    #[test]
+    fn the_sample_policy_is_its_own_on_chain_part() {
+        // The sample names no server function: Core's derivation leaves it as it is, so the
+        // hook compiles the bytes that `scripts/build-sbf.sh` compiles.
+        assert_eq!(onchain_part(SOURCE).unwrap(), SOURCE);
+        CUSTOM_BUILD.check(NETWORK, SOURCE).unwrap();
+        assert!(CUSTOM_BUILD.check("solana:other", SOURCE).is_err());
+    }
+
+    #[test]
+    fn a_source_that_the_wallet_cannot_hold_is_refused_before_a_build() {
+        let work = std::env::temp_dir().join("allowit-solana-custom-build-refusals");
+        // No Docker is asked: the source is refused first.
+        let build = |source: &str| build_with(Path::new("/nonexistent/docker"), source, &work);
+        let large = format!("{SOURCE}\n// {}", "x".repeat(MAX_SOURCE_BYTES));
+        assert!(build(&large).is_err());
+        assert!(CUSTOM_BUILD.check(NETWORK, &large).is_err());
+        for forbidden in ["// unsafe", "// include!(\"x\")", "// #[path = \"x\"]"] {
+            let source = format!("{SOURCE}\n{forbidden}\n");
+            assert_eq!(
+                refused(CUSTOM_BUILD.check(NETWORK, &source).unwrap_err()),
+                code::SOURCE_REJECTED,
+                "{forbidden}"
+            );
+            assert_eq!(refused(build(&source).unwrap_err()), code::SOURCE_REJECTED);
+        }
+        // Text that is no policy source.
+        assert_eq!(
+            refused(CUSTOM_BUILD.check(NETWORK, "fn main() {}").unwrap_err()),
+            code::SOURCE_REJECTED
+        );
+    }
+
+    #[test]
+    fn a_missing_docker_is_a_typed_toolchain_refusal() {
+        let work = std::env::temp_dir().join("allowit-solana-custom-build-no-docker");
+        let error = build_with(Path::new("/nonexistent/docker"), SOURCE, &work).unwrap_err();
+        assert_eq!(refused(error.clone()), code::TOOLCHAIN_MISSING);
+        assert!(error.message.contains(DOCKER_BIN), "{}", error.message);
+        // The tree is written before Docker is asked: the policy sits where the program reads it.
+        let written = std::fs::read_to_string(work.join("tree").join(POLICY_FILE)).unwrap();
+        assert_eq!(written, SOURCE);
+        for (path, bytes) in TREE {
+            assert_eq!(&std::fs::read(work.join("tree").join(path)).unwrap(), bytes);
+        }
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn code_other_than_the_clients_build_is_refused() {
+        let mut program = b"\x7fELF".to_vec();
+        program.extend_from_slice(&[7; 60]);
+        let built = CUSTOM_BUILD.code_hash(NETWORK, &program).unwrap();
+        assert_eq!(built, <[u8; 32]>::from(Sha256::digest(&program)));
+        check_code_hash(&built, &built).unwrap();
+        assert_eq!(
+            refused(check_code_hash(&built, &[8; 32]).unwrap_err()),
+            code::CODE_HASH_MISMATCH
+        );
+        // Bytes that the rail does not deploy have no hash.
+        assert!(CUSTOM_BUILD.code_hash(NETWORK, b"\0asm\x01\0\0\0").is_err());
+        let long = [
+            b"\x7fELF".as_slice(),
+            &vec![0; crate::loader::MAX_CODE_LEN as usize],
+        ]
+        .concat();
+        assert!(CUSTOM_BUILD.code_hash(NETWORK, &long).is_err());
+    }
+
+    /// The whole build, in the pinned image: it needs Docker and the network, so it runs only
+    /// when asked (`cargo test -- --ignored`). The hook gives the bytes of the program that
+    /// `scripts/build-sbf.sh` built from the same source.
+    #[test]
+    #[ignore = "needs Docker and the network"]
+    fn the_hook_builds_the_bytes_of_the_repository_build() {
+        let work = std::env::temp_dir().join("allowit-solana-custom-build");
+        let built = CUSTOM_BUILD.build(NETWORK, SOURCE, &work).unwrap();
+        let deployed = std::env::var_os("SBF_OUT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/deploy")
+            })
+            .join("authored_policy.so");
+        let expected = std::fs::read(deployed).unwrap();
+        assert_eq!(built.code_hash, check_program_hash(&expected).unwrap());
+        assert_eq!(built.code, expected);
+        println!("{} bytes; {}", built.code.len(), built.toolchain);
+    }
+}

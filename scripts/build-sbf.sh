@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the vault program, the test check program, the three Custom check fixtures of
-# sbf-tests/programs/custom-policy and the check program of sbf-tests/programs/authored-policy
-# in a pinned verifiable-build image, so that
+# sbf-tests/programs/custom-policy and the check program of a Custom wallet (programs/check) with
+# its sample policy in a pinned verifiable-build image, so that
 # every host gives the same bytes: the image fixes the operating system, the tools and the paths.
 # The programs go to target/deploy; the SHA-256 of the vault program is printed last.
 #
@@ -32,9 +32,10 @@ docker run --rm --platform linux/amd64 -v "$PWD:/build" -w /build "${cache[@]}" 
       cp target/custom-policy/\$policy/allowit_custom_policy_spike.so \
         target/deploy/\${policy//-/_}.so
     done
-    # The check program of an authored policy source, built against the rail's on-chain binding.
-    cargo build-sbf --manifest-path sbf-tests/programs/authored-policy/Cargo.toml --arch v3 \
-      --optimize-size --tools-version $TOOLS --sbf-out-dir target/authored-policy -- --locked
-    cp target/authored-policy/allowit_authored_policy_check.so target/deploy/authored_policy.so"
+    # The check program of a Custom wallet with the sample policy, built against the rail's
+    # on-chain binding. The rail's build hook runs the same command on the same tree.
+    cargo build-sbf --manifest-path programs/check/Cargo.toml --arch v3 \
+      --optimize-size --tools-version $TOOLS --sbf-out-dir target/check -- --locked
+    cp target/check/allowit_check.so target/deploy/authored_policy.so"
 sha256sum target/deploy/{paper_transfer,destination_list,daily_limits,authored_policy}.so
 sha256sum target/deploy/allowit_vault.so

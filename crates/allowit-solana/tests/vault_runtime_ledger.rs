@@ -1092,7 +1092,7 @@ fn a_signed_vault_payment_fails_on_the_ledger_when_the_payee_no_longer_owns_its_
 /// A Custom vault calls its check program on every payment. The rail names that program in
 /// the payment, and prepares and signs only while the ledger holds the exact code that the
 /// installation names; the check program refuses on chain what the server let through.
-/// The check program of `sbf-tests/programs/authored-policy` is built from a policy source as
+/// The check program of `programs/check` is built from a policy source as
 /// an owner writes it, against the rail's on-chain `allowit` crate: the day's two canonical
 /// limits and a cap of its own, read from an owner param through `ok`. The code holds no value
 /// of the owner: the owner writes the values to the wallet's check state, and the wallet pays

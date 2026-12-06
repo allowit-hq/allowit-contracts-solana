@@ -118,6 +118,25 @@ transaction that also moves the vault to its next version (UpdatePolicy), so a p
 earlier values does not run with the new ones. About 830 bytes of stored values fit the second transaction of the
 creation, and about 650 an update; the rail refuses values that do not fit one transaction.
 
+## Build of a check program
+The check program of a Custom wallet is the crate `programs/check` with the on-chain part of the owner's policy
+source in `programs/check/policy/policy.rs`. Core derives that part from the source. The rail's build hook
+(`custom_wallet_build`, `crates/allowit-solana/src/custom_build.rs`) writes the crate, the rail's on-chain policy
+binding (`crates/policy`) and that file to a folder, at the paths that they have in this repository, and runs
+`cargo build-sbf` there in the pinned image of `scripts/build-sbf.sh`. The image fixes the operating system, the
+tools and the paths, so the owner's device and the server build the same bytes from the same source. The hash of
+a check program is the SHA-256 of those bytes; an installation names it, and the rail compares it with the
+program on the ledger before every payment.
+
+The build needs Docker and the network (crates.io, GitHub and the image's registry). `ALLOWIT_DOCKER_BIN` names
+the Docker binary; `SBF_TOOLS_CACHE` names a host folder that keeps the downloaded platform tools between builds.
+The build refuses, before it runs, a source over 262,144 bytes, a source whose on-chain part does not pass Core's
+portable gate or holds `unsafe`, `include!`, `include_str!`, `include_bytes!` or `#[path`, and a source whose
+on-chain part keeps a state key of its own: the wallet stores no state of a policy's own.
+
+The file in the repository is a sample policy. `scripts/build-sbf.sh` builds the crate with it as
+`target/deploy/authored_policy.so` for the tests.
+
 ## Params
 Each value follows the type of its rule in Core: amounts and counts as i128 or u64, `expires_at` as i64,
 `destinations` and `tokens` as lists of 32-byte addresses, `operations` as `*` or a list of names.

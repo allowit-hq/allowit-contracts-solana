@@ -14,6 +14,7 @@ pub mod activation;
 pub mod agent;
 pub mod client;
 pub mod config;
+pub mod custom_build;
 pub mod facilitator;
 pub mod generation;
 pub mod keys;
