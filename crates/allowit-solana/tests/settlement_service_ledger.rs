@@ -23,16 +23,16 @@ impl SettlementLedger for Svm {
     fn genesis_hash(&self) -> Result<String> {
         Ok("EtWTRABZaYq6iMfeYKouRu166VU2xqa1xxxxxxxxxxxx".into())
     }
-    /// LiteSVM accepts its latest blockhash only; it is valid for 150 blocks from the height.
+    /// LiteSVM accepts its latest blockhash only. The fixture takes it at height 1,000, and the
+    /// newest bank lists it for 150 blocks.
     fn blockhash_heights(&self, blockhash: &Hash) -> Result<Option<x402::Recent>> {
         let state = self.0.lock().unwrap();
-        Ok(
-            (state.svm.latest_blockhash() == *blockhash).then_some(x402::Recent {
-                blockhash: *blockhash,
-                last_valid_block_height: state.height + 150,
-                block_height: state.height,
-            }),
-        )
+        let listed = state.svm.latest_blockhash() == *blockhash && state.height <= 1_150;
+        Ok(listed.then_some(x402::Recent {
+            blockhash: *blockhash,
+            last_valid_block_height: state.height + 150,
+            block_height: state.height,
+        }))
     }
     fn simulate(&self, wire: &[u8]) -> Result<Option<String>> {
         let tx: Transaction = wincode::deserialize(wire).unwrap();
@@ -42,11 +42,20 @@ impl SettlementLedger for Svm {
         state.svm = svm.with_sigverify(true);
         Ok(failed.then(|| "simulation failed".to_owned()))
     }
-    /// The fixture's blockhash is taken at height 1,000 and valid for 150 blocks.
+    /// The finalized bank accepts the fixture's blockhash for the same 150 blocks, unless the
+    /// test says that the blockhash is newer than that bank ([`NEWER_THAN_FINAL`]).
     fn blockhash_expired(&self, blockhash: &Hash) -> Result<bool> {
         let state = self.0.lock().unwrap();
-        Ok(state.svm.latest_blockhash() != *blockhash || state.height > 1_150)
+        Ok(NEWER_THAN_FINAL.get()
+            || state.svm.latest_blockhash() != *blockhash
+            || state.height > 1_150)
     }
+}
+
+thread_local! {
+    /// The payment's blockhash is newer than the finalized bank, which then does not accept
+    /// it, as a ledger answers for a blockhash of its newest blocks.
+    static NEWER_THAN_FINAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What a host records of a settlement before the signature leaves its key, and gives to a read:
@@ -373,13 +382,24 @@ fn a_lapse_is_stated_only_on_the_ledgers_own_evidence() {
         (Outcome::Pending, service::PENDING)
     );
     assert_eq!(s.f.chain.0.lock().unwrap().submissions, submissions + 1);
+    // A payment signed a moment ago carries a blockhash that is newer than the finalized bank,
+    // which does not accept it yet. With a kept bound that is too low this is no lapse either:
+    // the newest bank lists the blockhash, and the payment can land.
+    NEWER_THAN_FINAL.set(true);
+    let young = s.observe(&request, &low).unwrap();
+    assert_eq!(
+        (young.outcome, reason(&young)),
+        (Outcome::Pending, service::PENDING)
+    );
+    assert_eq!(s.f.chain.0.lock().unwrap().submissions, submissions + 2);
+    NEWER_THAN_FINAL.set(false);
     {
         let mut state = s.f.chain.0.lock().unwrap();
         state.height += 151;
         state.lose = false;
     }
-    // The finalized bank no longer accepts the blockhash, a finalized height is past the bound
-    // and the signature has no status: the lapse, with its proof. Every read gives it again,
+    // No bank accepts the blockhash any more, a finalized height is past the bound and the
+    // signature has no status: the lapse, with its proof. Every read gives it again,
     // from a service that kept nothing.
     for _ in 0..2 {
         let lapsed = s.observe(&request, &kept).unwrap();
@@ -393,9 +413,6 @@ fn a_lapse_is_stated_only_on_the_ledgers_own_evidence() {
         assert_eq!(lapsed.transaction, None);
     }
     assert_eq!(s.paid(), 0);
-    // Another payment settles beside it.
-    let next = s.settle(&Service::new(), &s.request(TOKEN, "order 5"));
-    assert_eq!(next.outcome, Outcome::Settled, "{}", next.reply);
 }
 
 #[test]

@@ -40,10 +40,13 @@
 //!
 //! The payment lapses only on the ledger's own evidence. The kept bound of the block heights at
 //! which the payment can land is the host's word, so a finalized height past it proves nothing by
-//! itself. The service states a lapse when a finalized height is past the kept bound, the
-//! finalized bank no longer accepts the payment's blockhash, and the signature has no status in
-//! a read after that: no later block can take the transaction then, and none took it. The reply
-//! carries that proof. A kept bound that is too low states nothing.
+//! itself. The service states a lapse when a finalized height is past the kept bound, neither
+//! the finalized bank nor the newest one accepts the payment's blockhash, and the signature has
+//! no status in a read after that: no later block can take the transaction then, and none took
+//! it. The reply carries that proof. A kept bound that is too low states nothing: a blockhash
+//! that is newer than the finalized bank is refused there and listed in the newest one. What
+//! stays is the rail's fork reasoning ([`FORK_MARGIN_BLOCKS`]): a blockhash of a fork that the
+//! node left, and that the ledger later takes up again, is not seen.
 use crate::{
     facilitator::{self, Policy},
     native::{Address, MAX_TRANSACTION_BYTES},
@@ -110,8 +113,10 @@ pub trait SettlementLedger: owner::Ledger + Receipts {
     /// Simulate `wire` without signature checks (the fee payer's place is empty). `Some` holds
     /// the reason when the simulation fails.
     fn simulate(&self, wire: &[u8]) -> Result<Option<String>>;
-    /// Whether the finalized bank no longer accepts `blockhash`: no block after it can hold a
-    /// transaction with that blockhash. A read that cannot tell is an error.
+    /// Whether the finalized bank does not accept `blockhash`: it expired there, or it is
+    /// newer than that bank. Only with [`Self::blockhash_heights`] of the newest bank, which
+    /// lists a newer one, does it say that the blockhash expired. A read that cannot tell is an
+    /// error.
     fn blockhash_expired(&self, blockhash: &Hash) -> Result<bool>;
 }
 
@@ -184,8 +189,8 @@ impl SettlementLedger for Rpc {
                 .to_owned()
         }))
     }
-    /// `isBlockhashValid` of the finalized bank: a blockhash that it does not accept is
-    /// expired there, and so in every later bank.
+    /// `isBlockhashValid` of the finalized bank: it accepts neither an expired blockhash nor
+    /// one that is newer than itself.
     fn blockhash_expired(&self, blockhash: &Hash) -> Result<bool> {
         let reply = self.0.call(
             "isBlockhashValid",
@@ -542,7 +547,9 @@ impl Service {
     /// The record is the host's claim until it is checked: `transaction` must be the SHA-256 of
     /// the request's message, `signature` the fee payer's signature of that message, and
     /// `authorization` the one of this payment. A record that fails a check is an error, and
-    /// nothing is read or sent for it.
+    /// nothing is read or sent for it. The read takes no key, so it cannot check that the fee
+    /// payer is this host's own: a true record of a payment that another key signed is read
+    /// too, and its answer is the ledger's.
     pub fn observe_on(
         &self,
         ledger: &dyn SettlementLedger,
@@ -630,10 +637,14 @@ fn reconcile(ledger: &dyn SettlementLedger, kept: &Signed) -> Option<Settled> {
             None
         }
         Status::Unknown => {
-            // Past the kept bound, which is the host's word. The ledger's own evidence: the
-            // finalized bank no longer accepts the blockhash, so no later block takes the
-            // transaction, and a read after that still finds no status, so none took it.
-            if !ledger.blockhash_expired(&kept.blockhash).ok()? {
+            // Past the kept bound, which is the host's word. The ledger's own evidence: neither
+            // the finalized bank nor the newest one accepts the blockhash, so no later block
+            // takes the transaction, and a read after that still finds no status, so none took
+            // it. The finalized bank alone does not say it: it also refuses a blockhash that is
+            // newer than itself, which a payment signed a moment ago carries.
+            let expired = ledger.blockhash_expired(&kept.blockhash).ok()?
+                && ledger.blockhash_heights(&kept.blockhash).ok()?.is_none();
+            if !expired {
                 // The kept bound was too low: the payment can still land.
                 let _ = ledger.submit(&kept.wire);
                 return None;
@@ -680,8 +691,8 @@ fn reconcile(ledger: &dyn SettlementLedger, kept: &Signed) -> Option<Settled> {
     }
 }
 
-/// The answer for a payment that lapsed, with its proof: the finalized bank no longer accepts
-/// its blockhash, and at a finalized height past the kept bound its signature has no status.
+/// The answer for a payment that lapsed, with its proof: no bank accepts its blockhash any more,
+/// and at a finalized height past the kept bound its signature has no status.
 fn lapsed(kept: &Signed, finalized_height: u64) -> Settled {
     let mut reply = settle_reply(
         false,
