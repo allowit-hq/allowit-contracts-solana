@@ -969,6 +969,8 @@ impl RuntimeProvider for Runtime {
             counted_gas: None,
             next_nonce: Some(accounting.nonce + u64::from(executed)),
             gas_carry: carry,
+            // The rail keeps no account of what its host bears yet, so it states nothing.
+            host_fee_units: None,
         })
     }
 
