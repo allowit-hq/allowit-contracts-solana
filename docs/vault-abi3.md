@@ -133,7 +133,7 @@ program on the ledger before every payment.
 
 The build needs Docker and the network (crates.io, GitHub and the image's registry). `ALLOWIT_DOCKER_BIN` names
 the Docker binary; `SBF_TOOLS_CACHE` names a host folder that keeps the downloaded platform tools between builds.
-A build is stopped after one hour. The image builds as root; before it leaves, it opens the files that it wrote
+A build is stopped after one hour, and its refusal says so. The image builds as root; before it leaves, it opens the files that it wrote
 to every user, so that the caller can remove the folder.
 The build refuses, before it runs, a source over 262,144 bytes, a source whose on-chain part does not pass Core's
 portable gate or holds `unsafe`, `include!`, `include_str!`, `include_bytes!` or `#[path`, and a source whose

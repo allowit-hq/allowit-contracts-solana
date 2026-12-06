@@ -208,6 +208,29 @@ fn docker_unavailable(stderr: &str) -> bool {
     .any(|text| stderr.contains(text))
 }
 
+/// The exit code of a build that was killed: the time limit of the build kills it so, and so
+/// does a system that has no memory left for the container.
+const KILLED: i32 = 137;
+
+/// The refusal of a `docker run` that ended with the exit code `code` and wrote `stderr`.
+fn build_refusal(code: Option<i32>, stderr: &[u8]) -> Error {
+    let log = tail(stderr);
+    if docker_unavailable(&String::from_utf8_lossy(stderr)) {
+        return toolchain_missing(format!(
+            "Docker did not run the build. Start Docker, check the network access to its registry, then build again.\n{log}"
+        ));
+    }
+    if code == Some(KILLED) {
+        return build_failed(format!(
+            "The build of the wallet code was stopped: it ran over {} minutes, or the machine had no memory left for it. Build again.\n{log}",
+            BUILD_SECONDS / 60
+        ));
+    }
+    build_failed(format!(
+        "The wallet code did not build. Check the network access to crates.io and GitHub, then build again.\n{log}"
+    ))
+}
+
 /// Build the check program of `source` with the Docker binary `docker`.
 pub(crate) fn build_with(docker: &Path, source: &str, work: &Path) -> Result<WalletCode> {
     let policy = onchain_part(source)?;
@@ -256,15 +279,7 @@ pub(crate) fn build_with(docker: &Path, source: &str, work: &Path) -> Result<Wal
         .output()
         .map_err(|_| toolchain_missing("Docker did not start. Install it again."))?;
     if !output.status.success() {
-        let log = tail(&output.stderr);
-        if docker_unavailable(&String::from_utf8_lossy(&output.stderr)) {
-            return Err(toolchain_missing(format!(
-                "Docker did not run the build. Start Docker, check the network access to its registry, then build again.\n{log}"
-            )));
-        }
-        return Err(build_failed(format!(
-            "The wallet code did not build. Check the network access to crates.io and GitHub, then build again.\n{log}"
-        )));
+        return Err(build_refusal(output.status.code(), &output.stderr));
     }
     let program = std::fs::read(tree.join(BUILT))
         .map_err(|_| build_failed("The build wrote no wallet code. Build again."))?;
@@ -356,6 +371,38 @@ mod tests {
             assert_eq!(&std::fs::read(work.join("tree").join(path)).unwrap(), bytes);
         }
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// A build that did not end well is one of three refusals: Docker itself did not run it, the
+    /// build was killed, or the tools failed.
+    #[test]
+    fn a_failed_build_says_what_stopped_it() {
+        let docker = build_refusal(
+            Some(125),
+            b"docker: Cannot connect to the Docker daemon at unix:///var/run/docker.sock.",
+        );
+        assert_eq!(refused(docker.clone()), code::TOOLCHAIN_MISSING);
+        assert!(
+            docker.message.contains("Start Docker"),
+            "{}",
+            docker.message
+        );
+        // A kill names the limit, whatever the last lines of the tools say.
+        let killed = build_refusal(Some(KILLED), b"   Compiling allowit-check v0.1.0\nKilled");
+        assert_eq!(refused(killed.clone()), code::BUILD_FAILED);
+        assert!(
+            killed.message.contains("ran over 60 minutes"),
+            "{}",
+            killed.message
+        );
+        assert!(killed.message.contains("Killed"));
+        // Anything else is the tools' failure, with their last lines.
+        let failed = build_refusal(Some(101), b"error: could not compile `allowit-check`");
+        assert_eq!(refused(failed.clone()), code::BUILD_FAILED);
+        assert!(
+            failed.message.contains("crates.io") && failed.message.contains("could not compile")
+        );
+        assert_eq!(refused(build_refusal(None, b"")), code::BUILD_FAILED);
     }
 
     /// The wallet code of the shared test fixtures is code that the rail hashes: the SDK's tests
