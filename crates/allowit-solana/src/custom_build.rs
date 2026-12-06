@@ -37,8 +37,13 @@ const POLICY_FILE: &str = "programs/check/policy/policy.rs";
 const BUILT: &str = "target/check/allowit_check.so";
 /// The largest policy source that the build compiles.
 const MAX_SOURCE_BYTES: usize = 262_144;
+/// The longest that one build runs in the image, in seconds: a first build downloads the tools
+/// and compiles every dependency in some minutes.
+const BUILD_SECONDS: u32 = 3_600;
 /// The text that the compiled part of a policy must not hold: a policy source is one safe file,
-/// which neither runs unsafe code nor reads another file.
+/// which neither runs unsafe code nor reads another file. Core's portable gate is what refuses
+/// such code, however it is spelled. This list is a second check of the plain text, so it also
+/// refuses the text in a comment or a name.
 const FORBIDDEN_TEXT: [&str; 5] = [
     "unsafe",
     "include!",
@@ -74,7 +79,7 @@ static OTHER_MEMBERS: &[(&str, &[u8])] = tree![
 /// The smallest bytes that the rail hashes as wallet code: the wallet code of the shared test
 /// fixtures. It holds no code and deploys no usable program.
 pub fn fixture_wallet_code() -> Vec<u8> {
-    let mut bytes = b"ELF".to_vec();
+    let mut bytes = b"\x7fELF".to_vec();
     bytes.extend_from_slice(&[0; 60]);
     bytes
 }
@@ -241,21 +246,13 @@ pub(crate) fn build_with(docker: &Path, source: &str, work: &Path) -> Result<Wal
     let output = run
         .args(["-w", "/build", "-e", "CARGO_TARGET_DIR=/build/target"])
         .arg(BUILD_IMAGE)
-        .args([
-            "cargo",
-            "build-sbf",
-            "--manifest-path",
-            "programs/check/Cargo.toml",
-            "--arch",
-            "v3",
-            "--optimize-size",
-            "--tools-version",
-            PLATFORM_TOOLS,
-            "--sbf-out-dir",
-            "target/check",
-            "--",
-            "--locked",
-        ])
+        // The image builds as root. On leaving, it opens what it wrote to every user, so that
+        // the caller, who owns the folder, can remove the tree and build there again. The
+        // command is fixed text: nothing of the source or of a path is in it.
+        .args(["bash", "-euc"])
+        .arg(format!(
+            "trap 'chmod -R a+rwX /build' EXIT; timeout --signal=KILL {BUILD_SECONDS} cargo build-sbf --manifest-path programs/check/Cargo.toml --arch v3 --optimize-size --tools-version {PLATFORM_TOOLS} --sbf-out-dir target/check -- --locked"
+        ))
         .output()
         .map_err(|_| toolchain_missing("Docker did not start. Install it again."))?;
     if !output.status.success() {
@@ -359,6 +356,18 @@ mod tests {
             assert_eq!(&std::fs::read(work.join("tree").join(path)).unwrap(), bytes);
         }
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    /// The wallet code of the shared test fixtures is code that the rail hashes: the SDK's tests
+    /// of the build hash it through this hook.
+    #[test]
+    fn the_rail_hashes_the_wallet_code_of_its_fixtures() {
+        let code = fixture_wallet_code();
+        assert_eq!(&code[..4], [0x7f, b'E', b'L', b'F']);
+        assert_eq!(
+            CUSTOM_BUILD.code_hash(NETWORK, &code).unwrap(),
+            <[u8; 32]>::from(Sha256::digest(&code))
+        );
     }
 
     #[test]

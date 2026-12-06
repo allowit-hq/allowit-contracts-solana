@@ -1,6 +1,7 @@
 name: Vault program
-# Builds the vault program, the test check program and the Custom check fixtures in the pinned
-# verifiable-build image of scripts/build-sbf.sh, then runs the Mollusk tests of sbf-tests against those bytes.
+# Builds the vault program, the test check program, the Custom check fixtures and the check program of
+# a Custom wallet in the pinned verifiable-build image of scripts/build-sbf.sh, then runs the Mollusk
+# tests of sbf-tests against those bytes.
 on:
   pull_request:
   push:
