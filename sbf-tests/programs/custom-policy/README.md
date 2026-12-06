@@ -31,8 +31,10 @@ first rule that fails, so a refused call's compute units are not an upper bound.
 daily volume and spending figures grow together, so `daily_volume_limit` (6
 USDC) cannot refuse before `daily_spending_limit` (5 USDC) does.
 
-T14 still needs a format that binds an owner's approved values and source to
-the deployed ELF or to authenticated check state.
+A check program of an authored policy holds no value: the owner writes the
+values to the wallet's check state (`docs/vault-abi3.md`, "Check state of a
+Custom wallet"). These fixtures keep their values in the ELF and take the check
+state account without reading it.
 
 The vault passes the transaction facts and counters over CPI. Each fixture
 confirms that the caller is a Custom vault state of the test or Devnet vault

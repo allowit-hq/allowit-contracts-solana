@@ -283,6 +283,32 @@ impl Vault {
             .map(|b| format!("{b:02x}"))
             .collect()
     }
+    /// The check state of a Custom wallet: the account of its check program at the address
+    /// that the vault program derives from the vault's state. It holds the owner's values. Only
+    /// the check program writes it, by the owner's instruction.
+    pub fn check_state(&self) -> Address {
+        Address::find_program_address(&[self.state().as_ref()], &self.check_program()).0
+    }
+    /// The owner writes `values`, the stored form of the owner's values ([`check_values`]), to
+    /// the check state of a Custom wallet. The check program takes the instruction only from
+    /// the vault's owner, and only once the ledger holds the vault and the program: not in the
+    /// transaction that deploys the program. The owner funds the check state for its size
+    /// before this instruction in the same transaction.
+    pub fn set_check_values(&self, values: &[u8]) -> Instruction {
+        let mut data = Vec::with_capacity(1 + values.len());
+        data.push(SET_CHECK_VALUES);
+        data.extend_from_slice(values);
+        Instruction::new_with_bytes(
+            self.check_program(),
+            &data,
+            vec![
+                r(self.state()),
+                ws(self.owner),
+                w(self.check_state()),
+                r(SYSTEM_PROGRAM),
+            ],
+        )
+    }
     /// The owner's associated token account of the mint: where owner steps move tokens.
     pub fn owner_token_account(&self) -> Address {
         associated_token_account(&self.owner, &self.mint)
@@ -515,6 +541,89 @@ impl From<&VaultState> for Bound {
             created_slot: state.created_slot,
         }
     }
+}
+
+/// The first byte of the instruction that writes a Custom wallet's values to its check state.
+pub const SET_CHECK_VALUES: u8 = 0;
+/// The bytes of a check state before the stored values: its layout byte and the vault state's
+/// address.
+pub const CHECK_STATE_HEAD: usize = 33;
+
+/// The stored form of the owner's values of a Custom wallet, as its check program reads them
+/// from the check state: canonical, so one set of values has one form. All integers are
+/// little-endian. `count: u16`, then the entries in ascending key order, each `key length: u8`,
+/// the key and a value. A value is a tag and its body: `0` an `i128`, `1` a flag byte, `2` a
+/// text (`length: u16` and UTF-8 bytes), `3` an address (`length: u8` and its base58 text), `4`
+/// a list (`count: u16` and its values, at most four lists deep).
+///
+/// Core checks the values first, as the check program's evaluation does: values that the
+/// program would refuse are refused here, before an owner signs for them.
+pub fn check_values(params: &BTreeMap<String, PolicyValue>) -> Result<Vec<u8>> {
+    let mut stored = allowit_core::AllowitMap::new();
+    for (key, value) in params {
+        stored.insert(key.as_str().into(), value.0.clone());
+    }
+    allowit_core::check_params(&stored, allowit_core::AllowitTier::Custom).map_err(|error| {
+        Error::usage(format!(
+            "The wallet refuses these params ({error:?}): correct them before deploying"
+        ))
+    })?;
+    let count = u16::try_from(params.len()).map_err(|_| invalid_param("*", "too many params"))?;
+    let mut out = count.to_le_bytes().to_vec();
+    // A `BTreeMap` gives the keys in ascending order.
+    for (key, value) in params {
+        let len = u8::try_from(key.len()).map_err(|_| invalid_param(key, "the key is too long"))?;
+        out.push(len);
+        out.extend_from_slice(key.as_bytes());
+        put_check_value(&mut out, key, &value.0, 0)?;
+    }
+    Ok(out)
+}
+
+fn put_check_value(out: &mut Vec<u8>, key: &str, value: &AllowitValue, depth: u8) -> Result<()> {
+    match value {
+        AllowitValue::Int(value) => {
+            out.push(0);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        AllowitValue::Bool(value) => out.extend_from_slice(&[1, u8::from(*value)]),
+        AllowitValue::Str(text) => {
+            let text = text.as_str().as_bytes();
+            let len =
+                u16::try_from(text.len()).map_err(|_| invalid_param(key, "a text is too long"))?;
+            out.push(2);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(text);
+        }
+        AllowitValue::Addr(address) => {
+            // The check program compares an address by its text: only the one text that the
+            // ledger's address has is stored.
+            let text = address.as_str();
+            let parsed: Address = text
+                .parse()
+                .map_err(|_| invalid_param(key, "an entry is not a Solana address"))?;
+            if parsed.to_string() != text {
+                return Err(invalid_param(key, "an entry is not a Solana address"));
+            }
+            out.push(3);
+            out.push(u8::try_from(text.len()).expect("a base58 address has at most 44 bytes"));
+            out.extend_from_slice(text.as_bytes());
+        }
+        AllowitValue::List(items) => {
+            if depth == 4 {
+                return Err(invalid_param(key, "its lists are too deep"));
+            }
+            let items = items.as_slice();
+            let count =
+                u16::try_from(items.len()).map_err(|_| invalid_param(key, "a list is too long"))?;
+            out.push(4);
+            out.extend_from_slice(&count.to_le_bytes());
+            for item in items {
+                put_check_value(out, key, item, depth + 1)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn invalid_param(key: &str, what: &str) -> Error {

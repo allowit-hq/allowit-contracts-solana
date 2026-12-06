@@ -65,6 +65,26 @@ fn send(chain: &Svm, ixs: &[Instruction], payer: &KeySigner) {
         .unwrap();
 }
 
+/// Send `ixs` as `payer`, as [`send`] does: whether the ledger took the transaction.
+fn try_send(chain: &Svm, ixs: &[Instruction], payer: &KeySigner) -> bool {
+    let mut state = chain.0.lock().unwrap();
+    state.svm.expire_blockhash();
+    let message =
+        Message::new_with_blockhash(ixs, Some(&address(payer)), &state.svm.latest_blockhash());
+    let signature: [u8; 64] = payer
+        .sign_bytes(&message.serialize())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    state
+        .svm
+        .send_transaction(Transaction {
+            signatures: vec![Signature::from(signature)],
+            message,
+        })
+        .is_ok()
+}
+
 /// Fixture: the mint authority mints `balance` to the vault's token account.
 fn mint_to_vault(chain: &Svm, vault: &Vault, owner: &KeySigner, balance: u64) {
     let mut data = vec![7u8];
@@ -79,6 +99,25 @@ fn mint_to_vault(chain: &Svm, vault: &Vault, owner: &KeySigner, balance: u64) {
         ],
     );
     send(chain, &[mint_to], owner);
+}
+
+/// Fixture: the ledger holds the values of the Custom installation `config` in the check state
+/// of `vault`, as its check program writes them. The fixtures of `custom-policy` keep their
+/// values in the code and write no check state.
+fn hold_values(chain: &Svm, vault: &Vault, config: &WalletConfig) {
+    let mut data = vec![1u8];
+    data.extend_from_slice(vault.state().as_ref());
+    data.extend_from_slice(&vault::check_values(&config.params).unwrap());
+    let mut state = chain.0.lock().unwrap();
+    let lamports = state.svm.minimum_balance_for_rent_exemption(data.len());
+    let held = Account {
+        lamports,
+        data,
+        owner: vault.check_program(),
+        executable: false,
+        rent_epoch: 0,
+    };
+    state.svm.set_account(vault.check_state(), held).unwrap();
 }
 
 struct VaultFixture {
@@ -102,6 +141,10 @@ fn vault_fixture(balance: u64) -> VaultFixture {
 thread_local! {
     /// The check program of this test's Custom vaults. Each test runs on its own thread.
     static CHECK: std::cell::Cell<&'static str> = const { std::cell::Cell::new("daily_limits.so") };
+    /// Whether the ledger of this test's created Custom vault holds the owner's values in the
+    /// check state from the start. The fixtures of `custom-policy` keep their values in the code
+    /// and write no check state, so the fixture puts the account there for them.
+    static VALUES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// A Devnet USDC Custom vault that holds `balance`. Its check program is the `daily-limits`
@@ -217,6 +260,9 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
             .unwrap();
         send(&chain, &[create], &owner);
         mint_to_vault(&chain, &vault, &owner, balance);
+        if tier == Tier::Custom && VALUES.get() {
+            hold_values(&chain, &vault, &config);
+        }
     }
     let authority =
         ServerAuthority::validated(DEVNET, "https://allowit.example", &config.server).unwrap();
@@ -1048,32 +1094,234 @@ fn a_signed_vault_payment_fails_on_the_ledger_when_the_payee_no_longer_owns_its_
 /// installation names; the check program refuses on chain what the server let through.
 /// The check program of `sbf-tests/programs/authored-policy` is built from a policy source as
 /// an owner writes it, against the rail's on-chain `allowit` crate: the day's two canonical
-/// limits and a cap of its own, read from an owner param through `ok`.
+/// limits and a cap of its own, read from an owner param through `ok`. The code holds no value
+/// of the owner: the owner writes the values to the wallet's check state, and the wallet pays
+/// nothing before that.
 #[test]
 fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
     CHECK.set("authored_policy.so");
-    let f = custom_fixture(20 * TOKEN);
+    VALUES.set(false);
+    let int = |units: u64| allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(units)));
+    let text = |text: &str| {
+        allowit_core::policy::PolicyValue(AllowitValue::Str(allowit_core::String::from(text)))
+    };
+    // The owner's values of the policy: the day's two limits, the policy's own cap and a text
+    // that the policy does not read. The server's own limit of five a payment stays.
+    let values = |day: u64, cap: u64| {
+        BTreeMap::from([
+            ("payment_limit".to_string(), int(5 * TOKEN)),
+            ("daily_spending_limit".to_string(), int(day * TOKEN)),
+            ("daily_volume_limit".to_string(), int((day + 1) * TOKEN)),
+            ("payment_cap".to_string(), int(cap * TOKEN)),
+            ("note".to_string(), text("a")),
+        ])
+    };
+    let mut f = custom_fixture(40 * TOKEN);
+    f.config.params = values(5, 3);
+    f.config.validate().unwrap();
     let i = f.installed();
     assert_eq!(f.config.kind(), WalletKind::Custom);
     assert!(f.runtime.resources(&i).unwrap().code_present);
-    let pay = |nonce, units: u64| {
-        let (_, signed) = f.signed(&i, nonce, units * TOKEN);
+    let pay = |i: &Installation, nonce, units: u64| {
+        let (_, signed) = f.signed(i, nonce, units * TOKEN);
         f.runtime.broadcast(&signed, NOW).unwrap();
         f.runtime.status(&signed).unwrap()
     };
+    let prepare = |i: &Installation, id: u8| {
+        let action = Action::Transfer {
+            recipient: f.payee_owner.to_string(),
+            units: i128::from(TOKEN),
+        };
+        let accounting = Accounting::default();
+        let request = f.runtime.request(i, [id; 32], action, Some(&accounting))?;
+        f.runtime.prepare(
+            i,
+            &request,
+            &Terms::default(),
+            Some(&accounting),
+            f.validity(),
+        )
+    };
+    // A transaction of `payer` that funds the check state for `stored` bytes and then runs
+    // `write`: whether the ledger took it.
+    let funded = |write: Instruction, stored: usize, payer: &KeySigner| {
+        let deposit = f
+            .chain
+            .deposit((vault::CHECK_STATE_HEAD + stored) as u64)
+            .unwrap();
+        let fund =
+            allowit_solana::loader::transfer(&address(payer), &f.vault.check_state(), deposit);
+        try_send(&f.chain, &[fund, write], payer)
+    };
+    let stored_values = || {
+        let state = f.chain.0.lock().unwrap();
+        state
+            .svm
+            .get_account(&f.vault.check_state())
+            .filter(|account| account.owner == f.vault.check_program())
+            .map(|account| account.data[vault::CHECK_STATE_HEAD..].to_vec())
+    };
+    let update = |changes: BTreeMap<String, allowit_core::policy::PolicyValue>| {
+        allowit_core::vendor::runtime::ParamsUpdate {
+            policy_id: "policy-1".into(),
+            expected_revision: None,
+            changes,
+        }
+    };
+
+    // The ledger holds the wallet and its program and no value of the owner: the rail prepares
+    // no payment, and the program refuses a check without the values.
+    let error = prepare(&i, 1).unwrap_err();
+    assert!(
+        error.message.contains("has not written"),
+        "{}",
+        error.message
+    );
+    assert_eq!(stored_values(), None);
+
+    // Only the wallet's owner writes the values. The server's key is refused, as the vault's
+    // owner and under its own name; so are bytes that are not the stored form of values.
+    let first = vault::check_values(&f.config.params).unwrap();
+    let write = f.vault.set_check_values(&first);
+    let mut by_server = write.clone();
+    by_server.accounts[1] = AccountMeta::new(address(&f.server), true);
+    assert!(!funded(by_server, first.len(), &f.server));
+    let mut unsigned = write.clone();
+    unsigned.accounts[1] = AccountMeta::new_readonly(address(&f.owner), false);
+    assert!(!funded(unsigned, first.len(), &f.server));
+    assert!(!funded(
+        f.vault.set_check_values(&[1, 0, 1, b'a', 9]),
+        5,
+        &f.owner
+    ));
+    assert_eq!(stored_values(), None);
+
+    // The creation of a Custom wallet goes on while the ledger lacks its values: the wallet is
+    // not present yet, no update is prepared, and the creation's next transaction writes the
+    // values of the installation, a day of five tokens and a cap of three. It moves no tokens
+    // and leaves the vault's version.
+    assert!(!f.runtime.resources(&i).unwrap().wallet_present);
+    let mut changes = values(5, 3);
+    changes.insert("payment_cap".to_string(), int(TOKEN));
+    let error = f
+        .runtime
+        .prepare_params_update(&i, &update(changes), 10_000, NOW)
+        .unwrap_err();
+    assert!(error.message.contains("not complete"), "{}", error.message);
+    let create = || {
+        f.runtime.prepare_owner(
+            &i,
+            OwnerAction::Create {
+                wasm: Vec::new(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            10_000,
+            NOW,
+        )
+    };
+    // The bytes of an owner step on the wire, and how many bytes of stored values fit beside
+    // the rest of it in one packet.
+    let room = |step: &OwnerPacket, stored: usize| {
+        let info = step.0.provider().owner_info(&step.0).unwrap();
+        let message = STANDARD
+            .decode(String::from_utf8(info.signing_payload).unwrap())
+            .unwrap();
+        assert_eq!(message[0], 1, "one required signature");
+        let wire = 1 + 64 + message.len();
+        assert!(wire <= 1_232, "{wire} bytes");
+        1_232 - (wire - stored)
+    };
+    let second = create().unwrap();
+    assert!(room(&second, first.len()) >= 750);
+    assert_eq!(owner_step(&f, &second), Status::Confirmed);
+    assert_eq!(stored_values(), Some(first));
+    assert_eq!(f.state().version, 0);
+    assert_eq!(f.balance(&f.vault.token_account()), 40 * TOKEN);
+    assert!(f.runtime.resources(&i).unwrap().wallet_present);
+    // The wallet is created: no creation follows.
+    let error = create().unwrap_err();
+    assert!(
+        error.message.contains("exists already"),
+        "{}",
+        error.message
+    );
     // Four tokens are within the server's five a payment and over the policy's own cap of
     // three: the policy's typed read of the owner's param runs on the ledger and refuses.
-    assert_eq!(pay(1, 4), Status::Failed);
+    assert_eq!(pay(&i, 3, 4), Status::Failed);
     assert_eq!(f.balance(&f.payee), 0);
     // Three pass the cap and the day's five.
-    assert_eq!(pay(2, 3), Status::Confirmed);
+    assert_eq!(pay(&i, 4, 3), Status::Confirmed);
     assert_eq!(f.balance(&f.payee), 3 * TOKEN);
     // Three more would be six a day: the canonical rule refuses.
-    assert_eq!(pay(3, 3), Status::Failed);
+    assert_eq!(pay(&i, 5, 3), Status::Failed);
     // Two more are within the day.
-    assert_eq!(pay(4, 2), Status::Confirmed);
+    assert_eq!(pay(&i, 6, 2), Status::Confirmed);
     assert_eq!(f.balance(&f.payee), 5 * TOKEN);
-    assert_eq!(f.balance(&f.vault.token_account()), 15 * TOKEN);
+
+    // The owner writes other values, of another size: a day of twenty tokens, a cap of one and
+    // a longer text. The installation that names the earlier values prepares no payment then.
+    let mut changes = values(20, 1);
+    changes.insert("note".to_string(), text("a longer text"));
+    let step = f
+        .runtime
+        .prepare_params_update(&i, &update(changes.clone()), 10_000, NOW)
+        .unwrap();
+    assert!(room(&step, vault::check_values(&changes).unwrap().len()) >= 600);
+    assert_eq!(owner_step(&f, &step), Status::Confirmed);
+    assert_eq!(f.state().version, 1);
+    assert_eq!(
+        stored_values(),
+        Some(vault::check_values(&changes).unwrap())
+    );
+    let error = prepare(&i, 7).unwrap_err();
+    assert!(
+        error.message.contains("not the values"),
+        "{}",
+        error.message
+    );
+    let mut next = f.config.clone();
+    next.params = changes;
+    let i = Installation {
+        config: serde_json::value::RawValue::from_string(serde_json::to_string(&next).unwrap())
+            .unwrap(),
+        ..i
+    };
+    assert_eq!(pay(&i, 8, 2), Status::Failed);
+    assert_eq!(pay(&i, 9, 1), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), 6 * TOKEN);
+    assert_eq!(f.balance(&f.vault.token_account()), 34 * TOKEN);
+}
+
+/// The stored form of a Custom wallet's values is the one that the rail's on-chain binding
+/// reads: Core checks the values first, and an address is stored only as the ledger writes it.
+#[test]
+fn the_stored_values_of_a_custom_wallet_are_checked_before_an_owner_signs() {
+    let value = |value: AllowitValue| allowit_core::policy::PolicyValue(value);
+    let stored = |key: &str, v: AllowitValue| {
+        vault::check_values(&BTreeMap::from([(key.to_string(), value(v))]))
+    };
+    assert_eq!(vault::check_values(&BTreeMap::new()).unwrap(), [0, 0]);
+    let cap = stored("cap", AllowitValue::Int(5)).unwrap();
+    assert_eq!(&cap[..7], [1, 0, 3, b'c', b'a', b'p', 0]);
+    assert_eq!(cap.len(), 2 + 1 + 3 + 1 + 16);
+    let address = |text: &str| AllowitValue::Addr(allowit_core::Address::new(text));
+    let list = |items: Vec<AllowitValue>| AllowitValue::List(items.into_iter().collect());
+    let payee = stored("payees", list(vec![address(USDC_DEVNET)])).unwrap();
+    assert_eq!(payee[9..12], [4, 1, 0]);
+    assert_eq!(payee[12..14], [3, USDC_DEVNET.len() as u8]);
+    assert_eq!(&payee[14..], USDC_DEVNET.as_bytes());
+    // An address that is no Solana address, and a key that no map of Core holds.
+    assert!(
+        stored(
+            "payees",
+            list(vec![address(
+                "GA2C5RFPE6GCKMY3US5PAB6UZLKIGSPIUKSLRB6Q723BM2OARMDUYEJ5"
+            )])
+        )
+        .is_err()
+    );
+    assert!(stored("no key", AllowitValue::Int(1)).is_err());
 }
 
 #[test]
@@ -1179,17 +1427,21 @@ fn a_custom_vault_pays_through_its_check_program_which_refuses_on_chain() {
         .unwrap();
     assert_eq!(owner_step(&f, &pause), Status::Confirmed);
     assert!(f.state().paused);
-    // The values of a Custom wallet are in its check program's code: no update is prepared.
+    // The values of a Custom wallet are in its check state, which its check program writes: no
+    // update is prepared while the ledger does not hold that program.
     let update = allowit_core::vendor::runtime::ParamsUpdate {
         policy_id: "policy-1".into(),
         expected_revision: None,
-        changes: f.config.params.clone(),
+        changes: BTreeMap::from([(
+            "payment_limit".to_string(),
+            allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(4 * TOKEN))),
+        )]),
     };
     let error = f
         .runtime
         .prepare_params_update(&i, &update, 5_000, NOW)
         .unwrap_err();
-    assert!(error.message.contains("cannot change"), "{}", error.message);
+    assert!(error.message.contains("not deployed"), "{}", error.message);
     // The close moves the balance to the owner's token account, which exists here.
     let owner_ata = f.vault.owner_token_account();
     {
@@ -1357,6 +1609,19 @@ fn the_owner_deploys_the_check_program_and_creates_the_custom_vault_in_one_trans
     assert_eq!(state.kind, vault::CUSTOM);
     assert_eq!(state.check_program, program.to_bytes());
     assert!(f.chain.buffer(&buffer_at).unwrap().is_none());
+    // The creation is not complete: the ledger lacks the owner's values, so the wallet is not
+    // present yet, and the creation goes on with a transaction of the owner that writes them.
+    // This fixture's check program keeps its values in its code and takes no such write, so
+    // the test puts the values there.
+    assert!(!f.runtime.resources(&i).unwrap().wallet_present);
+    let second = create().unwrap();
+    let info = second.0.provider().owner_info(&second.0).unwrap();
+    let message = STANDARD
+        .decode(String::from_utf8(info.signing_payload).unwrap())
+        .unwrap();
+    assert_eq!(message[0], 1, "one required signature");
+    hold_values(&f.chain, &f.vault, &f.config);
+    assert!(f.runtime.resources(&i).unwrap().wallet_present);
     // The wallet exists: a second creation is refused, and so is one for a wallet whose
     // program the ledger holds with other code.
     refused("exists already");
@@ -1844,6 +2109,10 @@ fn the_upload_runs_as_code_transactions_that_the_servers_key_signs() {
             .is_none(),
         "the program is deployed"
     );
+    // The code is there, and the wallet once the ledger also holds the owner's values.
+    let resources = runtime.resources(&i).unwrap();
+    assert!(resources.code_present && !resources.wallet_present);
+    hold_values(&f.chain, &f.vault, &f.config);
     let resources = runtime.resources(&i).unwrap();
     assert!(resources.code_present && resources.wallet_present);
 }

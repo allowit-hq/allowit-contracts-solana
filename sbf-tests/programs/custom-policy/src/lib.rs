@@ -49,7 +49,9 @@ struct CheckInput {
 solana_program_entrypoint::entrypoint!(process_instruction);
 
 fn process_instruction(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
-    let [vault] = accounts else {
+    // A payment names the wallet's check state after the vault. These fixtures keep their
+    // values in the code and do not read it.
+    let ([vault] | [vault, _]) = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     if !vault.is_signer {

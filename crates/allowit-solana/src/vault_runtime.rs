@@ -242,6 +242,46 @@ impl Runtime {
         }
     }
 
+    /// The owner's values of a Custom wallet as the ledger holds them in the wallet's check
+    /// state, in their stored form ([`vault::check_values`]), or `None` while the owner has not
+    /// written them: no account of the check program is there yet.
+    pub(crate) fn check_values_held(&self, config: &WalletConfig) -> Result<Option<Vec<u8>>> {
+        let vault = config.vault()?.expect("a vault document");
+        let Some(account) = self
+            .chain
+            .account(&vault.check_state())?
+            .filter(|account| account.owner == vault.check_program())
+        else {
+            return Ok(None);
+        };
+        let head = account.data.get(..vault::CHECK_STATE_HEAD);
+        if head.is_none_or(|head| head[0] != 1 || head[1..] != *vault.state().as_ref()) {
+            return Err(Error::config(
+                "The wallet's check state is not in the form that its check program writes",
+            ));
+        }
+        Ok(Some(account.data[vault::CHECK_STATE_HEAD..].to_vec()))
+    }
+
+    /// A Custom vault's check program reads the owner's values from the wallet's check state.
+    /// A payment is prepared and signed only while the ledger holds there exactly the values
+    /// of the installation: the server evaluates the policy with those. Before the owner wrote
+    /// them the wallet pays nothing. Other kinds keep their values in the vault.
+    pub(crate) fn check_values_ready(&self, config: &WalletConfig) -> Result<()> {
+        if config.kind() != WalletKind::Custom {
+            return Ok(());
+        }
+        match self.check_values_held(config)? {
+            None => Err(Error::usage(
+                "The owner has not written the wallet's values to the ledger yet: the wallet pays nothing before that",
+            )),
+            Some(held) if held != vault::check_values(&config.params)? => Err(Error::config(
+                "The wallet's values on the ledger are not the values that the installation names",
+            )),
+            Some(_) => Ok(()),
+        }
+    }
+
     /// `config` is an installation of this runtime's network. The addresses of a wallet's buffer
     /// and check program are the same on every network, so what another network's ledger holds
     /// there says nothing of this wallet.
@@ -442,21 +482,26 @@ impl Runtime {
             }))
     }
 
-    /// A vault is present while its state is; its code is the program, immutable, and for a
-    /// Custom vault also its check program. Before a Custom vault is created, its code is also
-    /// present while the owner holds the buffer with the code that the installation names: the
-    /// creation deploys the program from it, so the server has nothing left to upload. A caller
-    /// uploads while the code is not present, one code transaction at a time.
+    /// A vault is present while its state is, and a Custom vault once the ledger also holds the
+    /// owner's values in its check state: the owner writes them in a second transaction of the
+    /// creation, and the wallet pays nothing before that. Its code is the program, immutable,
+    /// and for a Custom vault also its check program. Before a Custom vault is created, its
+    /// code is also present while the owner holds the buffer with the code that the
+    /// installation names: the creation deploys the program from it, so the server has nothing
+    /// left to upload. A caller uploads while the code is not present, one code transaction at
+    /// a time.
     pub(crate) fn vault_resources(&self, config: &WalletConfig) -> Result<Resources> {
         let vault = config.vault()?.expect("a vault document");
-        let wallet_present = self.vault_held(config)?.is_some();
+        let vault_held = self.vault_held(config)?.is_some();
+        let wallet_present = vault_held
+            && (config.kind() != WalletKind::Custom || self.check_values_held(config)?.is_some());
         let check_present = || -> Result<bool> {
             if config.kind() != WalletKind::Custom
                 || self.chain.program(&vault.check_program())?.is_some()
             {
                 return Ok(true);
             }
-            if wallet_present {
+            if vault_held {
                 return Ok(false);
             }
             let roles = config.roles()?;
@@ -490,6 +535,7 @@ impl Runtime {
     ) -> Result<Prepared> {
         let wallet = config.roles()?;
         self.check_program_ready(config)?;
+        self.check_values_ready(config)?;
         let snapshot = self.vault_observed(config, accounting)?;
         if snapshot.paused {
             return Err(Error::usage("The owner paused this wallet"));
@@ -565,6 +611,7 @@ impl Runtime {
             ));
         }
         self.check_program_ready(&doc.config)?;
+        self.check_values_ready(&doc.config)?;
         if !self.vault_recipient_owns(&doc.config, &doc.request.recipient)? {
             return Err(Error::uncertain(
                 "The payee's token account changed its owner before signing",
@@ -632,14 +679,6 @@ impl Runtime {
             fee_asset_units,
         } = &a
         {
-            if self.vault_held(config)?.is_some() {
-                return Err(Error::usage("The vault exists already"));
-            }
-            // A Custom vault pins its check program's address for good. Where the ledger holds
-            // the program, it must be the code that the installation names. Where it does not,
-            // this step deploys it first, from the buffer that the server wrote and handed
-            // over, and removes its upgrade authority, all in the owner's one transaction.
-            let deployment = self.check_program_deployment(config)?;
             if !wasm.is_empty() && <[u8; 32]>::from(Sha256::digest(wasm)) != config.module_digest {
                 return Err(Error::usage(
                     "The reviewed code is not the vault program that the installation names",
@@ -650,6 +689,26 @@ impl Runtime {
                     "A vault repays no network fee: the server pays its payments' fees",
                 ));
             }
+            if self.vault_held(config)?.is_some() {
+                // The creation of a Custom vault is two transactions of the owner: a program is
+                // not called in the slot of its deployment, so the check program takes the
+                // owner's values only after the first one. While the ledger holds the vault and
+                // not yet its values, the creation goes on with the second: it writes the
+                // values of the installation to the check state. The first transaction made
+                // the deposit, so this one moves no tokens.
+                if config.kind() == WalletKind::Custom && self.check_values_held(config)?.is_none()
+                {
+                    self.check_program_ready(config)?;
+                    let ixs = self.check_values_write(config, &vault)?;
+                    return self.vault_owner_packet(config, "create_wallet", ixs, now);
+                }
+                return Err(Error::usage("The vault exists already"));
+            }
+            // A Custom vault pins its check program's address for good. Where the ledger holds
+            // the program, it must be the code that the installation names. Where it does not,
+            // this step deploys it first, from the buffer that the server wrote and handed
+            // over, and removes its upgrade authority, all in the owner's one transaction.
+            let deployment = self.check_program_deployment(config)?;
             let roles = config.roles()?;
             let mut ixs = deployment;
             ixs.push(vault.initialize(
@@ -728,9 +787,40 @@ impl Runtime {
         self.vault_owner_packet(config, action, ixs, now)
     }
 
+    /// The owner's instructions that write the values of the Custom installation `config` to the
+    /// check state of `vault`: the deposit of the check state for its new size, which the owner
+    /// pays, when the account holds less, and then the write. The write is the last instruction.
+    fn check_values_write(
+        &self,
+        config: &WalletConfig,
+        vault: &vault::Vault,
+    ) -> Result<Vec<Instruction>> {
+        let values = vault::check_values(&config.params)?;
+        let roles = config.roles()?;
+        let check_state = vault.check_state();
+        let deposit = self
+            .chain
+            .deposit((vault::CHECK_STATE_HEAD + values.len()) as u64)?;
+        let lamports = self
+            .chain
+            .account(&check_state)?
+            .map_or(0, |account| account.lamports);
+        let mut ixs = Vec::new();
+        if deposit > lamports {
+            ixs.push(loader::transfer(
+                &roles.owner,
+                &check_state,
+                deposit - lamports,
+            ));
+        }
+        ixs.push(vault.set_check_values(&values));
+        Ok(ixs)
+    }
+
     /// The owner's step that writes `update` into the vault at its next version. The roles,
     /// the source and the recorded usage stay; the vault refuses the update when another step
-    /// moved its version first.
+    /// moved its version first. The values of a Custom vault go to its check state in the same
+    /// transaction.
     pub(crate) fn vault_prepare_params_update(
         &self,
         config: &WalletConfig,
@@ -741,13 +831,6 @@ impl Runtime {
         if fee_limit < MIN_FEE_LAMPORTS {
             return Err(Error::usage(
                 "The fee limit is below the fee of one owner signature",
-            ));
-        }
-        // A Custom vault stores no values: its check program holds them in its immutable code.
-        // An update would change what the server evaluates and leave the chain as it was.
-        if config.kind() == WalletKind::Custom {
-            return Err(Error::unsupported(
-                "A Custom wallet's values are part of its check program, which cannot change: install the policy with the new values as a new wallet",
             ));
         }
         let held = self
@@ -770,7 +853,22 @@ impl Runtime {
         let vault = updated.vault()?.expect("a vault document");
         let roles = updated.roles()?;
         let ix = vault.update_policy(next, &roles.agent, &roles.server, &updated.stored_policy()?);
-        self.vault_owner_packet(config, "update_params", vec![ix], now)
+        if config.kind() != WalletKind::Custom {
+            return self.vault_owner_packet(config, "update_params", vec![ix], now);
+        }
+        // A Custom vault stores no values. Its check program reads them from the wallet's check
+        // state, which only the owner writes, through the check program. The same transaction
+        // moves the vault to its next version, as the update of another vault does, so a
+        // payment that was prepared with the earlier values does not run with the new ones.
+        self.check_program_ready(config)?;
+        if self.check_values_held(config)?.is_none() {
+            return Err(Error::usage(
+                "The wallet's creation is not complete: the owner has not written its values to the ledger yet",
+            ));
+        }
+        let mut ixs = self.check_values_write(&updated, &vault)?;
+        ixs.insert(ixs.len() - 1, ix);
+        self.vault_owner_packet(config, "update_params", ixs, now)
     }
 }
 
