@@ -21,7 +21,7 @@
 //! The owner's values are not in the program: the code is built from the source alone. They are
 //! in the wallet's check state, the account of this program at the address that the vault
 //! derives from its state account and passes on every payment. Only this program writes that
-//! account, and only by the instruction of the wallet's owner ([`set_values`]). A program is
+//! account, and only by its owner's [`set_values`] or [`commit_values`]. A program is
 //! not called in the slot of its deployment, so the owner writes the values in a transaction
 //! after the wallet's creation. Until then the wallet pays nothing: a check without the values
 //! of this wallet is refused.

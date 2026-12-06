@@ -1,5 +1,5 @@
 //! The owner's client of a vault (Simple, Standard, Custom): the draft of a new vault and its
-//! deployment. The deployment of a Custom vault is two transactions of the owner or more. The
+//! deployment. The deployment of a Custom vault is two or more transactions of the owner. The
 //! first deploys the check program and creates the vault ([`check_custom_creation`]). The
 //! next writes the owner's values to the wallet's check state; values that do not fit one
 //! transaction are staged in parts and committed ([`check_custom_values`] checks each). The
@@ -307,9 +307,10 @@ fn custom_on(runtime: &crate::runtime::Runtime, config: &WalletConfig) -> Result
 /// write of exactly those values through the check program that the installation names. For
 /// larger values: the part of exactly those values after what the wallet's staging account
 /// holds of them, with the staging account's deposit before the first part; or, once the
-/// staging account holds them whole, the deposit of the check state and the commit. The owner's client takes the values from its own installation and reads the check
-/// state and the program itself, so the server chooses neither the values nor an amount: the
-/// deposit stays in the check state. A wallet whose values the ledger already holds takes no
+/// staging account holds them whole, the deposit of the check state and the commit. The
+/// owner's client takes the values from its own installation and reads the check state, the
+/// staging account and the program itself, so the server chooses neither the values nor an
+/// amount: a deposit stays in its account. A wallet whose values the ledger already holds takes no
 /// such transaction.
 pub fn check_custom_values(
     runtime: &crate::runtime::Runtime,
@@ -542,8 +543,8 @@ pub fn deploy(cx: &Context<'_>, r: Deploy<'_>) -> Result<Value> {
 /// [`deploy`] through `host`, on `network`, for the independently configured server key
 /// `authority`.
 ///
-/// The creation of a Custom vault is two transactions of the owner, because a program is not
-/// called in the slot of its deployment. The first deploys the check program from the buffer
+/// The creation of a Custom vault is two or more transactions of the owner, because a program
+/// is not called in the slot of its deployment. The first deploys the check program from the buffer
 /// that the server wrote and handed over, removes its upgrade authority and creates the vault
 /// with its first deposit. The second writes the owner's values to the wallet's check state;
 /// the wallet pays nothing before it. Values that do not fit one transaction take more: the
@@ -557,7 +558,10 @@ pub fn deploy(cx: &Context<'_>, r: Deploy<'_>) -> Result<Value> {
 /// the same request ID, or with a new one. A new request ID signs a transaction that an earlier
 /// request signed and that is not final yet a second time: where both land, the owner pays that
 /// transaction's deposit twice, and the account keeps it. A retained transaction whose
-/// blockhash lapsed can no longer land: the deployment then goes on with a new request ID.
+/// blockhash lapsed can no longer land: the deployment then goes on with a new request ID. A
+/// record names the instructions that were due, a deposit's amount among them: where the
+/// ledger asks for another deposit on a later run, the same request ID signs that transaction
+/// anew.
 pub fn deploy_with(
     host: &Host<'_>,
     network: &str,

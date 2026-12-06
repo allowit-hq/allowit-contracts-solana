@@ -521,8 +521,8 @@ impl Runtime {
     }
 
     /// A vault is present while its state is, and a Custom vault once the ledger also holds the
-    /// owner's values in its check state: the owner writes them in a second transaction of the
-    /// creation, and the wallet pays nothing before that. Its code is the program, immutable,
+    /// owner's values in its check state: the owner writes them in the transactions of the
+    /// creation after the first, and the wallet pays nothing before that. Its code is the program, immutable,
     /// and for a Custom vault also its check program. Before a Custom vault is created, its
     /// code is also present while the owner holds the buffer with the code that the
     /// installation names: the creation deploys the program from it, so the server has nothing
@@ -728,12 +728,13 @@ impl Runtime {
                 ));
             }
             if self.vault_held(config)?.is_some() {
-                // The creation of a Custom vault is two transactions of the owner: a program is
-                // not called in the slot of its deployment, so the check program takes the
-                // owner's values only after the first one. While the ledger holds the vault and
-                // not yet its values, the creation goes on with the second: it writes the
-                // values of the installation to the check state. The first transaction made
-                // the deposit, so this one moves no tokens.
+                // The creation of a Custom vault is two or more transactions of the owner: a
+                // program is not called in the slot of its deployment, so the check program
+                // takes the owner's values only after the first one. While the ledger holds
+                // the vault and not yet its values, the creation goes on with the next: the
+                // write of the installation's values to the check state, or the staged part
+                // or the commit that is due. The first transaction made the deposit, so these
+                // move no tokens.
                 if config.kind() == WalletKind::Custom && self.check_values_held(config)?.is_none()
                 {
                     self.check_program_ready(config)?;

@@ -3100,9 +3100,10 @@ fn the_check_program_takes_staged_values_only_whole_and_only_from_the_owner() {
     assert!(!try_send(&f.chain, &commit(), &f.owner));
 }
 
-/// The sample policy of the white paper, as Core holds it (`tests/fixtures/derive/sample-mandate.rs`
-/// of the pinned Core revision): the owner's limits, which the chain enforces again, and the
-/// evidence and the assessment, which only the server runs.
+/// The sample policy of the white paper, as Core holds it: a copy, byte for byte, of
+/// `crates/allowit-core/tests/fixtures/derive/sample-mandate.rs` at Core `b829961`. It has the
+/// owner's limits, which the chain enforces again, and the evidence and the assessment, which
+/// only the server runs.
 const PAPER_SAMPLE: &str = include_str!("fixtures/sample-mandate.rs");
 
 /// The rail's build hook compiles the on-chain part of the white paper's sample policy, the

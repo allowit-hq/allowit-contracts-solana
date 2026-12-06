@@ -637,9 +637,14 @@ fn a_custom_vault_is_deployed_from_the_servers_buffer_and_pays_on_devnet() {
         std::thread::sleep(Duration::from_secs(25));
     }
     println!("the server sent {sent} transactions");
-    let held = retry(|| runtime_buffer(&ledger, &buffer_at));
-    assert_eq!(held.authority, Some(key(&owner)));
-    assert_eq!(held.digest.to_vec(), Sha256::digest(&code).to_vec());
+    // A run that goes on after the owner's first transaction finds the program on the ledger
+    // and the buffer spent.
+    let resumed = retry(|| runtime.resources(&installed)).code_present;
+    if !resumed {
+        let held = retry(|| runtime_buffer(&ledger, &buffer_at));
+        assert_eq!(held.authority, Some(key(&owner)));
+        assert_eq!(held.digest.to_vec(), Sha256::digest(&code).to_vec());
+    }
     let server_uploaded = lamports(&key(&server));
     let buffer_lamports = lamports_of_buffer(&ledger, &buffer_at);
     println!(
@@ -706,10 +711,13 @@ fn a_custom_vault_is_deployed_from_the_servers_buffer_and_pays_on_devnet() {
                 )
             }
             "/api/native/owner/submit" => {
-                let packet = pending.borrow_mut().take().expect("a prepared step");
+                // The step stays prepared: the owner's client sends a retained transaction
+                // again without a new preparation.
+                let packet = pending.borrow();
+                let packet = packet.as_ref().expect("a prepared step");
                 let text = body["payload"].as_str().unwrap();
                 let wire = STANDARD.decode(text).unwrap();
-                let signed = runtime.read_owner_signed(&packet, text.as_bytes())?;
+                let signed = runtime.read_owner_signed(packet, text.as_bytes())?;
                 runtime.broadcast_owner(&signed, None, now())?;
                 for _ in 0..60 {
                     if let Some(receipt) = retry(|| runtime.observe_owner(&signed)) {
@@ -730,7 +738,9 @@ fn a_custom_vault_is_deployed_from_the_servers_buffer_and_pays_on_devnet() {
                     }
                     std::thread::sleep(Duration::from_secs(2));
                 }
-                panic!("the owner's step was not finalized within two minutes");
+                Err(allowit_core::vendor::error::Error::uncertain(
+                    "The owner's step was not finalized within two minutes",
+                ))
             }
             other => panic!("the deployment asked {other}"),
         }
@@ -801,13 +811,15 @@ fn a_custom_vault_is_deployed_from_the_servers_buffer_and_pays_on_devnet() {
     };
     assert_eq!(done["installed"], true);
     assert_eq!(done["wallet"], config.wallet.as_str());
-    assert_eq!(
-        kept.0.borrow().len(),
-        4,
-        "the creation, two parts and the commit"
-    );
     assert!(retry(|| ledger.account(&v.check_staging())).is_none());
-    assert_eq!(server_lamports.get(), server_uploaded + buffer_lamports);
+    if !resumed {
+        assert_eq!(
+            kept.0.borrow().len(),
+            4,
+            "the creation, two parts and the commit"
+        );
+        assert_eq!(server_lamports.get(), server_uploaded + buffer_lamports);
+    }
     println!(
         "the creation and the values cost the owner {} lamports, the deposit of the check state {} among them; the server has its deposit back",
         owner_before - lamports(&key(&owner)),

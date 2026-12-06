@@ -99,8 +99,9 @@ alone. They are in the wallet's check state, the account of the check program at
 derives from its state PDA (`find_program_address([state], check_program)`). The vault stores no params of a
 Custom wallet. The rail names the check state in every payment of a Custom wallet.
 
-Only the check program writes the check state, by the owner's instruction: first data byte 0, then the stored
-values. Accounts: state PDA (read-only), owner (signer), check state (writable), System. The program takes it
+Only the check program writes the check state, by the owner's instructions: the write below, or the commit of
+staged values (first data byte 2, further below). The write has first data byte 0, then the stored values.
+Accounts: state PDA (read-only), owner (signer), check state (writable), System. The program takes it
 only from the owner that the vault's state names, for a Custom vault that pins this program. The owner funds the
 account for its size in the same transaction, before the instruction. A later write replaces the values and
 keeps the policy's kept state.
@@ -128,9 +129,9 @@ whose own value grows past that bound stops its wallet's payments, a lasting key
 its window ends. The owner can still pause the wallet, withdraw from it and close it; no owner step resets the
 kept state.
 
-A program is not called in the slot of its deployment. So the creation of a Custom wallet is two transactions of
-the owner or more: the first deploys the check program and creates the vault with its first deposit, and the
-next writes the values. Between them the wallet pays nothing: the check program refuses a check without the
+A program is not called in the slot of its deployment. So the creation of a Custom wallet is two or more
+transactions of the owner: the first deploys the check program and creates the vault with its first deposit, and
+the next writes the values. Between them the wallet pays nothing: the check program refuses a check without the
 values of its wallet, and the rail prepares no payment and reads the wallet as not present. An update of the
 values is one transaction that also moves the vault to its next version (UpdatePolicy), so a payment that was
 prepared with the earlier values does not run with the new ones.
@@ -157,7 +158,9 @@ only by a whole write, so a wallet whose values are staged and not committed sti
 creation. The rail reads the staging account to find the part that is due: the one after the bytes that the
 account holds of exactly the installation's values, from the start when it holds none or holds other bytes. The
 rail does not update an installed wallet to values of more than 600 stored bytes yet: an update of several
-transactions has no caller.
+transactions has no caller. Only a commit closes a staging account. Where the owner stages parts and then
+installs values that fit the one instruction, the staging account stays with its deposit until the owner stages
+and commits again.
 
 ## Build of a check program
 The check program of a Custom wallet is the crate `programs/check` with the on-chain part of the owner's policy
