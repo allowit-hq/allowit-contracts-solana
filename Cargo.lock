@@ -113,8 +113,8 @@ dependencies = [
 
 [[package]]
 name = "allowit-core"
-version = "0.22.0"
-source = "git+https://github.com/allowit-hq/allowit-core.git?rev=b82996157fe5c7d6d029a8d50a5ae4de632558ca#b82996157fe5c7d6d029a8d50a5ae4de632558ca"
+version = "0.23.0"
+source = "git+https://github.com/allowit-hq/allowit-core.git?rev=4906646e72efe46b4b75b13df0574f98f3ac80ba#4906646e72efe46b4b75b13df0574f98f3ac80ba"
 dependencies = [
  "libc",
  "reqwest",
@@ -132,7 +132,7 @@ name = "allowit-solana"
 version = "0.1.0"
 dependencies = [
  "agave-reserved-account-keys",
- "allowit-core 0.22.0",
+ "allowit-core 0.23.0",
  "allowit-vault",
  "base64 0.22.1",
  "borsh",
@@ -161,7 +161,7 @@ dependencies = [
 name = "allowit-solana-policy"
 version = "0.1.0"
 dependencies = [
- "allowit-core 0.22.0",
+ "allowit-core 0.23.0",
 ]
 
 [[package]]
