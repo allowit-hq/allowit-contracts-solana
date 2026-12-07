@@ -54,7 +54,12 @@ fn the_deployed_test_vault_answers_a_price_in_the_common_form_on_devnet() {
     // A redeem of more shares than exist is a quote, never depth. A deposit between the two
     // reads can mint them: the claim holds for the supply that the second read itself states.
     let more = supply + 1;
-    let answer = price::price(&json!({"from": VAULT, "amount": more.to_string()}), &facts).unwrap();
+    // At a share price near the top of 64 bits, the payout of that many shares does not fit:
+    // the read refuses it, which is no depth either.
+    let answer = match price::price(&json!({"from": VAULT, "amount": more.to_string()}), &facts) {
+        Ok(answer) => answer,
+        Err(error) => return assert!(error.contains("overflows"), "{error}"),
+    };
     let seen = PriceObservation::from_value(&answer).unwrap();
     let vault = seen.vault.unwrap();
     if vault.share_supply.unwrap() < more {
