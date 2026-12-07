@@ -971,10 +971,11 @@ const PAPER_SAMPLE: &str = include_str!("fixtures/sample-mandate.rs");
 /// deploys the wallet as [`deployed_custom`] does, with the sample's values, which do not fit
 /// one transaction. The owner is the approved seller of the reports, so the payments return to
 /// the owner. Of 7 USDC in the wallet: a first report of 4 USDC is within the day's limits
-/// (5 USDC spent, 6 USDC of volume) and over the limit of a report (3 USDC) only; two reports
-/// of 2 USDC pass; 2 USDC more would be 6 in a day, over the day's 5. The node's simulation
-/// refuses the first and the last, so they never reach the ledger and lapse. The test reads
-/// that they lapsed, not the node's reason: the amounts leave one limit to each. A payment within every limit that the agent and the server did not sign
+/// (5 USDC of spending, 6 USDC of volume) and over the limit of a report (3 USDC) only; two
+/// reports of 2 USDC pass; 2 USDC more would be 6 in a day, over the day's 5. The node's
+/// simulation refuses the first and the last, so they never reach the ledger and lapse. The
+/// test reads that they lapsed, not the node's reason: the amounts leave one limit to each.
+/// A payment within every limit that the agent and the server did not sign
 /// fails in the simulation of the vault program. The owner closes the wallet and every token
 /// returns to the owner.
 ///

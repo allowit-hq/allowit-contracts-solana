@@ -11,8 +11,10 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Value;
 
 /// The wallet profiles a server offers: the Native wallet (the owner's token account, with the
-/// agent and the server as its delegate) and the vaults of the vault program, Simple and
-/// Standard, which share one profile as one program serves both.
+/// agent and the server as its delegate) and the vaults of the vault program, Simple, Standard
+/// and Custom, which share one profile as one program serves them. A Custom vault pays through
+/// a check program that the rail builds from the policy source
+/// ([`crate::custom_build::CUSTOM_BUILD`]).
 pub static PROFILES: &[ProfileInfo] = &[
     ProfileInfo {
         id: "allowit-native-v1",
@@ -31,6 +33,12 @@ pub static PROFILES: &[ProfileInfo] = &[
         custody: Custody::Policy,
         tier: Some(Tier::Simple),
         label: "Simple vault",
+    },
+    ProfileInfo {
+        id: VAULT_PROFILE,
+        custody: Custody::Policy,
+        tier: Some(Tier::Custom),
+        label: "Custom vault: a check program built from the policy",
     },
 ];
 
@@ -208,7 +216,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_server_offers_the_native_wallet_and_the_two_vaults() {
+    fn the_server_offers_the_native_wallet_and_the_three_vaults() {
         let kinds: Vec<_> = HOOKS
             .profiles()
             .iter()
@@ -219,7 +227,8 @@ mod tests {
             [
                 Some(WalletKind::Native),
                 Some(WalletKind::Standard),
-                Some(WalletKind::Simple)
+                Some(WalletKind::Simple),
+                Some(WalletKind::Custom)
             ]
         );
     }
