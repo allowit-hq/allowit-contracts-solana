@@ -177,11 +177,12 @@ test('a step is signed only for the code and the wallet that the network holds',
   };
   const values = {[custom.checkState]: checkState()};
   // The staging account as the check program writes it: the slot, the id, the whole length, the written length.
-  const staging = ({slot = CREATED, id = custom.stagingId, total = stored.length, written = custom.half} = {}) => {
+  const staging = ({slot = CREATED, id = custom.stagingId, total = stored.length, written = custom.half, bytes = stored} = {}) => {
     const data = new Uint8Array(44 + total);
     data.set(slotBytes(slot), 0);
     data.set(hexBytes(id), 8);
     data.set([total & 0xff, total >> 8, written & 0xff, written >> 8], 40);
+    data.set(bytes.subarray(0, Math.min(written, total)), 44);
     return {[custom.staging]: account(custom.checkProgram, data)};
   };
   const half = staging(), full = staging({written: stored.length});
@@ -198,7 +199,14 @@ test('a step is signed only for the code and the wallet that the network holds',
     assert.match(await refusal(4, whole(other)), notStaged);
     assert.match(await refusal(8, whole({...values, ...other})), notStaged);
   }
-  for (const other of [{}, staging({slot: 9n, written: stored.length}), staging({id: 'cd'.repeat(32), written: stored.length}), half]) {
+  // Bytes of other values under the same id, in what a part continues and in what a commit writes.
+  const otherBytes = stored.map(byte => byte ^ 1);
+  for (const other of [staging({bytes: otherBytes})]) {
+    assert.match(await refusal(4, whole(other)), notStaged);
+    assert.match(await refusal(8, whole({...values, ...other})), notStaged);
+  }
+  for (const other of [{}, staging({slot: 9n, written: stored.length}), staging({id: 'cd'.repeat(32), written: stored.length}), half,
+    staging({written: stored.length, bytes: otherBytes})]) {
     assert.match(await refusal(5, whole(other)), notStaged);
     assert.match(await refusal(7, whole({...values, ...other})), notStaged);
   }

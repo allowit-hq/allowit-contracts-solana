@@ -3670,4 +3670,14 @@ fn a_wallet_created_again_does_not_keep_the_closed_wallets_check_state() {
     f.runtime.broadcast(&paid, NOW).unwrap();
     assert_eq!(f.runtime.status(&paid).unwrap(), Status::Confirmed);
     assert_eq!(f.balance(&f.payee), before + TOKEN);
+
+    // The staging of this creation, made whole above, is committed: the commit names this
+    // creation.
+    assert!(try_send(
+        &f.chain,
+        &[f.vault.commit_check_values(new_slot, &id)],
+        &f.owner
+    ));
+    assert_eq!(values_on_the_ledger(f), Some(old.clone()));
+    assert!(account_on_the_ledger(f, &staging).is_none());
 }

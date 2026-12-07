@@ -294,7 +294,7 @@ impl Runtime {
     /// build left its check state. That program is immutable and takes none of this build's
     /// instructions, so the vault would be created, with its deposit, and never get its values.
     /// The owner creates the wallet from a new policy instance, which has another address.
-    fn check_state_served(&self, config: &WalletConfig) -> Result<()> {
+    pub(crate) fn check_state_served(&self, config: &WalletConfig) -> Result<()> {
         if config.kind() != WalletKind::Custom {
             return Ok(());
         }
@@ -788,11 +788,11 @@ impl Runtime {
                 // write of the installation's values to the check state, or the staged part
                 // or the commit that is due. The first transaction made the deposit, so these
                 // move no tokens.
-                if config.kind() == WalletKind::Custom && self.check_values_held(config)?.is_none()
-                {
+                if config.kind() == WalletKind::Custom {
                     self.check_program_ready(config)?;
-                    let ixs = self.check_values_write(config, &vault)?;
-                    return self.vault_owner_packet(config, "create_wallet", ixs, now);
+                    if let Some(ixs) = self.creation_values_due(config, &vault)? {
+                        return self.vault_owner_packet(config, "create_wallet", ixs, now);
+                    }
                 }
                 return Err(Error::usage("The vault exists already"));
             }
@@ -910,6 +910,27 @@ impl Runtime {
         self.check_values_write_of(config, vault, created)
     }
 
+    /// The owner's instructions of the creation's next transaction that writes the values of
+    /// `config` to the check state of `vault`, or `None` when the ledger holds them already.
+    /// One read of the vault gives both the answer and the creation that the instructions
+    /// name: a write that is due for a vault that its owner closed never names the creation of
+    /// a vault that is there now and has its values.
+    pub(crate) fn creation_values_due(
+        &self,
+        config: &WalletConfig,
+        vault: &vault::Vault,
+    ) -> Result<Option<Vec<Instruction>>> {
+        let created = self
+            .vault_held(config)?
+            .ok_or_else(|| Error::usage("The wallet is not on the ledger yet"))?
+            .state
+            .created_slot;
+        if self.check_state_of(config, created)?.is_some() {
+            return Ok(None);
+        }
+        self.check_values_write_of(config, vault, created).map(Some)
+    }
+
     /// [`Self::check_values_write`] for the vault that was created in the slot `created`.
     /// Every instruction names that creation: one that the owner signs for this wallet writes
     /// nothing to a wallet that is created again at its address, and a staging of a closed
@@ -1022,13 +1043,8 @@ impl Runtime {
                 "The vault is at another revision than the one that the owner reviewed",
             ));
         }
-        let next = held
-            .state
-            .version
-            .checked_add(1)
-            .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
         let updated = config::with_params_of(config, update)?;
-        let ixs = self.params_update_instructions(config, &updated, next)?;
+        let ixs = self.params_update_instructions(config, &updated, &held.state)?;
         // A transaction that only stages a part of the new values updates nothing yet: it has
         // an action of its own, so that a host does not take it for the update. The host
         // prepares the update again after it, until the step is the update itself.
@@ -1041,8 +1057,8 @@ impl Runtime {
         self.vault_owner_packet(config, action, ixs, now)
     }
 
-    /// The owner's instructions that move the vault of `config` to the version `next` with the
-    /// params of `updated`, the same installation with other values. A Standard vault stores
+    /// The owner's instructions that move the vault of `config`, as one read of it gave `held`,
+    /// to the version after `held`'s with the params of `updated`, the same installation with other values. A Standard vault stores
     /// them itself. A Custom vault stores no values: its check program reads them from the
     /// wallet's check state, which only the owner writes, through the check program. The same
     /// transaction moves the vault to its next version, as the update of another vault does,
@@ -1051,8 +1067,12 @@ impl Runtime {
         &self,
         config: &WalletConfig,
         updated: &WalletConfig,
-        next: u32,
+        held: &VaultState,
     ) -> Result<Vec<Instruction>> {
+        let next = held
+            .version
+            .checked_add(1)
+            .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
         let vault = updated.vault()?.expect("a vault document");
         let roles = updated.roles()?;
         let ix = vault.update_policy(next, &roles.agent, &roles.server, &updated.stored_policy()?);
@@ -1060,18 +1080,10 @@ impl Runtime {
             return Ok(vec![ix]);
         }
         self.check_program_ready(config)?;
-        // One read of the vault gives the version that this update follows and the creation
-        // that its write names: an update never pairs the version of a vault that its owner
-        // closed with the creation of the vault that is there now.
-        let held = self
-            .vault_held(config)?
-            .ok_or_else(|| Error::usage("The wallet's vault is closed"))?;
-        if held.state.version.checked_add(1) != Some(next) {
-            return Err(Error::usage(
-                "The vault moved to another version while this update was prepared",
-            ));
-        }
-        let created = held.state.created_slot;
+        // The one read of the vault gives the version that this update follows and the
+        // creation that its write names: an update never pairs the version of a vault that its
+        // owner closed with the creation of the vault that is there now.
+        let created = held.created_slot;
         if self.check_state_of(config, created)?.is_none() {
             return Err(Error::usage(
                 "The wallet's creation is not complete: the owner has not written its values to the ledger yet",

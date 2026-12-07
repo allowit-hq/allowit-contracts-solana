@@ -277,6 +277,7 @@ pub fn check_custom_creation(
     message: &[u8],
 ) -> Result<()> {
     custom_on(runtime, config)?;
+    runtime.check_state_served(config)?;
     creation_is(
         config,
         units,
@@ -319,18 +320,13 @@ pub fn check_custom_values(
 ) -> Result<()> {
     custom_on(runtime, config)?;
     runtime.check_program_ready(config)?;
-    if runtime.check_values_held(config)?.is_some() {
+    let vault = config.vault()?.expect("a vault document");
+    let Some(due) = runtime.creation_values_due(config, &vault)? else {
         return Err(Error::usage(
             "The ledger holds the values of this wallet already: its creation is complete. Nothing was signed.",
         ));
-    }
-    let vault = config.vault()?.expect("a vault document");
-    message_is(
-        config,
-        message,
-        runtime.check_values_write(config, &vault)?,
-        "wallet creation",
-    )
+    };
+    message_is(config, message, due, "wallet creation")
 }
 
 /// `message` is the step that is due of the update of `config`'s Custom vault to the values of
@@ -354,17 +350,13 @@ pub fn check_custom_update(
             "The update changes more of the installation than its params. Nothing was signed.",
         ));
     }
-    let next = runtime
+    let held = runtime
         .vault_held(config)?
-        .ok_or_else(|| Error::usage("The wallet's vault is closed"))?
-        .state
-        .version
-        .checked_add(1)
-        .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
+        .ok_or_else(|| Error::usage("The wallet's vault is closed"))?;
     message_is(
         config,
         message,
-        runtime.params_update_instructions(config, updated, next)?,
+        runtime.params_update_instructions(config, updated, &held.state)?,
         "params update",
     )
 }

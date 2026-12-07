@@ -373,7 +373,8 @@ async function wholeAccount(network, at, send) {
  * values. Every step after the creation names the slot of the vault's creation, and is signed only for the vault that
  * the network holds now: the check state and the staging account of a vault that its owner closed are not its own. A
  * part that continues a staging, and a commit, are signed only for the staging account as the network holds it: of
- * this creation and of the step's id, written up to the part's place, or whole for a commit. A creation is not
+ * this creation and of the step's id, written up to the part's place, or whole for a commit, with exactly the
+ * reviewed values in what is written. A creation is not
  * signed where a check program of an earlier build left a check state in another layout. The
  * lamports that a step sends to the staging account are at most the deposit that the network asks for an account of
  * the staged values. The lamports that a step sends to the check state are at most the deposit of an account of
@@ -460,7 +461,10 @@ export async function customStepRefusal(network, facts, installation, expected, 
         const staged = await wholeAccount(network, checkStagingOf(facts.wallet, facts.checkProgram), send);
         const head = staged && staged.owner === facts.checkProgram && staged.data.length >= STAGING_HEAD ? staged.data : null;
         const total = head ? head[40] | head[41] << 8 : -1, written = head ? head[42] | head[43] << 8 : -1;
-        const holds = !!head && readU64(head, 0) === step.created && head.length === STAGING_HEAD + total
+        // The bytes written so far are exactly the reviewed values up to there: the program does not compute the id.
+        const reviewed = reviewedValues(expected);
+        const holds = !!head && !!reviewed && readU64(head, 0) === step.created && head.length === STAGING_HEAD + total
+            && total === reviewed.length && equal(head.subarray(STAGING_HEAD, STAGING_HEAD + written), reviewed.subarray(0, written))
             && (step.kind === 'stage_values'
                 ? hex(head.subarray(8, 40)) === step.id && total === step.total && written === step.offset
                 : hex(head.subarray(8, 40)) === commit && written === total);

@@ -131,6 +131,9 @@ unreadable, and the browser package signs no step of it. Its owner withdraws and
 steps, which call no check program. The address of a check program follows from the owner and the policy
 instance, and the program there cannot change: a wallet of a new build needs a new policy instance. The rail and
 the browser package refuse the creation of a vault at an address where a check state of another layout is left.
+Where an earlier build left its program and no check state, the creation is held to the code hash of the
+installation: the owner's build of this revision gives another code than the program there, so the rail refuses
+the creation. Only an installation that still names the code of an earlier build would pass that check.
 
 The stored values are canonical. All integers are little-endian:
 `count u16`, then the entries in ascending key order, each `key length u8`, the key and a value. A value is a
