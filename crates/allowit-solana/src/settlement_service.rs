@@ -41,12 +41,28 @@
 //! The payment lapses only on the ledger's own evidence. The kept bound of the block heights at
 //! which the payment can land is the host's word, so a finalized height past it proves nothing by
 //! itself. The service states a lapse when a finalized height is past the kept bound, neither
-//! the finalized bank nor the newest one accepts the payment's blockhash, and the signature has
-//! no status in a read after that: no later block can take the transaction then, and none took
-//! it. The reply carries that proof. A kept bound that is too low states nothing: a blockhash
-//! that is newer than the finalized bank is refused there and listed in the newest one. What
-//! stays is the rail's fork reasoning ([`FORK_MARGIN_BLOCKS`]): a blockhash of a fork that the
-//! node left, and that the ledger later takes up again, is not seen.
+//! the finalized bank nor the newest one accepts the payment's blockhash, the signature has no
+//! status in a read after that, and the finalized history of the payer's token account proves
+//! that the transaction never ran ([`owner::Ledger::never_ran`]): no later block can take the
+//! transaction then, and none took it. The history is part of the proof because a node that
+//! keeps a short history answers no status for a payment that landed. A history that proves
+//! nothing, or that the node refuses, is no lapse: the answer stays pending. So a payment that
+//! lapsed stays pending for as long as no node gives that proof, as when the payer's account
+//! has a long later history. A pending answer is not a wrong one. The payer can pay again with
+//! a new blockhash, and when the host gives up its own record of such a payment is the host's
+//! rule.
+//! The history must reach back to the block of the payment's blockhash, which the proof takes
+//! from the kept bound: a kept bound that is too high would ask for too short a history, so
+//! the proof trusts the host's record not to raise the bound. The reply carries
+//! the heights of the proof. A kept bound that is too low states nothing: a blockhash that is
+//! newer than the finalized bank is refused there and listed in the newest one. Every read
+//! first checks that the endpoint serves Solana Devnet: another network holds none of the
+//! payment, and its answers would read as a lapse.
+//!
+//! What stays: the rail's fork reasoning ([`FORK_MARGIN_BLOCKS`]), since a blockhash of a fork
+//! that the node left, and that the ledger later takes up again, is not seen; and the reads of
+//! one proof can be answered by different nodes of a balanced endpoint. The history read is
+//! tied to the finalized bank that it follows; the others are not.
 use crate::{
     facilitator::{self, Policy},
     native::{Address, MAX_TRANSACTION_BYTES},
@@ -207,6 +223,12 @@ impl SettlementLedger for Rpc {
 /// processed banks of two forks differ by before one of them is finalized. A lapse is then
 /// proven a few seconds later, and never while the payment can land.
 pub const FORK_MARGIN_BLOCKS: u64 = 32;
+/// The blocks that the history of a lapse proof reaches back beyond the fork margin: the bound
+/// of a payment can also be above its exact last valid height by the blocks between the two
+/// reads that made it, which different nodes of a balanced endpoint can answer. It is the life
+/// of a blockhash: a larger slack only asks for an older history, so a lapse takes longer to
+/// prove and is never stated sooner.
+pub const HISTORY_SLACK_BLOCKS: u64 = owner::BLOCKHASH_LIFE_BLOCKS;
 /// The sysvar account that lists the ledger's recent blockhashes, newest first.
 const RECENT_BLOCKHASHES: &str = "SysvarRecentB1ockHashes11111111111111111111";
 
@@ -228,6 +250,8 @@ struct Signed {
     /// read of the ledger, or the host's kept one.
     bound: u64,
     authorization: Authorization,
+    /// The payer's token account, which the payment debits: its history lists the payment.
+    source: Address,
     destination: Address,
     mint: Address,
 }
@@ -336,14 +360,7 @@ fn admit(
         Ok(seconds) => seconds,
         Err(error) => return refused(INVALID_REQUEST, &error.message),
     };
-    if !ledger
-        .genesis_hash()?
-        .starts_with(&DEVNET["solana:".len()..])
-    {
-        return Err(Error::config(
-            "The facilitator's Solana RPC endpoint serves another network than Solana Devnet",
-        ));
-    }
+    devnet(ledger)?;
     let Some(recent) = ledger.blockhash_heights(&check.blockhash)? else {
         return refused(
             BLOCKHASH_EXPIRED,
@@ -523,6 +540,7 @@ impl Service {
             blockhash: admitted.check.blockhash,
             bound: admitted.bound,
             authorization: admitted.authorization,
+            source: admitted.check.source,
             destination: admitted.check.destination,
             mint: admitted.mint,
         };
@@ -560,6 +578,8 @@ impl Service {
         signature: &[u8],
     ) -> Result<Settled> {
         let kept = rebuilt(network, request, authorization, transaction, signature)?;
+        // Another network holds none of this payment: its answers would read as a lapse.
+        devnet(ledger)?;
         Ok(reconcile(ledger, &kept).unwrap_or_else(|| pending(&kept)))
     }
 }
@@ -615,9 +635,24 @@ fn rebuilt(
         blockhash: check.blockhash,
         bound: authorization.expires_height,
         authorization: authorization.clone(),
+        source: check.source,
         destination: check.destination,
         mint,
     })
+}
+
+/// An error unless the ledger at the endpoint is Solana Devnet's.
+fn devnet(ledger: &dyn SettlementLedger) -> Result<()> {
+    if ledger
+        .genesis_hash()?
+        .starts_with(&DEVNET["solana:".len()..])
+    {
+        Ok(())
+    } else {
+        Err(Error::config(
+            "The facilitator's Solana RPC endpoint serves another network than Solana Devnet",
+        ))
+    }
 }
 
 /// The outcome of `kept` as the ledger shows it now; `None` while it can still land, and while
@@ -653,7 +688,25 @@ fn reconcile(ledger: &dyn SettlementLedger, kept: &Signed) -> Option<Settled> {
                 Observation {
                     status: Status::Unknown,
                     finalized_height,
-                } => Some(lapsed(kept, finalized_height)),
+                } => {
+                    // No status is no proof: a node that keeps a short history answers none
+                    // for a payment that landed. The payer's token account is in the payment,
+                    // so its finalized history lists a payment that ran. A history that proves
+                    // nothing, or a read that fails, leaves the outcome unknown. The history
+                    // must reach back to the block of the payment's blockhash. The bound is
+                    // above the exact last valid height by the fork margin and the blocks
+                    // between the reads that made it, so the history is asked for a height
+                    // below it: a lower one only asks for an older history.
+                    ledger
+                        .never_ran(
+                            &kept.signature,
+                            &kept.source,
+                            kept.bound
+                                .saturating_sub(FORK_MARGIN_BLOCKS + HISTORY_SLACK_BLOCKS),
+                        )
+                        .unwrap_or(false)
+                        .then(|| lapsed(kept, finalized_height))
+                }
                 // It landed meanwhile: the next read gives its outcome.
                 _ => None,
             }
