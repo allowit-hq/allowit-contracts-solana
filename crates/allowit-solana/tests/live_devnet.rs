@@ -436,6 +436,9 @@ fn role_keys(roles: &[&str]) -> (KeySigner, Vec<KeySigner>) {
 /// that file and waits until the seller's account gains it: another facilitator, outside this
 /// test, settles it with the same key as its fee payer.
 ///
+/// With `ALLOWIT_LIVE_FRESH_BLOCKHASH` the payments carry the node's newest blockhash, which
+/// the finalized bank does not hold yet.
+///
 /// At the end the owner stops the wallet, takes the balance back and closes it.
 #[test]
 #[ignore = "live: needs ALLOWIT_LIVE_RPC and ALLOWIT_LIVE_OWNER_SEED with Devnet SOL and 0.3 Devnet USDC"]
@@ -467,8 +470,27 @@ fn a_native_wallet_pays_a_seller_through_the_settlement_service_on_devnet() {
     println!("facilitator {}", facilitator.identity());
     println!("seller      {} ({seller_ata})", seller.identity());
     let transport = PLUGIN.connect(DEVNET, &endpoint).unwrap();
-    let ledger = Rpc(transport);
+    let ledger = Rpc(transport.clone());
     let amount = USDC / 10;
+    // With `ALLOWIT_LIVE_FRESH_BLOCKHASH` the payments carry the newest blockhash of the node,
+    // which the finalized bank does not hold yet, as a client's payment of a moment ago does.
+    let fresh = std::env::var("ALLOWIT_LIVE_FRESH_BLOCKHASH").is_ok();
+    let blockhash = || -> solana_hash::Hash {
+        if !fresh {
+            return ledger.recent().unwrap().blockhash;
+        }
+        let reply = transport
+            .call(
+                "getLatestBlockhash",
+                serde_json::json!([{"commitment": "processed"}]),
+            )
+            .unwrap();
+        reply["value"]["blockhash"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
     assert!(
         tokens(&ledger, &owner_ata) >= 3 * amount,
         "the owner {} needs 0.3 Devnet USDC in {owner_ata}: https://faucet.circle.com",
@@ -543,7 +565,15 @@ fn a_native_wallet_pays_a_seller_through_the_settlement_service_on_devnet() {
             "asset": USDC_DEVNET, "payTo": seller.identity(), "maxTimeoutSeconds": 75,
             "extra": {"feePayer": facilitator.identity()},
         });
-        let recent = ledger.recent().unwrap();
+        let recent = blockhash();
+        println!(
+            "{memo}: blockhash {recent} ({})",
+            if fresh {
+                "the node's newest, processed"
+            } else {
+                "finalized"
+            }
+        );
         let payment = wallet
             .payment(
                 &seller_ata,
@@ -552,7 +582,7 @@ fn a_native_wallet_pays_a_seller_through_the_settlement_service_on_devnet() {
                 Budget::PAYMENT,
                 Some(memo),
                 &key(facilitator),
-                recent.blockhash,
+                recent,
             )
             .unwrap();
         let wire = payment
@@ -578,9 +608,15 @@ fn a_native_wallet_pays_a_seller_through_the_settlement_service_on_devnet() {
         .unwrap();
     println!("verify: {}", verified.reply);
     let authorization = verified.authorization.expect("a valid authorization");
+    let started = std::time::Instant::now();
     let mut settled = SERVICE
         .settle(DEVNET, &endpoint, facilitator, &first, &limits)
         .unwrap();
+    println!(
+        "settle answered {:?} after {} s",
+        settled.outcome,
+        started.elapsed().as_secs()
+    );
     // The record of the settlement, as a host keeps it.
     let transaction = settled.transaction.expect("a signed transaction");
     let signature = bs58::decode(settled.reply["transaction"].as_str().unwrap())
