@@ -140,8 +140,10 @@ pub enum VaultInstruction {
         expires_at: i64,
     },
     /// The owner moves `shares` of the vault's share account to a share account that the owner
-    /// owns; an emptied share account is closed and its lamports go to the owner.
-    /// State, owner, share mint, the vault's share account, owner's destination, Token.
+    /// owns; an emptied share account is closed and its lamports go to the owner. The program
+    /// reads the destination only when `shares` is not zero.
+    /// State, owner (w, s), share mint, the vault's share account (w), owner's destination (w),
+    /// Token.
     RecoverShares { shares: u64 },
 }
 

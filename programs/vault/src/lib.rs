@@ -710,30 +710,36 @@ fn recover_shares(program_id: &Pubkey, accounts: &[AccountInfo], shares: u64) ->
     };
     let state = load(program_id, state_account)?;
     require_signer(owner, &state.owner)?;
+    // The wallet's own asset account is no share account: `Recover` and `Close` move its
+    // balance, and only `Close` closes it, with the state.
     if !spl_token_interface::check_id(token_program.key)
         || share_mint.owner != token_program.key
+        || share_mint.key.to_bytes() == state.mint
         || *share_account.key != vault_token_address(state_account.key, share_mint.key)
         || share_account.owner != token_program.key
-        || destination.owner != token_program.key
-        || destination.key == share_account.key
     {
         return Err(VaultError::InvalidState.into());
     }
-    let decimals = Mint::unpack(&share_mint.try_borrow_data()?)
-        .map_err(|_| VaultError::UnsupportedAsset)?
-        .decimals;
     let balance = holding(share_account, state_account.key, share_mint.key)?;
-    let target = TokenAccount::unpack(&destination.try_borrow_data()?)
-        .map_err(|_| VaultError::InvalidRecipient)?;
-    if target.owner != *owner.key || target.mint != *share_mint.key {
-        return Err(VaultError::InvalidRecipient.into());
-    }
     if shares > balance {
         return Err(VaultError::InsufficientFunds.into());
     }
     let bump = [state.bump];
     let seeds = state_seeds(&state, &bump);
+    // The destination is read only when shares move: an empty share account closes without an
+    // account of the owner for the share mint.
     if shares != 0 {
+        if destination.owner != token_program.key || destination.key == share_account.key {
+            return Err(VaultError::InvalidRecipient.into());
+        }
+        let target = TokenAccount::unpack(&destination.try_borrow_data()?)
+            .map_err(|_| VaultError::InvalidRecipient)?;
+        if target.owner != *owner.key || target.mint != *share_mint.key {
+            return Err(VaultError::InvalidRecipient.into());
+        }
+        let decimals = Mint::unpack(&share_mint.try_borrow_data()?)
+            .map_err(|_| VaultError::UnsupportedAsset)?
+            .decimals;
         invoke_signed(
             &token::transfer_checked(
                 token_program.key,
