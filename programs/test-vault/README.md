@@ -131,8 +131,10 @@ step is part of this repository.
 6. Initialize a vault with the admin key: tag 0, name (for example `devnet-usdc`), price 1_000_000
    (one USDC a share), USDC mint `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU`, with the accounts in
    the table above. The repository has no client for this step yet.
-7. Record the program id and the vault state address in the project's plan; `allowit price <STATE>`
-   reads the price.
+7. Record the program id and the vault state address in the project's plan. `allowit price <STATE>`
+   reads the price of a vault of the program that the rail approves on Devnet
+   (`networks::TEST_VAULT_DEVNET`, the deployment below); a vault of a new program is read only when
+   the host names that program as `testVaultProgram` in its facts.
 
 ## Devnet deployment
 
