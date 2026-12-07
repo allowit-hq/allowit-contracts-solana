@@ -20,8 +20,10 @@
 //!   computes, with the program's rounding (down). `depth` is the amount that the vault can
 //!   redeem in that bank: the asked shares when the price is inside the band, the redeem pays
 //!   more than nothing, the vault's asset account holds what it pays, that many shares exist
-//!   and, when a holder is named, the holder has them; zero otherwise. The vault's state is no
-//!   holder: it signs no burn of shares that it holds. `vault.executable` says
+//!   and, when a holder is named, the holder has them; zero otherwise. The vault's state and
+//!   its share mint are no holder: the program signs no burn of shares that they hold. Without
+//!   a holder, `executable` says that the vault pays for the shares and that they exist, not
+//!   who holds them. `vault.executable` says
 //!   whether the vault can redeem them, whatever the band is; `vault.reserves` says what the
 //!   asset account holds and `vault.shareSupply` the shares that exist.
 //!
@@ -314,6 +316,12 @@ pub fn observe_vault(
         )
     })?;
     let named = decode(&first)?;
+    // Nor can its share mint, the program's other address.
+    if holder == Some(&named.share_mint) {
+        return Err(format!(
+            "The share mint of the test vault {vault} redeems no shares; name another holder"
+        ));
+    }
     let asset_account = associated_token_account(vault, &named.asset_mint);
     let share_account = holder.map(|holder| associated_token_account(holder, &named.share_mint));
     let mut addresses = vec![*vault, asset_account, named.share_mint];
@@ -848,6 +856,21 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("redeems no shares of its own"), "{error}");
+        let mint = TestVault::decode(&address, &owner, &data)
+            .unwrap()
+            .share_mint;
+        let error = observe_vault(
+            &chain,
+            DEVNET,
+            &owner,
+            &address,
+            None,
+            None,
+            None,
+            Some(&mint),
+        )
+        .unwrap_err();
+        assert!(error.contains("share mint"), "{error}");
         assert!(observe_vault(&chain, DEVNET, &owner, &address, None, None, None, None).is_ok());
     }
 
