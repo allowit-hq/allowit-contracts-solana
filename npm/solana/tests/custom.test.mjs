@@ -176,17 +176,44 @@ test('a step is signed only for the code and the wallet that the network holds',
     return account(custom.checkProgram, data);
   };
   const values = {[custom.checkState]: checkState()};
-  for (const at of [1, 2, 3, 4, 5]) assert.equal(await refusal(at, whole()), null, `step ${at}`);
-  for (const at of [6, 7, 8]) assert.equal(await refusal(at, whole(values)), null, `step ${at}`);
+  // The staging account as the check program writes it: the slot, the id, the whole length, the written length.
+  const staging = ({slot = CREATED, id = custom.stagingId, total = stored.length, written = custom.half} = {}) => {
+    const data = new Uint8Array(44 + total);
+    data.set(slotBytes(slot), 0);
+    data.set(hexBytes(id), 8);
+    data.set([total & 0xff, total >> 8, written & 0xff, written >> 8], 40);
+    return {[custom.staging]: account(custom.checkProgram, data)};
+  };
+  const half = staging(), full = staging({written: stored.length});
+  for (const at of [1, 2, 3]) assert.equal(await refusal(at, whole()), null, `step ${at}`);
+  assert.equal(await refusal(4, whole(half)), null);
+  assert.equal(await refusal(5, whole(full)), null);
+  assert.equal(await refusal(6, whole(values)), null);
+  assert.equal(await refusal(7, whole({...values, ...full})), null);
+  assert.equal(await refusal(8, whole({...values, ...half})), null);
+  // A part that continues and a commit are signed only for the staging that the network holds: of this creation,
+  // of the step's id, written up to the part's place, or whole for a commit. Each alone is refused.
+  const notStaged = /not the ones that this step goes on with/;
+  for (const other of [{}, staging({slot: 9n}), staging({id: 'cd'.repeat(32)}), staging({written: custom.half - 1}), staging({total: stored.length + 1})]) {
+    assert.match(await refusal(4, whole(other)), notStaged);
+    assert.match(await refusal(8, whole({...values, ...other})), notStaged);
+  }
+  for (const other of [{}, staging({slot: 9n, written: stored.length}), staging({id: 'cd'.repeat(32), written: stored.length}), half]) {
+    assert.match(await refusal(5, whole(other)), notStaged);
+    assert.match(await refusal(7, whole({...values, ...other})), notStaged);
+  }
+  // A creation where a check program of an earlier build left its check state is not signed.
+  assert.match(await refusal(1, whole({[custom.checkState]: checkState({layout: 2})})), /earlier build/);
+  assert.equal(await refusal(1, whole(values)), null);
   // A transaction of the creation that writes, stages or commits values is not signed for a wallet that has its
   // values: it would replace them without moving the vault's version. A part of an update needs them.
-  for (const at of [2, 3, 4, 5]) assert.match(await refusal(at, whole(values)), /has its values already/, `step ${at}`);
-  assert.match(await refusal(8, whole()), /not complete/);
+  for (const at of [2, 3, 4, 5]) assert.match(await refusal(at, whole({...values, ...(at === 5 ? full : half)})), /has its values already/, `step ${at}`);
+  assert.match(await refusal(8, whole(half)), /not complete/);
   // The check state of a vault at this address that its owner closed names another creation slot: it holds no
   // values of this wallet. The creation writes them, and an update finds none.
   const closed = {[custom.checkState]: checkState({slot: 9n})};
-  for (const at of [2, 3, 4, 5]) assert.equal(await refusal(at, whole(closed)), null, `step ${at}`);
-  assert.match(await refusal(8, whole(closed)), /not complete/);
+  for (const at of [2, 3, 4, 5]) assert.equal(await refusal(at, whole({...closed, ...(at === 5 ? full : half)})), null, `step ${at}`);
+  assert.match(await refusal(8, whole({...closed, ...half})), /not complete/);
   // An update writes values too: it is not signed before the creation wrote them, whatever a closed vault left.
   for (const at of [6, 7]) {
     assert.match(await refusal(at, whole()), /not complete/, `step ${at}`);

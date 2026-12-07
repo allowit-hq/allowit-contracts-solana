@@ -128,7 +128,9 @@ This holds for a check program that is built from this revision on (check state 
 immutable, and an earlier build writes a check state without the slot (layout 2) and takes instructions without
 it. The rail and the browser package do not serve a wallet of such a build: the rail refuses its check state as
 unreadable, and the browser package signs no step of it. Its owner withdraws and closes it with the vault's own
-steps, which call no check program, and creates a wallet from a new build.
+steps, which call no check program. The address of a check program follows from the owner and the policy
+instance, and the program there cannot change: a wallet of a new build needs a new policy instance. The rail and
+the browser package refuse the creation of a vault at an address where a check state of another layout is left.
 
 The stored values are canonical. All integers are little-endian:
 `count u16`, then the entries in ascending key order, each `key length u8`, the key and a value. A value is a

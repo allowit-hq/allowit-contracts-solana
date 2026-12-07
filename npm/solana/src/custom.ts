@@ -395,7 +395,10 @@ async function wholeAccount(network: string, at: string, send?: Send): Promise<A
  * values: with values there it would replace them without moving the vault's version, so a payment that was
  * prepared with the earlier values would run with the new ones. A part under `stage_params` and an update need those
  * values. Every step after the creation names the slot of the vault's creation, and is signed only for the vault that
- * the network holds now: the check state and the staging account of a vault that its owner closed are not its own. The
+ * the network holds now: the check state and the staging account of a vault that its owner closed are not its own. A
+ * part that continues a staging, and a commit, are signed only for the staging account as the network holds it: of
+ * this creation and of the step's id, written up to the part's place, or whole for a commit. A creation is not
+ * signed where a check program of an earlier build left a check state in another layout. The
  * lamports that a step sends to the staging account are at most the deposit that the network asks for an account of
  * the staged values. The lamports that a step sends to the check state are at most the deposit of an account of
  * 2,048 bytes, the most that a check state takes: the step does not say how long the wallet's check state is.
@@ -423,7 +426,13 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
   if (!data || data.owner !== UPGRADEABLE_LOADER || data.data.length <= PROGRAM_DATA_HEAD || readU32(data.data, 0) !== 3) return 'The check program of this wallet is not on the network.';
   if (data.data[12] !== 0) return 'The code of the check program can still change: it has an upgrade authority.';
   if (hex(sha256(data.data.subarray(PROGRAM_DATA_HEAD))) !== code) return otherCode;
-  if (step.kind === 'create_wallet') return null;
+  if (step.kind === 'create_wallet') {
+    // A check state that this program left in another layout: the program is of an earlier build, which takes none
+    // of the steps that write the values. The vault would be created, with its deposit, and never get its values.
+    const left = await wholeAccount(network, checkStateOf(facts.wallet, facts.checkProgram), send);
+    return left && left.owner === facts.checkProgram && left.data[0] !== CHECK_STATE_LAYOUT
+      ? 'A wallet of an earlier build was at this address, and its check program is not served. Create the wallet from a new policy instance.' : null;
+  }
   // The vault's state: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
   const state = await wholeAccount(network, facts.wallet, send);
   if (!state || state.owner !== facts.program || state.data.length < 240 || state.data[0] !== 3) return 'This wallet does not exist on the network.';
@@ -447,6 +456,20 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
     // An update needs them as a part under `stage_params` does: before the creation's own write there is nothing to update.
     if (step.kind !== 'update_params' && action === 'create_wallet' && written) return 'This wallet has its values already: they change only by an update.';
     if ((step.kind === 'update_params' || action !== 'create_wallet') && !written) return 'The creation of this wallet is not complete: it has no values to update yet.';
+  }
+  // A part that continues a staging, and a commit, act on the staging account as the network holds it: of this
+  // creation of the vault, of the id that the step names, written up to where the part starts, or whole for a
+  // commit. The check program refuses any other, and the owner would pay the fee of a transaction that fails.
+  const commit = step.kind === 'commit_values' ? step.id : step.kind === 'update_params' && 'commit' in step.write ? step.write.commit : null;
+  if (commit !== null || (step.kind === 'stage_values' && step.offset > 0)) {
+    const staged = await wholeAccount(network, checkStagingOf(facts.wallet, facts.checkProgram), send);
+    const head = staged && staged.owner === facts.checkProgram && staged.data.length >= STAGING_HEAD ? staged.data : null;
+    const total = head ? head[40] | head[41] << 8 : -1, written = head ? head[42] | head[43] << 8 : -1;
+    const holds = !!head && readU64(head, 0) === step.created && head.length === STAGING_HEAD + total
+      && (step.kind === 'stage_values'
+        ? hex(head.subarray(8, 40)) === step.id && total === step.total && written === step.offset
+        : hex(head.subarray(8, 40)) === commit && written === total);
+    if (!holds) return 'The values that are prepared on the network are not the ones that this step goes on with.';
   }
   // The owner's lamports stay in the account that the step writes: no more of them than the account's deposit.
   const stores = step.kind === 'stage_values' ? STAGING_HEAD + step.total : MAX_CHECK_STATE;

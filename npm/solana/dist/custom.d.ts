@@ -147,7 +147,10 @@ export declare function customStepHolds(facts: CustomStepFacts, action: string, 
  * values: with values there it would replace them without moving the vault's version, so a payment that was
  * prepared with the earlier values would run with the new ones. A part under `stage_params` and an update need those
  * values. Every step after the creation names the slot of the vault's creation, and is signed only for the vault that
- * the network holds now: the check state and the staging account of a vault that its owner closed are not its own. The
+ * the network holds now: the check state and the staging account of a vault that its owner closed are not its own. A
+ * part that continues a staging, and a commit, are signed only for the staging account as the network holds it: of
+ * this creation and of the step's id, written up to the part's place, or whole for a commit. A creation is not
+ * signed where a check program of an earlier build left a check state in another layout. The
  * lamports that a step sends to the staging account are at most the deposit that the network asks for an account of
  * the staged values. The lamports that a step sends to the check state are at most the deposit of an account of
  * 2,048 bytes, the most that a check state takes: the step does not say how long the wallet's check state is.

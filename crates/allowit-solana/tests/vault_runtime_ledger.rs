@@ -3594,6 +3594,46 @@ fn a_wallet_created_again_does_not_keep_the_closed_wallets_check_state() {
     assert_eq!(values_on_the_ledger(f), Some(new.clone()));
     assert!(account_on_the_ledger(f, &staging).is_none());
 
+    // A staging that the closed wallet left names its creation. An instruction that names this
+    // wallet's creation does not continue it and does not commit it. The same staging of this
+    // wallet's creation is continued: the slot in the account alone decides.
+    let new_slot = f.state().created_slot;
+    let total = old.len() as u16;
+    let half = old.len() / 2;
+    let leave = |slot: u64, written: usize| {
+        let mut data = slot.to_le_bytes().to_vec();
+        data.extend_from_slice(&id);
+        data.extend_from_slice(&total.to_le_bytes());
+        data.extend_from_slice(&(written as u16).to_le_bytes());
+        data.extend_from_slice(&old[..written]);
+        data.resize(vault::CHECK_STAGING_HEAD + old.len(), 0);
+        let mut state = f.chain.0.lock().unwrap();
+        let account = Account {
+            lamports: 10_000_000,
+            data,
+            owner: f.vault.check_program(),
+            executable: false,
+            rent_epoch: 0,
+        };
+        state.svm.set_account(staging, account).unwrap();
+    };
+    let go_on = || {
+        f.vault
+            .stage_check_values(new_slot, &id, total, half as u16, &old[half..])
+    };
+    leave(old_slot, half);
+    assert!(!try_send(&f.chain, &[go_on()], &f.owner));
+    leave(old_slot, old.len());
+    assert!(!try_send(
+        &f.chain,
+        &[f.vault.commit_check_values(new_slot, &id)],
+        &f.owner
+    ));
+    assert_eq!(values_on_the_ledger(f), Some(new.clone()));
+    leave(new_slot, half);
+    assert!(try_send(&f.chain, &[go_on()], &f.owner));
+    assert_eq!(values_on_the_ledger(f), Some(new.clone()));
+
     // On the ledger itself the check state of the closed wallet is not this wallet's: a
     // payment that meets it is refused by the check program and moves nothing. With the
     // wallet's own check state the next payment passes.
