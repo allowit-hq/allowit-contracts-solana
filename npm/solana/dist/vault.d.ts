@@ -12,8 +12,16 @@ import { type CanonicalFunctionName } from '@allowit/core';
 import { type Message } from './message.js';
 import { type Send } from './rpc.js';
 export declare const ASSOCIATED_TOKEN_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
-/** The vault program of a network, or null when the rail serves none there. */
+/** The vault program of new wallets on a network, or null when the rail serves none there. */
 export declare const vaultProgram: (network: string) => string | null;
+/** Every vault program that the rail serves on a network, the program of new wallets first. */
+export declare const vaultPrograms: (network: string) => readonly string[];
+/** The tokenized vault program that the vault program calls for a deposit and a redeem: the Devnet test vault. */
+export declare const TEST_VAULT_PROGRAM = "EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H";
+/** The tokenized vaults whose shares the close of a wallet of `program` recovers. */
+export declare const closeRecovers: (program: string) => readonly string[];
+/** The share mint of the tokenized vault at `state`: `["shares", state]` under the test vault program. */
+export declare function shareMint(state: string): string;
 /** The decimals of every mint that a vault holds. */
 export declare const VAULT_DECIMALS = 6;
 /**
@@ -90,7 +98,11 @@ export type VaultStep =
     amount: bigint;
     to: string;
 }
-/** Open the owner's token account when it is not open, move the balance there and close the vault. */
+/**
+ * Open the owner's token account when it is not open, move the balance there and close the vault. A wallet of a
+ * program with vault operations first moves every share of each vault of `closeRecovers` to the owner's share
+ * account, opening both share accounts at the owner's cost; the wallet's emptied share account returns its deposit.
+ */
  | {
     kind: 'close';
     version: number;

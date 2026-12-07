@@ -323,8 +323,12 @@ Deployed immutable (upgrade authority none) on 2026-12-08 from commit `305a5e3`,
 is a new deployment under a new program ID.
 
 The earlier program `4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc` (2026-11-25, commit `a58bf18`, SHA-256
-`4d3dd61d…ea7b`) runs transfers only; the rail no longer creates wallets of it. The check program of a Custom
-wallet accepts a vault state of the new program.
+`4d3dd61d…ea7b`) runs transfers only; the rail no longer creates wallets of it. Its wallets keep working: a wallet
+document names its program by its address, which is the state that one of the two programs derives for the owner
+and the instance (the new program is tried first), and its code hash is that program's. Their payments and owner
+steps are those of ABI 3 without instructions 7 and 8: the rail refuses a deposit, a redeem and a share recovery on
+them before anything is signed, and their close recovers no shares. The check program of a Custom wallet accepts a
+vault state of the new program.
 
 ## Operations
 ABI 3 runs transfers (Execute) and, for a Simple or Standard wallet, a deposit into and a redeem from the Devnet
@@ -340,10 +344,13 @@ redeem for now, down to zero; a redeem's value now less its least assets, down t
 of shares that the vault cannot value. The wallet counts the conversion bound as spent and no gas, since the
 server's key pays the fee.
 
-The owner's close recovers the wallet's shares of the vaults that the rail knows on the network first
-(RecoverShares, after the idempotent creation of the owner's share account at the owner's cost), then closes the
-wallet. The close recovers the whole balance at execution (`shares` = u64::MAX), so a deposit that lands after
-the close was prepared leaves nothing behind. The owner recovers the shares of another vault of the same program
+The owner's close of a wallet of the new program is the same transaction whatever the ledger holds when it is
+prepared. For each vault that the rail knows on the network (`networks::test_vault_states`), in order: the Associated
+Token Account program's idempotent creation of the wallet's share account and of the owner's share account, both
+paid by the owner, then RecoverShares of the whole balance at execution (`shares` = u64::MAX). Then the idempotent
+creation of the owner's token account, Close and the memo. A first deposit that lands after the close was prepared
+is recovered too. An empty share account of the wallet is closed by RecoverShares and its deposit returns to the
+owner; the owner's share account stays, as the owner's own. The owner recovers the shares of another vault of the same program
 with a step of its own (`recover_shares`) before the close. A share account that a close leaves behind stays the
 associated account of the state's address, which the owner's key and instance id fix: the owner who creates the
 wallet again with the same instance id holds that account again and recovers its shares.

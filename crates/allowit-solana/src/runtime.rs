@@ -1333,6 +1333,12 @@ impl RuntimeProvider for Runtime {
             if config.route == Route::Native {
                 return Err(unsupported("makes transfers only"));
             }
+            if !config
+                .vault()?
+                .is_some_and(|vault| crate::vault::runs_vault_ops(&vault.program))
+            {
+                return Err(crate::vault::vault_ops_refused());
+            }
             if ceiling.max_fee_units < u128::from(fee(2, packets::VAULT_OP_BUDGET))
                 || ceiling.max_fee_units > u128::from(config.max_fee_lamports)
             {

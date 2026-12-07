@@ -45,7 +45,56 @@ pub const DEVNET_PROGRAM_SHA256: [u8; 32] = [
     0xbd, 0x8f, 0x74, 0x2a, 0x03, 0x49, 0xd0, 0xd5, 0x66, 0xa8, 0x41, 0x86, 0x79, 0x1b, 0x57, 0xe1,
 ];
 
-/// The SHA-256 of the vault program's ELF on a network of the rail.
+/// The earlier immutable vault program on Solana Devnet: ABI 3 with transfers only, without
+/// VaultOp and RecoverShares. The rail creates no wallet of it, and serves the wallets that exist:
+/// their payments and their owner steps.
+pub const DEVNET_EARLIER_PROGRAM: Address =
+    address!("4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc");
+/// The SHA-256 of the earlier Devnet program's ELF.
+pub const DEVNET_EARLIER_PROGRAM_SHA256: [u8; 32] = [
+    0x4d, 0x3d, 0xd6, 0x1d, 0xad, 0x87, 0x51, 0x31, 0xf3, 0x93, 0x29, 0xc9, 0x4e, 0x7e, 0x31, 0x65,
+    0xac, 0x48, 0x7b, 0xe5, 0xc2, 0x32, 0x2a, 0x40, 0xe8, 0x2a, 0x4f, 0x14, 0x61, 0xee, 0xea, 0x7b,
+];
+static DEVNET_PROGRAMS: [(Address, [u8; 32]); 2] = [
+    (DEVNET_PROGRAM, DEVNET_PROGRAM_SHA256),
+    (DEVNET_EARLIER_PROGRAM, DEVNET_EARLIER_PROGRAM_SHA256),
+];
+
+/// The vault programs that the rail serves on a network, each with the SHA-256 of its ELF: the
+/// program of new wallets first, then the earlier ones, whose wallets keep working.
+pub fn programs(network: &str) -> Result<&'static [(Address, [u8; 32])]> {
+    match crate::networks::network(network)?.id {
+        crate::networks::DEVNET => Ok(&DEVNET_PROGRAMS),
+        _ => Err(Error::unsupported(
+            "The Solana rail serves no vault program on this network",
+        )),
+    }
+}
+
+/// The SHA-256 of the ELF of the vault program `program` of `network`.
+pub fn digest_of(network: &str, program: &Address) -> Result<[u8; 32]> {
+    programs(network)?
+        .iter()
+        .find(|(known, _)| known == program)
+        .map(|(_, digest)| *digest)
+        .ok_or_else(|| Error::config("The vault program is not one that the rail serves"))
+}
+
+/// Whether the vault program `program` runs a deposit, a redeem and a share recovery
+/// (`VaultOp`, `RecoverShares`): the program of new wallets does; an earlier one makes transfers
+/// only.
+pub fn runs_vault_ops(program: &Address) -> bool {
+    *program == DEVNET_PROGRAM
+}
+
+/// The refusal of a vault operation or a share recovery on a wallet of an earlier program.
+pub fn vault_ops_refused() -> Error {
+    Error::unsupported(
+        "This wallet is of the earlier vault program, which makes transfers only: a deposit, a redeem or a share recovery needs a wallet of the current program",
+    )
+}
+
+/// The SHA-256 of the ELF of the vault program of new wallets on a network of the rail.
 pub fn program_digest(network: &str) -> Result<[u8; 32]> {
     match crate::networks::network(network)?.id {
         crate::networks::DEVNET => Ok(DEVNET_PROGRAM_SHA256),
@@ -55,7 +104,7 @@ pub fn program_digest(network: &str) -> Result<[u8; 32]> {
     }
 }
 
-/// The vault program that a network of the rail serves.
+/// The vault program of new wallets on a network of the rail.
 pub fn program(network: &str) -> Result<Address> {
     match crate::networks::network(network)?.id {
         crate::networks::DEVNET => Ok(DEVNET_PROGRAM),
@@ -736,6 +785,29 @@ impl Vault {
         )
     }
 
+    /// The owner's close at `version`, as one transaction carries it before its memo. A vault of a
+    /// program that runs vault operations first recovers every share of each tokenized vault of
+    /// `known`, in order, whatever the ledger holds when the step is prepared: the idempotent
+    /// creation of the wallet's share account and of the owner's, both at the owner's cost, then
+    /// `RecoverShares` of the whole balance at execution. An empty share account closes and its
+    /// deposit returns to the owner; the owner's share account stays, as the owner's own. Then the
+    /// owner's token account is opened if it is not, and the vault closes. A vault of an earlier
+    /// program has no shares, and its close has no recovery.
+    pub fn close_step(&self, version: u32, known: &[Address]) -> Vec<Instruction> {
+        let mut ixs = Vec::new();
+        if runs_vault_ops(&self.program) {
+            for state in known {
+                let share_mint = Tokenized::of(state, &self.mint).share_mint;
+                ixs.push(self.open_share_account(&self.owner, &share_mint));
+                ixs.push(self.open_owner_share_account(&share_mint));
+                ixs.push(self.recover_shares(&share_mint, u64::MAX));
+            }
+        }
+        ixs.push(self.open_owner_token_account());
+        ixs.push(self.close(version));
+        ixs
+    }
+
     /// Move the balance to the owner, close the token account and the state at the next
     /// version; every lamport returns to the owner.
     pub fn close(&self, version: u32) -> Instruction {
@@ -1411,6 +1483,32 @@ mod tests {
             TOKENIZED_VAULT_PROGRAM.to_string(),
             crate::networks::TEST_VAULT_DEVNET
         );
+        // The close recovers the shares of each known vault first; a wallet of the earlier
+        // program has none to recover.
+        let known = [key(20), key(21)];
+        let close = v.close_step(4, &known);
+        assert_eq!(close.len(), 3 * known.len() + 2);
+        for (i, state) in known.iter().enumerate() {
+            let shares = Tokenized::of(state, &v.mint).share_mint;
+            assert_eq!(close[3 * i], v.open_share_account(&v.owner, &shares));
+            assert_eq!(close[3 * i + 1], v.open_owner_share_account(&shares));
+            assert_eq!(close[3 * i + 2], v.recover_shares(&shares, u64::MAX));
+        }
+        assert_eq!(close[close.len() - 1], v.close(4));
+        let earlier = Vault {
+            program: DEVNET_EARLIER_PROGRAM,
+            ..v
+        };
+        assert_eq!(
+            earlier.close_step(4, &known),
+            [earlier.open_owner_token_account(), earlier.close(4)]
+        );
+        assert!(runs_vault_ops(&DEVNET_PROGRAM) && !runs_vault_ops(&DEVNET_EARLIER_PROGRAM));
+        assert_eq!(
+            digest_of(crate::networks::DEVNET, &DEVNET_EARLIER_PROGRAM).unwrap(),
+            DEVNET_EARLIER_PROGRAM_SHA256
+        );
+        assert!(digest_of(crate::networks::DEVNET, &TOKENIZED_VAULT_PROGRAM).is_err());
     }
 
     #[test]

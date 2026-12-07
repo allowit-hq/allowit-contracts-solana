@@ -178,6 +178,31 @@ fn vectors() -> Value {
         held.initialize(kind, &address(&agent), &address(&server), policy)
             .unwrap()
     };
+    let known: Vec<Address> = allowit_solana::networks::test_vault_states(DEVNET)
+        .iter()
+        .map(|state| state.parse().unwrap())
+        .collect();
+    // A wallet of the earlier program, which makes transfers only: its close has no recovery.
+    let earlier = Vault {
+        program: vault::DEVNET_EARLIER_PROGRAM,
+        ..held
+    };
+    let earlier_step = |action: &str, mut ixs: Vec<Instruction>| {
+        ixs.push(Instruction::new_with_bytes(
+            MEMO_PROGRAM,
+            owner_tag.as_bytes(),
+            vec![],
+        ));
+        let prepared = Prepared::new(&ixs, &earlier.owner, blockhash).unwrap();
+        let mut vector = message(prepared.message_bytes());
+        vector["action"] = json!(action);
+        vector
+    };
+    let earlier_steps = vec![
+        earlier_step("close", earlier.close_step(4, &known)),
+        earlier_step("pause", vec![earlier.set_pause(true, 2)]),
+        earlier_step("withdraw", vec![earlier.recover(2_500_000, &recipient)]),
+    ];
     let vault_steps = vec![
         step(
             "create_wallet",
@@ -191,10 +216,9 @@ fn vectors() -> Value {
         step("pause", vec![held.set_pause(true, 2)]),
         step("resume", vec![held.set_pause(false, 3)]),
         step("withdraw", vec![held.recover(2_500_000, &recipient)]),
-        step(
-            "close",
-            vec![held.open_owner_token_account(), held.close(4)],
-        ),
+        // The close of a wallet of the current program recovers the shares of the vaults that
+        // the rail knows first.
+        step("close", held.close_step(4, &known)),
         step(
             "update_params",
             vec![held.update_policy(5, &address(&agent), &address(&server), &updated)],
@@ -349,6 +373,17 @@ fn vectors() -> Value {
             "tag": owner_tag,
             "sourceHash": hex(&[6; 32]),
             "steps": vault_steps,
+            "knownVaults": known.iter().map(|state| state.to_string()).collect::<Vec<_>>(),
+            "shareMints": known
+                .iter()
+                .map(|state| vault::Tokenized::of(state, &held.mint).share_mint.to_string())
+                .collect::<Vec<_>>(),
+            "earlier": {
+                "program": earlier.program.to_string(),
+                "wallet": earlier.state().to_string(),
+                "tokenAccount": earlier.token_account().to_string(),
+                "steps": earlier_steps,
+            },
         },
         "custom": {
             "checkProgram": check_program.to_string(),

@@ -775,6 +775,12 @@ impl Runtime {
                 "A Custom wallet's check program reads transfers only: it makes no deposit or redeem",
             ));
         }
+        if !config
+            .vault()?
+            .is_some_and(|vault| vault::runs_vault_ops(&vault.program))
+        {
+            return Err(vault::vault_ops_refused());
+        }
         let expense = terms.expense.as_ref().ok_or_else(|| {
             Error::usage(format!(
                 "A {} is prepared with its expense: the conversion bound that the server evaluated",
@@ -1092,20 +1098,13 @@ impl Runtime {
                 ("withdraw", vec![vault.recover(amount, &recipient(&to)?)])
             }
             // The close recovers the wallet's shares of every tokenized vault that the rail knows
-            // on the network first, so that no share account is left to the closed state.
+            // on the network first, so that no share account is left to the closed state. The
+            // step reads nothing of the share accounts: a first deposit that lands after it was
+            // prepared is recovered too.
             OwnerAction::Recover {
                 units: None,
                 recipient: None,
-            } => {
-                let mut ixs = Vec::new();
-                for state in crate::networks::test_vault_states(self.network) {
-                    let state: Address = state.parse().expect("a known vault's address");
-                    ixs.extend(self.share_recovery(&vault, &state)?.unwrap_or_default());
-                }
-                ixs.push(vault.open_owner_token_account());
-                ixs.push(vault.close(next));
-                ("close", ixs)
-            }
+            } => ("close", vault.close_step(next, &known_vaults(self.network))),
             OwnerAction::Recover { .. } => {
                 return Err(Error::usage("A withdrawal names its recipient"));
             }
@@ -1174,6 +1173,9 @@ impl Runtime {
         let wallet = config
             .vault()?
             .ok_or_else(|| Error::usage("A Native wallet holds no vault shares"))?;
+        if !vault::runs_vault_ops(&wallet.program) {
+            return Err(vault::vault_ops_refused());
+        }
         self.vault_live(&config)?;
         let state: Address = vault
             .parse()
@@ -1411,6 +1413,14 @@ impl Runtime {
             ix.program_id == *check_program && ix.data.first() == Some(&vault::STAGE_CHECK_VALUES)
         })
     }
+}
+
+/// The tokenized vaults that the rail knows on `network`, whose shares a close recovers.
+pub(crate) fn known_vaults(network: &str) -> Vec<Address> {
+    crate::networks::test_vault_states(network)
+        .iter()
+        .map(|state| state.parse().expect("a known vault's address"))
+        .collect()
 }
 
 /// A positive amount in base units.

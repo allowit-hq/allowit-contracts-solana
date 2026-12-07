@@ -129,12 +129,23 @@ impl WalletConfig {
             return Ok(None);
         }
         let roles = self.roles()?;
-        Ok(Some(Vault {
-            program: vault::program(&self.network)?,
+        let of = |program: Address| Vault {
+            program,
             owner: roles.owner,
             instance: self.policy_instance,
             mint: roles.mint,
-        }))
+        };
+        // The program whose state of the owner and the instance is the document's wallet: the
+        // program of new wallets first, then an earlier one, whose wallets keep working. A
+        // document that names neither, as one before its wallet is set, is of the first.
+        let programs = vault::programs(&self.network)?;
+        Ok(Some(
+            programs
+                .iter()
+                .map(|(program, _)| of(*program))
+                .find(|vault| vault.state().to_string() == self.wallet)
+                .unwrap_or_else(|| of(programs[0].0)),
+        ))
     }
 
     /// The token account that the wallet's payments debit.
@@ -227,10 +238,10 @@ impl WalletConfig {
                 if self.decimals != vault::DECIMALS {
                     return Err(invalid("a vault holds a mint of 6 decimals"));
                 }
-                // The code of a Simple or Standard vault is the network's vault program. The code
-                // of a Custom vault is its check program, built from its source: the document
+                // The code of a Simple or Standard vault is the vault program of its wallet. The
+                // code of a Custom vault is its check program, built from its source: the document
                 // names that code's hash, and the runtime compares it with the ledger's.
-                let program = vault::program_digest(&self.network)?;
+                let program = vault::digest_of(&self.network, &vault.program)?;
                 if self.tier == Some(Tier::Custom) {
                     if self.module_digest == [0; 32] || self.module_digest == program {
                         return Err(invalid(
@@ -662,6 +673,34 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         }
         config.wallet = config.vault().unwrap().unwrap().state().to_string();
         config
+    }
+
+    /// A document of a wallet of the earlier Devnet program names that program by its wallet and
+    /// its code hash; a new document names the program of new wallets.
+    #[test]
+    fn a_vault_document_names_the_program_whose_state_is_its_wallet() {
+        let current = vault_sample(Tier::Simple);
+        assert_eq!(
+            current.vault().unwrap().unwrap().program,
+            vault::DEVNET_PROGRAM
+        );
+        let mut earlier = current.clone();
+        let mut held = current.vault().unwrap().unwrap();
+        held.program = vault::DEVNET_EARLIER_PROGRAM;
+        earlier.wallet = held.state().to_string();
+        // The current program's code hash is not the earlier wallet's code.
+        assert!(earlier.validate().is_err());
+        earlier.module_digest = vault::DEVNET_EARLIER_PROGRAM_SHA256;
+        earlier.validate().unwrap();
+        assert_eq!(earlier.vault().unwrap().unwrap(), held);
+        assert_ne!(
+            earlier.token_account().unwrap(),
+            current.token_account().unwrap()
+        );
+        // A wallet that neither program derives is refused.
+        let mut neither = earlier.clone();
+        neither.wallet = current.owner.clone();
+        assert!(neither.validate().is_err());
     }
 
     #[test]

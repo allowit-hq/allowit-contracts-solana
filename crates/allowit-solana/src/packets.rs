@@ -547,6 +547,9 @@ fn vault_op_message(
             "A Custom wallet's check program reads transfers only: it makes no deposit or redeem",
         ));
     }
+    if !crate::vault::runs_vault_ops(&vault.program) {
+        return Err(crate::vault::vault_ops_refused());
+    }
     if request.units == 0 || operation.min_out == 0 {
         return Err(Error::usage(format!(
             "A {} moves a positive amount for a positive minimum",

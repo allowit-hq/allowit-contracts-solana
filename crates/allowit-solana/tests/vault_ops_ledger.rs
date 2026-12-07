@@ -16,6 +16,7 @@ use allowit_solana::networks::{TEST_VAULT_DEVNET, TEST_VAULT_STATE_DEVNET};
 use allowit_solana::packets::{self, ReceiptDoc, SignedDoc, VAULT_OP_BUDGET};
 use allowit_solana::vault::{self, TOKENIZED_VAULT_PROGRAM, Tokenized, Vault, VaultState};
 use common::*;
+use sha2::Digest as _;
 use std::path::PathBuf;
 
 /// A program that `scripts/build-sbf.sh` built, or the test vault program that its README builds.
@@ -141,9 +142,50 @@ struct Ops {
 
 /// A Devnet USDC wallet of `tier` with the policy `source` and `params` that holds `balance`.
 fn fixture(tier: Tier, source: &str, params: BTreeMap<String, PolicyValue>, balance: u64) -> Ops {
+    fixture_of(None, tier, source, params, balance)
+}
+
+/// The earlier vault program's file: the build of commit `a58bf18`, whose bytes are the Devnet
+/// program `4DndpzM9…` (`solana program dump` gives them too). A folder that lacks it runs no
+/// test of the earlier program.
+fn earlier_program() -> Option<PathBuf> {
+    let name = "allowit_vault_earlier.so";
+    [
+        std::env::var_os("EARLIER_VAULT_SO").map(PathBuf::from),
+        std::env::var_os("SBF_OUT_DIR").map(|dir| PathBuf::from(dir).join(name)),
+        Some(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/deploy")
+                .join(name),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|file| file.exists())
+}
+
+/// [`fixture`] for a wallet of the vault program `earlier` when it names the earlier program's
+/// file, else of the current program. The ledger holds both programs.
+fn fixture_of(
+    earlier: Option<PathBuf>,
+    tier: Tier,
+    source: &str,
+    params: BTreeMap<String, PolicyValue>,
+    balance: u64,
+) -> Ops {
     let mut svm = LiteSVM::new();
     svm.add_program_from_file(vault::DEVNET_PROGRAM, deployed("allowit_vault.so"))
         .unwrap();
+    if let Some(file) = &earlier {
+        assert_eq!(
+            <[u8; 32]>::from(sha2::Sha256::digest(std::fs::read(file).unwrap())),
+            vault::DEVNET_EARLIER_PROGRAM_SHA256,
+            "{}",
+            file.display()
+        );
+        svm.add_program_from_file(vault::DEVNET_EARLIER_PROGRAM, file)
+            .unwrap();
+    }
     svm.add_program_from_file(TOKENIZED_VAULT_PROGRAM, deployed("allowit_test_vault.so"))
         .unwrap();
     let mut clock = svm.get_sysvar::<solana_clock::Clock>();
@@ -194,9 +236,15 @@ fn fixture(tier: Tier, source: &str, params: BTreeMap<String, PolicyValue>, bala
         params,
         max_fee_lamports: 20_000,
     };
-    let vault = config.vault().unwrap().unwrap();
+    let mut vault = config.vault().unwrap().unwrap();
+    if earlier.is_some() {
+        vault.program = vault::DEVNET_EARLIER_PROGRAM;
+        config.module_digest = vault::DEVNET_EARLIER_PROGRAM_SHA256;
+    }
     config.wallet = vault.state().to_string();
     config.validate().unwrap();
+    // The document names its wallet, and its wallet names its program.
+    assert_eq!(config.vault().unwrap().unwrap(), vault);
     let chain = Arc::new(Svm(Mutex::new(State {
         svm,
         height: 1_000,
@@ -1027,6 +1075,184 @@ fn the_owner_recovers_the_shares_and_closes_the_wallet() {
     assert!(!f.exists(&f.vault.state()));
     assert!(!f.exists(&f.vault.token_account()));
     assert_eq!(f.balance(&f.vault.owner_token_account()), 7 * TOKEN);
+    assert!(f.runtime.wallet_closed(&i, 0).unwrap().is_some());
+}
+
+/// The close step reads no share account: prepared while the wallet has none, it still
+/// recovers the shares of a first deposit that lands before it runs.
+#[test]
+fn a_close_prepared_before_the_first_deposit_recovers_its_shares() {
+    let f = simple(10 * TOKEN);
+    let i = f.installed();
+    f.chain.0.lock().unwrap().svm.warp_to_slot(600);
+    let share_account = f.vault.share_account(&f.tv.share_mint);
+    assert!(!f.exists(&share_account));
+    let close = f.runtime.prepare_close(&i, 10_000, NOW).unwrap();
+    // The step is the same whatever the ledger holds: a second preparation of it now is the
+    // same instructions.
+    let (prepared, _) = f
+        .prepare(&i, 1, deposit(&f.tv, 2 * TOKEN, 2 * TOKEN))
+        .unwrap();
+    assert_eq!(f.run(&f.sign(&i, &prepared)).0, Status::Confirmed);
+    assert_eq!(f.balance(&share_account), 2 * TOKEN);
+    let again = f.runtime.prepare_close(&i, 10_000, NOW).unwrap();
+    let body = |packet: &OwnerPacket| {
+        let info = packet.0.provider().owner_info(&packet.0).unwrap();
+        let bytes = STANDARD
+            .decode(String::from_utf8(info.signing_payload).unwrap())
+            .unwrap();
+        // The message without its blockhash, which a second preparation may change.
+        let message: Message = wincode::deserialize(&bytes).unwrap();
+        (message.account_keys, message.instructions.len())
+    };
+    assert_eq!(body(&close), body(&again));
+    assert_eq!(f.owner_step(&close), Status::Confirmed);
+    assert_eq!(
+        f.balance(&f.vault.owner_share_account(&f.tv.share_mint)),
+        2 * TOKEN
+    );
+    assert!(!f.exists(&share_account));
+    assert!(!f.exists(&f.vault.state()));
+    assert_eq!(f.balance(&f.vault.owner_token_account()), 8 * TOKEN);
+
+    // A wallet that never deposited closes too: its empty share account is opened and closed in
+    // the step, and its deposit returns to the owner.
+    let g = standard(TOKEN);
+    let i = g.installed();
+    g.chain.0.lock().unwrap().svm.warp_to_slot(600);
+    let close = g.runtime.prepare_close(&i, 10_000, NOW).unwrap();
+    assert_eq!(g.owner_step(&close), Status::Confirmed);
+    assert!(!g.exists(&g.vault.share_account(&g.tv.share_mint)));
+    assert!(g.exists(&g.vault.owner_share_account(&g.tv.share_mint)));
+    assert_eq!(g.balance(&g.vault.owner_token_account()), TOKEN);
+    assert!(g.runtime.wallet_closed(&i, 0).unwrap().is_some());
+}
+
+/// A wallet of the earlier vault program, which runs transfers only, keeps working: it pays,
+/// its owner withdraws, pauses and closes it, and it refuses a deposit, a redeem and a share
+/// recovery before anything is signed.
+#[test]
+fn a_wallet_of_the_earlier_program_pays_withdraws_and_closes() {
+    let Some(file) = earlier_program() else {
+        eprintln!(
+            "allowit_vault_earlier.so is not in SBF_OUT_DIR or target/deploy (or EARLIER_VAULT_SO): the earlier program is not tested"
+        );
+        return;
+    };
+    let f = fixture_of(
+        Some(file),
+        Tier::Standard,
+        STANDARD_SOURCE,
+        BTreeMap::from([(
+            "payment_limit".to_string(),
+            PolicyValue(AllowitValue::Int(i128::from(5 * TOKEN))),
+        )]),
+        10 * TOKEN,
+    );
+    assert_eq!(f.vault.program, vault::DEVNET_EARLIER_PROGRAM);
+    let i = f.installed();
+    assert!(f.runtime.resources(&i).unwrap().wallet_present);
+    let accounting = Accounting::default();
+
+    // A payment to a payee's wallet address.
+    let payee = address(&signer(7));
+    let account = token_account(
+        &f.chain.0.lock().unwrap().svm,
+        &USDC_DEVNET.parse().unwrap(),
+        &payee,
+        0,
+    );
+    let destination = vault::associated_token_account(&payee, &USDC_DEVNET.parse().unwrap());
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .set_account(destination, account)
+        .unwrap();
+    let request = f
+        .runtime
+        .request(
+            &i,
+            [1; 32],
+            Action::Transfer {
+                recipient: payee.to_string(),
+                units: i128::from(2 * TOKEN),
+            },
+            Some(&accounting),
+        )
+        .unwrap();
+    let prepared = f
+        .runtime
+        .prepare(
+            &i,
+            &request,
+            &Terms::default(),
+            Some(&accounting),
+            f.validity(),
+        )
+        .unwrap();
+    let signed = f.sign(&i, &prepared);
+    let (status, receipt) = f.run(&signed);
+    assert_eq!(status, Status::Confirmed);
+    assert_eq!(f.balance(&destination), 2 * TOKEN);
+    let settlement = f
+        .runtime
+        .settle_receipt(&prepared, &signed, &receipt, Some(&accounting), 0)
+        .unwrap();
+    assert_eq!(settlement.outcome, OperationOutcome::Executed);
+
+    // No deposit, redeem or share recovery: refused before anything is built or signed.
+    for action in [deposit(&f.tv, TOKEN, TOKEN), redeem(&f.tv, TOKEN, TOKEN)] {
+        let refused = f
+            .runtime
+            .request(&i, [2; 32], action.clone(), Some(&accounting))
+            .unwrap_err();
+        assert!(refused.message.contains("earlier"), "{}", refused.message);
+        assert!(f.runtime.expense(&i, &action, &ceiling()).is_err());
+    }
+    assert!(
+        f.runtime
+            .vault_prepare_recover_shares(&i, &f.tv.state.to_string(), 10_000, NOW)
+            .is_err()
+    );
+
+    // The owner withdraws, pauses, resumes and closes, as before.
+    // The owner's token account is opened first, as an owner does once.
+    send(&f.chain, &[f.vault.open_owner_token_account()], &f.owner);
+    let withdraw = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Recover {
+                units: Some(i128::from(TOKEN)),
+                recipient: Some(f.vault.owner_token_account().to_string()),
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(f.owner_step(&withdraw), Status::Confirmed);
+    assert_eq!(f.balance(&f.vault.owner_token_account()), TOKEN);
+    for paused in [true, false] {
+        let step = f
+            .runtime
+            .prepare_owner(&i, OwnerAction::SetPause { paused }, 10_000, NOW)
+            .unwrap();
+        assert_eq!(f.owner_step(&step), Status::Confirmed);
+    }
+    f.chain.0.lock().unwrap().svm.warp_to_slot(600);
+    let close = f.runtime.prepare_close(&i, 10_000, NOW).unwrap();
+    // No share recovery: the earlier program has no RecoverShares.
+    let info = close.0.provider().owner_info(&close.0).unwrap();
+    let bytes = STANDARD
+        .decode(String::from_utf8(info.signing_payload).unwrap())
+        .unwrap();
+    let message: Message = wincode::deserialize(&bytes).unwrap();
+    assert_eq!(message.instructions.len(), 3, "open, close, memo");
+    assert_eq!(f.owner_step(&close), Status::Confirmed);
+    assert!(!f.exists(&f.vault.state()));
+    assert_eq!(f.balance(&f.vault.owner_token_account()), 8 * TOKEN);
     assert!(f.runtime.wallet_closed(&i, 0).unwrap().is_some());
 }
 

@@ -209,6 +209,25 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
         },
     )
     .unwrap();
+    // The share mint of each tokenized vault that the rail knows on Devnet, as the ledger holds
+    // it: a close of the wallet opens and empties its share account of each.
+    for state in allowit_solana::networks::test_vault_states(DEVNET) {
+        let state: Address = state.parse().unwrap();
+        let mut data = vec![0u8; 82];
+        data[0..4].copy_from_slice(&1u32.to_le_bytes());
+        data[4..36].copy_from_slice(state.as_ref());
+        data[44] = DECIMALS;
+        data[45] = 1;
+        let account = Account {
+            lamports: svm.minimum_balance_for_rent_exemption(82),
+            data,
+            owner: TOKEN_PROGRAM,
+            executable: false,
+            rent_epoch: 0,
+        };
+        svm.set_account(vault::Tokenized::of(&state, &mint).share_mint, account)
+            .unwrap();
+    }
     let payee_owner = Address::new_from_array([7; 32]);
     // The payee's token account is its associated one: a payment names the payee's address.
     let payee = vault::associated_token_account(&payee_owner, &mint);

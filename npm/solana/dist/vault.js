@@ -16,10 +16,34 @@ import { DEVNET, assets, canonicalNetwork } from './networks.js';
 import { account } from './rpc.js';
 import { MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM } from './native-wallet.js';
 export const ASSOCIATED_TOKEN_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
-/** The immutable vault program of each network that serves one (`docs/vault-abi3.md`, "Devnet deployment"). */
-const PROGRAMS = { [DEVNET]: '49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC' };
-/** The vault program of a network, or null when the rail serves none there. */
-export const vaultProgram = (network) => PROGRAMS[canonicalNetwork(network) ?? ''] ?? null;
+/**
+ * The immutable vault programs of each network that serves one (`docs/vault-abi3.md`, "Devnet deployment"): the
+ * program of new wallets first, then the earlier one, which runs transfers only and whose wallets keep working.
+ */
+const PROGRAMS = {
+    [DEVNET]: Object.freeze(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC', '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']),
+};
+/** The vault program of new wallets on a network, or null when the rail serves none there. */
+export const vaultProgram = (network) => PROGRAMS[canonicalNetwork(network) ?? '']?.[0] ?? null;
+/** Every vault program that the rail serves on a network, the program of new wallets first. */
+export const vaultPrograms = (network) => PROGRAMS[canonicalNetwork(network) ?? ''] ?? [];
+/** The tokenized vault program that the vault program calls for a deposit and a redeem: the Devnet test vault. */
+export const TEST_VAULT_PROGRAM = 'EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H';
+/**
+ * The tokenized vaults whose shares the close of a wallet of each vault program recovers first, in order: the vaults
+ * that the rail knows on the program's network (`networks::test_vault_states`). An earlier program has no shares.
+ */
+const SHARE_RECOVERY = {
+    '49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC': Object.freeze(['523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM']),
+};
+/** The tokenized vaults whose shares the close of a wallet of `program` recovers. */
+export const closeRecovers = (program) => SHARE_RECOVERY[program] ?? [];
+/** The share mint of the tokenized vault at `state`: `["shares", state]` under the test vault program. */
+export function shareMint(state) {
+    return programAddress([utf8('shares'), key(state)], TEST_VAULT_PROGRAM).address;
+}
+/** The most instructions of one owner step of a vault: a close with the recovery of three per known vault. */
+const MAX_BODY = 2 + 3 * Math.max(0, ...Object.values(SHARE_RECOVERY).map(states => states.length));
 /** The first seed of a state address. */
 const VAULT_SEED = utf8('allowit-vault-v3');
 /** The decimals of every mint that a vault holds. */
@@ -213,6 +237,20 @@ function stepInstructions(ids, step) {
             key(step.to);
             return [vault(concat([4], u64(step.amount)), ownerTransfer(step.to))];
         case 'close': return [
+            // The recovery of the shares of each known tokenized vault, whatever the ledger holds: the idempotent creation
+            // of the wallet's share account and of the owner's, both paid by the owner, then `RecoverShares` of the whole
+            // balance at execution (`u64::MAX`).
+            ...closeRecovers(ids.program).flatMap(state => {
+                const mint = shareMint(state);
+                const walletShares = associatedTokenAccount(ids.wallet, mint), ownerShares = associatedTokenAccount(ids.owner, mint);
+                return [
+                    { program: ASSOCIATED_TOKEN_PROGRAM, data: Uint8Array.of(1),
+                        accounts: [ws(ids.owner), w(walletShares), r(ids.wallet), r(mint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)] },
+                    { program: ASSOCIATED_TOKEN_PROGRAM, data: Uint8Array.of(1),
+                        accounts: [ws(ids.owner), w(ownerShares), r(ids.owner), r(mint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)] },
+                    vault(concat([8], u64(0xffffffffffffffffn)), [w(ids.wallet), ws(ids.owner), r(mint), w(walletShares), w(ownerShares), r(TOKEN_PROGRAM)]),
+                ];
+            }),
             // Open the owner's associated token account when it is not open: the idempotent creation.
             { program: ASSOCIATED_TOKEN_PROGRAM, data: Uint8Array.of(1),
                 accounts: [ws(ids.owner), w(ownerTokenAccount), r(ids.owner), r(ids.mint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)] },
@@ -238,12 +276,15 @@ function readStep(body, program) {
     if (body.length === 2 && first.program === program && first.data.length === 9 && first.data[0] === 4 && first.data.subarray(1).every(byte => byte === 0)
         && first.accounts.length === 6 && isDeposit(second))
         return { step: { kind: 'fund', amount: amountOf(second) }, mint: second.accounts[1].address };
-    if (body.length === 2 && first.program === ASSOCIATED_TOKEN_PROGRAM && second.program === program) {
-        const reader = new Reader(second.data);
-        if (reader.byte() !== 6 || first.accounts.length !== 6)
+    // A close is the owner's token account opened, then the vault's Close, after the recovery of the shares that the
+    // vault's program names, if any: the caller rebuilds the whole step, recovery included, and compares.
+    const [open, close] = body.slice(-2);
+    if (body.length >= 2 && open.program === ASSOCIATED_TOKEN_PROGRAM && close.program === program) {
+        const reader = new Reader(close.data);
+        if (reader.byte() !== 6 || open.accounts.length !== 6)
             return null;
         const at = readSigned(reader.take(4));
-        return reader.done ? { step: { kind: 'close', version: Number(BigInt.asUintN(32, at)) }, mint: first.accounts[3].address } : null;
+        return reader.done ? { step: { kind: 'close', version: Number(BigInt.asUintN(32, at)) }, mint: open.accounts[3].address } : null;
     }
     if (first.program !== program || body.length > 2)
         return null;
@@ -292,12 +333,21 @@ function readStep(body, program) {
  * makes exactly them from what was read: every account is then the vault's own, its token account or the owner's.
  */
 export function vaultStepOf(messageBytesIn, parsed, network, wallet, mint) {
+    // The step is of one of the network's vault programs: the one whose step its bytes are exactly.
+    for (const program of vaultPrograms(network)) {
+        const facts = stepOfProgram(messageBytesIn, parsed, network, program, wallet, mint);
+        if (facts)
+            return facts;
+    }
+    return null;
+}
+/** `vaultStepOf` for a vault of `program`. */
+function stepOfProgram(messageBytesIn, parsed, network, program, wallet, mint) {
     try {
-        const program = vaultProgram(network);
         const ixs = instructionsOf(parsed);
         const memo = ixs.at(-1), body = ixs.slice(0, -1);
-        if (!program || !address(wallet) || parsed.signers !== 1 || !memo || memo.program !== MEMO_PROGRAM || memo.accounts.length !== 0
-            || body.length === 0 || body.length > 2)
+        if (!address(wallet) || parsed.signers !== 1 || !memo || memo.program !== MEMO_PROGRAM || memo.accounts.length !== 0
+            || body.length === 0 || body.length > MAX_BODY)
             return null;
         const tag = new TextDecoder('utf-8', { fatal: true }).decode(memo.data);
         const read = readStep(body, program);
@@ -482,8 +532,11 @@ export function describeVaultStep(facts, network) {
             'A payment that was prepared before this step is refused by the wallet.'];
         // The vault moves tokens only to a token account that its owner owns; this page cannot read whose account it is.
         case 'withdraw': return [`Move ${tokens(step.amount)} ${symbol} from the wallet ${facts.wallet} to the token account ${step.to}. The wallet refuses an account that you do not own.`];
-        case 'close': return [`Close the wallet ${facts.wallet}: its whole balance moves to your token account ${facts.ownerTokenAccount}, and the deposits of its accounts return to you.`,
-            'If your token account is not open, this step opens it first and you pay its deposit.'];
+        case 'close': return [
+            ...closeRecovers(facts.program).map(state => `First every share that the wallet holds of the vault ${state} moves to your share account ${associatedTokenAccount(facts.owner, shareMint(state))}. This step opens that account and the wallet's share account if they are not open, and you pay their deposits; the wallet's emptied share account returns its deposit to you.`),
+            `Close the wallet ${facts.wallet}: its whole balance moves to your token account ${facts.ownerTokenAccount}, and the deposits of its accounts return to you.`,
+            'If your token account is not open, this step opens it first and you pay its deposit.'
+        ];
         case 'update_params': return [
             `Replace the rules of the wallet ${facts.wallet}. After this step its agent is ${step.agent} and its server is ${step.server}; what it recorded of earlier payments stays.`,
             'A payment that was prepared before this step is refused by the wallet.',
