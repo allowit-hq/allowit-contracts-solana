@@ -25,7 +25,7 @@ const ABI: u8 = 3;
 const USDC: i128 = 1_000_000;
 const VAULT_SEED: &[u8] = b"allowit-vault-v3";
 const TEST_VAULT: Pubkey = Pubkey::new_from_array([10; 32]);
-const DEVNET_VAULT: Pubkey = Pubkey::from_str_const("4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc");
+const DEVNET_VAULT: Pubkey = Pubkey::from_str_const("49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC");
 #[cfg(any(feature = "paper-transfer", feature = "destination-list"))]
 const DESTINATION: Pubkey = Pubkey::new_from_array([16; 32]);
 #[cfg(feature = "paper-transfer")]

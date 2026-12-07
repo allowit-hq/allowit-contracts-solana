@@ -307,24 +307,24 @@ gives other bytes. The Mollusk tests read the programs from `SBF_OUT_DIR`, else 
 request.
 
 ## Devnet deployment
-Deployed immutable (upgrade authority none) on 2026-11-25 from commit `a58bf18`:
+Deployed immutable (upgrade authority none) on 2026-12-08 from commit `305a5e3`, with VaultOp and RecoverShares:
 
 | Item | Value |
 | --- | --- |
 | Network | `solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1` (Devnet) |
-| Program ID | `4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc` |
-| ProgramData | `BrYLVC3kz3Yr2wG9LAQwQnCT8iJqP9WvwekLDWgtkoVC` |
-| Deployed in slot | 526234170, transaction `34r37DMSY66bdUQpMw6YoUe2nkthsuqnyp73NYmjAqZUAV5o4vD1MyZFTiaHEEgGdjPEbvL98RHx8kES5ujvHjvC` |
-| ELF | 190,032 bytes, SHA-256 `4d3dd61dad875131f39329c94e7e3165ac487be5c2322a40e82a4f1461eeea7b` |
-| Build | `scripts/build-sbf.sh` (section "Build") gives these bytes. The deployed file came from the same command outside the image, on Ubuntu 24.04 with cargo-build-sbf 4.5.0 and platform tools v1.57, and has the same SHA-256 |
+| Program ID | [`49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC`](https://explorer.solana.com/address/49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC?cluster=devnet) |
+| ProgramData | `7Rogp7R8YcYZMsxpj1g5z3FRhXEhs7FaPY3gpCNuhhm` |
+| Deployed in slot | 530604792, transaction [`3GbiaeLG…sexHV`](https://explorer.solana.com/tx/3GbiaeLGzh2cd9JkcS8mqdcbQyx3PFZQa3UAtQ6Mk7Z4cgDgq9GjqWBVQJnw18WQ1hyaXWwRwQM4rF7VRexsexHV?cluster=devnet) |
+| ELF | 210,800 bytes, SHA-256 `23e538ce9cb13da0aadadc3cfe920196bd8f742a0349d0d566a84186791b57e1` |
+| Build | `scripts/build-sbf.sh` (section "Build") in the pinned image gives these bytes; the deployed file is that build |
 
 `solana program dump` of the program ID gives the same SHA-256. To check the deployment, run
 `scripts/build-sbf.sh` on the commit and compare the printed SHA-256 with the one above. A change to the program
 is a new deployment under a new program ID.
 
-TODO: VaultOp and RecoverShares (instructions 7 and 8) are not in the program above. They need a new
-deployment, built with `scripts/build-sbf.sh`: record its program ID, ProgramData, slot, size and SHA-256 here,
-and in `crates/allowit-solana/src/vault.rs` (`DEVNET_PROGRAM`, `DEVNET_PROGRAM_SHA256`).
+The earlier program `4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc` (2026-11-25, commit `a58bf18`, SHA-256
+`4d3dd61d…ea7b`) runs transfers only; the rail no longer creates wallets of it. The check program of a Custom
+wallet accepts a vault state of the new program.
 
 ## Operations
 ABI 3 runs transfers (Execute) and, for a Simple or Standard wallet, a deposit into and a redeem from the Devnet

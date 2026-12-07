@@ -17,7 +17,7 @@ import { account } from './rpc.js';
 import { MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM } from './native-wallet.js';
 export const ASSOCIATED_TOKEN_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
 /** The immutable vault program of each network that serves one (`docs/vault-abi3.md`, "Devnet deployment"). */
-const PROGRAMS = { [DEVNET]: '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc' };
+const PROGRAMS = { [DEVNET]: '49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC' };
 /** The vault program of a network, or null when the rail serves none there. */
 export const vaultProgram = (network) => PROGRAMS[canonicalNetwork(network) ?? ''] ?? null;
 /** The first seed of a state address. */
