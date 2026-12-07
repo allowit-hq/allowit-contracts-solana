@@ -424,8 +424,8 @@ fn role_keys(roles: &[&str]) -> (KeySigner, Vec<KeySigner>) {
 /// The owner sets the wallet up with an allowance of 1 USDC, funds it with 0.3 USDC, gives the
 /// service's key SOL for its fees and opens the seller's token account. The agent and the server
 /// sign a payment of 0.1 USDC whose fee payer is the service's key. The service checks it,
-/// signs and sends it, and the seller's account gains 0.1 USDC. The test keeps what a host
-/// records before the signature leaves its key: the authorization of the check, the identity of
+/// signs and sends it, and the seller's account gains 0.1 USDC. The test takes from the
+/// settlement's answer what a host keeps of it: the authorization of the check, the identity of
 /// the signed message and the signature. A read by that record alone answers the settlement.
 /// The same request again is refused by the check, since the ledger took the payment once.
 ///
@@ -578,7 +578,7 @@ fn a_native_wallet_pays_a_seller_through_the_settlement_service_on_devnet() {
     let mut settled = SERVICE
         .settle(DEVNET, &endpoint, facilitator, &first, &limits)
         .unwrap();
-    // The host's record of the settlement, kept before the signature left its key.
+    // The record of the settlement, as a host keeps it.
     let transaction = settled.transaction.expect("a signed transaction");
     let signature = bs58::decode(settled.reply["transaction"].as_str().unwrap())
         .into_vec()

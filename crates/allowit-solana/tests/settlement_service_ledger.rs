@@ -399,11 +399,26 @@ fn a_lapse_is_stated_only_on_the_ledgers_own_evidence() {
     );
     assert_eq!(s.f.chain.0.lock().unwrap().submissions, submissions + 2);
     NEWER_THAN_FINAL.set(false);
+    // The history of the payer's token account: its oldest row is the wallet's setup.
+    let source: allowit_solana::native::Address = kept.authorization.payer.parse().unwrap();
+    let oldest = s.f.chain.0.lock().unwrap().named[&source][0];
     {
         let mut state = s.f.chain.0.lock().unwrap();
         state.height += 151;
         state.lose = false;
+        // The bound is 1,150 and the life of a blockhash 150 blocks, so the blockhash's block
+        // is at 1,000 or below. A history that begins at 960 does not reach back beyond the
+        // margin and the slack of the bound (1,150 - 32 - 16 - 150 = 952): a payment in a
+        // block below it could have run. That is no lapse.
+        state.heights.insert(oldest, 960);
     }
+    let short = s.observe(&request, &kept).unwrap();
+    assert_eq!(
+        (short.outcome, reason(&short)),
+        (Outcome::Pending, service::PENDING)
+    );
+    // A history that reaches back to 952 proves the absence.
+    s.f.chain.0.lock().unwrap().heights.insert(oldest, 952);
     // No bank accepts the blockhash any more, a finalized height is past the bound and the
     // signature has no status: the lapse, with its proof. Every read gives it again,
     // from a service that kept nothing.

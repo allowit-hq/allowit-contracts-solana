@@ -46,7 +46,13 @@
 //! that the transaction never ran ([`owner::Ledger::never_ran`]): no later block can take the
 //! transaction then, and none took it. The history is part of the proof because a node that
 //! keeps a short history answers no status for a payment that landed. A history that proves
-//! nothing, or that the node refuses, is no lapse: the answer stays pending. The reply carries
+//! nothing, or that the node refuses, is no lapse: the answer stays pending. So a payment that
+//! lapsed stays pending for as long as no node gives that proof, as when the payer's account
+//! has a long later history: the answer is never wrong, the payer can pay again with a new
+//! blockhash, and when the host gives up its own record of such a payment is the host's rule.
+//! The history must reach back to the block of the payment's blockhash, which the proof takes
+//! from the kept bound: a kept bound that is too high would ask for too short a history, so
+//! the proof trusts the host's record not to raise the bound. The reply carries
 //! the heights of the proof. A kept bound that is too low states nothing: a blockhash that is
 //! newer than the finalized bank is refused there and listed in the newest one. Every read
 //! first checks that the endpoint serves Solana Devnet: another network holds none of the
@@ -216,6 +222,10 @@ impl SettlementLedger for Rpc {
 /// processed banks of two forks differ by before one of them is finalized. A lapse is then
 /// proven a few seconds later, and never while the payment can land.
 pub const FORK_MARGIN_BLOCKS: u64 = 32;
+/// The blocks that the history of a lapse proof reaches back beyond the fork margin: the bound
+/// of a payment can also be above its exact last valid height by the blocks between the two
+/// reads that made it.
+pub const HISTORY_SLACK_BLOCKS: u64 = 16;
 /// The sysvar account that lists the ledger's recent blockhashes, newest first.
 const RECENT_BLOCKHASHES: &str = "SysvarRecentB1ockHashes11111111111111111111";
 
@@ -679,9 +689,18 @@ fn reconcile(ledger: &dyn SettlementLedger, kept: &Signed) -> Option<Settled> {
                     // No status is no proof: a node that keeps a short history answers none
                     // for a payment that landed. The payer's token account is in the payment,
                     // so its finalized history lists a payment that ran. A history that proves
-                    // nothing, or a read that fails, leaves the outcome unknown.
+                    // nothing, or a read that fails, leaves the outcome unknown. The history
+                    // must reach back to the block of the payment's blockhash. The bound is
+                    // above the exact last valid height by the fork margin and the blocks
+                    // between the reads that made it, so the history is asked for a height
+                    // below it: a lower one only asks for an older history.
                     ledger
-                        .never_ran(&kept.signature, &kept.source, kept.bound)
+                        .never_ran(
+                            &kept.signature,
+                            &kept.source,
+                            kept.bound
+                                .saturating_sub(FORK_MARGIN_BLOCKS + HISTORY_SLACK_BLOCKS),
+                        )
                         .unwrap_or(false)
                         .then(|| lapsed(kept, finalized_height))
                 }
