@@ -1290,14 +1290,16 @@ impl RuntimeProvider for Runtime {
             } else {
                 OperationOutcome::Failed
             },
-            // The server counts the debit; the fee is the server's own and is priced apart.
+            // The server counts the debit. The server's key pays the whole fee of the transaction
+            // and the wallet repays none of it, so the wallet is charged no fee.
             usage: None,
-            fee_units: u128::from(receipt.fee_lamports),
+            fee_units: 0,
             counted_gas: None,
             next_nonce: Some(accounting.nonce + u64::from(executed)),
             gas_carry: carry,
-            // The rail keeps no account of what its host bears yet, so it states nothing.
-            host_fee_units: None,
+            // The fee that the ledger debited from the server's key, also for a failed payment:
+            // the caller charges it to the request, apart from the wallet's limits.
+            host_fee_units: Some(u128::from(receipt.fee_lamports)),
         })
     }
 
@@ -1353,12 +1355,12 @@ impl RuntimeProvider for Runtime {
                 "The fee ceiling is outside what this wallet's payments can be signed with",
             ));
         }
+        // The server's key pays the fee and the wallet repays none of it: the fee ceiling bounds
+        // what the transaction may cost the server, and nothing of the wallet's spending.
         Ok(ExpenseBound {
-            gas_units: ceiling.gas_units,
+            gas_units: 0,
             conversion_units: 0,
-            spent_units: i128::from(units(*amount)?)
-                .checked_add(ceiling.gas_units)
-                .ok_or_else(|| Error::usage("The expense is out of range"))?,
+            spent_units: i128::from(units(*amount)?),
             max_fee_units: ceiling.max_fee_units,
             observed_height: ceiling.observed_height,
             day: ceiling.day,
