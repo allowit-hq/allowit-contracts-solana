@@ -208,6 +208,7 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
         finalized: BTreeMap::new(),
         named: BTreeMap::new(),
         programs,
+        heights: BTreeMap::new(),
     })));
     if created {
         let policy: StoredPolicy = config.stored_policy().unwrap();
