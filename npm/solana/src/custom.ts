@@ -31,6 +31,8 @@ const MAX_CODE = 390_000;
 const MAX_CHECK_STATE = 2_048, DIRECT_VALUES = 600, STAGED_PART = 760;
 /** The layout byte of a check state, and its bytes before the values: the layout, the vault, its creation slot, the length. */
 const CHECK_STATE_LAYOUT = 3, CHECK_STATE_HEAD = 43;
+/** The fewest bytes of a check state after the values: the kept state's length and its count of keys, both `u16`. */
+const KEPT_MIN = 4;
 /** The bytes of a staging account before the values: the vault's creation slot, the id, the whole length and the written length. */
 const STAGING_HEAD = 44;
 const OWNER_TAG = /^allowit:owner:[0-9a-f]{64}$/;
@@ -356,7 +358,10 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
   switch (step.kind) {
     case 'create_wallet':
       // Values that no check state holds are refused before the creation pays anything: the values come after it.
-      if (stored && CHECK_STATE_HEAD + stored.length + 2 > MAX_CHECK_STATE) return false;
+      // The check state holds the head, the values, the kept state's length and at least its count of keys; the room
+      // of the keys themselves follows from the policy source, which this element does not read, and the rail's own
+      // preparation and the owner's Rust client check the whole size.
+      if (stored && CHECK_STATE_HEAD + stored.length + KEPT_MIN > MAX_CHECK_STATE) return false;
       // The vault refuses an owner that is also its agent or its server, and one key in both roles.
       return action === 'create_wallet' && step.agent !== facts.owner && step.server !== facts.owner && step.agent !== step.server
         && step.agent === installation.agent && step.server === installation.server

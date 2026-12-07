@@ -121,6 +121,15 @@ test('values that do not fit one instruction are held part by part and by the id
   // Values that no check state holds: the creation is not signed.
   const huge = {...custom.params, note: {Str: 'n'.repeat(2_048)}};
   assert.equal(made(facts(0).step, 'create_wallet', {...expected, params: huge}), false);
+  // At the bound: the head, the values and the kept state's length and count fill 2,048 bytes exactly; one byte
+  // more is refused.
+  const sized = length => {
+    const base = storedValues({note: {Str: ''}}).length;
+    return {note: {Str: 'n'.repeat(length - base)}};
+  };
+  assert.equal(storedValues(sized(2_048 - 43 - 4)).length, 2_048 - 43 - 4);
+  assert.equal(made(facts(0).step, 'create_wallet', {...expected, params: sized(2_048 - 43 - 4)}), true);
+  assert.equal(made(facts(0).step, 'create_wallet', {...expected, params: sized(2_048 - 43 - 3)}), false);
   assert.equal(made(facts(0).step, 'create_wallet', expected), true);
   // The reviewed values are others.
   assert.equal(made(part(0, 760), 'create_wallet', reviewed), false);
