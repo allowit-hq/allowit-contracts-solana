@@ -16,8 +16,14 @@ multisig of the agent and the server, two of two. No Allowit program runs. Simpl
 run the vault program [`programs/vault`](programs/vault) (ABI 3), described with its build and its Devnet
 deployment in [`docs/vault-abi3.md`](docs/vault-abi3.md); [`sbf-tests`](sbf-tests) tests it with Mollusk.
 
-The server's runtime checks, sends and looks up an owner-signed step. It does not run a step through a journal:
-Core's `run_owner_step` answers "unsupported" on this rail, reads and writes no journal and sends nothing.
+The server's runtime runs an owner-signed step in passes through the caller's journal (Core's `run_owner_step`):
+a pass records the step as possibly sent before the bytes leave, sends it and reads its receipt. At its send cutoff a
+step that never left is refused for good, and one that possibly left is closed and never sent again; before its
+cutoff every pass sends the same signed bytes again. A closed step ends by its receipt. With no status of its
+signature at a finalized height past its blockhash it can no longer run: it lapsed when the owner's finalized
+history proves that it never ran, and it ended without a result when that history proves nothing. A read that
+fails is an uncertain error, and a call that got no answer keeps its code. A wallet of this rail has no lifetime on
+its network that runs out, so a pass gives no notice.
 
 The earlier implementation is in the Git history, last at commit
 [`fd44e94`](https://github.com/allowit-hq/allowit-contracts-solana/tree/fd44e94379560ef242e2d214c0d9832d41ec02cd):

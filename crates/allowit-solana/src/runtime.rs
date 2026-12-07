@@ -36,6 +36,8 @@ use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+mod owner_pass;
+
 type Retain<'a, T> = Box<dyn FnOnce(&T) -> Result<()> + 'a>;
 
 /// The longest life of a prepared payment or owner step, in seconds: one blockhash.
@@ -1185,6 +1187,18 @@ impl RuntimeProvider for Runtime {
         self.validate_owner_signed(p, on, now)?;
         let (_, wire, signature) = self.owner_doc(p)?;
         self.send(&wire, &signature)
+    }
+
+    /// One pass of an owner-signed step through the caller's journal: the order of a pass and
+    /// the rail's record are in the module `owner_pass`.
+    fn run_owner_step(
+        &self,
+        journal: &mut dyn allowit_core::vendor::runtime::OwnerStepJournal,
+        p: &OwnerSigned,
+        on: Option<&Installation>,
+        now: u64,
+    ) -> Result<allowit_core::vendor::runtime::OwnerStepPass> {
+        self.owner_pass(journal, p, on, now)
     }
 
     fn owner_status(&self, p: &OwnerSigned) -> Result<Status> {

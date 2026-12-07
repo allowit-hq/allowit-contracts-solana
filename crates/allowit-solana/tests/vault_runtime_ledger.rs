@@ -203,6 +203,7 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
         svm,
         height: 1_000,
         lose: false,
+        unread: None,
         submissions: 0,
         finalized: BTreeMap::new(),
         named: BTreeMap::new(),
@@ -645,6 +646,46 @@ fn owner_step(f: &VaultFixture, packet: &OwnerPacket) -> Status {
         .receipt_info(&receipt.0)
         .unwrap()
         .status
+}
+
+/// An owner step of a vault runs in passes through the caller's journal as a Native wallet's
+/// does: it is the same signed transaction of the owner. The first pass records and sends it,
+/// and the next one reads its receipt.
+#[test]
+fn an_owner_step_of_a_vault_runs_in_passes_through_the_journal() {
+    use allowit_core::vendor::runtime::{OwnerStepJournal, OwnerStepState};
+    struct Kept(Option<Vec<u8>>);
+    impl OwnerStepJournal for Kept {
+        fn load(&self) -> Result<Option<Vec<u8>>> {
+            Ok(self.0.clone())
+        }
+        fn save(&mut self, record: &[u8]) -> Result<()> {
+            self.0 = Some(record.to_vec());
+            Ok(())
+        }
+    }
+    let f = vault_fixture(10 * TOKEN);
+    let i = f.installed();
+    let pause = f
+        .runtime
+        .prepare_owner(&i, OwnerAction::SetPause { paused: true }, 10_000, NOW)
+        .unwrap();
+    let signed = owner_signs(&f, &pause);
+    let mut journal = Kept(None);
+    let before = f.chain.0.lock().unwrap().submissions;
+    let first = f
+        .runtime
+        .run_owner_step(&mut journal, &signed, Some(&i), NOW)
+        .unwrap();
+    assert!(matches!(first.state, OwnerStepState::Pending));
+    assert_eq!(f.chain.0.lock().unwrap().submissions, before + 1);
+    let settled = f
+        .runtime
+        .run_owner_step(&mut journal, &signed, Some(&i), NOW + 1)
+        .unwrap();
+    assert!(matches!(settled.state, OwnerStepState::Settled(_)));
+    assert_eq!(f.chain.0.lock().unwrap().submissions, before + 1);
+    assert!(f.state().paused);
 }
 
 const STANDARD_SOURCE: &str = "use allowit::prelude::*;

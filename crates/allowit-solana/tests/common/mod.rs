@@ -66,6 +66,9 @@ pub struct State {
     pub svm: LiteSVM,
     pub height: u64,
     pub lose: bool,
+    /// The code of the error that every read of a transaction answers with, for a ledger that
+    /// cannot be read.
+    pub unread: Option<i32>,
     pub submissions: usize,
     pub finalized: BTreeMap<[u8; 64], Finalized>,
     /// Each account's finalized transactions, in the order the ledger took them.
@@ -75,6 +78,19 @@ pub struct State {
     pub programs: BTreeMap<Address, Option<allowit_solana::runtime::Program>>,
     /// The block height at which the ledger took each finalized transaction.
     pub heights: BTreeMap<[u8; 64], u64>,
+}
+impl State {
+    /// The answer of a read of a transaction: the stated error of a ledger that cannot be read.
+    fn read(&self) -> Result<()> {
+        match self.unread {
+            None => Ok(()),
+            Some(code) => {
+                let mut failed = Error::usage("The node gave no answer");
+                failed.code = code;
+                Err(failed)
+            }
+        }
+    }
 }
 pub struct Svm(pub Mutex<State>);
 impl Ledger for Svm {
@@ -159,6 +175,7 @@ impl Ledger for Svm {
     }
     fn observe(&self, signature: &[u8; 64]) -> Result<Observation> {
         let state = self.0.lock().unwrap();
+        state.read()?;
         Ok(Observation {
             status: match state.finalized.get(signature) {
                 None => owner::Status::Unknown,
@@ -179,6 +196,7 @@ impl Ledger for Svm {
         last_valid_height: u64,
     ) -> Result<bool> {
         let state = self.0.lock().unwrap();
+        state.read()?;
         let floor = last_valid_height.saturating_sub(owner::BLOCKHASH_LIFE_BLOCKS);
         Ok(state.named.get(account).is_some_and(|listed| {
             !listed.contains(signature)
@@ -190,7 +208,9 @@ impl Ledger for Svm {
 }
 impl Receipts for Svm {
     fn transaction(&self, signature: &[u8; 64]) -> Result<Option<Finalized>> {
-        Ok(self.0.lock().unwrap().finalized.get(signature).cloned())
+        let state = self.0.lock().unwrap();
+        state.read()?;
+        Ok(state.finalized.get(signature).cloned())
     }
 }
 impl Chain for Svm {
@@ -294,6 +314,7 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
         svm,
         height: 1_000,
         lose: false,
+        unread: None,
         submissions: 0,
         finalized: BTreeMap::new(),
         named: BTreeMap::new(),
