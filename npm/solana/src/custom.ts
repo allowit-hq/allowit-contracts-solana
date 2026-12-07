@@ -31,8 +31,8 @@ const MAX_CODE = 390_000;
 const MAX_CHECK_STATE = 2_048, DIRECT_VALUES = 600, STAGED_PART = 760;
 /** The layout byte of a check state, and its bytes before the values: the layout, the vault, its creation slot, the length. */
 const CHECK_STATE_LAYOUT = 3, CHECK_STATE_HEAD = 43;
-/** The bytes of a staging account before the values: the id, the whole length and the written length. */
-const STAGING_HEAD = 36;
+/** The bytes of a staging account before the values: the vault's creation slot, the id, the whole length and the written length. */
+const STAGING_HEAD = 44;
 const OWNER_TAG = /^allowit:owner:[0-9a-f]{64}$/;
 const CUSTOM_KIND = 3;
 
@@ -129,18 +129,23 @@ export interface Deployment {
 }
 /** How a step writes the owner's values: with the one instruction, or by the commit of the staging of `id`. */
 export type ValuesWrite = {values: Uint8Array} | {commit: string};
-/** What one step of a Custom wallet does. `funding` is the lamports that the owner sends to the account that the step writes. */
+/**
+ * What one step of a Custom wallet does. `funding` is the lamports that the owner sends to the account that the step
+ * writes. `created` is the slot of the vault's creation that an instruction of the check program names: the program
+ * refuses it for a vault of another creation, so a step that was signed for a wallet writes nothing to a wallet that
+ * is created again at its address.
+ */
 export type CustomStep =
   /** Create the vault, with the deployment of its check program before it when the ledger does not hold the program. */
   | {kind: 'create_wallet'; instance: string; agent: string; server: string; sourceHash: string; deposit: bigint; deployment: Deployment | null}
   /** Write the owner's values to the check state with one instruction. */
-  | {kind: 'write_values'; funding: bigint; values: Uint8Array}
+  | {kind: 'write_values'; funding: bigint; created: bigint; values: Uint8Array}
   /** Stage a part of the values in the staging account. */
-  | {kind: 'stage_values'; funding: bigint; id: string; total: number; offset: number; part: Uint8Array}
+  | {kind: 'stage_values'; funding: bigint; created: bigint; id: string; total: number; offset: number; part: Uint8Array}
   /** Commit the staged values of `id` to the check state. */
-  | {kind: 'commit_values'; funding: bigint; id: string}
+  | {kind: 'commit_values'; funding: bigint; created: bigint; id: string}
   /** Move the vault to `version` and write the values in the same transaction. */
-  | {kind: 'update_params'; version: number; agent: string; server: string; sourceHash: string; funding: bigint; write: ValuesWrite};
+  | {kind: 'update_params'; version: number; agent: string; server: string; sourceHash: string; funding: bigint; created: bigint; write: ValuesWrite};
 
 /** The wallet that a step acts on: the vault program, the state address, the owner, the mint and the check program. */
 export interface CustomIds {program: string; wallet: string; owner: string; mint: string; checkProgram: string}
@@ -156,9 +161,9 @@ function stepInstructions(ids: CustomIds, step: CustomStep): Instruction[] {
   const checkState = checkStateOf(ids.wallet, ids.checkProgram), staging = checkStagingOf(ids.wallet, ids.checkProgram);
   const check = (data: Uint8Array, accounts: AccountMeta[]): Instruction => ({program: ids.checkProgram, accounts, data});
   const funded = (to: string, lamports: bigint, ixs: Instruction[]) => lamports === 0n ? ixs : [transfer(ids.owner, to, lamports), ...ixs];
-  const write = (how: ValuesWrite): Instruction => 'values' in how
-    ? check(concat([0], how.values), [r(ids.wallet), ws(ids.owner), w(checkState), r(SYSTEM_PROGRAM)])
-    : check(concat([2], hash32(how.commit)), [r(ids.wallet), ws(ids.owner), w(checkState), r(SYSTEM_PROGRAM), w(staging)]);
+  const write = (created: bigint, how: ValuesWrite): Instruction => 'values' in how
+    ? check(concat([0], u64(created), how.values), [r(ids.wallet), ws(ids.owner), w(checkState), r(SYSTEM_PROGRAM)])
+    : check(concat([2], u64(created), hash32(how.commit)), [r(ids.wallet), ws(ids.owner), w(checkState), r(SYSTEM_PROGRAM), w(staging)]);
   switch (step.kind) {
     case 'create_wallet': {
       const instance = hash32(step.instance);
@@ -189,16 +194,16 @@ function stepInstructions(ids: CustomIds, step: CustomStep): Instruction[] {
       }
       return ixs;
     }
-    case 'write_values': return funded(checkState, step.funding, [write({values: step.values})]);
+    case 'write_values': return funded(checkState, step.funding, [write(step.created, {values: step.values})]);
     case 'stage_values': return funded(staging, step.funding, [
-      check(concat([1], hash32(step.id), u16(step.total), u16(step.offset), step.part), [r(ids.wallet), ws(ids.owner), w(staging), r(SYSTEM_PROGRAM)])]);
-    case 'commit_values': return funded(checkState, step.funding, [write({commit: step.id})]);
+      check(concat([1], u64(step.created), hash32(step.id), u16(step.total), u16(step.offset), step.part), [r(ids.wallet), ws(ids.owner), w(staging), r(SYSTEM_PROGRAM)])]);
+    case 'commit_values': return funded(checkState, step.funding, [write(step.created, {commit: step.id})]);
     case 'update_params': {
       if (!Number.isInteger(step.version) || step.version < 0 || step.version > 0xffff_ffff) throw new Error('The version is out of range.');
       return funded(checkState, step.funding, [
         {program: ids.program, accounts: [w(ids.wallet), ws(ids.owner), r(SYSTEM_PROGRAM)],
           data: concat([5], u32(step.version), key(step.agent), key(step.server), customPolicy(step.sourceHash, ids.checkProgram))},
-        write(step.write)]);
+        write(step.created, step.write)]);
     }
   }
 }
@@ -210,10 +215,12 @@ export function customStepMessage(ids: CustomIds, step: CustomStep, tag: string,
 }
 
 const isTransfer = (ix: Instruction | undefined): ix is Instruction => !!ix && ix.program === SYSTEM_PROGRAM && ix.data.length === 12 && readU32(ix.data, 0) === 2 && ix.accounts.length === 2;
-/** How an instruction of a check program writes the values, or null: the one write (0) or the commit (2). */
-function writeOf(ix: Instruction): ValuesWrite | null {
-  if (ix.data[0] === 0) return {values: ix.data.subarray(1)};
-  return ix.data[0] === 2 && ix.data.length === 33 ? {commit: hex(ix.data.subarray(1))} : null;
+/** How an instruction of a check program writes the values, and the creation slot that it names, or null: the one write (0) or the commit (2). */
+function writeOf(ix: Instruction): {created: bigint; write: ValuesWrite} | null {
+  if (ix.data.length < 9) return null;
+  const created = readU64(ix.data, 1);
+  if (ix.data[0] === 0) return {created, write: {values: ix.data.subarray(9)}};
+  return ix.data[0] === 2 && ix.data.length === 41 ? {created, write: {commit: hex(ix.data.subarray(9))}} : null;
 }
 /** The stored policy of a Custom vault at `reader`: its source hash and its check program, with no rule and no value. */
 function readCustomPolicy(reader: Reader): {sourceHash: string; checkProgram: string} | null {
@@ -250,18 +257,20 @@ function readStep(body: Instruction[], program: string): {step: CustomStep; chec
   if (rest.length === 2 && rest[0].program === program && rest[0].data[0] === 5) {
     const reader = new Reader(rest[0].data.subarray(1));
     const version = readU32(reader.take(4), 0), agent = base58(reader.take(32)), server = base58(reader.take(32)), policy = readCustomPolicy(reader);
-    const write = writeOf(rest[1]);
-    return policy && write && rest[1].program === policy.checkProgram
-      ? {step: {kind: 'update_params', version, agent, server, sourceHash: policy.sourceHash, funding, write}, checkProgram: policy.checkProgram, mint: null} : null;
+    const named = writeOf(rest[1]);
+    return policy && named && rest[1].program === policy.checkProgram
+      ? {step: {kind: 'update_params', version, agent, server, sourceHash: policy.sourceHash, funding, created: named.created, write: named.write}, checkProgram: policy.checkProgram, mint: null} : null;
   }
   if (rest.length !== 1 || rest[0].program === program) return null;
-  const [ix] = rest, write = writeOf(ix);
+  const [ix] = rest;
   if (ix.data[0] === 1 && ix.data.length > 1 + STAGING_HEAD) {
-    const total = ix.data[33] | ix.data[34] << 8, offset = ix.data[35] | ix.data[36] << 8;
-    return {step: {kind: 'stage_values', funding, id: hex(ix.data.subarray(1, 33)), total, offset, part: ix.data.subarray(37)}, checkProgram: ix.program, mint: null};
+    const total = ix.data[41] | ix.data[42] << 8, offset = ix.data[43] | ix.data[44] << 8;
+    return {step: {kind: 'stage_values', funding, created: readU64(ix.data, 1), id: hex(ix.data.subarray(9, 41)), total, offset, part: ix.data.subarray(45)}, checkProgram: ix.program, mint: null};
   }
-  if (!write) return null;
-  return {step: 'values' in write ? {kind: 'write_values', funding, values: write.values} : {kind: 'commit_values', funding, id: write.commit}, checkProgram: ix.program, mint: null};
+  const named = writeOf(ix);
+  if (!named) return null;
+  const {created, write} = named;
+  return {step: 'values' in write ? {kind: 'write_values', funding, created, values: write.values} : {kind: 'commit_values', funding, created, id: write.commit}, checkProgram: ix.program, mint: null};
 }
 
 /**
@@ -384,7 +393,9 @@ async function wholeAccount(network: string, at: string, send?: Send): Promise<A
  * with the agent and the server of the installation, at the version before an update's. A transaction of the
  * creation that writes or stages values (`action` is `create_wallet`) is signed only while the check state holds no
  * values: with values there it would replace them without moving the vault's version, so a payment that was
- * prepared with the earlier values would run with the new ones. A part under `stage_params` needs those values. The
+ * prepared with the earlier values would run with the new ones. A part under `stage_params` and an update need those
+ * values. Every step after the creation names the slot of the vault's creation, and is signed only for the vault that
+ * the network holds now: the check state and the staging account of a vault that its owner closed are not its own. The
  * lamports that a step sends to the staging account are at most the deposit that the network asks for an account of
  * the staged values. The lamports that a step sends to the check state are at most the deposit of an account of
  * 2,048 bytes, the most that a check state takes: the step does not say how long the wallet's check state is.
@@ -422,7 +433,9 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
   if (at(104) !== facts.mint) return 'This wallet holds another token than this step names.';
   if (at(40) !== installation.agent || at(72) !== installation.server) return 'The agent or the server of this wallet on the network differs from the ones shown.';
   if (step.kind === 'update_params' && step.version !== readU32(state.data, 4) + 1) return 'This step was prepared for another state of the wallet than the network holds now.';
-  if (step.kind !== 'update_params') {
+  // The check program takes the step only for the vault of the creation that the step names.
+  if (step.created !== readU64(state.data, 168)) return 'This step was prepared for another creation of this wallet than the network holds now.';
+  {
     // The check state is an account of the check program once the owner's values are written.
     // It names the vault and the slot of the vault's creation (layout 3: the layout byte, the
     // vault's address, the slot). The check state of a vault at this address that its owner
@@ -431,8 +444,9 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
     const written = !!values && values.owner === facts.checkProgram && values.data.length >= CHECK_STATE_HEAD
       && values.data[0] === CHECK_STATE_LAYOUT && base58(values.data.subarray(1, 33)) === facts.wallet
       && equal(values.data.subarray(33, 41), state.data.subarray(168, 176));
-    if (action === 'create_wallet' && written) return 'This wallet has its values already: they change only by an update.';
-    if (action !== 'create_wallet' && !written) return 'The creation of this wallet is not complete: it has no values to update yet.';
+    // An update needs them as a part under `stage_params` does: before the creation's own write there is nothing to update.
+    if (step.kind !== 'update_params' && action === 'create_wallet' && written) return 'This wallet has its values already: they change only by an update.';
+    if ((step.kind === 'update_params' || action !== 'create_wallet') && !written) return 'The creation of this wallet is not complete: it has no values to update yet.';
   }
   // The owner's lamports stay in the account that the step writes: no more of them than the account's deposit.
   const stores = step.kind === 'stage_values' ? STAGING_HEAD + step.total : MAX_CHECK_STATE;

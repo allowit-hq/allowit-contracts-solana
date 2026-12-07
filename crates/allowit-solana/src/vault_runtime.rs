@@ -276,7 +276,9 @@ impl Runtime {
     }
 
     fn check_state_unread() -> Error {
-        Error::config("The wallet's check state is not in the form that its check program writes")
+        Error::config(
+            "The wallet's check state is not in the form that a check program of this build writes. A wallet of an earlier build is not served: its owner closes it and creates it again",
+        )
     }
 
     /// The policy's own state of a Custom wallet as the ledger holds it in the wallet's check
@@ -863,6 +865,14 @@ impl Runtime {
         let values = vault::check_values(&config.params)?;
         let roles = config.roles()?;
         let check_state = vault.check_state();
+        // Every instruction names the creation of the vault as the ledger holds it now: one
+        // that the owner signs for this wallet writes nothing to a wallet that is created
+        // again at its address, and a staging of a closed wallet is not continued.
+        let created = self
+            .vault_held(config)?
+            .ok_or_else(|| Error::usage("The wallet is not on the ledger yet"))?
+            .state
+            .created_slot;
         // Refused before anything is staged: values that the check state cannot hold.
         vault::check_state_len(&config.policy_source, values.len())?;
         if values.len() > vault::DIRECT_VALUES {
@@ -877,10 +887,13 @@ impl Runtime {
             let written = held
                 .as_ref()
                 .and_then(|account| vault::staged(&account.data))
-                .filter(|(of, len, part)| {
-                    *of == id && *len == values.len() && values.starts_with(part)
+                .filter(|(slot, of, len, part)| {
+                    *slot == created
+                        && *of == id
+                        && *len == values.len()
+                        && values.starts_with(part)
                 })
-                .map_or(0, |(_, _, part)| part.len());
+                .map_or(0, |(_, _, _, part)| part.len());
             if written < values.len() {
                 let end = values.len().min(written + vault::STAGED_PART);
                 let mut ixs = Vec::new();
@@ -897,6 +910,7 @@ impl Runtime {
                     }
                 }
                 ixs.push(vault.stage_check_values(
+                    created,
                     &id,
                     total,
                     u16::try_from(written).expect("less than the whole length"),
@@ -921,9 +935,9 @@ impl Runtime {
             ));
         }
         ixs.push(if values.len() > vault::DIRECT_VALUES {
-            vault.commit_check_values(&vault::staging_id(&values))
+            vault.commit_check_values(created, &vault::staging_id(&values))
         } else {
-            vault.set_check_values(&values)
+            vault.set_check_values(created, &values)
         });
         Ok(ixs)
     }

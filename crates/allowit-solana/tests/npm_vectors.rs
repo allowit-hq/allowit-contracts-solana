@@ -253,6 +253,8 @@ fn vectors() -> Value {
     let lamports = allowit_solana::loader::transfer;
     let create_custom = || create(WalletKind::Custom, &custom);
     let update_custom = || held.update_policy(5, &address(&agent), &address(&server), &custom);
+    // The slot of the vault's creation, which every instruction of the check program names.
+    const CREATED: u64 = 0x0102_0304_0506;
     let custom_steps = vec![
         step(
             "create_wallet",
@@ -275,42 +277,42 @@ fn vectors() -> Value {
             "create_wallet",
             vec![
                 lamports(&held.owner, &held.check_state(), 1_500_000),
-                held.set_check_values(&stored),
+                held.set_check_values(CREATED, &stored),
             ],
         ),
         step(
             "create_wallet",
             vec![
                 lamports(&held.owner, &held.check_staging(), 2_000_000),
-                held.stage_check_values(&id, total, 0, &stored[..half]),
+                held.stage_check_values(CREATED, &id, total, 0, &stored[..half]),
             ],
         ),
         step(
             "create_wallet",
-            vec![held.stage_check_values(&id, total, half as u16, &stored[half..])],
+            vec![held.stage_check_values(CREATED, &id, total, half as u16, &stored[half..])],
         ),
         step(
             "create_wallet",
             vec![
                 lamports(&held.owner, &held.check_state(), 1_500_000),
-                held.commit_check_values(&id),
+                held.commit_check_values(CREATED, &id),
             ],
         ),
         step(
             "update_params",
-            vec![update_custom(), held.set_check_values(&stored)],
+            vec![update_custom(), held.set_check_values(CREATED, &stored)],
         ),
         step(
             "update_params",
             vec![
                 lamports(&held.owner, &held.check_state(), 7),
                 update_custom(),
-                held.commit_check_values(&id),
+                held.commit_check_values(CREATED, &id),
             ],
         ),
         step(
             "stage_params",
-            vec![held.stage_check_values(&id, total, half as u16, &stored[half..])],
+            vec![held.stage_check_values(CREATED, &id, total, half as u16, &stored[half..])],
         ),
     ];
     json!({

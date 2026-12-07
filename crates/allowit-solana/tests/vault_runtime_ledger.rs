@@ -1222,7 +1222,7 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
     // Only the wallet's owner writes the values. The server's key is refused, as the vault's
     // owner and under its own name; so are bytes that are not the stored form of values.
     let first = vault::check_values(&f.config.params).unwrap();
-    let write = f.vault.set_check_values(&first);
+    let write = f.vault.set_check_values(f.state().created_slot, &first);
     let mut by_server = write.clone();
     by_server.accounts[1] = AccountMeta::new(address(&f.server), true);
     assert!(!funded(by_server, first.len(), &f.server));
@@ -1230,7 +1230,8 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
     unsigned.accounts[1] = AccountMeta::new_readonly(address(&f.owner), false);
     assert!(!funded(unsigned, first.len(), &f.server));
     assert!(!funded(
-        f.vault.set_check_values(&[1, 0, 1, b'a', 9]),
+        f.vault
+            .set_check_values(f.state().created_slot, &[1, 0, 1, b'a', 9]),
         5,
         &f.owner
     ));
@@ -1298,7 +1299,7 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
                 .unwrap()
                 + 1_000_000,
         )];
-        ixs.push(f.vault.set_check_values(&first));
+        ixs.push(f.vault.set_check_values(f.state().created_slot, &first));
         ixs.push(Instruction::new_with_bytes(
             allowit_solana::native::MEMO_PROGRAM,
             format!("allowit:owner:{}", "0".repeat(64)).as_bytes(),
@@ -2981,6 +2982,7 @@ fn a_stopped_staging_goes_on_and_other_values_start_it_again() {
         assert_eq!(
             vault::staged(&staged.data),
             Some((
+                d.f.state().created_slot,
                 vault::staging_id(&stored),
                 stored.len(),
                 &stored[..vault::STAGED_PART]
@@ -3054,13 +3056,18 @@ fn the_check_program_takes_staged_values_only_whole_and_only_from_the_owner() {
     // Another id: the one of other values of the same length.
     let other_id = vault::staging_id(&stored.iter().rev().copied().collect::<Vec<_>>());
     let stage_of = |id: &[u8; 32], offset: usize, end: usize| {
-        f.vault
-            .stage_check_values(id, total, offset as u16, &stored[offset..end])
+        f.vault.stage_check_values(
+            f.state().created_slot,
+            id,
+            total,
+            offset as u16,
+            &stored[offset..end],
+        )
     };
     let stage = |offset: usize, end: usize| stage_of(&id, offset, end);
     let staged_now = || {
         account_on_the_ledger(&f, &staging).and_then(|held| {
-            vault::staged(&held.data).map(|(of, len, part)| {
+            vault::staged(&held.data).map(|(_, of, len, part)| {
                 assert_eq!(of, id);
                 (len, part.to_vec())
             })
@@ -3082,8 +3089,8 @@ fn the_check_program_takes_staged_values_only_whole_and_only_from_the_owner() {
         &f.owner
     ));
     let mut long = stage(0, half);
-    // The whole length follows the first byte and the id.
-    long.data[33..35].copy_from_slice(&((half - 1) as u16).to_le_bytes());
+    // The whole length follows the first byte, the creation slot and the id.
+    long.data[41..43].copy_from_slice(&((half - 1) as u16).to_le_bytes());
     assert!(!try_send(
         &f.chain,
         &[fund_staging(&f.owner), long],
@@ -3099,7 +3106,12 @@ fn the_check_program_takes_staged_values_only_whole_and_only_from_the_owner() {
     assert_eq!(staged_now(), Some((stored.len(), stored[..half].to_vec())));
     // Nothing is committed before the staging is whole, and a part that leaves a gap is
     // refused.
-    let commit_of = |id: &[u8; 32]| vec![fund_state(&f.owner), f.vault.commit_check_values(id)];
+    let commit_of = |id: &[u8; 32]| {
+        vec![
+            fund_state(&f.owner),
+            f.vault.commit_check_values(f.state().created_slot, id),
+        ]
+    };
     let commit = || commit_of(&id);
     assert!(!try_send(&f.chain, &commit(), &f.owner));
     // A part of another id continues no staging of this one.
@@ -3404,16 +3416,20 @@ fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
                 (0, vault::STAGED_PART),
                 (vault::STAGED_PART, abandoned.len()),
             ] {
-                let part =
-                    f.vault
-                        .stage_check_values(&id, total, from as u16, &abandoned[from..to]);
+                let part = f.vault.stage_check_values(
+                    f.state().created_slot,
+                    &id,
+                    total,
+                    from as u16,
+                    &abandoned[from..to],
+                );
                 assert!(try_send(&f.chain, &[part], &f.owner));
             }
             let signed = owner_signs(&f, &step);
             let _ = f.runtime.broadcast_owner(&signed, None, NOW);
             assert_eq!(
                 account_on_the_ledger(&f, &f.vault.check_staging())
-                    .and_then(|held| vault::staged(&held.data).map(|(of, _, _)| of)),
+                    .and_then(|held| vault::staged(&held.data).map(|(_, of, _, _)| of)),
                 Some(id)
             );
             assert_eq!(f.state().version, 0);
@@ -3515,13 +3531,15 @@ fn a_wallet_created_again_does_not_keep_the_closed_wallets_check_state() {
                 NOW,
             )
             .unwrap();
+        let created = f.state().created_slot;
         assert_eq!(owner_step(f, &close), Status::Confirmed);
         assert!(account_on_the_ledger(f, &f.vault.state()).is_none());
-        assert!(account_on_the_ledger(f, &f.vault.check_state()).is_some());
+        let left = account_on_the_ledger(f, &f.vault.check_state()).unwrap();
         // Without the vault the wallet is not present.
         assert!(!f.runtime.resources(&server.i).unwrap().wallet_present);
-        old
+        (old, created, left)
     };
+    let (old, old_slot, left) = old;
     {
         let mut state = d.f.chain.0.lock().unwrap();
         let slot = state.svm.get_sysvar::<solana_clock::Clock>().slot;
@@ -3546,7 +3564,70 @@ fn a_wallet_created_again_does_not_keep_the_closed_wallets_check_state() {
     assert_eq!(done["installed"], true);
     // The vault's creation, with no deployment (the program is there), and the values.
     assert_eq!(key.signed(), 2);
-    assert_eq!(values_on_the_ledger(f), Some(new));
+    assert_eq!(values_on_the_ledger(f), Some(new.clone()));
     assert!(vault::kept_state(&kept_bytes(f)).unwrap().is_empty());
     assert!(f.runtime.resources(&server.i).unwrap().wallet_present);
+
+    // What the owner signed for the closed wallet writes nothing to this one: the check program
+    // takes an instruction only for the vault of the creation that the instruction names.
+    assert_ne!(f.state().created_slot, old_slot);
+    let staging = f.vault.check_staging();
+    let fund = allowit_solana::loader::transfer(
+        &address(&f.owner),
+        &staging,
+        f.chain
+            .deposit((vault::CHECK_STAGING_HEAD + old.len()) as u64)
+            .unwrap(),
+    );
+    let id = vault::staging_id(&old);
+    for late in [
+        vec![f.vault.set_check_values(old_slot, &old)],
+        vec![
+            fund,
+            f.vault
+                .stage_check_values(old_slot, &id, old.len() as u16, 0, &old),
+        ],
+        vec![f.vault.commit_check_values(old_slot, &id)],
+    ] {
+        assert!(!try_send(&f.chain, &late, &f.owner));
+    }
+    assert_eq!(values_on_the_ledger(f), Some(new.clone()));
+    assert!(account_on_the_ledger(f, &staging).is_none());
+
+    // On the ledger itself the check state of the closed wallet is not this wallet's: a
+    // payment that meets it is refused by the check program and moves nothing. With the
+    // wallet's own check state the next payment passes.
+    {
+        let mut state = f.chain.0.lock().unwrap();
+        let slot = state.svm.get_sysvar::<solana_clock::Clock>().slot;
+        state.svm.warp_to_slot(slot + 2);
+        let mut clock = state.svm.get_sysvar::<solana_clock::Clock>();
+        clock.unix_timestamp = NOW as i64;
+        state.svm.set_sysvar(&clock);
+    }
+    let own = account_on_the_ledger(f, &f.vault.check_state()).unwrap();
+    assert_eq!(
+        vault::check_state_parts(&left.data, &f.vault.state())
+            .unwrap()
+            .created_slot,
+        old_slot
+    );
+    let put = |account: &Account| {
+        let mut state = f.chain.0.lock().unwrap();
+        state
+            .svm
+            .set_account(f.vault.check_state(), account.clone())
+            .unwrap();
+    };
+    let before = f.balance(&f.payee);
+    let (_, stale) = f.signed(&server.i, 2, TOKEN);
+    put(&left);
+    let sent = f.runtime.broadcast(&stale, NOW);
+    assert!(sent.is_err() || f.runtime.status(&stale).unwrap() == Status::Failed);
+    assert_eq!(f.balance(&f.payee), before);
+    put(&own);
+    let (_, paid) = f.signed(&server.i, 3, TOKEN);
+    f.runtime.broadcast(&paid, NOW).unwrap();
+    assert_eq!(f.runtime.status(&paid).unwrap(), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), before + TOKEN);
 }

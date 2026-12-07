@@ -55,10 +55,11 @@ const STAGE_VALUES: u8 = 1;
 const COMMIT_VALUES: u8 = 2;
 /// The seed of the wallet's staging account, after the vault state's address.
 const STAGING_SEED: &[u8] = b"staging";
-/// The bytes of the id that every part of one staging and its commit name.
-const STAGING_ID: usize = 32;
-/// A staging account: the id of the staging; the length of the whole values and the bytes
-/// written so far, each as `u16`; then the values.
+/// The bytes that every part of one staging and its commit name first: the slot of the
+/// vault's creation (`u64`), then the id of the staging, of 32 bytes.
+const STAGING_ID: usize = 8 + 32;
+/// A staging account: the slot of the vault's creation and the id of the staging; the length
+/// of the whole values and the bytes written so far, each as `u16`; then the values.
 const STAGING_HEAD: usize = STAGING_ID + 4;
 /// The first byte of a check state that this program wrote.
 const VALUES_LAYOUT: u8 = 3;
@@ -70,6 +71,10 @@ const VALUES_LAYOUT: u8 = 3;
 /// created again is at the same address, with another creation slot: the check state of the
 /// closed one is not its own. A check refuses it, and the owner's next write starts it again
 /// without the closed wallet's kept state.
+///
+/// Every instruction of the owner names that slot first, and is refused for a vault of
+/// another creation: a transaction that the owner signed for a wallet and that did not land
+/// before the owner closed it writes nothing to the wallet that was created again.
 const VALUES_HEAD: usize = 43;
 /// The bytes of a vault's state that hold the slot of its creation.
 const CREATED_SLOT: core::ops::Range<usize> = 168..176;
@@ -179,17 +184,19 @@ fn parts<'a>(
 /// The owner writes the values of the wallet `vault` to its check state.
 ///
 /// Accounts: the vault's state, the owner (signer), the check state (writable) and the System
-/// program. The data after the first byte is the stored form of the values
-/// (`allowit::values`); other bytes are refused and nothing is written. The owner funds the
+/// program. The data after the first byte is the slot of the vault's creation (`u64`) and the
+/// stored form of the values (`allowit::values`); another slot and other bytes are refused,
+/// and nothing is written. The owner funds the
 /// check state for its size in the same transaction, before this instruction: the ledger
 /// refuses a transaction that leaves the account below its rent-exempt balance. The size is
 /// the head, the values and the room of the policy's kept state. A later write replaces the
 /// values and keeps the kept state; the account keeps the lamports of a larger earlier write.
-fn set_values(program: &Pubkey, accounts: &[AccountInfo], values: &[u8]) -> ProgramResult {
+fn set_values(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     let [vault, owner, check_state, system] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let header = owner_of(program, vault, owner)?;
+    let values = of_creation(&header, data)?;
     write_values(
         program,
         vault,
@@ -212,6 +219,15 @@ fn owner_of(
         return Err(ProgramError::MissingRequiredSignature);
     }
     Ok(header)
+}
+
+/// The data of an owner's instruction after the slot that it names first, which is the slot of
+/// the creation of the vault with the header `header`.
+fn of_creation<'a>(header: &[u8; 240], data: &'a [u8]) -> Result<&'a [u8], ProgramError> {
+    if data.len() < 8 || data[..8] != header[CREATED_SLOT] {
+        return Err(ProgramError::InvalidInstructionData);
+    }
+    Ok(&data[8..])
 }
 
 /// Make the account `account` of the System program, which holds no data, an account of this
@@ -245,23 +261,27 @@ fn allocate<'a>(
 /// The owner stages a part of the values of the wallet `vault`.
 ///
 /// Accounts: the vault's state, the owner (signer), the staging account (writable) and the
-/// System program. The data after the first byte is the id of the staging, the length of the
-/// whole values and the offset of this part, each as `u16`, and the part. A part at offset 0
-/// starts the staging again under its id, whatever the account held; another part continues
-/// exactly where the last one of the same id ended. The owner funds the staging account for
+/// System program. The data after the first byte is the slot of the vault's creation, the id
+/// of the staging, the length of the whole values and the offset of this part, each as `u16`,
+/// and the part. A part at offset 0 starts the staging again under its slot and id, whatever
+/// the account held; another part continues exactly where the last one of the same slot and
+/// id ended. A staging of a vault that its owner closed names another slot, so no part
+/// continues it. The owner funds the staging account for
 /// the whole values before the first part, in the same transaction. Nothing here is read by
 /// a check.
 fn stage_values(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     let [vault, owner, staging, system] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    owner_of(program, vault, owner)?;
+    let header = owner_of(program, vault, owner)?;
+    of_creation(&header, data)?;
     let bad = ProgramError::InvalidInstructionData;
     if data.len() < STAGING_HEAD {
         return Err(bad);
     }
     let (head, part) = data.split_at(STAGING_HEAD);
-    // The id and the whole length, as the account keeps them, and the offset of this part.
+    // The slot, the id and the whole length, as the account keeps them, and the offset of
+    // this part.
     let (kept, at) = head.split_at(STAGING_ID + 2);
     let total = usize::from(u16::from_le_bytes([kept[STAGING_ID], kept[STAGING_ID + 1]]));
     let offset = usize::from(u16::from_le_bytes([at[0], at[1]]));
@@ -317,8 +337,9 @@ fn stage_values(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Prog
 /// state as [`set_values`] writes its data, and the staging account closes.
 ///
 /// Accounts: the vault's state, the owner (signer, writable), the check state (writable), the
-/// System program and the staging account (writable). The data after the first byte is the id
-/// of the staging. The staging must be of that id and hold the whole values.
+/// System program and the staging account (writable). The data after the first byte is the
+/// slot of the vault's creation and the id of the staging. The staging must be of that slot
+/// and id and hold the whole values.
 /// The owner funds the check state for its size before this instruction in the same
 /// transaction, and takes the lamports of the staging account.
 fn commit_values(program: &Pubkey, accounts: &[AccountInfo], id: &[u8]) -> ProgramResult {
@@ -326,6 +347,7 @@ fn commit_values(program: &Pubkey, accounts: &[AccountInfo], id: &[u8]) -> Progr
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let header = owner_of(program, vault, owner)?;
+    of_creation(&header, id)?;
     let (expected, _) = Pubkey::find_program_address(&[vault.key.as_ref(), STAGING_SEED], program);
     if *staging.key != expected || staging.owner != program || !staging.is_writable {
         return Err(ProgramError::InvalidSeeds);

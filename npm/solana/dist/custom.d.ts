@@ -28,7 +28,12 @@ export type ValuesWrite = {
 } | {
     commit: string;
 };
-/** What one step of a Custom wallet does. `funding` is the lamports that the owner sends to the account that the step writes. */
+/**
+ * What one step of a Custom wallet does. `funding` is the lamports that the owner sends to the account that the step
+ * writes. `created` is the slot of the vault's creation that an instruction of the check program names: the program
+ * refuses it for a vault of another creation, so a step that was signed for a wallet writes nothing to a wallet that
+ * is created again at its address.
+ */
 export type CustomStep = 
 /** Create the vault, with the deployment of its check program before it when the ledger does not hold the program. */
 {
@@ -44,12 +49,14 @@ export type CustomStep =
  | {
     kind: 'write_values';
     funding: bigint;
+    created: bigint;
     values: Uint8Array;
 }
 /** Stage a part of the values in the staging account. */
  | {
     kind: 'stage_values';
     funding: bigint;
+    created: bigint;
     id: string;
     total: number;
     offset: number;
@@ -59,6 +66,7 @@ export type CustomStep =
  | {
     kind: 'commit_values';
     funding: bigint;
+    created: bigint;
     id: string;
 }
 /** Move the vault to `version` and write the values in the same transaction. */
@@ -69,6 +77,7 @@ export type CustomStep =
     server: string;
     sourceHash: string;
     funding: bigint;
+    created: bigint;
     write: ValuesWrite;
 };
 /** The wallet that a step acts on: the vault program, the state address, the owner, the mint and the check program. */
@@ -136,7 +145,9 @@ export declare function customStepHolds(facts: CustomStepFacts, action: string, 
  * with the agent and the server of the installation, at the version before an update's. A transaction of the
  * creation that writes or stages values (`action` is `create_wallet`) is signed only while the check state holds no
  * values: with values there it would replace them without moving the vault's version, so a payment that was
- * prepared with the earlier values would run with the new ones. A part under `stage_params` needs those values. The
+ * prepared with the earlier values would run with the new ones. A part under `stage_params` and an update need those
+ * values. Every step after the creation names the slot of the vault's creation, and is signed only for the vault that
+ * the network holds now: the check state and the staging account of a vault that its owner closed are not its own. The
  * lamports that a step sends to the staging account are at most the deposit that the network asks for an account of
  * the staged values. The lamports that a step sends to the check state are at most the deposit of an account of
  * 2,048 bytes, the most that a check state takes: the step does not say how long the wallet's check state is.

@@ -779,7 +779,7 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
   const params = {daily_spending_limit: {Int: '5000000'}, note: {Str: 'a note'}};
   const code = Uint8Array.from({length: 300}, (_, i) => i % 251);
   const payload = base64(messageBytes(customStepMessage({program, wallet: held, owner, mint: v.mint, checkProgram},
-    {kind: 'write_values', funding: 1_000_000n, values: storedValues(params)}, v.vault.tag, v.blockhash)));
+    {kind: 'write_values', funding: 1_000_000n, created: 7n, values: storedValues(params)}, v.vault.tag, v.blockhash)));
   const stated = {wallet: held, agent: v.agent, server: v.server, kind: 'custom', sourceHash: v.vault.sourceHash, codeHash: hex(sha256(code)), params};
   const later = Math.floor(Date.now() / 1000) + 60;
   const shown = (expected = stated, action = 'create_wallet') =>
@@ -802,6 +802,8 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
   state.set([3, 255, 3, 0, 1, 0, 0, 0]);
   [owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
   state.set(address(checkProgram), 208);
+  // The slot of the vault's creation, which the step names.
+  state[168] = 7;
   const whole = (deployed = code) => ({
     [checkProgram]: account(UPGRADEABLE_LOADER, concat(u32(2), address(dataAt))),
     [dataAt]: account(UPGRADEABLE_LOADER, concat(u32(3), new Uint8Array(8), [0], new Uint8Array(32), deployed)),
@@ -836,6 +838,7 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
   const written = new Uint8Array(300);
   written[0] = 3;
   written.set(address(held), 1);
+  written[33] = 7;
   await refused({...whole(), [checkStateOf(held, checkProgram)]: account(checkProgram, written)}, /has its values already/);
   await refused({}, /not on the network/);
 });

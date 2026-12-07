@@ -293,10 +293,14 @@ impl Vault {
     /// the check state of a Custom wallet. The check program takes the instruction only from
     /// the vault's owner, and only once the ledger holds the vault and the program: not in the
     /// transaction that deploys the program. The owner funds the check state for its size
-    /// before this instruction in the same transaction.
-    pub fn set_check_values(&self, values: &[u8]) -> Instruction {
-        let mut data = Vec::with_capacity(1 + values.len());
+    /// before this instruction in the same transaction. `created` is the slot of the vault's
+    /// creation: the check program refuses the instruction for a vault of another creation,
+    /// so what the owner signed for a wallet never writes to one that was created again at
+    /// its address.
+    pub fn set_check_values(&self, created: u64, values: &[u8]) -> Instruction {
+        let mut data = Vec::with_capacity(9 + values.len());
         data.push(SET_CHECK_VALUES);
+        data.extend_from_slice(&created.to_le_bytes());
         data.extend_from_slice(values);
         Instruction::new_with_bytes(
             self.check_program(),
@@ -322,9 +326,11 @@ impl Vault {
     /// `id` of the whole values ([`staging_id`]). A part at offset 0 starts the staging again
     /// under its id; another part continues where the last one of the same id ended. The
     /// owner funds the staging account for the whole values before the first part, in the
-    /// same transaction.
+    /// same transaction. `created` is the slot of the vault's creation: a staging of another
+    /// creation is not continued.
     pub fn stage_check_values(
         &self,
+        created: u64,
         id: &[u8; 32],
         total: u16,
         offset: u16,
@@ -332,6 +338,7 @@ impl Vault {
     ) -> Instruction {
         let mut data = Vec::with_capacity(1 + CHECK_STAGING_HEAD + part.len());
         data.push(STAGE_CHECK_VALUES);
+        data.extend_from_slice(&created.to_le_bytes());
         data.extend_from_slice(id);
         data.extend_from_slice(&total.to_le_bytes());
         data.extend_from_slice(&offset.to_le_bytes());
@@ -352,8 +359,10 @@ impl Vault {
     /// account and gives its lamports to the owner. It takes only a staging of that id, so
     /// the owner's signature of the commit is for exactly the values of the id. The owner
     /// funds the check state for its size before this instruction in the same transaction.
-    pub fn commit_check_values(&self, id: &[u8; 32]) -> Instruction {
+    /// `created` is the slot of the vault's creation: only a staging of that creation commits.
+    pub fn commit_check_values(&self, created: u64, id: &[u8; 32]) -> Instruction {
         let mut data = vec![COMMIT_CHECK_VALUES];
+        data.extend_from_slice(&created.to_le_bytes());
         data.extend_from_slice(id);
         Instruction::new_with_bytes(
             self.check_program(),
@@ -609,9 +618,10 @@ pub const STAGE_CHECK_VALUES: u8 = 1;
 pub const COMMIT_CHECK_VALUES: u8 = 2;
 /// The seed of a wallet's staging account, after the vault state's address.
 pub const CHECK_STAGING_SEED: &[u8] = b"staging";
-/// The bytes of a staging account before the values: the id of the staging, then the length of
-/// the whole values and the bytes written so far, each as `u16`.
-pub const CHECK_STAGING_HEAD: usize = 36;
+/// The bytes of a staging account before the values: the slot of the vault's creation as
+/// `u64`, the id of the staging, then the length of the whole values and the bytes written so
+/// far, each as `u16`.
+pub const CHECK_STAGING_HEAD: usize = 44;
 /// The most stored bytes of values that the owner writes with one instruction
 /// ([`Vault::set_check_values`]): they fit the creation's transaction and an update's. More
 /// are staged in parts and committed.
@@ -628,17 +638,20 @@ pub fn staging_id(values: &[u8]) -> [u8; 32] {
     Sha256::digest(values).into()
 }
 
-/// The staged values of the staging account bytes `data`: the id of the staging, the length of
-/// the whole values and the part that is written so far.
-pub fn staged(data: &[u8]) -> Option<([u8; 32], usize, &[u8])> {
+/// The staged values of the staging account bytes `data`: the slot of the vault's creation
+/// that the staging names, the id of the staging, the length of the whole values and the part
+/// that is written so far.
+pub fn staged(data: &[u8]) -> Option<(u64, [u8; 32], usize, &[u8])> {
     let head = data.get(..CHECK_STAGING_HEAD)?;
-    let id: [u8; 32] = head[..32].try_into().ok()?;
-    let total = usize::from(u16::from_le_bytes([head[32], head[33]]));
-    let written = usize::from(u16::from_le_bytes([head[34], head[35]]));
+    let created = u64::from_le_bytes(head[..8].try_into().ok()?);
+    let id: [u8; 32] = head[8..40].try_into().ok()?;
+    let total = usize::from(u16::from_le_bytes([head[40], head[41]]));
+    let written = usize::from(u16::from_le_bytes([head[42], head[43]]));
     if written > total || data.len() != CHECK_STAGING_HEAD + total {
         return None;
     }
     Some((
+        created,
         id,
         total,
         &data[CHECK_STAGING_HEAD..CHECK_STAGING_HEAD + written],
