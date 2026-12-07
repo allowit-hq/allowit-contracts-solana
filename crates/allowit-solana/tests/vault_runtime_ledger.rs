@@ -140,6 +140,7 @@ fn vault_fixture(balance: u64) -> VaultFixture {
         submissions: 0,
         finalized: BTreeMap::new(),
         named: BTreeMap::new(),
+        heights: BTreeMap::new(),
     })));
     let policy: StoredPolicy = config.stored_policy().unwrap();
     let create = vault

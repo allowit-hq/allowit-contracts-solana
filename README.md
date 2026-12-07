@@ -24,6 +24,13 @@ The earlier implementation is in the Git history, last at commit
 the vault program (ABI 2) and its policy helper, the PaySH and mandate programs, the host crates, the native SDK
 and the verification set. That code is not maintained.
 
+## The facilitator
+
+The crate's settlement service (`settlement_service`) is the rail's adapter of the Allowit facilitator for x402
+`exact` payments on Solana Devnet (plan task T12): it checks a seller's request, signs the client's transaction as
+fee payer and reads its settlement. It serves no routes and keeps no key, no fee budget and no lasting record:
+those are the host's (`allowit_core::vendor::settlement_service`). No host serves it yet.
+
 ## Part of Allowit
 
 A rail owns its native programs, signing and chain semantics. It depends on Core and on no other Allowit
