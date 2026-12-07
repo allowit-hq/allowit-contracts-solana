@@ -350,7 +350,11 @@ Token Account program's idempotent creation of the wallet's share account and of
 paid by the owner, then RecoverShares of the whole balance at execution (`shares` = u64::MAX). Then the idempotent
 creation of the owner's token account, Close and the memo. A first deposit that lands after the close was prepared
 is recovered too. An empty share account of the wallet is closed by RecoverShares and its deposit returns to the
-owner; the owner's share account stays, as the owner's own. The owner recovers the shares of another vault of the same program
+owner; the owner's share account stays, as the owner's own. On Devnet the rail lists the three test vaults of the
+admin `FEEfPYaQ31HwrcAdoDtXg9SUVpMTbT7JotQDSkYivwuA`, in this order: `devnet-usdc`
+`523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM`, `devnet-usdc-b` `6F2a6aqKjhDdDCwxqHdvsxz3gm1DDBF7EnGGRZqt7RJS` and
+`devnet-usdc-c` `FffGEDRw6kdT4WZbWR2nDcmr7yiZPFUCK52868UwfMPD`. The close with all three is 929 bytes signed, within
+the 1,232 bytes of a packet; a ledger test builds, signs and runs it. The owner recovers the shares of another vault of the same program
 with a step of its own (`recover_shares`) before the close. A share account that a close leaves behind stays the
 associated account of the state's address, which the owner's key and instance id fix: the owner who creates the
 wallet again with the same instance id holds that account again and recovers its shares.

@@ -24,13 +24,21 @@ pub const TEST_VAULT_DEVNET: &str = "EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4
 /// The state of the test vault `devnet-usdc` of [`TEST_VAULT_DEVNET`]: Devnet USDC, one USDC a
 /// share at its deployment (`programs/test-vault/README.md`).
 pub const TEST_VAULT_STATE_DEVNET: &str = "523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM";
+/// The state of the test vault `devnet-usdc-b` of [`TEST_VAULT_DEVNET`], of the same admin.
+pub const TEST_VAULT_STATE_DEVNET_B: &str = "6F2a6aqKjhDdDCwxqHdvsxz3gm1DDBF7EnGGRZqt7RJS";
+/// The state of the test vault `devnet-usdc-c` of [`TEST_VAULT_DEVNET`], of the same admin.
+pub const TEST_VAULT_STATE_DEVNET_C: &str = "FffGEDRw6kdT4WZbWR2nDcmr7yiZPFUCK52868UwfMPD";
 
 /// The tokenized vaults that the rail knows on `network`: the vaults whose shares an owner's
 /// close of a wallet recovers first. A wallet's shares of another vault are recovered with a
 /// step of their own before the close.
 pub fn test_vault_states(network: &str) -> &'static [&'static str] {
     if network == DEVNET {
-        &[TEST_VAULT_STATE_DEVNET]
+        &[
+            TEST_VAULT_STATE_DEVNET,
+            TEST_VAULT_STATE_DEVNET_B,
+            TEST_VAULT_STATE_DEVNET_C,
+        ]
     } else {
         &[]
     }

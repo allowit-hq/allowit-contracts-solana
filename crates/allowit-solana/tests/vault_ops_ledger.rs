@@ -138,6 +138,8 @@ struct Ops {
     tv: Tokenized,
     /// Another test vault of the same program and asset.
     other: Tokenized,
+    /// The vaults that the rail knows on Devnet, in its order: `devnet-usdc`, `-b` and `-c`.
+    listed: [Tokenized; 3],
 }
 
 /// A Devnet USDC wallet of `tier` with the policy `source` and `params` that holds `balance`.
@@ -212,6 +214,22 @@ fn fixture_of(
     svm.set_account(mint, account).unwrap();
     let tv = tokenized_vault(&mut svm, &DEVNET_ADMIN.parse().unwrap(), "devnet-usdc", PAR);
     let other = tokenized_vault(&mut svm, &address(&signer(9)), "other-usdc", PAR);
+    // The other vaults that the rail knows on Devnet, of the same admin.
+    let listed = [
+        tv,
+        tokenized_vault(
+            &mut svm,
+            &DEVNET_ADMIN.parse().unwrap(),
+            "devnet-usdc-b",
+            PAR,
+        ),
+        tokenized_vault(
+            &mut svm,
+            &DEVNET_ADMIN.parse().unwrap(),
+            "devnet-usdc-c",
+            PAR,
+        ),
+    ];
     let rules = if tier == Tier::Standard {
         vault::standard_rules(source).unwrap()
     } else {
@@ -291,6 +309,7 @@ fn fixture_of(
         authority,
         tv,
         other,
+        listed,
     }
 }
 
@@ -550,6 +569,11 @@ fn receipt_doc(receipt: &allowit_core::vendor::runtime::Receipt) -> ReceiptDoc {
 fn the_rail_knows_the_devnet_test_vault_at_its_address() {
     let f = simple(TOKEN);
     assert_eq!(f.tv.state.to_string(), TEST_VAULT_STATE_DEVNET);
+    // The vaults of the rail's list are the ones that their admin and names derive.
+    assert_eq!(
+        f.listed.map(|tv| tv.state.to_string()),
+        allowit_solana::networks::test_vault_states(DEVNET)
+    );
     assert_eq!(
         f.tv.share_mint.to_string(),
         "92GMPXzzKP87niMArjnQMSecPickDEYSDFJpnoBvqBsG"
@@ -1126,6 +1150,38 @@ fn a_close_prepared_before_the_first_deposit_recovers_its_shares() {
     assert!(g.exists(&g.vault.owner_share_account(&g.tv.share_mint)));
     assert_eq!(g.balance(&g.vault.owner_token_account()), TOKEN);
     assert!(g.runtime.wallet_closed(&i, 0).unwrap().is_some());
+}
+
+/// The close of a wallet that holds shares of every vault that the rail lists recovers them all
+/// in one transaction, which fits a packet.
+#[test]
+fn a_close_recovers_the_shares_of_every_listed_vault_in_one_packet() {
+    let f = standard(10 * TOKEN);
+    let i = f.installed();
+    for (id, tv) in (1..).zip(f.listed) {
+        let (prepared, _) = f.prepare(&i, id, deposit(&tv, TOKEN, TOKEN)).unwrap();
+        assert_eq!(f.run(&f.sign(&i, &prepared)).0, Status::Confirmed);
+    }
+    f.chain.0.lock().unwrap().svm.warp_to_slot(600);
+    let close = f.runtime.prepare_close(&i, 10_000, NOW).unwrap();
+    let info = close.0.provider().owner_info(&close.0).unwrap();
+    let message = STANDARD
+        .decode(String::from_utf8(info.signing_payload).unwrap())
+        .unwrap();
+    // The signed transaction: one signature, then the message.
+    let size = 1 + 64 + message.len();
+    eprintln!("The close with three listed vaults: {size} bytes");
+    assert!(size <= 1_232, "{size} bytes");
+    assert_eq!(f.owner_step(&close), Status::Confirmed);
+    for tv in f.listed {
+        assert_eq!(
+            f.balance(&f.vault.owner_share_account(&tv.share_mint)),
+            TOKEN
+        );
+        assert!(!f.exists(&f.vault.share_account(&tv.share_mint)));
+    }
+    assert!(!f.exists(&f.vault.state()));
+    assert_eq!(f.balance(&f.vault.owner_token_account()), 7 * TOKEN);
 }
 
 /// A wallet of the earlier vault program, which runs transfers only, keeps working: it pays,

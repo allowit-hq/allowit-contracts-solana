@@ -34,7 +34,11 @@ export const TEST_VAULT_PROGRAM = 'EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H'
  * that the rail knows on the program's network (`networks::test_vault_states`). An earlier program has no shares.
  */
 const SHARE_RECOVERY = {
-    '49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC': Object.freeze(['523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM']),
+    '49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC': Object.freeze([
+        '523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM', // devnet-usdc
+        '6F2a6aqKjhDdDCwxqHdvsxz3gm1DDBF7EnGGRZqt7RJS', // devnet-usdc-b
+        'FffGEDRw6kdT4WZbWR2nDcmr7yiZPFUCK52868UwfMPD', // devnet-usdc-c
+    ]),
 };
 /** The vault programs that run a deposit, a redeem and a share recovery; an earlier program makes transfers only. */
 const VAULT_OP_PROGRAMS = new Set(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC']);
