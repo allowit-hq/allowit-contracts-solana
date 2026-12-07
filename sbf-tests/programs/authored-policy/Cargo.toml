@@ -18,6 +18,8 @@ custom-panic = []
 allowit = { package = "allowit-solana-policy", path = "../../../crates/policy" }
 borsh = { version = "=1.6.0", features = ["derive"] }
 solana-account-info = "=3.1.1"
+solana-cpi = "=3.1.0"
+solana-instruction = "=3.5.1"
 solana-program-entrypoint = "=3.1.1"
 solana-program-error = "=3.0.1"
 solana-pubkey = { version = "=4.3.0", features = ["curve25519"] }

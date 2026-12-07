@@ -320,6 +320,170 @@ pub mod solana {
     fn merge(state: &mut AllowitMap, writes: AllowitMap) {
         state.extend(writes);
     }
+
+    /// The stored form of the owner's values of a Custom wallet: the bytes that the owner writes
+    /// to the wallet's check state and that the check program reads as `ctx.params`.
+    ///
+    /// The form is canonical, so one set of values has one encoding. All integers are
+    /// little-endian. `count: u16`, then `count` entries in ascending key order, each
+    /// `key length: u8`, the key and a value. A value is a tag and its body: `0` an `i128`,
+    /// `1` a flag byte (0 or 1), `2` a text (`length: u16` and UTF-8 bytes), `3` an address
+    /// (`length: u8` and its text as the rail writes it), `4` a list (`count: u16` and its
+    /// values). The bounds are Core's: at most `MAX_PARAMS` keys, each a valid key, and each
+    /// value within `check_value`.
+    pub mod values {
+        use super::{
+            Address, AllowitMap, AllowitValue, MAX_ITEMS, MAX_PARAMS, MAX_TEXT, String, Symbol,
+            Vec, check_value, key_ok,
+        };
+        use alloc::vec::Vec as Bytes;
+
+        const INT: u8 = 0;
+        const BOOL: u8 = 1;
+        const STR: u8 = 2;
+        const ADDR: u8 = 3;
+        const LIST: u8 = 4;
+        /// The deepest list in a list.
+        const MAX_DEPTH: u8 = 4;
+        /// The longest address text.
+        const MAX_ADDRESS: usize = 64;
+
+        /// Whether `text` can be an address: 1 to 64 ASCII letters and digits.
+        fn address_ok(text: &[u8]) -> bool {
+            (1..=MAX_ADDRESS).contains(&text.len()) && text.iter().all(u8::is_ascii_alphanumeric)
+        }
+
+        /// The stored form of `values`, or `None` when they pass a bound.
+        pub fn encode(values: &AllowitMap) -> Option<Bytes<u8>> {
+            if values.len() > MAX_PARAMS as usize {
+                return None;
+            }
+            let mut out = Bytes::new();
+            out.extend_from_slice(&u16::try_from(values.len()).ok()?.to_le_bytes());
+            for (key, value) in values {
+                if !key_ok(key) {
+                    return None;
+                }
+                check_value(value).ok()?;
+                out.push(u8::try_from(key.len()).ok()?);
+                out.extend_from_slice(key.as_bytes());
+                put(&mut out, value, 0)?;
+            }
+            Some(out)
+        }
+
+        fn put(out: &mut Bytes<u8>, value: &AllowitValue, depth: u8) -> Option<()> {
+            match value {
+                AllowitValue::Int(value) => {
+                    out.push(INT);
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+                AllowitValue::Bool(value) => {
+                    out.push(BOOL);
+                    out.push(u8::from(*value));
+                }
+                AllowitValue::Str(text) => {
+                    let text = text.as_str().as_bytes();
+                    out.push(STR);
+                    out.extend_from_slice(&u16::try_from(text.len()).ok()?.to_le_bytes());
+                    out.extend_from_slice(text);
+                }
+                AllowitValue::Addr(address) => {
+                    let text = address.as_str().as_bytes();
+                    if !address_ok(text) {
+                        return None;
+                    }
+                    out.push(ADDR);
+                    out.push(u8::try_from(text.len()).ok()?);
+                    out.extend_from_slice(text);
+                }
+                AllowitValue::List(items) => {
+                    if depth == MAX_DEPTH {
+                        return None;
+                    }
+                    let items = items.as_slice();
+                    out.push(LIST);
+                    out.extend_from_slice(&u16::try_from(items.len()).ok()?.to_le_bytes());
+                    for item in items {
+                        put(out, item, depth + 1)?;
+                    }
+                }
+            }
+            Some(())
+        }
+
+        /// The values of the stored form `bytes`, or `None` when the bytes are not the canonical
+        /// form of values within the bounds: nothing is read from a form that is not exact.
+        pub fn decode(bytes: &[u8]) -> Option<AllowitMap> {
+            let mut rest = bytes;
+            let count = u16::from_le_bytes(take(&mut rest, 2)?.try_into().ok()?);
+            if u32::from(count) > MAX_PARAMS {
+                return None;
+            }
+            let mut values = AllowitMap::new();
+            let mut last: Option<&str> = None;
+            for _ in 0..count {
+                let len = usize::from(take(&mut rest, 1)?[0]);
+                let key = core::str::from_utf8(take(&mut rest, len)?).ok()?;
+                if !key_ok(key) || last.is_some_and(|last| last >= key) {
+                    return None;
+                }
+                let value = get(&mut rest, 0)?;
+                check_value(&value).ok()?;
+                values.insert(Symbol::from(key), value);
+                last = Some(key);
+            }
+            rest.is_empty().then_some(values)
+        }
+
+        /// The next `len` bytes of `rest`.
+        fn take<'a>(rest: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+            if rest.len() < len {
+                return None;
+            }
+            let (head, tail) = rest.split_at(len);
+            *rest = tail;
+            Some(head)
+        }
+
+        fn get(rest: &mut &[u8], depth: u8) -> Option<AllowitValue> {
+            Some(match take(rest, 1)?[0] {
+                INT => AllowitValue::Int(i128::from_le_bytes(take(rest, 16)?.try_into().ok()?)),
+                BOOL => AllowitValue::Bool(match take(rest, 1)?[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                }),
+                STR => {
+                    let len = usize::from(u16::from_le_bytes(take(rest, 2)?.try_into().ok()?));
+                    if len > MAX_TEXT as usize {
+                        return None;
+                    }
+                    AllowitValue::Str(String::from(core::str::from_utf8(take(rest, len)?).ok()?))
+                }
+                ADDR => {
+                    let len = usize::from(take(rest, 1)?[0]);
+                    let text = take(rest, len)?;
+                    if !address_ok(text) {
+                        return None;
+                    }
+                    AllowitValue::Addr(Address::new(core::str::from_utf8(text).ok()?))
+                }
+                LIST if depth < MAX_DEPTH => {
+                    let count = u16::from_le_bytes(take(rest, 2)?.try_into().ok()?);
+                    if u32::from(count) > MAX_ITEMS {
+                        return None;
+                    }
+                    let mut items = Bytes::with_capacity(usize::from(count));
+                    for _ in 0..count {
+                        items.push(get(rest, depth + 1)?);
+                    }
+                    AllowitValue::List(Vec::from(items))
+                }
+                _ => return None,
+            })
+        }
+    }
 }
 
 pub use solana::*;

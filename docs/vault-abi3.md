@@ -93,6 +93,33 @@ state PDA (signer, read-only), check state PDA of the wallet (writable, optional
 Data, little-endian: abi u8 = 3, amount u64, recipient [32], mint [32], now i64, day u64,
 calls u64, spent i128, day_spent i128, day_total i128. The check program refuses by failing.
 
+## Check state of a Custom wallet
+The owner's values of a Custom wallet are not in its check program: the program is built from the policy source
+alone. They are in the wallet's check state, the account of the check program at the address that the vault
+derives from its state PDA (`find_program_address([state], check_program)`). The vault stores no params of a
+Custom wallet. The rail names the check state in every payment of a Custom wallet.
+
+Only the check program writes the check state, by the owner's instruction: first data byte 0, then the stored
+values. Accounts: state PDA (read-only), owner (signer), check state (writable), System. The program takes it
+only from the owner that the vault's state names, for a Custom vault that pins this program. The owner funds the
+account for its size in the same transaction, before the instruction. A later write replaces the values.
+
+A check state is one layout byte (1), the 32 bytes of the state PDA and the stored values. The stored values are
+canonical. All integers are little-endian: `count u16`, then the entries in ascending key order, each
+`key length u8`, the key and a value. A value is a tag and its body: 0 an `i128`, 1 a flag byte, 2 a text
+(`length u16`, UTF-8), 3 an address (`length u8`, its text), 4 a list (`count u16`, its values; at most four
+lists deep). The bounds are Core's bounds of params. The rail stores an address as the base58 text of the ledger's
+address; the check program takes 1 to 64 letters and digits and compares the text.
+
+A program is not called in the slot of its deployment. So the creation of a Custom wallet is two transactions of
+the owner: the first deploys the check program and creates the vault with its first deposit, and the second
+writes the values. Between them the wallet pays nothing: the check program refuses a check without the values of
+its wallet, and the rail prepares no payment and reads the wallet as not present. An update of the values is one
+transaction that also moves the vault to its next version (UpdatePolicy), so a payment that was prepared with the
+earlier values does not run with the new ones. The rail refuses values that do not fit one transaction: the
+ledger test holds that at least 750 bytes of stored values fit the second transaction of the creation, and at
+least 600 an update.
+
 ## Params
 Each value follows the type of its rule in Core: amounts and counts as i128 or u64, `expires_at` as i64,
 `destinations` and `tokens` as lists of 32-byte addresses, `operations` as `*` or a list of names.
