@@ -11,9 +11,9 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Value;
 
 /// The wallet profiles a server offers: the Native wallet (the owner's token account, with the
-/// agent and the server as its delegate) and the vaults of the vault program, Simple, Standard
-/// and Custom, which share one profile as one program serves them. A Custom vault pays through
-/// a check program that the rail builds from the policy source
+/// agent and the server as its delegate) and the vaults of the vault program. Simple and
+/// Standard share one profile, as the program alone serves both. A Custom vault has a profile
+/// of its own: it pays through a check program that the rail builds from the policy source
 /// ([`crate::custom_build::CUSTOM_BUILD`]).
 pub static PROFILES: &[ProfileInfo] = &[
     ProfileInfo {
@@ -35,7 +35,7 @@ pub static PROFILES: &[ProfileInfo] = &[
         label: "Simple vault",
     },
     ProfileInfo {
-        id: VAULT_PROFILE,
+        id: CUSTOM_PROFILE,
         custody: Custody::Policy,
         tier: Some(Tier::Custom),
         label: "Custom vault: a check program built from the policy",
@@ -45,6 +45,10 @@ pub static PROFILES: &[ProfileInfo] = &[
 /// The profile of the vault program's wallets: the id under which every host names a contract
 /// wallet of the standard tiers, Standard first as the default tier of the profile.
 pub const VAULT_PROFILE: &str = "allowit-policy-wallet-v1";
+
+/// The profile of a Custom wallet: the id under which every host names a contract wallet that
+/// runs code built from its policy.
+pub const CUSTOM_PROFILE: &str = "allowit-custom-wallet-v1";
 
 /// The rail's server hooks.
 pub static HOOKS: Hooks = Hooks;
