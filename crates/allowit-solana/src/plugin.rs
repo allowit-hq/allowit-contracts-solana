@@ -457,7 +457,7 @@ impl RailPlugin for Plugin {
         Some(&PAID_SERVICE)
     }
     /// The Allowit facilitator for x402 `exact` on Solana Devnet. A fee within the host's
-    /// ceiling and the hourly budget bounds a transaction that fails after its simulation; an
+    /// ceiling bounds a transaction that fails after its simulation; an
     /// offer past its `expiresAt` is refused; the ledger bounds a blockhash's last valid height.
     fn settlement_service(
         &self,
