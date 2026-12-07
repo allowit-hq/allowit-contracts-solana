@@ -48,8 +48,27 @@ pub struct Bank {
     pub time: Option<u64>,
 }
 
+/// A deployed program as the finalized bank holds it: whether nobody can change its code, and
+/// the SHA-256 of that code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Program {
+    pub immutable: bool,
+    pub digest: [u8; 32],
+}
+
 /// Everything the runtime reads from and writes to the ledger.
 pub trait Chain: Ledger + Receipts + Send + Sync {
+    /// The program deployed at `address` under the upgradeable loader, or `None` when the
+    /// finalized bank holds no such program there. A ledger that cannot read programs serves
+    /// no wallet that needs one.
+    fn program(&self, _address: &Address) -> Result<Option<Program>> {
+        Ok(None)
+    }
+    /// The code buffer at `address` under the upgradeable loader, or `None` when the finalized
+    /// bank holds no buffer there.
+    fn buffer(&self, _address: &Address) -> Result<Option<crate::loader::CodeBuffer>> {
+        Ok(None)
+    }
     /// The finalized bank now.
     fn bank(&self) -> Result<Bank>;
     /// The account at `address`, if any, as one read of the finalized bank holds it, with the

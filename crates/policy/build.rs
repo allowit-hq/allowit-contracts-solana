@@ -1,0 +1,9 @@
+//! Supply the pinned Core release's exact shared rule source to the Solana binding.
+use std::{env, fs, path::PathBuf};
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo supplies OUT_DIR"));
+    fs::write(out.join("core.rs"), allowit_core::SOURCE_CORE_RS)
+        .expect("Write the shared policy source to the Cargo output directory");
+}

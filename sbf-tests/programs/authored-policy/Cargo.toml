@@ -1,0 +1,29 @@
+[package]
+name = "allowit-authored-policy-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+custom-heap = []
+custom-panic = []
+
+[dependencies]
+# The rail's on-chain binding of the shared policy rules: the crate that an authored policy names.
+allowit = { package = "allowit-solana-policy", path = "../../../crates/policy" }
+borsh = { version = "=1.6.0", features = ["derive"] }
+solana-account-info = "=3.1.1"
+solana-program-entrypoint = "=3.1.1"
+solana-program-error = "=3.0.1"
+solana-pubkey = { version = "=4.3.0", features = ["curve25519"] }
+
+[profile.release]
+overflow-checks = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

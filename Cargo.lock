@@ -158,6 +158,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "allowit-solana-policy"
+version = "0.1.0"
+dependencies = [
+ "allowit-core 0.23.0",
+]
+
+[[package]]
 name = "allowit-vault"
 version = "0.1.0"
 dependencies = [
