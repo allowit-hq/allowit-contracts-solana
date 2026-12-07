@@ -373,6 +373,14 @@ fn the_ledger_reads_parse_what_a_real_devnet_node_answers() {
             heights.last_valid_block_height <= recent.last_valid_height + FORK_MARGIN_BLOCKS + 8
         );
         assert!((1..=150).contains(&to_go));
+        // The finalized bank accepts its own latest blockhash, and no blockhash that it never
+        // listed: the lapse proof of a settlement reads this.
+        assert!(!ledger.blockhash_expired(&recent.blockhash).unwrap());
+        assert!(
+            ledger
+                .blockhash_expired(&solana_hash::Hash::new_from_array([7; 32]))
+                .unwrap()
+        );
         assert_eq!(
             ledger
                 .blockhash_heights(&solana_hash::Hash::new_from_array([9; 32]))
