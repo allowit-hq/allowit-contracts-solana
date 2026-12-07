@@ -7,17 +7,23 @@
 //! here.
 //!
 //! What an observation rests on:
-//! - **The approved program.** The host names the test vault program that it approved, in its
-//!   own configuration (`testVaultProgram` of its facts). A state account that another program
-//!   owns is refused: an account says nothing true of itself by naming its own program.
+//! - **The approved program.** On Devnet the rail approves the test vault program that this
+//!   repository deployed ([`networks::TEST_VAULT_DEVNET`]). A host may approve another one in
+//!   its own configuration (`testVaultProgram` of its facts); a caller's argument never names
+//!   it. A state account that another program owns is refused: an account says nothing true of
+//!   itself by naming its own program.
 //! - **One finalized bank.** The vault's state, its asset account and the holder's share
 //!   account come from one `getMultipleAccounts` read of the finalized bank. The observation's
-//!   time is the time of that bank's block, and its slot is the answer's `vault.ledger`.
+//!   time is the time of that bank's block, and its slot is the answer's `vault.ledger`. The RPC
+//!   must name the network's genesis hash first: another ledger can hold copies of the accounts.
 //! - **A quote is not depth.** `price` and `paid` are what the program's `PreviewRedeem`
 //!   computes, with the program's rounding (down). `depth` is the amount that the vault can
 //!   redeem in that bank: the asked shares when the price is inside the band, the redeem pays
 //!   more than nothing, the vault's asset account holds what it pays, that many shares exist
-//!   and, when a holder is named, the holder has them; zero otherwise. `vault.executable` says
+//!   and, when a holder is named, the holder has them; zero otherwise. The vault's state and
+//!   its share mint are no holder: the program signs no burn of shares that they hold. Without
+//!   a holder, `executable` says that the vault pays for the shares and that they exist, not
+//!   who holds them. `vault.executable` says
 //!   whether the vault can redeem them, whatever the band is; `vault.reserves` says what the
 //!   asset account holds and `vault.shareSupply` the shares that exist.
 //!
@@ -38,7 +44,8 @@ use solana_address::Address;
 pub const FUNCTION: &str = allowit_core::vendor::price::FUNCTION;
 /// Prices are scaled as Core's common form scales them.
 pub const SCALE: u128 = PRICE_SCALE as u128;
-/// The host's fact that names the test vault program that it approved for the network.
+/// The host's fact that names the test vault program that it approves for the network, in place
+/// of the one that the rail approves.
 pub const APPROVED_PROGRAM: &str = "testVaultProgram";
 /// The public RPC of Solana Devnet, read when the host names no RPC of its own.
 pub const PUBLIC_DEVNET_RPC: &str = "https://api.devnet.solana.com";
@@ -284,6 +291,24 @@ pub fn observe_vault(
         }
         TestVault::decode(vault, program, &account.data)
     };
+    // The figures are of the network only when the endpoint serves its ledger: a host's own
+    // RPC may serve another ledger that holds copies of the same accounts.
+    let genesis = chain
+        .0
+        .call("getGenesisHash", serde_json::json!([]))
+        .map_err(|e| format!("The Solana RPC gave no genesis hash: {e}"))?;
+    let id = network.strip_prefix("solana:").unwrap_or_default();
+    if id.is_empty() || !genesis.as_str().is_some_and(|hash| hash.starts_with(id)) {
+        return Err(format!(
+            "The Solana RPC serves another ledger than {network}; name an RPC of {network}"
+        ));
+    }
+    // The vault's state can sign no burn of shares that it holds itself.
+    if holder == Some(vault) {
+        return Err(format!(
+            "The test vault {vault} redeems no shares of its own; name another holder"
+        ));
+    }
     // A first read names the asset, whose account the bank read below needs.
     let first = chain.account(vault).map_err(gave)?.ok_or_else(|| {
         format!(
@@ -291,6 +316,12 @@ pub fn observe_vault(
         )
     })?;
     let named = decode(&first)?;
+    // Nor can its share mint, the program's other address.
+    if holder == Some(&named.share_mint) {
+        return Err(format!(
+            "The share mint of the test vault {vault} redeems no shares; name another holder"
+        ));
+    }
     let asset_account = associated_token_account(vault, &named.asset_mint);
     let share_account = holder.map(|holder| associated_token_account(holder, &named.share_mint));
     let mut addresses = vec![*vault, asset_account, named.share_mint];
@@ -401,11 +432,31 @@ pub fn observe_vault(
     })
 }
 
+/// The test vault program whose vaults a price read on `network` accepts: the host's
+/// `testVaultProgram` when its facts name one, or the program that the rail approves there.
+pub fn approved_program(network: &str, facts: &Value) -> Result<Address, String> {
+    let named = match &facts[APPROVED_PROGRAM] {
+        Value::Null => networks::test_vault_program(network).ok_or_else(|| {
+            format!(
+                "No test vault program is approved on {network}: the host's configuration names none as `{APPROVED_PROGRAM}`, so the Solana rail observes no vault price"
+            )
+        })?,
+        Value::String(named) => named.as_str(),
+        _ => "",
+    };
+    named.parse().map_err(|_| {
+        format!(
+            "The host's `{APPROVED_PROGRAM}` is not a Solana address; correct the host's configuration"
+        )
+    })
+}
+
 /// The `price` function of a server policy. `from` is the state address of a test vault;
 /// `amount` (share units), `to`, `holder` and the band (`price`, `slip`) are optional. The host
-/// names the test vault program that it approved as `testVaultProgram` in its facts: without it
-/// nothing is observed, and a caller's argument never names it. The host may name its own Solana
-/// RPC as `rpc` in its facts; otherwise the public Devnet RPC is read.
+/// may approve a test vault program of its own as `testVaultProgram` in its facts; otherwise the
+/// program that the rail approves on the network is read ([`approved_program`]). A caller's
+/// argument never names it. The host may name its own Solana RPC as `rpc` in its facts;
+/// otherwise the public Devnet RPC is read.
 pub fn price(args: &Value, facts: &Value) -> Result<Value, String> {
     let network = match (facts["network"].as_str(), args["network"].as_str()) {
         (Some(host), Some(asked)) if host != asked => {
@@ -457,17 +508,7 @@ pub fn price(args: &Value, facts: &Value) -> Result<Value, String> {
         ),
         None => None,
     };
-    let program: Address = facts[APPROVED_PROGRAM]
-        .as_str()
-        .ok_or_else(|| {
-            format!(
-                "This host approved no test vault program on {network}: its configuration names none as `{APPROVED_PROGRAM}`, so the Solana rail observes no vault price"
-            )
-        })?
-        .parse()
-        .map_err(|_| {
-            format!("The host's `{APPROVED_PROGRAM}` is not a Solana address; correct the host's configuration")
-        })?;
+    let program = approved_program(network, facts)?;
     let endpoint = facts["rpc"].as_str().unwrap_or(PUBLIC_DEVNET_RPC);
     let transport = allowit_core::vendor::plugin::RailPlugin::connect(
         &crate::plugin::PLUGIN,
@@ -538,6 +579,8 @@ mod tests {
             }}}),
         )
     }
+    /// The genesis hash of Solana Devnet.
+    const GENESIS: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
     /// A node that holds `accounts`: it answers one account, and several of one bank at slot 120.
     fn node(accounts: Vec<(&'static str, Value)>) -> Rpc {
         struct Bank(Node);
@@ -558,6 +601,7 @@ mod tests {
                             .collect();
                         Ok(json!({"context": {"slot": 120}, "value": values}))
                     }
+                    "getGenesisHash" => Ok(json!(GENESIS)),
                     "getBlockTime" => {
                         assert_eq!(params, json!([120]), "the time of the bank that was read");
                         Ok(json!(1_800_000_000u64))
@@ -744,28 +788,90 @@ mod tests {
             error.contains("not by the test vault program") && error.contains("approved"),
             "{error}"
         );
-        // The function reads the approved program from the host's facts alone.
+        // The approved program is the host's, or the rail's own on the network: never the
+        // caller's.
+        let rail: Address = networks::TEST_VAULT_DEVNET.parse().unwrap();
+        assert_eq!(
+            approved_program(DEVNET, &json!({"network": DEVNET})),
+            Ok(rail)
+        );
+        assert_eq!(
+            approved_program(DEVNET, &json!({"testVaultProgram": owner.to_string()})),
+            Ok(owner)
+        );
+        let unknown = approved_program("solana:other", &json!({})).unwrap_err();
+        assert!(
+            unknown.contains("No test vault program is approved"),
+            "{unknown}"
+        );
+        let number = approved_program(DEVNET, &json!({"testVaultProgram": 7})).unwrap_err();
+        assert!(
+            number.contains("correct the host's configuration"),
+            "{number}"
+        );
         let from = address.to_string();
-        let unnamed = price(&json!({"from": from}), &json!({"network": DEVNET})).unwrap_err();
-        assert!(
-            unnamed.contains("approved no test vault program"),
-            "{unnamed}"
-        );
-        let argued = price(
-            &json!({"from": from, "testVaultProgram": owner.to_string()}),
-            &json!({"network": DEVNET}),
-        )
-        .unwrap_err();
-        assert!(
-            argued.contains("approved no test vault program"),
-            "{argued}"
-        );
         let odd = price(
             &json!({"from": from}),
             &json!({"network": DEVNET, "testVaultProgram": "x"}),
         )
         .unwrap_err();
         assert!(odd.contains("correct the host's configuration"), "{odd}");
+    }
+
+    #[test]
+    fn a_ledger_of_another_network_and_the_vaults_own_position_are_refused() {
+        let (address, owner, data) = recorded();
+        let accounts = || {
+            vec![
+                account(&address, &owner, &data),
+                reserves(&address, 5_000_000),
+                shares(10_000_000),
+            ]
+        };
+        // A local validator that holds copies of the Devnet accounts is not Devnet.
+        struct Local(Rpc);
+        impl Transport for Local {
+            fn call(&self, method: &str, params: Value) -> Result<Value> {
+                match method {
+                    "getGenesisHash" => Ok(json!("4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY")),
+                    _ => self.0.0.call(method, params),
+                }
+            }
+        }
+        let local = Rpc(Arc::new(Local(node(accounts()))));
+        let error =
+            observe_vault(&local, DEVNET, &owner, &address, None, None, None, None).unwrap_err();
+        assert!(error.contains("serves another ledger"), "{error}");
+        // The vault's state signs no burn of its own shares, so they are no position.
+        let chain = node(accounts());
+        let error = observe_vault(
+            &chain,
+            DEVNET,
+            &owner,
+            &address,
+            None,
+            None,
+            None,
+            Some(&address),
+        )
+        .unwrap_err();
+        assert!(error.contains("redeems no shares of its own"), "{error}");
+        let mint = TestVault::decode(&address, &owner, &data)
+            .unwrap()
+            .share_mint;
+        let error = observe_vault(
+            &chain,
+            DEVNET,
+            &owner,
+            &address,
+            None,
+            None,
+            None,
+            Some(&mint),
+        )
+        .unwrap_err();
+        assert!(error.contains("share mint"), "{error}");
+        assert!(observe_vault(&chain, DEVNET, &owner, &address, None, None, None, None).is_ok());
     }
 
     #[test]
