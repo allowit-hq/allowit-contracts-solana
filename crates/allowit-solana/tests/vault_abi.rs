@@ -38,6 +38,31 @@ fn constants_are_the_programs() {
             program::DECIMALS
         )
     );
+    assert_eq!(
+        (rail::DEPOSIT, rail::REDEEM),
+        (program::DEPOSIT, program::REDEEM)
+    );
+    // The tokenized vault that the program pins, and the layout of its state that both read.
+    assert_eq!(
+        rail::TOKENIZED_VAULT_PROGRAM.to_string(),
+        program::TOKENIZED_VAULT_PROGRAM
+    );
+    assert_eq!(
+        allowit_solana::networks::TEST_VAULT_DEVNET,
+        program::TOKENIZED_VAULT_PROGRAM
+    );
+    assert_eq!(allowit_solana::price::TAG, program::TOKENIZED_VAULT_TAG);
+    assert_eq!(
+        allowit_solana::price::STATE_LEN,
+        program::TOKENIZED_VAULT_LEN
+    );
+    assert_eq!(
+        (
+            program::TOKENIZED_VAULT_ASSET_MINT,
+            program::TOKENIZED_VAULT_SHARE_MINT
+        ),
+        (44, 76)
+    );
     for (code, name, _) in rail::ERRORS {
         let error: program::VaultError = match *code {
             1 => program::VaultError::InvalidState,
@@ -143,6 +168,32 @@ fn every_instruction_encodes_as_the_program_decodes_it() {
         (
             rail::VaultInstruction::Close { version: 6 },
             program::VaultInstruction::Close { version: 6 },
+        ),
+        (
+            rail::VaultInstruction::VaultOp {
+                op: rail::REDEEM,
+                amount: 7,
+                min_out: 6,
+                conversion: 5,
+                nonce: 4,
+                version: 3,
+                created_slot: 2,
+                expires_at: -1,
+            },
+            program::VaultInstruction::VaultOp {
+                op: program::REDEEM,
+                amount: 7,
+                min_out: 6,
+                conversion: 5,
+                nonce: 4,
+                version: 3,
+                created_slot: 2,
+                expires_at: -1,
+            },
+        ),
+        (
+            rail::VaultInstruction::RecoverShares { shares: 8 },
+            program::VaultInstruction::RecoverShares { shares: 8 },
         ),
     ];
     for (ours, theirs) in pairs {

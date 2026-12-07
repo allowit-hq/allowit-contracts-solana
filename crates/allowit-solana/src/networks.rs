@@ -21,6 +21,21 @@ pub const USDC_DEVNET: &str = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
 /// price read accepts the vaults of this program on Devnet unless the host approves another.
 pub const TEST_VAULT_DEVNET: &str = "EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H";
 
+/// The state of the test vault `devnet-usdc` of [`TEST_VAULT_DEVNET`]: Devnet USDC, one USDC a
+/// share at its deployment (`programs/test-vault/README.md`).
+pub const TEST_VAULT_STATE_DEVNET: &str = "523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM";
+
+/// The tokenized vaults that the rail knows on `network`: the vaults whose shares an owner's
+/// close of a wallet recovers first. A wallet's shares of another vault are recovered with a
+/// step of their own before the close.
+pub fn test_vault_states(network: &str) -> &'static [&'static str] {
+    if network == DEVNET {
+        &[TEST_VAULT_STATE_DEVNET]
+    } else {
+        &[]
+    }
+}
+
 /// The networks that this rail serves. Mainnet joins after the Devnet acceptance.
 pub static NETWORKS: &[RailInfo] = &[RailInfo {
     id: DEVNET,

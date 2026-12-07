@@ -18,16 +18,18 @@ use crate::native::{
     Address, MEMO_PROGRAM, Prepared as NativePrepared, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM,
 };
 use crate::packets::{
-    self, OwnerDoc, PreparedDoc, Request, SnapshotDoc, VaultBinding, VaultSeen, message_hash,
-    packet, payment_message, request_hash,
+    self, OpKind, OwnerDoc, PreparedDoc, Request, SnapshotDoc, VaultBinding, VaultOp, VaultSeen,
+    message_hash, packet, payment_message, request_hash,
 };
+use crate::price::TestVault;
 use crate::runtime::{MAX_VALIDITY_SECS, OPERATION_REFUSED, Runtime, day_end};
 use crate::vault::{self, VaultState};
 use allowit_core::vendor::kinds::WalletKind;
 use allowit_core::vendor::{
     error::{Error, Result},
     runtime::{
-        Accounting, OwnerAction, OwnerPacket, ParamsUpdate, Prepared, Resources, Snapshot, Validity,
+        Accounting, OwnerAction, OwnerPacket, ParamsUpdate, Prepared, Resources, Snapshot, Terms,
+        Validity,
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -615,15 +617,225 @@ impl Runtime {
         })
     }
 
+    /// The tokenized vault at `vault` that a wallet of `config` may deposit into: a state of the
+    /// program that the vault program pins, at the address that the program derives, of the
+    /// wallet's asset.
+    pub(crate) fn tokenized_vault(&self, config: &WalletConfig, vault: &str) -> Result<TestVault> {
+        let at: Address = vault
+            .parse()
+            .map_err(|_| Error::usage("The vault is not a Solana address"))?;
+        let refused = |what: String| {
+            Error::coded(
+                OPERATION_REFUSED,
+                format!("The vault {vault} {what}. Nothing was signed."),
+            )
+            .with_details(serde_json::json!({"reason": "tokenized_vault", "vault": vault}))
+        };
+        let program = vault::TOKENIZED_VAULT_PROGRAM;
+        let account = self
+            .chain
+            .account(&at)?
+            .ok_or_else(|| refused("has no account on the ledger".into()))?;
+        if account.owner != program {
+            return Err(refused(format!(
+                "is not a vault of the tokenized vault program {program}, the one that this wallet's vault program calls"
+            )));
+        }
+        let state = TestVault::decode(&at, &program, &account.data).map_err(refused)?;
+        if state.asset_mint != config.roles()?.mint {
+            return Err(refused(format!(
+                "holds another asset than {}, the wallet's token",
+                config.mint
+            )));
+        }
+        Ok(state)
+    }
+
+    /// The most that the vault operation `operation` of `units` into or out of the vault at
+    /// `vault` may lose in the conversion, in units of the wallet's asset, as the vault values
+    /// shares now: a deposit's assets less what its least shares redeem for, down to zero; a
+    /// redeem's value less its least assets, down to zero.
+    pub(crate) fn vault_op_conversion(
+        &self,
+        config: &WalletConfig,
+        vault: &str,
+        units: u64,
+        operation: &VaultOp,
+    ) -> Result<u64> {
+        let state = self.tokenized_vault(config, vault)?;
+        let value = |shares: u64| {
+            state
+                .preview_redeem(shares)
+                .ok_or_else(|| Error::usage("The vault's value of the shares is out of range"))
+        };
+        Ok(match operation.kind {
+            OpKind::Deposit => units - value(operation.min_out)?.min(units),
+            OpKind::Redeem => value(units)?.saturating_sub(operation.min_out),
+        })
+    }
+
+    /// The balance of the wallet's share account of the tokenized vault `state`: zero while it
+    /// is not open.
+    pub(crate) fn vault_shares(&self, config: &WalletConfig, state: &TestVault) -> Result<u64> {
+        let vault = config.vault()?.expect("a vault document");
+        let Some(account) = self
+            .chain
+            .account(&vault.share_account(&state.share_mint))?
+        else {
+            return Ok(0);
+        };
+        let data = &account.data;
+        if account.owner != TOKEN_PROGRAM
+            || data.len() != TOKEN_ACCOUNT_LEN as usize
+            || data[0..32] != state.share_mint.to_bytes()
+            || data[32..64] != vault.state().to_bytes()
+        {
+            return Err(differs("its share account"));
+        }
+        Ok(u64::from_le_bytes(
+            data[64..72].try_into().expect("8 bytes"),
+        ))
+    }
+
+    /// What a vault operation needs of the ledger before anyone signs it: the tokenized vault,
+    /// the wallet's assets for a deposit or its shares for a redeem, and a vault that gives at
+    /// least the minimum at its price now. A failure is the error that `refused` makes of its
+    /// reason.
+    fn vault_op_ready(
+        &self,
+        config: &WalletConfig,
+        held: &Held,
+        request: &Request,
+        operation: &VaultOp,
+        refused: &dyn Fn(String) -> Error,
+    ) -> Result<()> {
+        let state = self.tokenized_vault(config, &request.recipient)?;
+        let out = match operation.kind {
+            OpKind::Deposit => {
+                if held.balance < request.units {
+                    return Err(refused(format!(
+                        "The wallet holds {} base units, less than the deposit",
+                        held.balance
+                    )));
+                }
+                state.preview_deposit(request.units)
+            }
+            OpKind::Redeem => {
+                let shares = self.vault_shares(config, &state)?;
+                if shares < request.units {
+                    return Err(refused(format!(
+                        "The wallet holds {shares} shares of the vault, less than the redeem"
+                    )));
+                }
+                state.preview_redeem(request.units)
+            }
+        }
+        .unwrap_or(0);
+        if out < operation.min_out {
+            return Err(refused(format!(
+                "At its price now the vault gives {out} base units for this {}, less than its minimum {}",
+                operation.kind.name(),
+                operation.min_out
+            )));
+        }
+        if operation.kind == OpKind::Redeem {
+            let reserves = self
+                .chain
+                .account(&vault::Tokenized::of(&state.address, &state.asset_mint).assets)?
+                .filter(|account| {
+                    account.owner == TOKEN_PROGRAM
+                        && account.data.len() == TOKEN_ACCOUNT_LEN as usize
+                })
+                .map_or(0, |account| {
+                    u64::from_le_bytes(account.data[64..72].try_into().expect("8 bytes"))
+                });
+            if reserves < out {
+                return Err(refused(format!(
+                    "The vault holds {reserves} base units of its asset, less than the redeem pays"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Build the vault's deposit or redeem of `request` against the vault's current state, with
+    /// the conversion bound of `terms`' expense, which the server evaluated. Nothing is signed.
+    fn vault_op_prepare(
+        &self,
+        config: &WalletConfig,
+        request: Request,
+        operation: VaultOp,
+        terms: &Terms,
+        accounting: Option<&Accounting>,
+        v: Validity,
+    ) -> Result<Prepared> {
+        let wallet = config.roles()?;
+        if config.kind() == WalletKind::Custom {
+            return Err(Error::unsupported(
+                "A Custom wallet's check program reads transfers only: it makes no deposit or redeem",
+            ));
+        }
+        let expense = terms.expense.as_ref().ok_or_else(|| {
+            Error::usage(format!(
+                "A {} is prepared with its expense: the conversion bound that the server evaluated",
+                operation.kind.name()
+            ))
+        })?;
+        let conversion = u64::try_from(expense.conversion_units)
+            .map_err(|_| Error::usage("The conversion bound is negative or out of range"))?;
+        if operation.kind == OpKind::Deposit && conversion > request.units {
+            return Err(Error::usage(
+                "A deposit's conversion bound is at most the assets that it deposits",
+            ));
+        }
+        let snapshot = self.vault_observed(config, accounting)?;
+        if snapshot.paused {
+            return Err(Error::usage("The owner paused this wallet"));
+        }
+        let held = self.vault_live(config)?;
+        self.vault_op_ready(config, &held, &request, &operation, &|why| {
+            Error::coded(OPERATION_REFUSED, format!("{why}. Nothing was signed."))
+                .with_details(serde_json::json!({"reason": "vault_operation"}))
+        })?;
+        let recent = self.chain.recent()?;
+        let expires_at = v.expires_at.min(v.now + MAX_VALIDITY_SECS);
+        let binding = VaultBinding {
+            nonce: held.state.nonce,
+            version: held.state.version,
+            created_slot: held.state.created_slot,
+            expires_at,
+            recipient_owner: request.recipient.clone(),
+            conversion,
+        };
+        let message = payment_message(&wallet, config, &request, recent.blockhash, Some(&binding))?;
+        packets::prepared(&PreparedDoc {
+            version: 1,
+            request_hash: request_hash(&request)?,
+            message: STANDARD.encode(message.message_bytes()),
+            transaction_hash: message_hash(message.message_bytes()),
+            last_valid_block_height: recent.last_valid_height,
+            observed_height: snapshot.observed_height,
+            created_at: v.now,
+            expires_at,
+            config: config.clone(),
+            request,
+            vault: Some(binding),
+        })
+    }
+
     /// Build the vault payment of `request` against the vault's current state. Nothing is
     /// signed. The vault refuses it from its expiry on, which is also the payment's.
     pub(crate) fn vault_prepare(
         &self,
         config: &WalletConfig,
         request: Request,
+        terms: &Terms,
         accounting: Option<&Accounting>,
         v: Validity,
     ) -> Result<Prepared> {
+        if let Some(operation) = request.operation {
+            return self.vault_op_prepare(config, request, operation, terms, accounting, v);
+        }
         let wallet = config.roles()?;
         self.check_program_ready(config)?;
         self.check_values_ready(config)?;
@@ -654,6 +866,7 @@ impl Runtime {
             created_slot: held.state.created_slot,
             expires_at,
             recipient_owner,
+            conversion: 0,
         };
         let message = payment_message(&wallet, config, &request, recent.blockhash, Some(&binding))?;
         packets::prepared(&PreparedDoc {
@@ -691,6 +904,16 @@ impl Runtime {
                 "The vault changed before signing: another payment or an owner step moved it, or the owner paused it",
             ));
         }
+        if binding.recipient_owner != doc.request.recipient {
+            return Err(Error::config(
+                "The prepared payment binds another recipient than its request",
+            ));
+        }
+        if let Some(operation) = &doc.request.operation {
+            return self.vault_op_ready(&doc.config, &held, &doc.request, operation, &|why| {
+                Error::uncertain(format!("The vault changed before signing: {why}"))
+            });
+        }
         if held.balance < doc.request.units {
             return Err(Error::uncertain(
                 "The vault's balance no longer covers the payment",
@@ -712,6 +935,8 @@ impl Runtime {
     }
 }
 
+/// The action of the owner's step that recovers the wallet's shares of one tokenized vault.
+pub const RECOVER_SHARES: &str = "recover_shares";
 /// The action of the owner's step that updates a vault's params.
 pub const UPDATE_PARAMS: &str = "update_params";
 /// The action of an owner's step that stages a part of the new values of a Custom vault before
@@ -866,13 +1091,21 @@ impl Runtime {
                 };
                 ("withdraw", vec![vault.recover(amount, &recipient(&to)?)])
             }
+            // The close recovers the wallet's shares of every tokenized vault that the rail knows
+            // on the network first, so that no share account is left to the closed state.
             OwnerAction::Recover {
                 units: None,
                 recipient: None,
-            } => (
-                "close",
-                vec![vault.open_owner_token_account(), vault.close(next)],
-            ),
+            } => {
+                let mut ixs = Vec::new();
+                for state in crate::networks::test_vault_states(self.network) {
+                    let state: Address = state.parse().expect("a known vault's address");
+                    ixs.extend(self.share_recovery(&vault, &state)?.unwrap_or_default());
+                }
+                ixs.push(vault.open_owner_token_account());
+                ixs.push(vault.close(next));
+                ("close", ixs)
+            }
             OwnerAction::Recover { .. } => {
                 return Err(Error::usage("A withdrawal names its recipient"));
             }
@@ -884,6 +1117,68 @@ impl Runtime {
             OwnerAction::Create { .. } => unreachable!("handled above"),
         };
         self.vault_owner_packet(config, action, ixs, now)
+    }
+
+    /// The owner's instructions that recover every share of the wallet's share account of the
+    /// tokenized vault at `state`, and close that account: the owner's share account opened, at
+    /// the owner's cost, when there are shares to move, then the vault's `RecoverShares`.
+    /// `None` when the wallet has no share account of that vault.
+    pub(crate) fn share_recovery(
+        &self,
+        vault: &vault::Vault,
+        state: &Address,
+    ) -> Result<Option<Vec<Instruction>>> {
+        let share_mint = vault::Tokenized::of(state, &vault.mint).share_mint;
+        let Some(account) = self.chain.account(&vault.share_account(&share_mint))? else {
+            return Ok(None);
+        };
+        let data = &account.data;
+        if account.owner != TOKEN_PROGRAM
+            || data.len() != TOKEN_ACCOUNT_LEN as usize
+            || data[0..32] != share_mint.to_bytes()
+            || data[32..64] != vault.state().to_bytes()
+        {
+            return Err(differs("its share account"));
+        }
+        let shares = u64::from_le_bytes(data[64..72].try_into().expect("8 bytes"));
+        let mut ixs = Vec::new();
+        if shares != 0 {
+            ixs.push(vault.open_owner_share_account(&share_mint));
+        }
+        ixs.push(vault.recover_shares(&share_mint, shares));
+        Ok(Some(ixs))
+    }
+
+    /// The owner's step that recovers the wallet's shares of the tokenized vault whose state is
+    /// `vault` to the owner's own share account, and closes the wallet's share account. The
+    /// close of a wallet does this itself for the vaults that the rail knows on the network
+    /// ([`crate::networks::test_vault_states`]); this step serves any other vault of the program
+    /// that the vault program pins, before the close.
+    pub fn vault_prepare_recover_shares(
+        &self,
+        i: &allowit_core::vendor::runtime::Installation,
+        vault: &str,
+        fee_limit: u64,
+        now: u64,
+    ) -> Result<OwnerPacket> {
+        let config = WalletConfig::decode(i.config.get().as_bytes())?;
+        self.on_this_network(&config)?;
+        if fee_limit < MIN_FEE_LAMPORTS {
+            return Err(Error::usage(
+                "The fee limit is below the fee of one owner signature",
+            ));
+        }
+        let wallet = config
+            .vault()?
+            .ok_or_else(|| Error::usage("A Native wallet holds no vault shares"))?;
+        self.vault_live(&config)?;
+        let state: Address = vault
+            .parse()
+            .map_err(|_| Error::usage("The vault is not a Solana address"))?;
+        let ixs = self
+            .share_recovery(&wallet, &state)?
+            .ok_or_else(|| Error::usage("The wallet holds no share account of this vault"))?;
+        self.vault_owner_packet(&config, RECOVER_SHARES, ixs, now)
     }
 
     /// The owner's instructions of the next transaction that writes the values of the Custom

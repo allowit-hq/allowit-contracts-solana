@@ -48,7 +48,10 @@ pub mod dec {
 }
 
 /// What the agent asks for: a transfer of `units` to the token account `recipient`, as the
-/// operation `nonce` of the installation `policy_instance`.
+/// operation `nonce` of the installation `policy_instance`. A contract wallet's deposit or
+/// redeem names its `operation`: `recipient` is then the tokenized vault's state, and `units`
+/// the assets of a deposit or the shares of a redeem. A transfer names none, so its document
+/// and its hash are those of a request before vault operations existed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
@@ -60,12 +63,55 @@ pub struct Request {
     pub recipient: String,
     #[serde(with = "dec")]
     pub units: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<VaultOp>,
+}
+
+/// A vault operation of a request: its kind and the fewest units that it must give back, the
+/// shares of a deposit or the assets of a redeem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VaultOp {
+    pub kind: OpKind,
+    #[serde(with = "dec")]
+    pub min_out: u64,
+}
+
+/// The kind of a vault operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpKind {
+    Deposit,
+    Redeem,
+}
+
+impl OpKind {
+    /// The operation's name, as Core and the policies name it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Deposit => "deposit",
+            Self::Redeem => "redeem",
+        }
+    }
+    /// The operation byte of the vault program.
+    pub fn byte(self) -> u8 {
+        match self {
+            Self::Deposit => crate::vault::DEPOSIT,
+            Self::Redeem => crate::vault::REDEEM,
+        }
+    }
+}
+
+fn is_zero(units: &u64) -> bool {
+    *units == 0
 }
 
 /// What a vault payment binds of the vault, as the server read it before preparing: the
 /// state's nonce, version and creation slot, the time from which the vault refuses it, and the
 /// payee that the request names: the owner of the destination token account, which is the
-/// recipient that the policy evaluates.
+/// recipient that the policy evaluates. A deposit or a redeem names the tokenized vault's state
+/// there, and binds its `conversion`: the most that the conversion may lose, in asset units,
+/// which the wallet counts as spent. A transfer converts nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VaultBinding {
@@ -74,6 +120,8 @@ pub struct VaultBinding {
     pub created_slot: u64,
     pub expires_at: u64,
     pub recipient_owner: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub conversion: u64,
 }
 
 impl VaultBinding {
@@ -251,9 +299,25 @@ pub struct ReceiptDoc {
     pub block_time: Option<u64>,
     pub observed_height: u64,
     pub fee_lamports: u64,
-    /// The transfer that the transaction made, if it was a payment that succeeded.
+    /// The transfer that the transaction made, if it was a payment that succeeded. For a vault
+    /// operation, what left the wallet: the assets of a deposit, the shares of a redeem, with
+    /// the tokenized vault as the recipient.
     pub transfer: Option<Transfer>,
     pub wire: String,
+    /// What a vault operation that succeeded gave the wallet back; `None` for a transfer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received: Option<Received>,
+}
+
+/// What a vault operation gave the wallet back, as the ledger's token balances show it: the
+/// shares of a deposit, the assets of a redeem.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Received {
+    pub operation: OpKind,
+    pub mint: String,
+    #[serde(with = "dec")]
+    pub units: u64,
 }
 
 /// The effect of a settled payment, as the ledger's token balances show it.
@@ -348,6 +412,17 @@ pub const VAULT_PAYMENT_BUDGET: Budget = Budget {
     micro_lamports_per_unit: 1,
 };
 
+/// The compute budget of a vault's deposit or redeem: the share account's idempotent creation,
+/// the vault's `VaultOp` with a Standard vault's rules, the tokenized vault's deposit or redeem
+/// and its preview, and the memo. Measured in LiteSVM (`vault_ops_ledger`) with one rule: a
+/// Standard deposit that opens the share account takes 100,765 units, a redeem 84,803. The
+/// limit leaves room for more rules and the deployed Memo program's cost. The fee is the same as
+/// a payment's: the priority fee rounds up to one lamport.
+pub const VAULT_OP_BUDGET: Budget = Budget {
+    units: 300_000,
+    micro_lamports_per_unit: 1,
+};
+
 /// The compute budget of a payment of `config`'s wallet.
 pub fn payment_budget(config: &WalletConfig) -> Budget {
     match config.route {
@@ -376,6 +451,14 @@ pub fn payment_message(
         .map_err(|_| bad("the recipient is not an address"))?;
     if let Some(vault) = config.vault()? {
         let binding = binding.ok_or_else(|| bad("a vault payment names what it binds"))?;
+        if let Some(operation) = &request.operation {
+            return vault_op_message(
+                wallet, config, &vault, request, operation, &recipient, binding, blockhash,
+            );
+        }
+        if binding.conversion != 0 {
+            return Err(bad("a transfer binds no conversion"));
+        }
         // A vault payment names the payee's wallet address. Its destination is that address's
         // associated token account of the wallet's mint, and the policy evaluates the address.
         let destination = crate::vault::associated_token_account(&recipient, &wallet.mint);
@@ -428,6 +511,11 @@ pub fn payment_message(
     if binding.is_some() {
         return Err(bad("a Native payment binds no vault"));
     }
+    if request.operation.is_some() {
+        return Err(Error::unsupported(
+            "A Native wallet of the Solana rail makes transfers only: a deposit or a redeem needs a Simple or Standard wallet",
+        ));
+    }
     wallet.payment(
         &recipient,
         request.units,
@@ -439,6 +527,76 @@ pub fn payment_message(
     )
 }
 
+/// The message of the vault operation `operation` of `request` from the vault of `config`: the
+/// compute budget, for a deposit the idempotent creation of the wallet's share account, which
+/// the server funds, the vault's `VaultOp`, and the memo. The tokenized vault is the state that
+/// the request names, under the program that the vault program pins.
+#[allow(clippy::too_many_arguments)]
+fn vault_op_message(
+    wallet: &Wallet,
+    config: &WalletConfig,
+    vault: &crate::vault::Vault,
+    request: &Request,
+    operation: &VaultOp,
+    tokenized_state: &Address,
+    binding: &VaultBinding,
+    blockhash: solana_hash::Hash,
+) -> Result<Message> {
+    if config.kind() == allowit_core::vendor::kinds::WalletKind::Custom {
+        return Err(Error::unsupported(
+            "A Custom wallet's check program reads transfers only: it makes no deposit or redeem",
+        ));
+    }
+    if request.units == 0 || operation.min_out == 0 {
+        return Err(Error::usage(format!(
+            "A {} moves a positive amount for a positive minimum",
+            operation.kind.name()
+        )));
+    }
+    if *tokenized_state == vault.state() || *tokenized_state == vault.token_account() {
+        return Err(Error::usage(format!(
+            "A {} names a tokenized vault, not the wallet's own account",
+            operation.kind.name()
+        )));
+    }
+    if binding.recipient_owner != request.recipient {
+        return Err(bad("the operation binds another vault than its request"));
+    }
+    if operation.kind == OpKind::Deposit && binding.conversion > request.units {
+        return Err(Error::usage(
+            "A deposit's conversion loss is at most the assets that it deposits",
+        ));
+    }
+    let expires_at = i64::try_from(binding.expires_at).map_err(|_| bad("the vault's expiry"))?;
+    let tokenized = crate::vault::Tokenized::of(tokenized_state, &wallet.mint);
+    let budget = VAULT_OP_BUDGET;
+    let mut ixs = vec![
+        native::compute_unit_limit(budget.units),
+        native::compute_unit_price(budget.micro_lamports_per_unit),
+    ];
+    // A deposit credits the wallet's share account: the server opens it, as it pays the fee.
+    if operation.kind == OpKind::Deposit {
+        ixs.push(vault.open_share_account(&wallet.server, &tokenized.share_mint));
+    }
+    ixs.push(vault.vault_op(
+        &wallet.agent,
+        &wallet.server,
+        &tokenized,
+        operation.kind.byte(),
+        request.units,
+        operation.min_out,
+        binding.conversion,
+        binding.bound(),
+        expires_at,
+    ));
+    ixs.push(solana_instruction::Instruction::new_with_bytes(
+        native::MEMO_PROGRAM,
+        memo(request).as_bytes(),
+        vec![],
+    ));
+    Message::new(&ixs, &wallet.server, blockhash)
+}
+
 /// Refuse a request that cannot become a payment of `config`'s wallet. A vault payment is
 /// built with a stand-in for what it binds of the vault, which only the server reads.
 pub fn check_request(wallet: &Wallet, config: &WalletConfig, request: &Request) -> Result<()> {
@@ -448,6 +606,7 @@ pub fn check_request(wallet: &Wallet, config: &WalletConfig, request: &Request) 
         created_slot: 0,
         expires_at: 0,
         recipient_owner: request.recipient.clone(),
+        conversion: 0,
     });
     payment_message(
         wallet,
@@ -572,6 +731,7 @@ impl ReceiptDoc {
         let signature: [u8; 64] = wire[1..65].try_into().expect("64 bytes");
         if bs58::encode(signature).into_string() != self.signature
             || (self.failed && self.transfer.is_some())
+            || (self.received.is_some() && self.transfer.is_none())
         {
             return Err(bad("the receipt's own bindings"));
         }
@@ -588,6 +748,40 @@ fn debit(config: &WalletConfig, recipient: &str, units: u64) -> Debit {
         display_amount: units_decimal(u128::from(units), config.decimals),
         display_token: config.asset_symbol.clone(),
     }
+}
+
+/// The token that a request's operation moves out of the wallet and the token that it gives
+/// back: the wallet's mint for a transfer (nothing back), the mint and the tokenized vault's
+/// share mint for a deposit, the reverse for a redeem.
+pub fn op_tokens(config: &WalletConfig, request: &Request) -> Result<(Address, Option<Address>)> {
+    let mint = config.roles()?.mint;
+    let Some(operation) = &request.operation else {
+        return Ok((mint, None));
+    };
+    let state: Address = request
+        .recipient
+        .parse()
+        .map_err(|_| bad("the vault is not an address"))?;
+    let shares = crate::vault::Tokenized::of(&state, &mint).share_mint;
+    Ok(match operation.kind {
+        OpKind::Deposit => (mint, Some(shares)),
+        OpKind::Redeem => (shares, Some(mint)),
+    })
+}
+
+/// The debit of a vault operation: the assets of a deposit, or the shares of a redeem, which are
+/// shown in base units of the share mint, to the tokenized vault.
+fn op_debit(config: &WalletConfig, request: &Request, operation: &VaultOp) -> Result<Debit> {
+    let (token, _) = op_tokens(config, request)?;
+    let units = request.units;
+    let mut debit = debit(config, &request.recipient, units);
+    debit.kind = operation.kind.name().into();
+    if operation.kind == OpKind::Redeem {
+        debit.token = token.to_string();
+        debit.display_amount = units.to_string();
+        debit.display_token = format!("{token} base units");
+    }
+    Ok(debit)
 }
 
 fn snapshot(s: &Snapshot) -> Result<SnapshotDoc> {
@@ -623,18 +817,23 @@ impl PacketProvider for Packets {
             created_at: prepared.created_at,
             expires_at: prepared.expires_at,
             transaction_hash: prepared.transaction_hash,
+            // The assets of a transfer or a deposit, the shares of a redeem.
             debit_units: i128::from(prepared.request.units),
             request_hash: prepared.request_hash,
             // The recipient that the policy evaluated: a vault's is the payee's wallet address,
-            // the owner of the destination, which is also what its request names.
-            debit: debit(
-                &prepared.config,
-                prepared
-                    .vault
-                    .as_ref()
-                    .map_or(&prepared.request.recipient, |vault| &vault.recipient_owner),
-                prepared.request.units,
-            ),
+            // the owner of the destination, which is also what its request names. A deposit's
+            // or a redeem's is the tokenized vault.
+            debit: match &prepared.request.operation {
+                Some(operation) => op_debit(&prepared.config, &prepared.request, operation)?,
+                None => debit(
+                    &prepared.config,
+                    prepared
+                        .vault
+                        .as_ref()
+                        .map_or(&prepared.request.recipient, |vault| &vault.recipient_owner),
+                    prepared.request.units,
+                ),
+            },
             seller_settles: false,
         })
     }
@@ -740,12 +939,25 @@ impl PacketProvider for Packets {
                 return Err(other());
             }
             let request = &signed.prepared.request;
+            // What left the wallet: the transfer's amount, a deposit's assets or a redeem's
+            // shares, to the request's recipient; and what a vault operation gave back, at
+            // least its minimum.
+            let (out, back) = op_tokens(&signed.prepared.config, request)?;
             let moved = receipt.transfer.as_ref().is_some_and(|transfer| {
-                transfer.mint == signed.prepared.config.mint
+                transfer.mint == out.to_string()
                     && transfer.recipient == request.recipient
                     && transfer.units == request.units
             });
-            if !receipt.failed && !moved {
+            let returned = match (&request.operation, back, &receipt.received) {
+                (None, _, None) => true,
+                (Some(operation), Some(back), Some(received)) => {
+                    received.operation == operation.kind
+                        && received.mint == back.to_string()
+                        && received.units >= operation.min_out
+                }
+                _ => false,
+            };
+            if !receipt.failed && !(moved && returned) {
                 return Err(bad("the ledger moved another amount than the payment"));
             }
             return Ok(());
@@ -793,7 +1005,11 @@ impl PacketProvider for Packets {
                     units: i128::from(transfer.units),
                     token: transfer.mint.clone(),
                     recipient: transfer.recipient.clone(),
-                    kind: "transfer".into(),
+                    kind: receipt
+                        .received
+                        .as_ref()
+                        .map_or("transfer", |received| received.operation.name())
+                        .into(),
                     display_amount: transfer.units.to_string(),
                     display_token: transfer.mint.clone(),
                 })
@@ -905,6 +1121,7 @@ pub(crate) mod tests {
             nonce: [4; 32],
             recipient: Address::new_from_array([8; 32]).to_string(),
             units,
+            operation: None,
         }
     }
     /// A prepared payment of `units` from the sample wallet, and its message.
@@ -968,6 +1185,7 @@ pub(crate) mod tests {
                 units,
             }),
             wire: signed.wire.clone(),
+            received: None,
         }
     }
 
@@ -988,6 +1206,72 @@ pub(crate) mod tests {
         }
         // A larger limit at one micro-lamport a unit still rounds to one lamport of priority fee.
         assert_eq!(crate::native::fee(2, PAYMENT_BUDGET), 10_001);
+    }
+
+    /// A transfer names no operation: its document and its hash are those that a request had
+    /// before vault operations, so a stored request, prepared payment or receipt reads the same.
+    #[test]
+    fn a_transfer_request_keeps_its_bytes_and_its_hash() {
+        let request = Request {
+            policy_instance: [5; 32],
+            nonce: [4; 32],
+            recipient: Address::new_from_array([8; 32]).to_string(),
+            units: 2_000_000,
+            operation: None,
+        };
+        let text = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                r#"{{"policyInstance":"{}","nonce":"{}","recipient":"YMN9Qj5jPNp7j14VPcML1B6xGgcPWVZUGLFU3Mnyfaf","units":"2000000"}}"#,
+                "05".repeat(32),
+                "04".repeat(32)
+            )
+        );
+        // The hash of the same request on the main branch before vault operations.
+        assert_eq!(
+            hex32::encode(&request_hash(&request).unwrap()),
+            "8a99c25de552af30d1a5666fdc30bdd2064152adbdd5da071ca6e8f14e4be0c5"
+        );
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+        // A deposit names its operation; its minimum is decimal text.
+        let deposit = Request {
+            operation: Some(VaultOp {
+                kind: OpKind::Deposit,
+                min_out: 7,
+            }),
+            ..request.clone()
+        };
+        let text = serde_json::to_string(&deposit).unwrap();
+        assert!(
+            text.ends_with(r#""units":"2000000","operation":{"kind":"deposit","minOut":"7"}}"#),
+            "{text}"
+        );
+        assert_ne!(
+            request_hash(&deposit).unwrap(),
+            request_hash(&request).unwrap()
+        );
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), deposit);
+        assert!(serde_json::from_str::<Request>(&text.replace("deposit", "swap")).is_err());
+        assert!(serde_json::from_str::<Request>(&text.replace(r#""7""#, "7")).is_err());
+        // A vault transfer's binding converts nothing and names no conversion.
+        let binding = VaultBinding {
+            nonce: 1,
+            version: 2,
+            created_slot: 3,
+            expires_at: 4,
+            recipient_owner: "payee".into(),
+            conversion: 0,
+        };
+        let text = serde_json::to_string(&binding).unwrap();
+        assert_eq!(
+            text,
+            r#"{"nonce":1,"version":2,"createdSlot":3,"expiresAt":4,"recipientOwner":"payee"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<VaultBinding>(&text).unwrap(),
+            binding
+        );
     }
 
     #[test]

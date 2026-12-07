@@ -187,6 +187,54 @@ pub enum VaultInstruction {
     Close {
         version: u32,
     },
+    VaultOp {
+        op: u8,
+        amount: u64,
+        min_out: u64,
+        conversion: u64,
+        nonce: u64,
+        version: u32,
+        created_slot: u64,
+        expires_at: i64,
+    },
+    RecoverShares {
+        shares: u64,
+    },
+}
+
+/// The operation byte of a vault operation: a deposit of the wallet's asset.
+pub const DEPOSIT: u8 = 1;
+/// The operation byte of a vault operation: a redeem of the wallet's shares.
+pub const REDEEM: u8 = 2;
+/// The tokenized vault program that the vault program calls for a deposit or a redeem: the
+/// Devnet test vault (`programs/test-vault`). The program pins it; another one is another
+/// deployment of the vault program.
+pub const TOKENIZED_VAULT_PROGRAM: Address =
+    address!("EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H");
+
+/// A tokenized vault that a wallet deposits into and redeems from: its state, its share mint
+/// and its account of the wallet's asset, under [`TOKENIZED_VAULT_PROGRAM`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Tokenized {
+    pub state: Address,
+    pub share_mint: Address,
+    pub assets: Address,
+}
+
+impl Tokenized {
+    /// The tokenized vault at `state` for the asset `mint`: the share mint and the asset account
+    /// that its program derives.
+    pub fn of(state: &Address, mint: &Address) -> Self {
+        Self {
+            state: *state,
+            share_mint: Address::find_program_address(
+                &[crate::price::SHARES_SEED, state.as_ref()],
+                &TOKENIZED_VAULT_PROGRAM,
+            )
+            .0,
+            assets: associated_token_account(state, mint),
+        }
+    }
 }
 
 /// The policy that a vault stores: its source hash, its standard rules and their values, and,
@@ -554,6 +602,112 @@ impl Vault {
                 r(self.owner),
                 r(self.mint),
                 r(SYSTEM_PROGRAM),
+                r(TOKEN_PROGRAM),
+            ],
+        )
+    }
+
+    /// The vault's share account of `share_mint`: the associated token account of the state.
+    pub fn share_account(&self, share_mint: &Address) -> Address {
+        associated_token_account(&self.state(), share_mint)
+    }
+
+    /// The agent's and the server's deposit into, or redeem from, the tokenized vault
+    /// `tokenized`: `op` is [`DEPOSIT`] or [`REDEEM`], `amount` the assets or the shares,
+    /// `min_out` the fewest shares or assets back, `conversion` the most that the conversion
+    /// may lose in asset units. Bound to the state's nonce, version and creation slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vault_op(
+        &self,
+        agent: &Address,
+        server: &Address,
+        tokenized: &Tokenized,
+        op: u8,
+        amount: u64,
+        min_out: u64,
+        conversion: u64,
+        bound: Bound,
+        expires_at: i64,
+    ) -> Instruction {
+        self.instruction(
+            &VaultInstruction::VaultOp {
+                op,
+                amount,
+                min_out,
+                conversion,
+                nonce: bound.nonce,
+                version: bound.version,
+                created_slot: bound.created_slot,
+                expires_at,
+            },
+            vec![
+                w(self.state()),
+                rs(*agent),
+                rs(*server),
+                r(self.mint),
+                w(self.token_account()),
+                w(tokenized.share_mint),
+                w(self.share_account(&tokenized.share_mint)),
+                r(TOKENIZED_VAULT_PROGRAM),
+                r(tokenized.state),
+                w(tokenized.assets),
+                r(TOKEN_PROGRAM),
+            ],
+        )
+    }
+
+    /// Open the vault's share account of `share_mint` if it is not open; `funder` pays its
+    /// deposit. The Associated Token Account program's idempotent creation.
+    pub fn open_share_account(&self, funder: &Address, share_mint: &Address) -> Instruction {
+        Instruction::new_with_bytes(
+            ASSOCIATED_TOKEN_PROGRAM,
+            &[1],
+            vec![
+                ws(*funder),
+                w(self.share_account(share_mint)),
+                r(self.state()),
+                r(*share_mint),
+                r(SYSTEM_PROGRAM),
+                r(TOKEN_PROGRAM),
+            ],
+        )
+    }
+
+    /// The owner's associated token account of `share_mint`: where the owner's share recovery
+    /// moves shares.
+    pub fn owner_share_account(&self, share_mint: &Address) -> Address {
+        associated_token_account(&self.owner, share_mint)
+    }
+
+    /// Open the owner's associated token account of `share_mint` if it is not open. The owner
+    /// pays its deposit.
+    pub fn open_owner_share_account(&self, share_mint: &Address) -> Instruction {
+        Instruction::new_with_bytes(
+            ASSOCIATED_TOKEN_PROGRAM,
+            &[1],
+            vec![
+                ws(self.owner),
+                w(self.owner_share_account(share_mint)),
+                r(self.owner),
+                r(*share_mint),
+                r(SYSTEM_PROGRAM),
+                r(TOKEN_PROGRAM),
+            ],
+        )
+    }
+
+    /// The owner moves `shares` of the vault's share account of `share_mint` to the owner's
+    /// associated token account of that mint. The program closes an emptied share account and
+    /// gives its lamports to the owner; it reads the owner's account only when shares move.
+    pub fn recover_shares(&self, share_mint: &Address, shares: u64) -> Instruction {
+        self.instruction(
+            &VaultInstruction::RecoverShares { shares },
+            vec![
+                w(self.state()),
+                ws(self.owner),
+                r(*share_mint),
+                w(self.share_account(share_mint)),
+                w(self.owner_share_account(share_mint)),
                 r(TOKEN_PROGRAM),
             ],
         )
@@ -1176,6 +1330,86 @@ mod tests {
                 paused: true,
                 version: 1
             }
+        );
+    }
+
+    #[test]
+    fn a_vault_operation_and_a_share_recovery_name_their_accounts_in_the_documented_order() {
+        let v = vault();
+        let tokenized = Tokenized::of(&key(20), &v.mint);
+        assert_eq!(
+            tokenized.assets,
+            associated_token_account(&key(20), &v.mint)
+        );
+        let op = v.vault_op(
+            &key(12),
+            &key(13),
+            &tokenized,
+            DEPOSIT,
+            5,
+            4,
+            1,
+            Bound {
+                nonce: 1,
+                version: 2,
+                created_slot: 3,
+            },
+            100,
+        );
+        let order: Vec<_> = op
+            .accounts
+            .iter()
+            .map(|m| (m.pubkey, m.is_writable, m.is_signer))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (v.state(), true, false),
+                (key(12), false, true),
+                (key(13), false, true),
+                (v.mint, false, false),
+                (v.token_account(), true, false),
+                (tokenized.share_mint, true, false),
+                (v.share_account(&tokenized.share_mint), true, false),
+                (TOKENIZED_VAULT_PROGRAM, false, false),
+                (key(20), false, false),
+                (tokenized.assets, true, false),
+                (TOKEN_PROGRAM, false, false),
+            ]
+        );
+        assert_eq!(
+            VaultInstruction::try_from_slice(&op.data).unwrap(),
+            VaultInstruction::VaultOp {
+                op: DEPOSIT,
+                amount: 5,
+                min_out: 4,
+                conversion: 1,
+                nonce: 1,
+                version: 2,
+                created_slot: 3,
+                expires_at: 100,
+            }
+        );
+        let recover = v.recover_shares(&tokenized.share_mint, 7);
+        let order: Vec<_> = recover
+            .accounts
+            .iter()
+            .map(|m| (m.pubkey, m.is_writable, m.is_signer))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (v.state(), true, false),
+                (v.owner, true, true),
+                (tokenized.share_mint, false, false),
+                (v.share_account(&tokenized.share_mint), true, false),
+                (v.owner_share_account(&tokenized.share_mint), true, false),
+                (TOKEN_PROGRAM, false, false),
+            ]
+        );
+        assert_eq!(
+            TOKENIZED_VAULT_PROGRAM.to_string(),
+            crate::networks::TEST_VAULT_DEVNET
         );
     }
 
