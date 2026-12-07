@@ -167,8 +167,8 @@ finds the vault active and a resume finds it paused, a Simple vault takes no rul
 A funding step needs this most: it names only the vault's token account, which anyone can open while no vault exists.
 
 The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
-each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple` or
-`standard`. `walletKinds` still lists `native` only: a host offers a vault on Solana once the hosts serve one.
+each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple`,
+`standard` or `custom`. `walletKinds` lists the kinds of the rail crate: `native`, `simple`, `standard` and `custom`.
 
 ### Custom wallet
 

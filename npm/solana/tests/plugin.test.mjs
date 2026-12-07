@@ -123,12 +123,13 @@ test('assets, units and wallet kinds', () => {
   assert.equal(plugin.assetDisplay(network, 'native').symbol, 'SOL');
   assert.equal(plugin.assetDisplay(network, fixtures.address), null, 'an unlisted mint has no unit');
   assert.equal(plugin.assetDisplay(network, fixtures.invalidAddress), null);
-  assert.deepEqual(plugin.walletKinds(network), ['native']);
+  // The kinds of the rail crate's `wallet_kinds`.
+  assert.deepEqual(plugin.walletKinds(network), ['native', 'simple', 'standard', 'custom']);
   assert.deepEqual(plugin.walletKinds('unknown:none'), []);
   assert.equal(plugin.walletKind(v.configuration), 'native');
   assert.equal(plugin.walletKind({runtime: {instanceBinding: {route: 'native'}}}), 'native');
   assert.equal(plugin.walletKind({config: {route: 'native', tier: 'simple'}}), null);
-  // A vault's document is read as its kind, though the rail offers only Native for a new wallet here.
+  // A vault's document is read as its kind.
   assert.equal(plugin.walletKind({route: 'vault', tier: 'simple'}), 'simple');
   assert.equal(plugin.walletKind({config: {route: 'vault', tier: 'common'}}), 'standard');
   assert.equal(plugin.walletKind({route: 'vault'}), null);
@@ -136,7 +137,9 @@ test('assets, units and wallet kinds', () => {
   assert.equal(plugin.walletKind({runtime: {instanceBinding: {route: 'policyWallet', template: true, tier: 'common'}}}), 'standard');
   assert.equal(plugin.walletKind({route: 'policyWallet', tier: 'simple'}), 'simple');
   assert.equal(plugin.walletKind({route: 'policyWallet'}), null);
-  assert.equal(plugin.walletKind({route: 'vault', tier: 'custom'}), null);
+  assert.equal(plugin.walletKind({route: 'vault', tier: 'custom'}), 'custom');
+  assert.equal(plugin.walletKind({runtime: {instanceBinding: {route: 'policyWallet', template: true, tier: 'custom'}}}), 'custom');
+  assert.equal(plugin.walletKind({route: 'vault', tier: 'other'}), null);
   assert.equal(plugin.walletKind({}), null);
   assert.equal(plugin.walletKind(null), null);
 });

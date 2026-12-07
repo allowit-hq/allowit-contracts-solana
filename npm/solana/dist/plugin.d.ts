@@ -12,13 +12,15 @@ export type ElementKind = 'address' | 'explorer-link' | 'amount' | 'wallet-sign-
 export type Feature = 'transfer' | 'swap' | 'deposit' | 'redeem' | 'owner-setup' | 'deploy' | 'fund' | 'activate' | 'binding-review' | 'explorer-links';
 export type { AssetInfo, RailNetwork };
 export { NETWORKS, assets, canonicalNetwork };
-/** A Solana network offers the Native wallet: the owner's token account with the agent and the server as its delegate. */
+/**
+ * A Solana network offers every kind that the rail crate offers: the Native wallet (the owner's token account with the
+ * agent and the server as its delegate) and the vault wallets Simple, Standard and Custom.
+ */
 export declare function walletKinds(network: string): readonly WalletKindId[];
 /**
  * The wallet kind that a policy, draft, wallet profile or installation binds, or null when it binds none yet.
  * It reads the route of `runtime.instanceBinding`, of `config` or of the document itself. A Native wallet has no tier;
- * a vault is Simple (`simple`) or Standard (`common`), as the rail crate writes its documents. `walletKinds` lists what
- * a host may offer for a new wallet, which is less: a document of a vault is still read as what it is.
+ * a vault is Simple (`simple`), Standard (`common`) or Custom (`custom`), as the rail crate writes its documents.
  */
 export declare function walletKind(document: unknown): WalletKindId | null;
 /** SOL: the native asset and the fee asset of every Solana network. */
