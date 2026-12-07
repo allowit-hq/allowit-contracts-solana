@@ -29,6 +29,8 @@ const PROGRAM_LEN = 36, BUFFER_HEAD = 37, PROGRAM_DATA_HEAD = 45;
 const MAX_CODE = 390_000;
 /** The most bytes of a check state, and of the stored values that one instruction writes and that one part stages. */
 const MAX_CHECK_STATE = 2_048, DIRECT_VALUES = 600, STAGED_PART = 760;
+/** The layout byte of a check state, and its bytes before the values: the layout, the vault, its creation slot, the length. */
+const CHECK_STATE_LAYOUT = 3, CHECK_STATE_HEAD = 43;
 /** The bytes of a staging account before the values: the id, the whole length and the written length. */
 const STAGING_HEAD = 36;
 const OWNER_TAG = /^allowit:owner:[0-9a-f]{64}$/;
@@ -422,8 +424,13 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
   if (step.kind === 'update_params' && step.version !== readU32(state.data, 4) + 1) return 'This step was prepared for another state of the wallet than the network holds now.';
   if (step.kind !== 'update_params') {
     // The check state is an account of the check program once the owner's values are written.
+    // It names the vault and the slot of the vault's creation (layout 3: the layout byte, the
+    // vault's address, the slot). The check state of a vault at this address that its owner
+    // closed names another slot: it is not this wallet's, and the check program refuses it.
     const values = await wholeAccount(network, checkStateOf(facts.wallet, facts.checkProgram), send);
-    const written = !!values && values.owner === facts.checkProgram;
+    const written = !!values && values.owner === facts.checkProgram && values.data.length >= CHECK_STATE_HEAD
+      && values.data[0] === CHECK_STATE_LAYOUT && base58(values.data.subarray(1, 33)) === facts.wallet
+      && equal(values.data.subarray(33, 41), state.data.subarray(168, 176));
     if (action === 'create_wallet' && written) return 'This wallet has its values already: they change only by an update.';
     if (action !== 'create_wallet' && !written) return 'The creation of this wallet is not complete: it has no values to update yet.';
   }

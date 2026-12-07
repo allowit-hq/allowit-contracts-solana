@@ -108,6 +108,15 @@ fn hold_values(chain: &Svm, vault: &Vault, config: &WalletConfig) {
     let values = vault::check_values(&config.params).unwrap();
     let mut data = vec![vault::CHECK_STATE_LAYOUT];
     data.extend_from_slice(vault.state().as_ref());
+    // The slot of the vault's creation, as its state holds it: the check state is this vault's.
+    let created = chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .get_account(&vault.state())
+        .map_or([0; 8], |state| state.data[168..176].try_into().unwrap());
+    data.extend_from_slice(&created);
     data.extend_from_slice(&(values.len() as u16).to_le_bytes());
     data.extend_from_slice(&values);
     // No kept state yet: its length, then the form of no entries, in the policy's room.
@@ -1176,16 +1185,19 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
             .get_account(&f.vault.check_state())
             .filter(|account| account.owner == f.vault.check_program())
             .map(|account| {
-                let (values, _) =
-                    vault::check_state_parts(&account.data, &f.vault.state()).unwrap();
-                values.to_vec()
+                vault::check_state_parts(&account.data, &f.vault.state())
+                    .unwrap()
+                    .values
+                    .to_vec()
             })
     };
     // The policy's own state as the check state keeps it: each key with the end of its window.
     let kept = || {
         let state = f.chain.0.lock().unwrap();
         let account = state.svm.get_account(&f.vault.check_state()).unwrap();
-        let (_, kept) = vault::check_state_parts(&account.data, &f.vault.state()).unwrap();
+        let kept = vault::check_state_parts(&account.data, &f.vault.state())
+            .unwrap()
+            .kept;
         vault::kept_state(kept).unwrap()
     };
     let amount = |units: u64| AllowitValue::Int(i128::from(units * TOKEN));
@@ -2875,7 +2887,7 @@ fn values_on_the_ledger(f: &VaultFixture) -> Option<Vec<u8>> {
         .map(|account| {
             vault::check_state_parts(&account.data, &f.vault.state())
                 .unwrap()
-                .0
+                .values
                 .to_vec()
         })
 }
@@ -3446,4 +3458,95 @@ fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
     assert_eq!(pay(&i, 2, 2), Status::Failed);
     assert_eq!(pay(&i, 3, 1), Status::Confirmed);
     assert_eq!(f.balance(&f.payee), 3 * TOKEN);
+}
+
+/// A Custom wallet that its owner closed and creates again is a new wallet at the same
+/// addresses: the vault, the check program and the check state all follow from the owner and
+/// the instance. The check state of the closed wallet stays on the ledger, and it is not the
+/// new wallet's: the check state names the slot of its vault's creation. The owner's client
+/// writes the new values, the ledger holds them and no kept state of the closed wallet, and
+/// only then is the wallet present.
+#[test]
+fn a_wallet_created_again_does_not_keep_the_closed_wallets_check_state() {
+    let mut d = custom_deployment();
+    d.hand_over_the_buffer();
+    let kept_bytes = |f: &VaultFixture| {
+        let state = f.chain.0.lock().unwrap();
+        let account = state.svm.get_account(&f.vault.check_state()).unwrap();
+        vault::check_state_parts(&account.data, &f.vault.state())
+            .unwrap()
+            .kept
+            .to_vec()
+    };
+    let old = {
+        let f = &d.f;
+        let server = d.server();
+        let key = OwnerKey(&f.owner, Default::default());
+        let kept = Kept::default();
+        let done = d
+            .deploy(&server, &key, &kept, "deploy-1", "2", Some(&f.runtime))
+            .unwrap();
+        assert_eq!(done["installed"], true);
+        let old = values_on_the_ledger(f).unwrap();
+        assert_eq!(old, vault::check_values(&f.config.params).unwrap());
+        {
+            let mut state = f.chain.0.lock().unwrap();
+            let slot = state.svm.get_sysvar::<solana_clock::Clock>().slot;
+            state.svm.warp_to_slot(slot + 2);
+            let mut clock = state.svm.get_sysvar::<solana_clock::Clock>();
+            clock.unix_timestamp = NOW as i64;
+            state.svm.set_sysvar(&clock);
+        }
+        // A payment: the policy keeps its own state in the check state.
+        let (_, signed) = f.signed(&server.i, 1, TOKEN);
+        f.runtime.broadcast(&signed, NOW).unwrap();
+        assert_eq!(f.runtime.status(&signed).unwrap(), Status::Confirmed);
+        assert!(!vault::kept_state(&kept_bytes(f)).unwrap().is_empty());
+        // The owner closes the wallet. Its check state stays on the ledger.
+        let close = f
+            .runtime
+            .prepare_owner(
+                &server.i,
+                OwnerAction::Recover {
+                    units: None,
+                    recipient: None,
+                },
+                10_000,
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(owner_step(f, &close), Status::Confirmed);
+        assert!(account_on_the_ledger(f, &f.vault.state()).is_none());
+        assert!(account_on_the_ledger(f, &f.vault.check_state()).is_some());
+        // Without the vault the wallet is not present.
+        assert!(!f.runtime.resources(&server.i).unwrap().wallet_present);
+        old
+    };
+    {
+        let mut state = d.f.chain.0.lock().unwrap();
+        let slot = state.svm.get_sysvar::<solana_clock::Clock>().slot;
+        state.svm.warp_to_slot(slot + 2);
+    }
+    // The same draft with a lower cap: the owner reviews and deploys the new values.
+    let int = |units: u64| allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(units)));
+    d.f.config
+        .params
+        .insert("payment_cap".to_string(), int(TOKEN));
+    d.f.config.validate().unwrap();
+    d.draft = custom_draft(&d.f.config);
+    let f = &d.f;
+    let new = vault::check_values(&f.config.params).unwrap();
+    assert_ne!(old, new);
+    let server = d.server();
+    let key = OwnerKey(&f.owner, Default::default());
+    let kept = Kept::default();
+    let done = d
+        .deploy(&server, &key, &kept, "deploy-2", "2", Some(&f.runtime))
+        .unwrap();
+    assert_eq!(done["installed"], true);
+    // The vault's creation, with no deployment (the program is there), and the values.
+    assert_eq!(key.signed(), 2);
+    assert_eq!(values_on_the_ledger(f), Some(new));
+    assert!(vault::kept_state(&kept_bytes(f)).unwrap().is_empty());
+    assert!(f.runtime.resources(&server.i).unwrap().wallet_present);
 }

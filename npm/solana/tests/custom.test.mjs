@@ -163,13 +163,29 @@ test('a step is signed only for the code and the wallet that the network holds',
 
   // Every other step: the program at the wallet's own address, immutable, with the reviewed code.
   // The check state with the owner's values: an account of the check program.
-  const values = {[custom.checkState]: account(custom.checkProgram, new Uint8Array(300))};
+  // A check state as the check program writes it: its layout, the vault and the slot of the vault's creation.
+  const checkState = (slot = 0) => {
+    const data = new Uint8Array(300);
+    data[0] = 3;
+    data.set(address(vault.wallet), 1);
+    data[33] = slot;
+    return account(custom.checkProgram, data);
+  };
+  const values = {[custom.checkState]: checkState()};
   for (const at of [1, 2, 3, 4, 5]) assert.equal(await refusal(at, whole()), null, `step ${at}`);
   for (const at of [6, 7, 8]) assert.equal(await refusal(at, whole(values)), null, `step ${at}`);
   // A transaction of the creation that writes, stages or commits values is not signed for a wallet that has its
   // values: it would replace them without moving the vault's version. A part of an update needs them.
   for (const at of [2, 3, 4, 5]) assert.match(await refusal(at, whole(values)), /has its values already/, `step ${at}`);
   assert.match(await refusal(8, whole()), /not complete/);
+  // The check state of a vault at this address that its owner closed names another creation slot: it holds no
+  // values of this wallet. The creation writes them, and an update finds none.
+  const closed = {[custom.checkState]: checkState(9)};
+  for (const at of [2, 3, 4, 5]) assert.equal(await refusal(at, whole(closed)), null, `step ${at}`);
+  assert.match(await refusal(8, whole(closed)), /not complete/);
+  // So does an account in another layout, or of another vault.
+  const other = account(custom.checkProgram, new Uint8Array(300));
+  assert.equal(await refusal(2, whole({[custom.checkState]: other})), null);
   // Lamports that someone sent to the check state's address are no values.
   assert.equal(await refusal(2, whole({[custom.checkState]: account('11111111111111111111111111111111', new Uint8Array(0))})), null);
   assert.match(await refusal(2, whole({[custom.checkProgram]: undefined})), /not on the network/);

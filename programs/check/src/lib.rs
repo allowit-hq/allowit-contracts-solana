@@ -61,11 +61,18 @@ const STAGING_ID: usize = 32;
 /// written so far, each as `u16`; then the values.
 const STAGING_HEAD: usize = STAGING_ID + 4;
 /// The first byte of a check state that this program wrote.
-const VALUES_LAYOUT: u8 = 2;
-/// A check state: its layout byte, the vault state's address and the length of the stored
-/// values as `u16`; then the stored values; then the kept state, its length as `u16` first, in
-/// the room of [`kept_room`].
-const VALUES_HEAD: usize = 35;
+const VALUES_LAYOUT: u8 = 3;
+/// A check state: its layout byte, the vault state's address, the slot in which that vault was
+/// created (`u64`) and the length of the stored values as `u16`; then the stored values; then
+/// the kept state, its length as `u16` first, in the room of [`kept_room`].
+///
+/// The slot ties the check state to one life of the wallet. A vault that its owner closed and
+/// created again is at the same address, with another creation slot: the check state of the
+/// closed one is not its own. A check refuses it, and the owner's next write starts it again
+/// without the closed wallet's kept state.
+const VALUES_HEAD: usize = 43;
+/// The bytes of a vault's state that hold the slot of its creation.
+const CREATED_SLOT: core::ops::Range<usize> = 168..176;
 /// The seconds of the window of a daily state key.
 const DAY: u64 = 86_400;
 const CUSTOM: u8 = 3;
@@ -148,14 +155,18 @@ fn kept_room() -> usize {
 }
 
 /// The stored values and the kept state of the check state bytes `stored`, which this program
-/// wrote for the vault at `vault`.
-fn parts<'a>(stored: &'a [u8], vault: &Pubkey) -> Result<(&'a [u8], &'a [u8]), ProgramError> {
+/// wrote for the vault at `vault` that was created in the slot `created`.
+fn parts<'a>(
+    stored: &'a [u8],
+    vault: &Pubkey,
+    created: &[u8],
+) -> Result<(&'a [u8], &'a [u8]), ProgramError> {
     let bad = ProgramError::InvalidAccountData;
     let head = stored.get(..VALUES_HEAD).ok_or(bad.clone())?;
-    if head[0] != VALUES_LAYOUT || &head[1..33] != vault.as_ref() {
+    if head[0] != VALUES_LAYOUT || &head[1..33] != vault.as_ref() || &head[33..41] != created {
         return Err(bad);
     }
-    let values_end = VALUES_HEAD + usize::from(u16::from_le_bytes([head[33], head[34]]));
+    let values_end = VALUES_HEAD + usize::from(u16::from_le_bytes([head[41], head[42]]));
     let values = stored.get(VALUES_HEAD..values_end).ok_or(bad.clone())?;
     let len = stored.get(values_end..values_end + 2).ok_or(bad.clone())?;
     let kept_at = values_end + 2;
@@ -178,17 +189,29 @@ fn set_values(program: &Pubkey, accounts: &[AccountInfo], values: &[u8]) -> Prog
     let [vault, owner, check_state, system] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    owner_of(program, vault, owner)?;
-    write_values(program, vault, check_state, system, values)
+    let header = owner_of(program, vault, owner)?;
+    write_values(
+        program,
+        vault,
+        &header[CREATED_SLOT],
+        check_state,
+        system,
+        values,
+    )
 }
 
-/// `owner` signs, and it is the owner of the Custom vault `vault` that pins this program.
-fn owner_of(program: &Pubkey, vault: &AccountInfo, owner: &AccountInfo) -> ProgramResult {
+/// `owner` signs, and it is the owner of the Custom vault `vault` that pins this program. The
+/// vault's header.
+fn owner_of(
+    program: &Pubkey,
+    vault: &AccountInfo,
+    owner: &AccountInfo,
+) -> Result<[u8; 240], ProgramError> {
     let header = vault_header(program, vault)?;
     if !owner.is_signer || owner.key.as_ref() != &header[8..40] {
         return Err(ProgramError::MissingRequiredSignature);
     }
-    Ok(())
+    Ok(header)
 }
 
 /// Make the account `account` of the System program, which holds no data, an account of this
@@ -302,7 +325,7 @@ fn commit_values(program: &Pubkey, accounts: &[AccountInfo], id: &[u8]) -> Progr
     let [vault, owner, check_state, system, staging] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    owner_of(program, vault, owner)?;
+    let header = owner_of(program, vault, owner)?;
     let (expected, _) = Pubkey::find_program_address(&[vault.key.as_ref(), STAGING_SEED], program);
     if *staging.key != expected || staging.owner != program || !staging.is_writable {
         return Err(ProgramError::InvalidSeeds);
@@ -319,7 +342,14 @@ fn commit_values(program: &Pubkey, accounts: &[AccountInfo], id: &[u8]) -> Progr
         }
         staged[STAGING_HEAD..].to_vec()
     };
-    write_values(program, vault, check_state, system, &values)?;
+    write_values(
+        program,
+        vault,
+        &header[CREATED_SLOT],
+        check_state,
+        system,
+        &values,
+    )?;
     // The staging account closes: its lamports go to the owner, and the ledger removes an
     // account without lamports.
     if !owner.is_writable {
@@ -334,10 +364,11 @@ fn commit_values(program: &Pubkey, accounts: &[AccountInfo], id: &[u8]) -> Progr
 }
 
 /// Write `values`, the stored form of the owner's values, to the check state of the wallet
-/// `vault`, whose owner signed.
+/// `vault`, whose owner signed and which was created in the slot `created`.
 fn write_values<'a>(
     program: &Pubkey,
     vault: &AccountInfo,
+    created: &[u8],
     check_state: &AccountInfo<'a>,
     system: &AccountInfo<'a>,
     values: &[u8],
@@ -353,10 +384,11 @@ fn write_values<'a>(
         u16::try_from(values.len()).map_err(|_| ProgramError::InvalidInstructionData)?;
     let len = VALUES_HEAD + values.len() + kept_room();
     // No value of the policy's own at the first write, and what the wallet kept at a later one.
+    // A check state of another life of the wallet, which its owner closed, is not this
+    // wallet's: the write starts it again, as the first write does.
     let kept = if check_state.owner == program {
-        let kept = parts(&check_state.try_borrow_data()?, vault.key)?
-            .1
-            .to_vec();
+        let kept = parts(&check_state.try_borrow_data()?, vault.key, created)
+            .map_or_else(|_| vec![0, 0], |(_, kept)| kept.to_vec());
         if check_state.data_len() != len {
             check_state.resize(len)?;
         }
@@ -380,7 +412,8 @@ fn write_values<'a>(
     stored.fill(0);
     stored[0] = VALUES_LAYOUT;
     stored[1..33].copy_from_slice(vault.key.as_ref());
-    stored[33..VALUES_HEAD].copy_from_slice(&values_len.to_le_bytes());
+    stored[33..41].copy_from_slice(created);
+    stored[41..VALUES_HEAD].copy_from_slice(&values_len.to_le_bytes());
     let values_end = VALUES_HEAD + values.len();
     stored[VALUES_HEAD..values_end].copy_from_slice(values);
     write_kept(&mut stored[values_end..], &kept)
@@ -419,7 +452,8 @@ fn check(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResu
     let bad = ProgramError::InvalidAccountData;
     let (params, kept, kept_at) = {
         let stored = check_state.try_borrow_data()?;
-        let (values, kept) = parts(&stored, vault.key)?;
+        // The check state of a wallet that its owner closed is not this wallet's.
+        let (values, kept) = parts(&stored, vault.key, &header[CREATED_SLOT])?;
         (
             allowit::values::decode(values).ok_or(bad.clone())?,
             allowit::values::decode_kept(kept).ok_or(bad.clone())?,

@@ -247,8 +247,17 @@ impl Runtime {
 
     /// The owner's values of a Custom wallet as the ledger holds them in the wallet's check
     /// state, in their stored form ([`vault::check_values`]), or `None` while the owner has not
-    /// written them: no account of the check program is there yet.
+    /// written them for this vault: no vault, no account of the check program, or the check
+    /// state of a vault at this address that its owner closed.
     pub(crate) fn check_values_held(&self, config: &WalletConfig) -> Result<Option<Vec<u8>>> {
+        Ok(self.check_state_held(config)?.map(|(values, _)| values))
+    }
+
+    /// The stored values and the stored kept state of the check state that the check program
+    /// wrote for the vault of `config` as the ledger holds it now. A check state names the slot
+    /// of its vault's creation: one of an earlier vault at the same address is not this
+    /// wallet's, and reads as none.
+    fn check_state_held(&self, config: &WalletConfig) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let vault = config.vault()?.expect("a vault document");
         let Some(account) = self
             .chain
@@ -257,9 +266,13 @@ impl Runtime {
         else {
             return Ok(None);
         };
-        let (values, _) = vault::check_state_parts(&account.data, &vault.state())
+        let Some(held) = self.vault_held(config)? else {
+            return Ok(None);
+        };
+        let state = vault::check_state_parts(&account.data, &vault.state())
             .ok_or_else(Self::check_state_unread)?;
-        Ok(Some(values.to_vec()))
+        Ok((state.created_slot == held.state.created_slot)
+            .then(|| (state.values.to_vec(), state.kept.to_vec())))
     }
 
     fn check_state_unread() -> Error {
@@ -280,17 +293,10 @@ impl Runtime {
         if config.kind() != WalletKind::Custom {
             return Ok(state);
         }
-        let vault = config.vault()?.expect("a vault document");
-        let Some(account) = self
-            .chain
-            .account(&vault.check_state())?
-            .filter(|account| account.owner == vault.check_program())
-        else {
+        let Some((_, kept)) = self.check_state_held(config)? else {
             return Ok(state);
         };
-        let kept = vault::check_state_parts(&account.data, &vault.state())
-            .and_then(|(_, kept)| vault::kept_state(kept))
-            .ok_or_else(Self::check_state_unread)?;
+        let kept = vault::kept_state(&kept).ok_or_else(Self::check_state_unread)?;
         for (key, daily) in vault::kept_keys(&config.policy_source)? {
             if let Some((end, value)) = kept.get(&key)
                 && (!daily || allowit_core::daily_window_open(*end, at))

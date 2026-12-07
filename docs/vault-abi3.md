@@ -106,8 +106,17 @@ only from the owner that the vault's state names, for a Custom vault that pins t
 account for its size in the same transaction, before the instruction. A later write replaces the values and
 keeps the policy's kept state.
 
-A check state is one layout byte (2), the 32 bytes of the state PDA, the length of the stored values as `u16`,
-the stored values, and the policy's kept state. The stored values are canonical. All integers are little-endian:
+A check state is one layout byte (3), the 32 bytes of the state PDA, the slot of the vault's creation as `u64`
+(the vault state's bytes 168 to 176), the length of the stored values as `u16`, the stored values, and the policy's
+kept state.
+
+The slot ties a check state to one life of the wallet. Close does not touch the check state, and a vault that its
+owner creates again is at the same address, as are its check program and its check state. That vault has another
+creation slot, so the check state of the closed one is not its own: a check refuses it, the rail and the browser
+package read it as no values, and the owner's next write starts it again with no kept state. So the creation of a
+wallet again writes its values as the first creation does.
+
+The stored values are canonical. All integers are little-endian:
 `count u16`, then the entries in ascending key order, each `key length u8`, the key and a value. A value is a
 tag and its body: 0 an `i128`, 1 a flag byte, 2 a text (`length u16`, UTF-8), 3 an address (`length u8`, its
 text), 4 a list (`count u16`, its values; at most four lists deep). The bounds are Core's bounds of params. The

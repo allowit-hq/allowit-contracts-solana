@@ -645,11 +645,12 @@ pub fn staged(data: &[u8]) -> Option<([u8; 32], usize, &[u8])> {
     ))
 }
 /// The first byte of a check state that a check program wrote.
-pub const CHECK_STATE_LAYOUT: u8 = 2;
+pub const CHECK_STATE_LAYOUT: u8 = 3;
 /// The bytes of a check state before the stored values: its layout byte, the vault state's
-/// address and the length of the stored values as `u16`. After the values comes the policy's
-/// kept state, its length as `u16` first, in a room for every state key at its bound.
-pub const CHECK_STATE_HEAD: usize = 35;
+/// address, the slot of that vault's creation as `u64` and the length of the stored values as
+/// `u16`. After the values comes the policy's kept state, its length as `u16` first, in a room
+/// for every state key at its bound.
+pub const CHECK_STATE_HEAD: usize = 43;
 /// The most bytes of the stored form of one state value that a check program keeps.
 pub const MAX_STATE_VALUE: usize = 64;
 /// The most state keys that a check program keeps.
@@ -703,20 +704,39 @@ pub fn kept_room<'a>(keys: impl IntoIterator<Item = &'a str>) -> usize {
         .sum::<usize>()
 }
 
-/// The owner's values and the policy's kept state of the check state bytes `data` of the vault
-/// at `state`, each in its stored form, or `None` when the bytes are not what a check program
-/// writes for that vault.
-pub fn check_state_parts<'a>(data: &'a [u8], state: &Address) -> Option<(&'a [u8], &'a [u8])> {
+/// A check state as a check program wrote it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckState<'a> {
+    /// The slot in which the vault of this check state was created. A vault that its owner
+    /// closed and created again is at the same address with another creation slot, and the
+    /// check state of the closed one is not its own: the check program refuses it, and the
+    /// owner's next write starts it again.
+    pub created_slot: u64,
+    /// The owner's values in their stored form.
+    pub values: &'a [u8],
+    /// The policy's kept state in its stored form.
+    pub kept: &'a [u8],
+}
+
+/// The check state bytes `data` of the vault at `state`, or `None` when the bytes are not what
+/// a check program writes for a vault at that address. The caller compares
+/// [`CheckState::created_slot`] with the vault's own.
+pub fn check_state_parts<'a>(data: &'a [u8], state: &Address) -> Option<CheckState<'a>> {
     let head = data.get(..CHECK_STATE_HEAD)?;
     if head[0] != CHECK_STATE_LAYOUT || head[1..33] != *state.as_ref() {
         return None;
     }
-    let values_end = CHECK_STATE_HEAD + usize::from(u16::from_le_bytes([head[33], head[34]]));
+    let created_slot = u64::from_le_bytes(head[33..41].try_into().ok()?);
+    let values_end = CHECK_STATE_HEAD + usize::from(u16::from_le_bytes([head[41], head[42]]));
     let values = data.get(CHECK_STATE_HEAD..values_end)?;
     let len = data.get(values_end..values_end + 2)?;
     let kept_at = values_end + 2;
     let kept = data.get(kept_at..kept_at + usize::from(u16::from_le_bytes([len[0], len[1]])))?;
-    Some((values, kept))
+    Some(CheckState {
+        created_slot,
+        values,
+        kept,
+    })
 }
 
 /// The kept state of its stored form `kept`: each state key with the last second of its window

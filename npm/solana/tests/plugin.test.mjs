@@ -833,6 +833,9 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
   // Another code than the reviewed one, no vault, and a wallet that has its values already: nothing is signed.
   await refused(whole(code.subarray(1)), /not the code that was reviewed/);
   await refused({...whole(), [held]: undefined}, /does not exist/);
-  await refused({...whole(), [checkStateOf(held, checkProgram)]: account(checkProgram, new Uint8Array(300))}, /has its values already/);
+  const written = new Uint8Array(300);
+  written[0] = 3;
+  written.set(address(held), 1);
+  await refused({...whole(), [checkStateOf(held, checkProgram)]: account(checkProgram, written)}, /has its values already/);
   await refused({}, /not on the network/);
 });
