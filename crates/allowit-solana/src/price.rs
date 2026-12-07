@@ -14,12 +14,14 @@
 //!   itself by naming its own program.
 //! - **One finalized bank.** The vault's state, its asset account and the holder's share
 //!   account come from one `getMultipleAccounts` read of the finalized bank. The observation's
-//!   time is the time of that bank's block, and its slot is the answer's `vault.ledger`.
+//!   time is the time of that bank's block, and its slot is the answer's `vault.ledger`. The RPC
+//!   must name the network's genesis hash first: another ledger can hold copies of the accounts.
 //! - **A quote is not depth.** `price` and `paid` are what the program's `PreviewRedeem`
 //!   computes, with the program's rounding (down). `depth` is the amount that the vault can
 //!   redeem in that bank: the asked shares when the price is inside the band, the redeem pays
 //!   more than nothing, the vault's asset account holds what it pays, that many shares exist
-//!   and, when a holder is named, the holder has them; zero otherwise. `vault.executable` says
+//!   and, when a holder is named, the holder has them; zero otherwise. The vault's state is no
+//!   holder: it signs no burn of shares that it holds. `vault.executable` says
 //!   whether the vault can redeem them, whatever the band is; `vault.reserves` says what the
 //!   asset account holds and `vault.shareSupply` the shares that exist.
 //!
@@ -287,6 +289,24 @@ pub fn observe_vault(
         }
         TestVault::decode(vault, program, &account.data)
     };
+    // The figures are of the network only when the endpoint serves its ledger: a host's own
+    // RPC may serve another ledger that holds copies of the same accounts.
+    let genesis = chain
+        .0
+        .call("getGenesisHash", serde_json::json!([]))
+        .map_err(|e| format!("The Solana RPC gave no genesis hash: {e}"))?;
+    let id = network.strip_prefix("solana:").unwrap_or_default();
+    if id.is_empty() || !genesis.as_str().is_some_and(|hash| hash.starts_with(id)) {
+        return Err(format!(
+            "The Solana RPC serves another ledger than {network}; name an RPC of {network}"
+        ));
+    }
+    // The vault's state can sign no burn of shares that it holds itself.
+    if holder == Some(vault) {
+        return Err(format!(
+            "The test vault {vault} redeems no shares of its own; name another holder"
+        ));
+    }
     // A first read names the asset, whose account the bank read below needs.
     let first = chain.account(vault).map_err(gave)?.ok_or_else(|| {
         format!(
@@ -551,6 +571,8 @@ mod tests {
             }}}),
         )
     }
+    /// The genesis hash of Solana Devnet.
+    const GENESIS: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
     /// A node that holds `accounts`: it answers one account, and several of one bank at slot 120.
     fn node(accounts: Vec<(&'static str, Value)>) -> Rpc {
         struct Bank(Node);
@@ -571,6 +593,7 @@ mod tests {
                             .collect();
                         Ok(json!({"context": {"slot": 120}, "value": values}))
                     }
+                    "getGenesisHash" => Ok(json!(GENESIS)),
                     "getBlockTime" => {
                         assert_eq!(params, json!([120]), "the time of the bank that was read");
                         Ok(json!(1_800_000_000u64))
@@ -785,6 +808,47 @@ mod tests {
         )
         .unwrap_err();
         assert!(odd.contains("correct the host's configuration"), "{odd}");
+    }
+
+    #[test]
+    fn a_ledger_of_another_network_and_the_vaults_own_position_are_refused() {
+        let (address, owner, data) = recorded();
+        let accounts = || {
+            vec![
+                account(&address, &owner, &data),
+                reserves(&address, 5_000_000),
+                shares(10_000_000),
+            ]
+        };
+        // A local validator that holds copies of the Devnet accounts is not Devnet.
+        struct Local(Rpc);
+        impl Transport for Local {
+            fn call(&self, method: &str, params: Value) -> Result<Value> {
+                match method {
+                    "getGenesisHash" => Ok(json!("4uhcVJyU9pJkvQyS88uRDiswHXSCkY3zQawwpjk2NsNY")),
+                    _ => self.0.0.call(method, params),
+                }
+            }
+        }
+        let local = Rpc(Arc::new(Local(node(accounts()))));
+        let error =
+            observe_vault(&local, DEVNET, &owner, &address, None, None, None, None).unwrap_err();
+        assert!(error.contains("serves another ledger"), "{error}");
+        // The vault's state signs no burn of its own shares, so they are no position.
+        let chain = node(accounts());
+        let error = observe_vault(
+            &chain,
+            DEVNET,
+            &owner,
+            &address,
+            None,
+            None,
+            None,
+            Some(&address),
+        )
+        .unwrap_err();
+        assert!(error.contains("redeems no shares of its own"), "{error}");
+        assert!(observe_vault(&chain, DEVNET, &owner, &address, None, None, None, None).is_ok());
     }
 
     #[test]
