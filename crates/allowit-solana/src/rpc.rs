@@ -25,8 +25,13 @@ use solana_address::Address;
 use solana_hash::Hash;
 use std::sync::Arc;
 
-/// The largest account that the rail reads: a multisig is 355 bytes, a token account 165.
-const MAX_ACCOUNT_BYTES: usize = 1_024;
+/// The largest account that the rail reads: a multisig is 355 bytes, a token account 165, and
+/// the check state of a Custom wallet at most [`crate::vault::MAX_CHECK_STATE`].
+const MAX_ACCOUNT_BYTES: usize = 2_048;
+const _: () = assert!(
+    crate::vault::MAX_CHECK_STATE <= MAX_ACCOUNT_BYTES,
+    "the rail reads every check state that it writes"
+);
 /// The most bytes of a program's data account that the rail reads to hash its code.
 const MAX_PROGRAM_BYTES: usize = 400_000;
 const _: () = assert!(

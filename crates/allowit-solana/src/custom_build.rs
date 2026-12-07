@@ -5,8 +5,9 @@
 //! The build tree is the check program of this release (`programs/check`) with the rail's
 //! on-chain policy binding (`crates/policy`), embedded in the crate at the paths that they have
 //! in the repository. The on-chain part of the policy source, which Core derives, takes the
-//! place of `programs/check/policy/policy.rs`. The owner's values are no input: the program
-//! reads them from the wallet's check state, which the owner writes.
+//! place of `programs/check/policy/policy.rs`, and the state keys that Core gives the chain go
+//! to `state.rs` beside it. The owner's values are no input: the program reads them from
+//! the wallet's check state, which the owner writes.
 //!
 //! The build runs `cargo build-sbf` in the pinned image of `scripts/build-sbf.sh`, with the
 //! tree at the same path. The image fixes the operating system, the tools and the paths, so
@@ -33,6 +34,8 @@ pub const DOCKER_BIN: &str = "ALLOWIT_DOCKER_BIN";
 pub const TOOLS_CACHE: &str = "SBF_TOOLS_CACHE";
 /// The file of the build tree that holds the on-chain part of the owner's policy source.
 const POLICY_FILE: &str = "programs/check/policy/policy.rs";
+/// The file of the build tree that names the state keys that the program keeps on chain.
+const STATE_FILE: &str = "programs/check/policy/state.rs";
 /// The program that the build writes, under the tree's target folder.
 const BUILT: &str = "target/check/allowit_check.so";
 /// The largest policy source that the build compiles.
@@ -97,10 +100,10 @@ fn source_rejected(message: impl Into<String>) -> Error {
 
 /// The on-chain part of `source` that the check program compiles, or the refusal of a source
 /// that a Custom wallet of this rail cannot hold: one over the build's size limit, one whose
-/// on-chain part does not pass Core's portable gate or holds a forbidden text, and one whose
-/// on-chain part keeps a state key of its own, which this rail's wallet does not store. The
-/// build and [`CustomWalletBuild::check`] make these checks alike; only the build compiles the
-/// part.
+/// on-chain part does not pass Core's portable gate or holds a forbidden text, and one that
+/// keeps more state keys on chain than a check program keeps
+/// ([`crate::vault::MAX_KEPT_KEYS`]). The build and [`CustomWalletBuild::check`] make these
+/// checks alike; only the build compiles the part.
 pub fn onchain_part(source: &str) -> Result<String> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(Error::usage(
@@ -127,16 +130,10 @@ pub fn onchain_part(source: &str) -> Result<String> {
             "a policy source is one safe file: it must not use `{text}`"
         )));
     }
-    if let Some(entry) = derived
-        .state
-        .iter()
-        .find(|entry| entry.keeper == allowit_core::policy_source::Keeper::Chain)
-    {
-        return Err(source_rejected(format!(
-            "The policy keeps the state key `{}` on chain, and a Custom wallet on Solana stores no state of a policy's own. Draft the policy without it.",
-            entry.key
-        )));
-    }
+    // The wallet's check state has room for a bounded number of state keys.
+    crate::vault::kept_keys(source).map_err(|error| {
+        source_rejected(format!("{}. Draft the policy with fewer.", error.message))
+    })?;
     Ok(derived.source)
 }
 
@@ -163,8 +160,24 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::write(path, bytes).map_err(|_| failed())
 }
 
-/// Write the build tree under `tree`, which must not exist, with the on-chain part `policy`.
-fn write_tree(tree: &Path, policy: &str) -> Result<()> {
+/// The state keys that the check program of `source` keeps on chain, as the build tree's state
+/// file names them: one constant, the keys in key order, each with whether its value lives one
+/// daily window. Core's derivation gives the keys, so every client writes the same file for
+/// the same source. A key is letters, digits and underscores, so it is its own literal.
+pub fn state_file(source: &str) -> Result<String> {
+    let keys: Vec<String> = crate::vault::kept_keys(source)?
+        .into_iter()
+        .map(|(key, daily)| format!("(\"{key}\", {daily})"))
+        .collect();
+    Ok(format!(
+        "pub const STATE_KEYS: &[(&str, bool)] = &[{}];\n",
+        keys.join(", ")
+    ))
+}
+
+/// Write the build tree under `tree`, which must not exist, with the on-chain part `policy` and
+/// its state file `state`.
+fn write_tree(tree: &Path, policy: &str, state: &str) -> Result<()> {
     for (path, bytes) in TREE {
         write(&tree.join(path), bytes)?;
     }
@@ -173,7 +186,8 @@ fn write_tree(tree: &Path, policy: &str) -> Result<()> {
         write(&manifest, bytes)?;
         write(&manifest.with_file_name("src").join("lib.rs"), b"")?;
     }
-    write(&tree.join(POLICY_FILE), policy.as_bytes())
+    write(&tree.join(POLICY_FILE), policy.as_bytes())?;
+    write(&tree.join(STATE_FILE), state.as_bytes())
 }
 
 /// The last lines of a failed tool run, for the owner. Tool output is local build output.
@@ -241,7 +255,7 @@ pub(crate) fn build_with(docker: &Path, source: &str, work: &Path) -> Result<Wal
     if tree.exists() {
         std::fs::remove_dir_all(&tree).map_err(|_| unusable())?;
     }
-    write_tree(&tree, &policy)?;
+    write_tree(&tree, &policy, &state_file(source)?)?;
     let version = Command::new(docker)
         .arg("--version")
         .output()
@@ -330,6 +344,21 @@ mod tests {
         // The sample names no server function: Core's derivation leaves it as it is, so the
         // hook compiles the bytes that `scripts/build-sbf.sh` compiles.
         assert_eq!(onchain_part(SOURCE).unwrap(), SOURCE);
+        // Its state file in the repository is the one that the hook writes: a daily count and
+        // a lasting figure, which the program keeps in the wallet's check state.
+        assert_eq!(
+            state_file(SOURCE).unwrap(),
+            include_str!("../../../programs/check/policy/state.rs")
+        );
+        assert_eq!(
+            state_file(SOURCE).unwrap(),
+            "pub const STATE_KEYS: &[(&str, bool)] = &[(\"day_count\", true), (\"largest\", false)];\n"
+        );
+        let stateless = "use allowit::prelude::*;\npub fn execute(_: &AllowitContext) -> allowit::Result {\n    Ok(())\n}\n";
+        assert_eq!(
+            state_file(stateless).unwrap(),
+            "pub const STATE_KEYS: &[(&str, bool)] = &[];\n"
+        );
         CUSTOM_BUILD.check(NETWORK, SOURCE).unwrap();
         assert!(CUSTOM_BUILD.check("solana:other", SOURCE).is_err());
     }
@@ -351,6 +380,36 @@ mod tests {
             );
             assert_eq!(refused(build(&source).unwrap_err()), code::SOURCE_REJECTED);
         }
+        // A policy may keep state of its own on chain, up to the keys that a check program
+        // keeps: one key more is refused.
+        let keeping = |keys: usize| {
+            let writes: String = (0..keys)
+                .map(|i| {
+                    format!(
+                        "    allowit::set_state(ctx, \"k{i}\", ctx.request.amount)?;
+"
+                    )
+                })
+                .collect();
+            format!(
+                "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {{
+{writes}    Ok(())
+}}
+"
+            )
+        };
+        CUSTOM_BUILD
+            .check(NETWORK, &keeping(crate::vault::MAX_KEPT_KEYS))
+            .unwrap();
+        assert_eq!(
+            refused(
+                CUSTOM_BUILD
+                    .check(NETWORK, &keeping(crate::vault::MAX_KEPT_KEYS + 1))
+                    .unwrap_err()
+            ),
+            code::SOURCE_REJECTED
+        );
         // Text that is no policy source.
         assert_eq!(
             refused(CUSTOM_BUILD.check(NETWORK, "fn main() {}").unwrap_err()),
@@ -367,6 +426,8 @@ mod tests {
         // The tree is written before Docker is asked: the policy sits where the program reads it.
         let written = std::fs::read_to_string(work.join("tree").join(POLICY_FILE)).unwrap();
         assert_eq!(written, SOURCE);
+        let state = std::fs::read_to_string(work.join("tree").join(STATE_FILE)).unwrap();
+        assert_eq!(state, state_file(SOURCE).unwrap());
         for (path, bytes) in TREE {
             assert_eq!(&std::fs::read(work.join("tree").join(path)).unwrap(), bytes);
         }

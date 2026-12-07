@@ -338,6 +338,94 @@ pub mod solana {
         };
         use alloc::vec::Vec as Bytes;
 
+        /// The most bytes of the stored form of one state value that a check program keeps: a
+        /// number, a flag, an address or a short text. The check state has this room for every
+        /// state key of the policy from the owner's first write on, since a payment cannot pay
+        /// for more room.
+        pub const MAX_STATE_VALUE: usize = 64;
+        /// The most state keys that a check program keeps.
+        pub const MAX_KEPT_KEYS: usize = 8;
+
+        /// The state values that a check program keeps for its policy, in ascending key order:
+        /// each key with the last second of its window for a daily key, and 0 for a lasting one,
+        /// and its value. A list, since a check program keeps few keys and a map of its own
+        /// costs code.
+        pub type Kept = Bytes<(Symbol, u64, AllowitValue)>;
+
+        /// The kept value of `key` in `kept`, with the end of its window.
+        pub fn kept_value<'a>(kept: &'a Kept, key: &str) -> Option<(u64, &'a AllowitValue)> {
+            kept.iter()
+                .find(|(held, _, _)| held == key)
+                .map(|(_, end, value)| (*end, value))
+        }
+
+        /// The bytes that the check state holds for the kept values of the state keys `keys`:
+        /// the stored form of [`Kept`] with every key present and every value at its bound.
+        pub fn kept_room<'a>(keys: impl IntoIterator<Item = &'a str>) -> usize {
+            2 + keys
+                .into_iter()
+                .map(|key| 1 + key.len() + 8 + MAX_STATE_VALUE)
+                .sum::<usize>()
+        }
+
+        /// The stored form of `kept`, or `None` when it passes a bound. It is canonical, as the
+        /// stored form of the values is: `count: u16`, then the entries in ascending key order,
+        /// each `key length: u8`, the key, the window's end as `u64` and the value. Entries out
+        /// of that order have no stored form.
+        pub fn encode_kept(kept: &Kept) -> Option<Bytes<u8>> {
+            if kept.len() > MAX_KEPT_KEYS {
+                return None;
+            }
+            let mut out = Bytes::new();
+            out.extend_from_slice(&u16::try_from(kept.len()).ok()?.to_le_bytes());
+            let mut last: Option<&str> = None;
+            for (key, end, value) in kept {
+                if !key_ok(key) || last.is_some_and(|last| last >= key.as_str()) {
+                    return None;
+                }
+                last = Some(key);
+                check_value(value).ok()?;
+                out.push(u8::try_from(key.len()).ok()?);
+                out.extend_from_slice(key.as_bytes());
+                out.extend_from_slice(&end.to_le_bytes());
+                let at = out.len();
+                put(&mut out, value, 0)?;
+                if out.len() - at > MAX_STATE_VALUE {
+                    return None;
+                }
+            }
+            Some(out)
+        }
+
+        /// The kept values of the stored form `bytes`, or `None` when the bytes are not the
+        /// canonical form of kept values within the bounds.
+        pub fn decode_kept(bytes: &[u8]) -> Option<Kept> {
+            let mut rest = bytes;
+            let count = u16::from_le_bytes(take(&mut rest, 2)?.try_into().ok()?);
+            if usize::from(count) > MAX_KEPT_KEYS {
+                return None;
+            }
+            let mut kept = Kept::new();
+            let mut last: Option<&str> = None;
+            for _ in 0..count {
+                let len = usize::from(take(&mut rest, 1)?[0]);
+                let key = core::str::from_utf8(take(&mut rest, len)?).ok()?;
+                if !key_ok(key) || last.is_some_and(|last| last >= key) {
+                    return None;
+                }
+                let end = u64::from_le_bytes(take(&mut rest, 8)?.try_into().ok()?);
+                let before = rest.len();
+                let value = get(&mut rest, 0)?;
+                if before - rest.len() > MAX_STATE_VALUE {
+                    return None;
+                }
+                check_value(&value).ok()?;
+                kept.push((Symbol::from(key), end, value));
+                last = Some(key);
+            }
+            rest.is_empty().then_some(kept)
+        }
+
         const INT: u8 = 0;
         const BOOL: u8 = 1;
         const STR: u8 = 2;

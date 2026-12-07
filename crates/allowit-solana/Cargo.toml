@@ -31,6 +31,8 @@ serde_json_canonicalizer = "0.3"
 zeroize = "1"
 
 [dev-dependencies]
+# A test keeps the rail's size and read of a check state equal to the check program's own.
+allowit-onchain = { package = "allowit-solana-policy", path = "../policy" }
 # A test keeps the rail's vault encoding byte for byte equal to the program's own.
 allowit-vault = { path = "../../programs/vault", features = ["no-entrypoint"] }
 # A test keeps x402's list of reserved accounts equal to Agave's.

@@ -8,9 +8,15 @@
 //! in the repository is a sample, which the tests build.
 //!
 //! The program runs Core's whole evaluation (`evaluate`): the request's args, the policy and
-//! the next state from the counters that the vault passes. The next state is not stored: a
-//! policy's own `set_state` has no effect on the ledger. Core's bound on the call counter
+//! the next state from the counters that the vault passes. Core's bound on the call counter
 //! applies one call earlier than the vault's own.
+//!
+//! The policy's own state is kept in the wallet's check state, after the owner's values: the
+//! state keys that Core gives the chain for this source (`policy/state.rs`), each with its
+//! value and, for a daily key, the end of its window. A payment that the policy allows writes
+//! what the policy wrote; a payment that the ledger refuses later leaves nothing, since the
+//! ledger discards the whole transaction. The check state has room for every key from the
+//! owner's first write on: a payment cannot pay for more room.
 //!
 //! The owner's values are not in the program: the code is built from the source alone. They are
 //! in the wallet's check state, the account of this program at the address that the vault
@@ -35,9 +41,13 @@ const ABI: u8 = 3;
 /// vault's ABI byte, which is another one.
 const SET_VALUES: u8 = 0;
 /// The first byte of a check state that this program wrote.
-const VALUES_LAYOUT: u8 = 1;
-/// A check state: its layout byte and the vault state's address, then the stored values.
-const VALUES_HEAD: usize = 33;
+const VALUES_LAYOUT: u8 = 2;
+/// A check state: its layout byte, the vault state's address and the length of the stored
+/// values as `u16`; then the stored values; then the kept state, its length as `u16` first, in
+/// the room of [`kept_room`].
+const VALUES_HEAD: usize = 35;
+/// The seconds of the window of a daily state key.
+const DAY: u64 = 86_400;
 const CUSTOM: u8 = 3;
 const SYSTEM_PROGRAM: Pubkey = Pubkey::new_from_array([0; 32]);
 const VAULT_SEED: &[u8] = b"allowit-vault-v3";
@@ -49,6 +59,10 @@ const POLICY_DENIED: u32 = 3001;
 /// writes it to this file; the repository holds a sample.
 #[path = "../policy/policy.rs"]
 mod policy;
+/// The state keys that the policy keeps on chain, in key order, each with whether it is daily.
+/// The build of a wallet writes the file from Core's derivation of the source.
+#[path = "../policy/state.rs"]
+mod state;
 
 #[derive(BorshDeserialize)]
 struct CheckInput {
@@ -100,14 +114,44 @@ fn vault_header(program: &Pubkey, vault: &AccountInfo) -> Result<[u8; 240], Prog
     Ok(header)
 }
 
+/// The state keys that the policy keeps, each with whether it is daily.
+fn state_keys() -> impl Iterator<Item = (&'static str, bool)> {
+    state::STATE_KEYS.iter().copied()
+}
+
+/// The bytes of the check state after the stored values: the length of the kept state and the
+/// room of every key at its bound.
+fn kept_room() -> usize {
+    2 + allowit::values::kept_room(state_keys().map(|(key, _)| key))
+}
+
+/// The stored values and the kept state of the check state bytes `stored`, which this program
+/// wrote for the vault at `vault`.
+fn parts<'a>(stored: &'a [u8], vault: &Pubkey) -> Result<(&'a [u8], &'a [u8]), ProgramError> {
+    let bad = ProgramError::InvalidAccountData;
+    let head = stored.get(..VALUES_HEAD).ok_or(bad.clone())?;
+    if head[0] != VALUES_LAYOUT || &head[1..33] != vault.as_ref() {
+        return Err(bad);
+    }
+    let values_end = VALUES_HEAD + usize::from(u16::from_le_bytes([head[33], head[34]]));
+    let values = stored.get(VALUES_HEAD..values_end).ok_or(bad.clone())?;
+    let len = stored.get(values_end..values_end + 2).ok_or(bad.clone())?;
+    let kept_at = values_end + 2;
+    let kept = stored
+        .get(kept_at..kept_at + usize::from(u16::from_le_bytes([len[0], len[1]])))
+        .ok_or(bad)?;
+    Ok((values, kept))
+}
+
 /// The owner writes the values of the wallet `vault` to its check state.
 ///
 /// Accounts: the vault's state, the owner (signer), the check state (writable) and the System
 /// program. The data after the first byte is the stored form of the values
 /// (`allowit::values`); other bytes are refused and nothing is written. The owner funds the
 /// check state for its size in the same transaction, before this instruction: the ledger
-/// refuses a transaction that leaves the account below its rent-exempt balance. A later write
-/// replaces the values; the account keeps the lamports of a larger earlier write.
+/// refuses a transaction that leaves the account below its rent-exempt balance. The size is
+/// the head, the values and the room of the policy's kept state. A later write replaces the
+/// values and keeps the kept state; the account keeps the lamports of a larger earlier write.
 fn set_values(program: &Pubkey, accounts: &[AccountInfo], values: &[u8]) -> ProgramResult {
     let [vault, owner, check_state, system] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -123,11 +167,18 @@ fn set_values(program: &Pubkey, accounts: &[AccountInfo], values: &[u8]) -> Prog
     if allowit::values::decode(values).is_none() {
         return Err(ProgramError::InvalidInstructionData);
     }
-    let len = VALUES_HEAD + values.len();
-    if check_state.owner == program {
+    let values_len =
+        u16::try_from(values.len()).map_err(|_| ProgramError::InvalidInstructionData)?;
+    let len = VALUES_HEAD + values.len() + kept_room();
+    // No value of the policy's own at the first write, and what the wallet kept at a later one.
+    let kept = if check_state.owner == program {
+        let kept = parts(&check_state.try_borrow_data()?, vault.key)?
+            .1
+            .to_vec();
         if check_state.data_len() != len {
             check_state.resize(len)?;
         }
+        kept
     } else if *check_state.owner == SYSTEM_PROGRAM
         && check_state.data_is_empty()
         && *system.key == SYSTEM_PROGRAM
@@ -148,37 +199,36 @@ fn set_values(program: &Pubkey, accounts: &[AccountInfo], values: &[u8]) -> Prog
                 &[&[vault.key.as_ref(), &[bump]]],
             )?;
         }
+        vec![0, 0]
     } else {
         return Err(ProgramError::InvalidAccountOwner);
-    }
+    };
     let mut stored = check_state.try_borrow_mut_data()?;
+    stored.fill(0);
     stored[0] = VALUES_LAYOUT;
-    stored[1..VALUES_HEAD].copy_from_slice(vault.key.as_ref());
-    stored[VALUES_HEAD..].copy_from_slice(values);
+    stored[1..33].copy_from_slice(vault.key.as_ref());
+    stored[33..VALUES_HEAD].copy_from_slice(&values_len.to_le_bytes());
+    let values_end = VALUES_HEAD + values.len();
+    stored[VALUES_HEAD..values_end].copy_from_slice(values);
+    write_kept(&mut stored[values_end..], &kept)
+}
+
+/// Write the stored form `kept` of the kept state, with its length first, to the room `room`.
+fn write_kept(room: &mut [u8], kept: &[u8]) -> ProgramResult {
+    let len = u16::try_from(kept.len()).map_err(|_| ProgramError::InvalidAccountData)?;
+    let end = 2 + kept.len();
+    if end > room.len() {
+        return Err(ProgramError::AccountDataTooSmall);
+    }
+    room[..2].copy_from_slice(&len.to_le_bytes());
+    room[2..end].copy_from_slice(kept);
+    room[end..].fill(0);
     Ok(())
 }
 
-/// The owner's values of the wallet `vault`, from its check state: an account that this program
-/// owns and wrote for this vault. Any other account is refused.
-fn owner_values(
-    program: &Pubkey,
-    vault: &AccountInfo,
-    check_state: &AccountInfo,
-) -> Result<AllowitMap, ProgramError> {
-    if check_state.owner != program {
-        return Err(ProgramError::UninitializedAccount);
-    }
-    let stored = check_state.try_borrow_data()?;
-    if stored.len() < VALUES_HEAD
-        || stored[0] != VALUES_LAYOUT
-        || &stored[1..VALUES_HEAD] != vault.key.as_ref()
-    {
-        return Err(ProgramError::InvalidAccountData);
-    }
-    allowit::values::decode(&stored[VALUES_HEAD..]).ok_or(ProgramError::InvalidAccountData)
-}
-
-/// The vault's call on a payment: run the policy on the request with the owner's values.
+/// The vault's call on a payment: run the policy on the request with the owner's values and the
+/// policy's kept state, and keep what the policy wrote. The check state is an account that this
+/// program owns and wrote for this vault: any other account is refused.
 fn check(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     let [vault, check_state] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -190,11 +240,23 @@ fn check(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResu
         return Err(ProgramError::InvalidAccountOwner);
     }
     let header = vault_header(program, vault)?;
-    let params = owner_values(program, vault, check_state)?;
+    if check_state.owner != program {
+        return Err(ProgramError::UninitializedAccount);
+    }
+    let bad = ProgramError::InvalidAccountData;
+    let (params, kept, kept_at) = {
+        let stored = check_state.try_borrow_data()?;
+        let (values, kept) = parts(&stored, vault.key)?;
+        (
+            allowit::values::decode(values).ok_or(bad.clone())?,
+            allowit::values::decode_kept(kept).ok_or(bad.clone())?,
+            VALUES_HEAD + values.len(),
+        )
+    };
     let input =
         CheckInput::try_from_slice(data).map_err(|_| ProgramError::InvalidInstructionData)?;
     let now = u64::try_from(input.now).map_err(|_| ProgramError::InvalidInstructionData)?;
-    if input.abi != ABI || input.mint != header[104..136] || input.day != now / 86_400 {
+    if input.abi != ABI || input.mint != header[104..136] || input.day != now / DAY {
         return Err(ProgramError::InvalidInstructionData);
     }
     let mut policy_state = AllowitMap::new();
@@ -208,7 +270,15 @@ fn check(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResu
         day_unpriced: false,
     }
     .write(&mut policy_state)
-    .map_err(|_| ProgramError::InvalidAccountData)?;
+    .map_err(|_| bad.clone())?;
+    // The policy reads its kept values. A daily value whose window ended reads as absent.
+    for (key, daily) in state_keys() {
+        if let Some((end, value)) = allowit::values::kept_value(&kept, key) {
+            if !daily || allowit::daily_window_open(end, now) {
+                policy_state.insert(key.into(), value.clone());
+            }
+        }
+    }
 
     let mint = address(Pubkey::new_from_array(input.mint));
     let amount = i128::from(input.amount);
@@ -236,9 +306,35 @@ fn check(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResu
     };
     // The evaluation of a Custom wallet: the request's args and the policy run. A denial that
     // the policy returns is the wallet's refusal; a failed read or an overflow stops the program.
-    allowit::evaluate(&ctx, policy::execute, AllowitTier::Custom)
-        .map(|_| ())
-        .map_err(|_| ProgramError::Custom(POLICY_DENIED))
+    let next = allowit::evaluate(&ctx, policy::execute, AllowitTier::Custom)
+        .map_err(|_| ProgramError::Custom(POLICY_DENIED))?;
+    // The wallet keeps the values of its state keys as the evaluation leaves them. The window
+    // of a daily value is Core's rule: an unchanged value keeps its end, a changed value keeps
+    // a window that is still open, and a write after the window ended opens one from now.
+    let mut after = allowit::values::Kept::new();
+    for (key, daily) in state_keys() {
+        let Some(value) = next.get(key) else {
+            continue;
+        };
+        let end = if daily {
+            let before = ctx.state.get(key).and_then(|read| {
+                allowit::values::kept_value(&kept, key).map(|(end, _)| (read, end))
+            });
+            allowit::daily_window_end(before, value, now, DAY).map_err(|_| bad.clone())?
+        } else {
+            0
+        };
+        after.push((key.into(), end, value.clone()));
+    }
+    if after == kept {
+        return Ok(());
+    }
+    // A value over the room of its key has no stored form: the payment is refused.
+    let after = allowit::values::encode_kept(&after).ok_or(ProgramError::Custom(POLICY_DENIED))?;
+    if !check_state.is_writable {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    write_kept(&mut check_state.try_borrow_mut_data()?[kept_at..], &after)
 }
 
 fn address(key: Pubkey) -> Address {
