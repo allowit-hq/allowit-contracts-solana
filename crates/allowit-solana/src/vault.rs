@@ -293,10 +293,14 @@ impl Vault {
     /// the check state of a Custom wallet. The check program takes the instruction only from
     /// the vault's owner, and only once the ledger holds the vault and the program: not in the
     /// transaction that deploys the program. The owner funds the check state for its size
-    /// before this instruction in the same transaction.
-    pub fn set_check_values(&self, values: &[u8]) -> Instruction {
-        let mut data = Vec::with_capacity(1 + values.len());
+    /// before this instruction in the same transaction. `created` is the slot of the vault's
+    /// creation: the check program refuses the instruction for a vault of another creation,
+    /// so what the owner signed for a wallet never writes to one that was created again at
+    /// its address.
+    pub fn set_check_values(&self, created: u64, values: &[u8]) -> Instruction {
+        let mut data = Vec::with_capacity(9 + values.len());
         data.push(SET_CHECK_VALUES);
+        data.extend_from_slice(&created.to_le_bytes());
         data.extend_from_slice(values);
         Instruction::new_with_bytes(
             self.check_program(),
@@ -306,6 +310,69 @@ impl Vault {
                 ws(self.owner),
                 w(self.check_state()),
                 r(SYSTEM_PROGRAM),
+            ],
+        )
+    }
+    /// The staging account of a Custom wallet: the account of its check program where the
+    /// owner stages values that do not fit one transaction, part by part. No check reads it.
+    pub fn check_staging(&self) -> Address {
+        Address::find_program_address(
+            &[self.state().as_ref(), CHECK_STAGING_SEED],
+            &self.check_program(),
+        )
+        .0
+    }
+    /// The owner stages `part` of the stored values of `total` bytes at `offset`, under the id
+    /// `id` of the whole values ([`staging_id`]). A part at offset 0 starts the staging again
+    /// under its id; another part continues where the last one of the same id ended. The
+    /// owner funds the staging account for the whole values before the first part, in the
+    /// same transaction. `created` is the slot of the vault's creation: a staging of another
+    /// creation is not continued.
+    pub fn stage_check_values(
+        &self,
+        created: u64,
+        id: &[u8; 32],
+        total: u16,
+        offset: u16,
+        part: &[u8],
+    ) -> Instruction {
+        let mut data = Vec::with_capacity(1 + CHECK_STAGING_HEAD + part.len());
+        data.push(STAGE_CHECK_VALUES);
+        data.extend_from_slice(&created.to_le_bytes());
+        data.extend_from_slice(id);
+        data.extend_from_slice(&total.to_le_bytes());
+        data.extend_from_slice(&offset.to_le_bytes());
+        data.extend_from_slice(part);
+        Instruction::new_with_bytes(
+            self.check_program(),
+            &data,
+            vec![
+                r(self.state()),
+                ws(self.owner),
+                w(self.check_staging()),
+                r(SYSTEM_PROGRAM),
+            ],
+        )
+    }
+    /// The owner commits the staged values of the id `id`: the check program writes them to
+    /// the check state as [`Self::set_check_values`] writes its data, closes the staging
+    /// account and gives its lamports to the owner. It takes only a staging of that id, so
+    /// the owner's signature of the commit is for exactly the values of the id. The owner
+    /// funds the check state for its size before this instruction in the same transaction.
+    /// `created` is the slot of the vault's creation: only a staging of that creation commits.
+    pub fn commit_check_values(&self, created: u64, id: &[u8; 32]) -> Instruction {
+        let mut data = vec![COMMIT_CHECK_VALUES];
+        data.extend_from_slice(&created.to_le_bytes());
+        data.extend_from_slice(id);
+        Instruction::new_with_bytes(
+            self.check_program(),
+            &data,
+            vec![
+                r(self.state()),
+                ws(self.owner),
+                w(self.check_state()),
+                r(SYSTEM_PROGRAM),
+                w(self.check_staging()),
             ],
         )
     }
@@ -545,18 +612,64 @@ impl From<&VaultState> for Bound {
 
 /// The first byte of the instruction that writes a Custom wallet's values to its check state.
 pub const SET_CHECK_VALUES: u8 = 0;
+/// The first byte of the owner's instruction that stages a part of the values.
+pub const STAGE_CHECK_VALUES: u8 = 1;
+/// The first byte of the owner's instruction that commits the staged values.
+pub const COMMIT_CHECK_VALUES: u8 = 2;
+/// The seed of a wallet's staging account, after the vault state's address.
+pub const CHECK_STAGING_SEED: &[u8] = b"staging";
+/// The bytes of a staging account before the values: the slot of the vault's creation as
+/// `u64`, the id of the staging, then the length of the whole values and the bytes written so
+/// far, each as `u16`.
+pub const CHECK_STAGING_HEAD: usize = 44;
+/// The most stored bytes of values that the owner writes with one instruction
+/// ([`Vault::set_check_values`]): they fit the creation's transaction and an update's. More
+/// are staged in parts and committed.
+pub const DIRECT_VALUES: usize = 600;
+/// The most bytes of one staged part: a part, its deposit and the owner's tag fit one packet.
+pub const STAGED_PART: usize = 760;
+
+/// The id of the staging of the stored values `values`: their SHA-256. Every part and the
+/// commit name it, and the check program commits only a staging of the id that the commit
+/// names. The owner's client signs a part or a commit only with the id of the installation's
+/// own values, so no part that the owner signed for other values is committed with them.
+pub fn staging_id(values: &[u8]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(values).into()
+}
+
+/// The staged values of the staging account bytes `data`: the slot of the vault's creation
+/// that the staging names, the id of the staging, the length of the whole values and the part
+/// that is written so far.
+pub fn staged(data: &[u8]) -> Option<(u64, [u8; 32], usize, &[u8])> {
+    let head = data.get(..CHECK_STAGING_HEAD)?;
+    let created = u64::from_le_bytes(head[..8].try_into().ok()?);
+    let id: [u8; 32] = head[8..40].try_into().ok()?;
+    let total = usize::from(u16::from_le_bytes([head[40], head[41]]));
+    let written = usize::from(u16::from_le_bytes([head[42], head[43]]));
+    if written > total || data.len() != CHECK_STAGING_HEAD + total {
+        return None;
+    }
+    Some((
+        created,
+        id,
+        total,
+        &data[CHECK_STAGING_HEAD..CHECK_STAGING_HEAD + written],
+    ))
+}
 /// The first byte of a check state that a check program wrote.
-pub const CHECK_STATE_LAYOUT: u8 = 2;
+pub const CHECK_STATE_LAYOUT: u8 = 3;
 /// The bytes of a check state before the stored values: its layout byte, the vault state's
-/// address and the length of the stored values as `u16`. After the values comes the policy's
-/// kept state, its length as `u16` first, in a room for every state key at its bound.
-pub const CHECK_STATE_HEAD: usize = 35;
+/// address, the slot of that vault's creation as `u64` and the length of the stored values as
+/// `u16`. After the values comes the policy's kept state, its length as `u16` first, in a room
+/// for every state key at its bound.
+pub const CHECK_STATE_HEAD: usize = 43;
 /// The most bytes of the stored form of one state value that a check program keeps.
 pub const MAX_STATE_VALUE: usize = 64;
 /// The most state keys that a check program keeps.
 pub const MAX_KEPT_KEYS: usize = 8;
 /// The most bytes of a check state that the rail writes and reads. The head, the kept state's
-/// two lengths and the room of eight keys of 32 bytes are 879 bytes, so the values of one
+/// two lengths and the room of eight keys of 32 bytes are 887 bytes, so the values of one
 /// transaction fit beside them; [`check_state_len`] refuses what does not.
 pub const MAX_CHECK_STATE: usize = 2_048;
 
@@ -604,20 +717,39 @@ pub fn kept_room<'a>(keys: impl IntoIterator<Item = &'a str>) -> usize {
         .sum::<usize>()
 }
 
-/// The owner's values and the policy's kept state of the check state bytes `data` of the vault
-/// at `state`, each in its stored form, or `None` when the bytes are not what a check program
-/// writes for that vault.
-pub fn check_state_parts<'a>(data: &'a [u8], state: &Address) -> Option<(&'a [u8], &'a [u8])> {
+/// A check state as a check program wrote it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckState<'a> {
+    /// The slot in which the vault of this check state was created. A vault that its owner
+    /// closed and created again is at the same address with another creation slot, and the
+    /// check state of the closed one is not its own: the check program refuses it, and the
+    /// owner's next write starts it again.
+    pub created_slot: u64,
+    /// The owner's values in their stored form.
+    pub values: &'a [u8],
+    /// The policy's kept state in its stored form.
+    pub kept: &'a [u8],
+}
+
+/// The check state bytes `data` of the vault at `state`, or `None` when the bytes are not what
+/// a check program writes for a vault at that address. The caller compares
+/// [`CheckState::created_slot`] with the vault's own.
+pub fn check_state_parts<'a>(data: &'a [u8], state: &Address) -> Option<CheckState<'a>> {
     let head = data.get(..CHECK_STATE_HEAD)?;
     if head[0] != CHECK_STATE_LAYOUT || head[1..33] != *state.as_ref() {
         return None;
     }
-    let values_end = CHECK_STATE_HEAD + usize::from(u16::from_le_bytes([head[33], head[34]]));
+    let created_slot = u64::from_le_bytes(head[33..41].try_into().ok()?);
+    let values_end = CHECK_STATE_HEAD + usize::from(u16::from_le_bytes([head[41], head[42]]));
     let values = data.get(CHECK_STATE_HEAD..values_end)?;
     let len = data.get(values_end..values_end + 2)?;
     let kept_at = values_end + 2;
     let kept = data.get(kept_at..kept_at + usize::from(u16::from_le_bytes([len[0], len[1]])))?;
-    Some((values, kept))
+    Some(CheckState {
+        created_slot,
+        values,
+        kept,
+    })
 }
 
 /// The kept state of its stored form `kept`: each state key with the last second of its window

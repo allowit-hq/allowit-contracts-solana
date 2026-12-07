@@ -162,7 +162,12 @@ impl Runtime {
             // The policy's own state that the chain keeps, read as a statement reads it at the
             // time of this bank. A node that states no time dates nothing: no daily value is
             // read as open then.
-            state: self.check_state_kept(config, bank.time.unwrap_or(u64::MAX))?,
+            // The kept state of the same creation of the vault as the figures above.
+            state: self.check_state_kept(
+                config,
+                held.state.created_slot,
+                bank.time.unwrap_or(u64::MAX),
+            )?,
             evidence: packet(self.network, &evidence)?,
         })
     }
@@ -247,8 +252,31 @@ impl Runtime {
 
     /// The owner's values of a Custom wallet as the ledger holds them in the wallet's check
     /// state, in their stored form ([`vault::check_values`]), or `None` while the owner has not
-    /// written them: no account of the check program is there yet.
+    /// written them for this vault: no vault, no account of the check program, or the check
+    /// state of a vault at this address that its owner closed.
     pub(crate) fn check_values_held(&self, config: &WalletConfig) -> Result<Option<Vec<u8>>> {
+        Ok(self.check_state_held(config)?.map(|(values, _)| values))
+    }
+
+    /// The stored values and the stored kept state of the check state that the check program
+    /// wrote for the vault of `config` as the ledger holds it now. A check state names the slot
+    /// of its vault's creation: one of an earlier vault at the same address is not this
+    /// wallet's, and reads as none.
+    fn check_state_held(&self, config: &WalletConfig) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let Some(held) = self.vault_held(config)? else {
+            return Ok(None);
+        };
+        self.check_state_of(config, held.state.created_slot)
+    }
+
+    /// [`Self::check_state_held`] for the vault that was created in the slot `created`: a
+    /// caller that read the vault states the creation that it read, so what it takes from the
+    /// vault and from the check state is of one creation.
+    fn check_state_of(
+        &self,
+        config: &WalletConfig,
+        created: u64,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let vault = config.vault()?.expect("a vault document");
         let Some(account) = self
             .chain
@@ -257,40 +285,59 @@ impl Runtime {
         else {
             return Ok(None);
         };
-        let (values, _) = vault::check_state_parts(&account.data, &vault.state())
+        let state = vault::check_state_parts(&account.data, &vault.state())
             .ok_or_else(Self::check_state_unread)?;
-        Ok(Some(values.to_vec()))
+        Ok((state.created_slot == created).then(|| (state.values.to_vec(), state.kept.to_vec())))
+    }
+
+    /// Refuse the creation of a Custom vault at an address where a check program of an earlier
+    /// build left its check state. That program is immutable and takes none of this build's
+    /// instructions, so the vault would be created, with its deposit, and never get its values.
+    /// The owner creates the wallet from a new policy instance, which has another address.
+    pub(crate) fn check_state_served(&self, config: &WalletConfig) -> Result<()> {
+        if config.kind() != WalletKind::Custom {
+            return Ok(());
+        }
+        let vault = config.vault()?.expect("a vault document");
+        let earlier = self
+            .chain
+            .account(&vault.check_state())?
+            .filter(|account| account.owner == vault.check_program())
+            .is_some_and(|account| account.data.first() != Some(&vault::CHECK_STATE_LAYOUT));
+        if earlier {
+            return Err(Error::config(
+                "A wallet of an earlier build was at this address, and its check program is not served. Create the wallet from a new policy instance",
+            ));
+        }
+        Ok(())
     }
 
     fn check_state_unread() -> Error {
-        Error::config("The wallet's check state is not in the form that its check program writes")
+        Error::config(
+            "The wallet's check state is not in the form that a check program of this build writes. A wallet of an earlier build is not served: its owner closes it and creates a wallet from a new policy instance",
+        )
     }
 
     /// The policy's own state of a Custom wallet as the ledger holds it in the wallet's check
     /// state, as a statement of the policy reads it at the time `at`, in Unix seconds: the value
     /// of each state key that the check program keeps. A daily value whose window has ended
     /// reads as absent, as the check program reads it. Empty before the owner wrote the values,
-    /// and for another kind.
+    /// and for another kind. `created` is the slot of the creation of the vault that the caller
+    /// read.
     pub(crate) fn check_state_kept(
         &self,
         config: &WalletConfig,
+        created: u64,
         at: u64,
     ) -> Result<std::collections::BTreeMap<String, allowit_core::policy::PolicyValue>> {
         let mut state = std::collections::BTreeMap::new();
         if config.kind() != WalletKind::Custom {
             return Ok(state);
         }
-        let vault = config.vault()?.expect("a vault document");
-        let Some(account) = self
-            .chain
-            .account(&vault.check_state())?
-            .filter(|account| account.owner == vault.check_program())
-        else {
+        let Some((_, kept)) = self.check_state_of(config, created)? else {
             return Ok(state);
         };
-        let kept = vault::check_state_parts(&account.data, &vault.state())
-            .and_then(|(_, kept)| vault::kept_state(kept))
-            .ok_or_else(Self::check_state_unread)?;
+        let kept = vault::kept_state(&kept).ok_or_else(Self::check_state_unread)?;
         for (key, daily) in vault::kept_keys(&config.policy_source)? {
             if let Some((end, value)) = kept.get(&key)
                 && (!daily || allowit_core::daily_window_open(*end, at))
@@ -346,6 +393,12 @@ impl Runtime {
         if config.kind() != WalletKind::Custom {
             return Ok(Vec::new());
         }
+        // Values that the check state cannot hold are refused before the first transaction:
+        // that one deploys the program and funds the vault, and the values come after it.
+        vault::check_state_len(
+            &config.policy_source,
+            vault::check_values(&config.params)?.len(),
+        )?;
         let vault = config.vault()?.expect("a vault document");
         let program = vault.check_program();
         if self.chain.program(&program)?.is_some() {
@@ -521,10 +574,10 @@ impl Runtime {
     }
 
     /// A vault is present while its state is, and a Custom vault once the ledger also holds the
-    /// owner's values in its check state: the owner writes them in a second transaction of the
-    /// creation, and the wallet pays nothing before that. Its code is the program, immutable,
-    /// and for a Custom vault also its check program. Before a Custom vault is created, its
-    /// code is also present while the owner holds the buffer with the code that the
+    /// owner's values in its check state: the owner writes them in the transactions of the
+    /// creation after the first, and the wallet pays nothing before that. Its code is the
+    /// program, immutable, and for a Custom vault also its check program. Before a Custom vault
+    /// is created, its code is also present while the owner holds the buffer with the code that the
     /// installation names: the creation deploys the program from it, so the server has nothing
     /// left to upload. A caller uploads while the code is not present, one code transaction at
     /// a time.
@@ -659,6 +712,12 @@ impl Runtime {
     }
 }
 
+/// The action of the owner's step that updates a vault's params.
+pub const UPDATE_PARAMS: &str = "update_params";
+/// The action of an owner's step that stages a part of the new values of a Custom vault before
+/// the update: it changes nothing that a payment reads.
+pub const STAGE_PARAMS: &str = "stage_params";
+
 impl Runtime {
     /// The owner's step `action` of instructions `ixs`: one transaction that the owner signs and
     /// pays alone, tagged so that the same step prepared twice on one blockhash differs.
@@ -728,17 +787,18 @@ impl Runtime {
                 ));
             }
             if self.vault_held(config)?.is_some() {
-                // The creation of a Custom vault is two transactions of the owner: a program is
-                // not called in the slot of its deployment, so the check program takes the
-                // owner's values only after the first one. While the ledger holds the vault and
-                // not yet its values, the creation goes on with the second: it writes the
-                // values of the installation to the check state. The first transaction made
-                // the deposit, so this one moves no tokens.
-                if config.kind() == WalletKind::Custom && self.check_values_held(config)?.is_none()
-                {
+                // The creation of a Custom vault is two or more transactions of the owner: a
+                // program is not called in the slot of its deployment, so the check program
+                // takes the owner's values only after the first one. While the ledger holds
+                // the vault and not yet its values, the creation goes on with the next: the
+                // write of the installation's values to the check state, or the staged part
+                // or the commit that is due. The first transaction made the deposit, so these
+                // move no tokens.
+                if config.kind() == WalletKind::Custom {
                     self.check_program_ready(config)?;
-                    let ixs = self.check_values_write(config, &vault)?;
-                    return self.vault_owner_packet(config, "create_wallet", ixs, now);
+                    if let Some(ixs) = self.creation_values_due(config, &vault)? {
+                        return self.vault_owner_packet(config, "create_wallet", ixs, now);
+                    }
                 }
                 return Err(Error::usage("The vault exists already"));
             }
@@ -746,6 +806,7 @@ impl Runtime {
             // the program, it must be the code that the installation names. Where it does not,
             // this step deploys it first, from the buffer that the server wrote and handed
             // over, and removes its upgrade authority, all in the owner's one transaction.
+            self.check_state_served(config)?;
             let deployment = self.check_program_deployment(config)?;
             let roles = config.roles()?;
             let mut ixs = deployment;
@@ -825,18 +886,116 @@ impl Runtime {
         self.vault_owner_packet(config, action, ixs, now)
     }
 
-    /// The owner's instructions that write the values of the Custom installation `config` to the
-    /// check state of `vault`: the deposit of the check state for its new size, which the owner
-    /// pays, when the account holds less, and then the write. The size holds the room of the
-    /// state keys that the policy keeps on chain. The write is the last instruction.
+    /// The owner's instructions of the next transaction that writes the values of the Custom
+    /// installation `config` to the check state of `vault`.
+    ///
+    /// Values of at most [`vault::DIRECT_VALUES`] stored bytes take one transaction: the
+    /// deposit of the check state for its new size, which the owner pays, when the account
+    /// holds less, and then the write. The size holds the room of the state keys that the
+    /// policy keeps on chain.
+    ///
+    /// Larger values do not fit one transaction. The owner stages them in the wallet's staging
+    /// account, at most [`vault::STAGED_PART`] bytes a transaction, and the last transaction
+    /// commits them: the deposit of the check state, then the commit, which writes the whole
+    /// values at once and returns the staging account's deposit. The ledger says what is
+    /// next: the part after the bytes that the staging account holds of exactly these values,
+    /// from the start when it holds none or holds others. A check reads the check state
+    /// only, so the wallet's values change by the commit alone.
+    ///
+    /// The write or the commit is the last instruction of its transaction.
     pub(crate) fn check_values_write(
         &self,
         config: &WalletConfig,
         vault: &vault::Vault,
     ) -> Result<Vec<Instruction>> {
+        let created = self
+            .vault_held(config)?
+            .ok_or_else(|| Error::usage("The wallet is not on the ledger yet"))?
+            .state
+            .created_slot;
+        self.check_values_write_of(config, vault, created)
+    }
+
+    /// The owner's instructions of the creation's next transaction that writes the values of
+    /// `config` to the check state of `vault`, or `None` when the ledger holds them already.
+    /// One read of the vault gives both the answer and the creation that the instructions
+    /// name: a write that is due for a vault that its owner closed never names the creation of
+    /// a vault that is there now and has its values.
+    pub(crate) fn creation_values_due(
+        &self,
+        config: &WalletConfig,
+        vault: &vault::Vault,
+    ) -> Result<Option<Vec<Instruction>>> {
+        let created = self
+            .vault_held(config)?
+            .ok_or_else(|| Error::usage("The wallet is not on the ledger yet"))?
+            .state
+            .created_slot;
+        if self.check_state_of(config, created)?.is_some() {
+            return Ok(None);
+        }
+        self.check_values_write_of(config, vault, created).map(Some)
+    }
+
+    /// [`Self::check_values_write`] for the vault that was created in the slot `created`.
+    /// Every instruction names that creation: one that the owner signs for this wallet writes
+    /// nothing to a wallet that is created again at its address, and a staging of a closed
+    /// wallet is not continued.
+    fn check_values_write_of(
+        &self,
+        config: &WalletConfig,
+        vault: &vault::Vault,
+        created: u64,
+    ) -> Result<Vec<Instruction>> {
         let values = vault::check_values(&config.params)?;
         let roles = config.roles()?;
         let check_state = vault.check_state();
+        // Refused before anything is staged: values that the check state cannot hold.
+        vault::check_state_len(&config.policy_source, values.len())?;
+        if values.len() > vault::DIRECT_VALUES {
+            let total = u16::try_from(values.len())
+                .map_err(|_| Error::usage("The wallet's values are too long"))?;
+            let staging = vault.check_staging();
+            let held = self
+                .chain
+                .account(&staging)?
+                .filter(|account| account.owner == vault.check_program());
+            let id = vault::staging_id(&values);
+            let written = held
+                .as_ref()
+                .and_then(|account| vault::staged(&account.data))
+                .filter(|(slot, of, len, part)| {
+                    *slot == created
+                        && *of == id
+                        && *len == values.len()
+                        && values.starts_with(part)
+                })
+                .map_or(0, |(_, _, _, part)| part.len());
+            if written < values.len() {
+                let end = values.len().min(written + vault::STAGED_PART);
+                let mut ixs = Vec::new();
+                if written == 0 {
+                    let deposit = self
+                        .chain
+                        .deposit((vault::CHECK_STAGING_HEAD + values.len()) as u64)?;
+                    let lamports = self
+                        .chain
+                        .account(&staging)?
+                        .map_or(0, |account| account.lamports);
+                    if deposit > lamports {
+                        ixs.push(loader::transfer(&roles.owner, &staging, deposit - lamports));
+                    }
+                }
+                ixs.push(vault.stage_check_values(
+                    created,
+                    &id,
+                    total,
+                    u16::try_from(written).expect("less than the whole length"),
+                    &values[written..end],
+                ));
+                return Ok(ixs);
+            }
+        }
         let deposit = self
             .chain
             .deposit(vault::check_state_len(&config.policy_source, values.len())? as u64)?;
@@ -852,14 +1011,21 @@ impl Runtime {
                 deposit - lamports,
             ));
         }
-        ixs.push(vault.set_check_values(&values));
+        ixs.push(if values.len() > vault::DIRECT_VALUES {
+            vault.commit_check_values(created, &vault::staging_id(&values))
+        } else {
+            vault.set_check_values(created, &values)
+        });
         Ok(ixs)
     }
 
     /// The owner's step that writes `update` into the vault at its next version. The roles,
     /// the source and the recorded usage stay; the vault refuses the update when another step
     /// moved its version first. The values of a Custom vault go to its check state in the same
-    /// transaction.
+    /// transaction. Where they do not fit one transaction, the step is first a transaction that
+    /// stages a part of them, with the action [`STAGE_PARAMS`], once for each part: it moves no
+    /// version, and the wallet pays on with its earlier values. The step after the last part
+    /// is the update, [`UPDATE_PARAMS`]: it moves the version and commits the staged values.
     pub(crate) fn vault_prepare_params_update(
         &self,
         config: &WalletConfig,
@@ -883,18 +1049,22 @@ impl Runtime {
                 "The vault is at another revision than the one that the owner reviewed",
             ));
         }
-        let next = held
-            .state
-            .version
-            .checked_add(1)
-            .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
         let updated = config::with_params_of(config, update)?;
-        let ixs = self.params_update_instructions(config, &updated, next)?;
-        self.vault_owner_packet(config, "update_params", ixs, now)
+        let ixs = self.params_update_instructions(config, &updated, &held.state)?;
+        // A transaction that only stages a part of the new values updates nothing yet: it has
+        // an action of its own, so that a host does not take it for the update. The host
+        // prepares the update again after it, until the step is the update itself.
+        let check_program = updated.vault()?.expect("a vault document").check_program();
+        let action = if Self::stages_a_part(&ixs, &check_program) {
+            STAGE_PARAMS
+        } else {
+            UPDATE_PARAMS
+        };
+        self.vault_owner_packet(config, action, ixs, now)
     }
 
-    /// The owner's instructions that move the vault of `config` to the version `next` with the
-    /// params of `updated`, the same installation with other values. A Standard vault stores
+    /// The owner's instructions that move the vault of `config`, as one read of it gave `held`,
+    /// to the version after `held`'s with the params of `updated`, the same installation with other values. A Standard vault stores
     /// them itself. A Custom vault stores no values: its check program reads them from the
     /// wallet's check state, which only the owner writes, through the check program. The same
     /// transaction moves the vault to its next version, as the update of another vault does,
@@ -903,8 +1073,12 @@ impl Runtime {
         &self,
         config: &WalletConfig,
         updated: &WalletConfig,
-        next: u32,
+        held: &VaultState,
     ) -> Result<Vec<Instruction>> {
+        let next = held
+            .version
+            .checked_add(1)
+            .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
         let vault = updated.vault()?.expect("a vault document");
         let roles = updated.roles()?;
         let ix = vault.update_policy(next, &roles.agent, &roles.server, &updated.stored_policy()?);
@@ -912,14 +1086,32 @@ impl Runtime {
             return Ok(vec![ix]);
         }
         self.check_program_ready(config)?;
-        if self.check_values_held(config)?.is_none() {
+        // The one read of the vault gives the version that this update follows and the
+        // creation that its write names: an update never pairs the version of a vault that its
+        // owner closed with the creation of the vault that is there now.
+        let created = held.created_slot;
+        if self.check_state_of(config, created)?.is_none() {
             return Err(Error::usage(
                 "The wallet's creation is not complete: the owner has not written its values to the ledger yet",
             ));
         }
-        let mut ixs = self.check_values_write(updated, &vault)?;
+        let mut ixs = self.check_values_write_of(updated, &vault, created)?;
+        // Values that do not fit one transaction are staged first. A staged part changes
+        // nothing that a payment reads, so its transaction leaves the vault's version. The
+        // last transaction moves the version and commits the staged values together.
+        if Self::stages_a_part(&ixs, &vault.check_program()) {
+            return Ok(ixs);
+        }
         ixs.insert(ixs.len() - 1, ix);
         Ok(ixs)
+    }
+
+    /// Whether the transaction of the instructions `ixs` stages a part of a wallet's values:
+    /// its last instruction is the stage, not the write or the commit.
+    pub(crate) fn stages_a_part(ixs: &[Instruction], check_program: &Address) -> bool {
+        ixs.last().is_some_and(|ix| {
+            ix.program_id == *check_program && ix.data.first() == Some(&vault::STAGE_CHECK_VALUES)
+        })
     }
 }
 

@@ -175,19 +175,14 @@ pub fn check_generated(
         .map_err(|_| changed("does not list its open values"))
 }
 
-/// What the request itself must satisfy before the owner signs in: a Solana network of the owner
-/// key and the Native kind.
+/// What the request itself must satisfy before the owner signs in: a Solana network, which is
+/// the network of the owner key.
 pub fn preflight(r: &GenerateRequest, signer_network: &str) -> Result<&'static str> {
     r.validate_with_network(|network| networks::network(network).map(|_| ()))?;
     let network = networks::network(&r.network)?.id;
     if signer_network != network {
         return Err(Error::usage(
             "The owner key belongs to another network than the policy",
-        ));
-    }
-    if r.wallet_kind == Some(WalletKind::Custom) {
-        return Err(Error::unsupported(
-            "The Solana rail does not serve Custom wallets yet: choose Native, Simple or Standard",
         ));
     }
     Ok(network)
@@ -215,7 +210,9 @@ pub fn generate(cx: &GenerateContext<'_>, r: &GenerateRequest) -> Result<Generat
     })?;
     let now = (cx.clock)()?;
     // A vault is drafted from the network's template and created by its deployment.
-    if let Some(kind @ (WalletKind::Simple | WalletKind::Standard)) = r.wallet_kind {
+    if let Some(kind @ (WalletKind::Simple | WalletKind::Standard | WalletKind::Custom)) =
+        r.wallet_kind
+    {
         return crate::vault_client::generate(&session, r, network, kind, now);
     }
     let id = target(r)?;
@@ -361,10 +358,13 @@ mod tests {
             "{}",
             refused.message
         );
-        // A vault kind passes; Custom is not served yet.
-        let kind = request(Target::Installation(id.clone()), Some(WalletKind::Standard));
-        preflight(&kind, DEVNET).unwrap();
-        let custom = request(Target::Installation(id), Some(WalletKind::Custom));
-        assert!(preflight(&custom, DEVNET).is_err());
+        // Every vault kind passes.
+        for kind in [WalletKind::Simple, WalletKind::Standard, WalletKind::Custom] {
+            preflight(
+                &request(Target::Installation(id.clone()), Some(kind)),
+                DEVNET,
+            )
+            .unwrap();
+        }
     }
 }

@@ -5,9 +5,12 @@ import { DEVNET, NETWORKS, USDC_DEVNET, assets, canonicalNetwork } from './netwo
 import { ownerChain } from './owner-chain.js';
 import { ADK_OWNER_FRAGMENT, adkParamLines, parseReviewLink, reviewAgentPrompt } from './review.js';
 export { NETWORKS, assets, canonicalNetwork };
-const KINDS = Object.freeze(['native']);
+const KINDS = Object.freeze(['native', 'simple', 'standard', 'custom']);
 const NO_KINDS = Object.freeze([]);
-/** A Solana network offers the Native wallet: the owner's token account with the agent and the server as its delegate. */
+/**
+ * A Solana network offers every kind that the rail crate offers: the Native wallet (the owner's token account with the
+ * agent and the server as its delegate) and the vault wallets Simple, Standard and Custom.
+ */
 export function walletKinds(network) {
     return canonicalNetwork(network) ? KINDS : NO_KINDS;
 }
@@ -15,8 +18,7 @@ const record = (value) => value !== null && typeof value === 'object' && !Array.
 /**
  * The wallet kind that a policy, draft, wallet profile or installation binds, or null when it binds none yet.
  * It reads the route of `runtime.instanceBinding`, of `config` or of the document itself. A Native wallet has no tier;
- * a vault is Simple (`simple`) or Standard (`common`), as the rail crate writes its documents. `walletKinds` lists what
- * a host may offer for a new wallet, which is less: a document of a vault is still read as what it is.
+ * a vault is Simple (`simple`), Standard (`common`) or Custom (`custom`), as the rail crate writes its documents.
  */
 export function walletKind(document) {
     const top = record(document);
@@ -25,8 +27,9 @@ export function walletKind(document) {
     if (route === 'native')
         return tier === undefined || tier === null ? 'native' : null;
     // `vault` is the route of a vault's document; `policyWallet` is the route of the draft that creates one.
-    if (route === 'vault' || route === 'policyWallet')
-        return tier === 'simple' ? 'simple' : tier === 'common' ? 'standard' : null;
+    if (route === 'vault' || route === 'policyWallet') {
+        return tier === 'simple' ? 'simple' : tier === 'common' ? 'standard' : tier === 'custom' ? 'custom' : null;
+    }
     return null;
 }
 const display = (asset) => ({ symbol: asset.symbol, decimals: asset.decimals, name: asset.label, native: asset.symbol === 'SOL' });

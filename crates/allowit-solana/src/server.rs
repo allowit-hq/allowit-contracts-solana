@@ -11,8 +11,10 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::Value;
 
 /// The wallet profiles a server offers: the Native wallet (the owner's token account, with the
-/// agent and the server as its delegate) and the vaults of the vault program, Simple and
-/// Standard, which share one profile as one program serves both.
+/// agent and the server as its delegate) and the vaults of the vault program. Simple and
+/// Standard share one profile, as the program alone serves both. A Custom vault has a profile
+/// of its own: it pays through a check program that the rail builds from the policy source
+/// ([`crate::custom_build::CUSTOM_BUILD`]).
 pub static PROFILES: &[ProfileInfo] = &[
     ProfileInfo {
         id: "allowit-native-v1",
@@ -32,11 +34,21 @@ pub static PROFILES: &[ProfileInfo] = &[
         tier: Some(Tier::Simple),
         label: "Simple vault",
     },
+    ProfileInfo {
+        id: CUSTOM_PROFILE,
+        custody: Custody::Policy,
+        tier: Some(Tier::Custom),
+        label: "Custom vault: a check program built from the policy",
+    },
 ];
 
 /// The profile of the vault program's wallets: the id under which every host names a contract
 /// wallet of the standard tiers, Standard first as the default tier of the profile.
 pub const VAULT_PROFILE: &str = "allowit-policy-wallet-v1";
+
+/// The profile of a Custom wallet: the id under which every host names a contract wallet that
+/// runs code built from its policy.
+pub const CUSTOM_PROFILE: &str = "allowit-custom-wallet-v1";
 
 /// The rail's server hooks.
 pub static HOOKS: Hooks = Hooks;
@@ -208,7 +220,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_server_offers_the_native_wallet_and_the_two_vaults() {
+    fn the_server_offers_the_native_wallet_and_the_three_vaults() {
         let kinds: Vec<_> = HOOKS
             .profiles()
             .iter()
@@ -219,7 +231,8 @@ mod tests {
             [
                 Some(WalletKind::Native),
                 Some(WalletKind::Standard),
-                Some(WalletKind::Simple)
+                Some(WalletKind::Simple),
+                Some(WalletKind::Custom)
             ]
         );
     }

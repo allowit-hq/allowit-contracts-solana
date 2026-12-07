@@ -994,7 +994,12 @@ mod tests {
         assert_eq!(PLUGIN.networks().len(), 1);
         assert_eq!(
             PLUGIN.wallet_kinds(DEVNET),
-            [WalletKind::Native, WalletKind::Simple, WalletKind::Standard]
+            [
+                WalletKind::Native,
+                WalletKind::Simple,
+                WalletKind::Standard,
+                WalletKind::Custom
+            ]
         );
         assert_eq!(PLUGIN.native_asset(DEVNET).unwrap().symbol, "SOL");
         assert_eq!(PLUGIN.asset_display(DEVNET, "USDC").unwrap().decimals, 6);

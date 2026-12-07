@@ -108,6 +108,15 @@ fn hold_values(chain: &Svm, vault: &Vault, config: &WalletConfig) {
     let values = vault::check_values(&config.params).unwrap();
     let mut data = vec![vault::CHECK_STATE_LAYOUT];
     data.extend_from_slice(vault.state().as_ref());
+    // The slot of the vault's creation, as its state holds it: the check state is this vault's.
+    let created = chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .get_account(&vault.state())
+        .map_or([0; 8], |state| state.data[168..176].try_into().unwrap());
+    data.extend_from_slice(&created);
     data.extend_from_slice(&(values.len() as u16).to_le_bytes());
     data.extend_from_slice(&values);
     // No kept state yet: its length, then the form of no entries, in the policy's room.
@@ -1176,16 +1185,19 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
             .get_account(&f.vault.check_state())
             .filter(|account| account.owner == f.vault.check_program())
             .map(|account| {
-                let (values, _) =
-                    vault::check_state_parts(&account.data, &f.vault.state()).unwrap();
-                values.to_vec()
+                vault::check_state_parts(&account.data, &f.vault.state())
+                    .unwrap()
+                    .values
+                    .to_vec()
             })
     };
     // The policy's own state as the check state keeps it: each key with the end of its window.
     let kept = || {
         let state = f.chain.0.lock().unwrap();
         let account = state.svm.get_account(&f.vault.check_state()).unwrap();
-        let (_, kept) = vault::check_state_parts(&account.data, &f.vault.state()).unwrap();
+        let kept = vault::check_state_parts(&account.data, &f.vault.state())
+            .unwrap()
+            .kept;
         vault::kept_state(kept).unwrap()
     };
     let amount = |units: u64| AllowitValue::Int(i128::from(units * TOKEN));
@@ -1210,7 +1222,7 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
     // Only the wallet's owner writes the values. The server's key is refused, as the vault's
     // owner and under its own name; so are bytes that are not the stored form of values.
     let first = vault::check_values(&f.config.params).unwrap();
-    let write = f.vault.set_check_values(&first);
+    let write = f.vault.set_check_values(f.state().created_slot, &first);
     let mut by_server = write.clone();
     by_server.accounts[1] = AccountMeta::new(address(&f.server), true);
     assert!(!funded(by_server, first.len(), &f.server));
@@ -1218,7 +1230,8 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
     unsigned.accounts[1] = AccountMeta::new_readonly(address(&f.owner), false);
     assert!(!funded(unsigned, first.len(), &f.server));
     assert!(!funded(
-        f.vault.set_check_values(&[1, 0, 1, b'a', 9]),
+        f.vault
+            .set_check_values(f.state().created_slot, &[1, 0, 1, b'a', 9]),
         5,
         &f.owner
     ));
@@ -1286,7 +1299,7 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
                 .unwrap()
                 + 1_000_000,
         )];
-        ixs.push(f.vault.set_check_values(&first));
+        ixs.push(f.vault.set_check_values(f.state().created_slot, &first));
         ixs.push(Instruction::new_with_bytes(
             allowit_solana::native::MEMO_PROGRAM,
             format!("allowit:owner:{}", "0".repeat(64)).as_bytes(),
@@ -2390,4 +2403,1281 @@ fn the_server_closes_its_own_buffer_and_takes_the_deposit_back() {
             .check_buffer_close(&standard.config)
             .is_err()
     );
+}
+
+/// The owner's key as the owner's client holds it.
+struct OwnerKey<'a>(&'a KeySigner, std::sync::atomic::AtomicUsize);
+impl OwnerKey<'_> {
+    /// How many messages the owner signed.
+    fn signed(&self) -> usize {
+        self.1.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+impl allowit_core::vendor::wallet::Signer for OwnerKey<'_> {
+    fn network(&self) -> &str {
+        DEVNET
+    }
+    fn address(&self) -> &str {
+        self.0.identity()
+    }
+    fn sign_hash(&self, message: &[u8]) -> Result<Vec<u8>> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.sign_bytes(message)
+    }
+}
+
+/// The owner's records of a deployment.
+#[derive(Default)]
+struct Kept(std::cell::RefCell<BTreeMap<String, serde_json::Value>>);
+impl allowit_solana::client::Records for Kept {
+    fn load(&self, name: &str) -> Result<Option<serde_json::Value>> {
+        Ok(self.0.borrow().get(name).cloned())
+    }
+    fn save(&self, name: &str, record: &serde_json::Value) -> Result<()> {
+        self.0.borrow_mut().insert(name.into(), record.clone());
+        Ok(())
+    }
+}
+
+/// What the test's server does wrong, if anything.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    /// The creation deposits one unit more than the owner asked for.
+    OtherDeposit,
+    /// The second step is the first one again.
+    FirstStepAgain,
+    /// The server fails before it sends the next signed transaction.
+    FailsBeforeSending,
+    /// The server refuses the next preparation.
+    RefusesPreparation,
+    /// The server refuses its third preparation.
+    RefusesThirdPreparation,
+}
+
+/// A server that prepares each step of a Custom wallet's deployment with the rail's runtime, as
+/// the engine does: the creation while the ledger holds no wallet, and the rail's own next
+/// step while the wallet is not present. It sends what the owner signed and says that it
+/// installed the wallet only once the wallet is present.
+struct DeployServer<'a> {
+    f: &'a VaultFixture,
+    i: Installation,
+    pending: std::cell::RefCell<Option<OwnerPacket>>,
+    first: std::cell::RefCell<Option<serde_json::Value>>,
+    calls: std::cell::RefCell<Vec<&'static str>>,
+    fault: std::cell::Cell<Fault>,
+}
+
+impl DeployServer<'_> {
+    fn installed(&self) -> serde_json::Value {
+        let instance: String = self
+            .f
+            .config
+            .policy_instance
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        serde_json::json!({"installed": true, "policyId": "policy-1",
+            "installation": {"wallet": self.f.config.wallet, "policyInstance": instance}})
+    }
+
+    fn post(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value> {
+        assert_eq!(body["policyId"], "policy-1");
+        match path {
+            "/api/native/deploy/prepare" => {
+                self.calls.borrow_mut().push("prepare");
+                let prepared = self
+                    .calls
+                    .borrow()
+                    .iter()
+                    .filter(|call| **call == "prepare")
+                    .count();
+                if self.fault.get() == Fault::RefusesPreparation
+                    || (self.fault.get() == Fault::RefusesThirdPreparation && prepared == 3)
+                {
+                    self.fault.set(Fault::None);
+                    return Err(Error::uncertain("The server is away"));
+                }
+                // The ledger moves on between the owner's steps: a program is not called in
+                // the slot of its deployment.
+                {
+                    let mut state = self.f.chain.0.lock().unwrap();
+                    let slot = state.svm.get_sysvar::<solana_clock::Clock>().slot;
+                    state.svm.warp_to_slot(slot + 2);
+                    let mut clock = state.svm.get_sysvar::<solana_clock::Clock>();
+                    clock.unix_timestamp = NOW as i64;
+                    state.svm.set_sysvar(&clock);
+                }
+                if self.f.runtime.resources(&self.i)?.wallet_present {
+                    return Ok(self.installed());
+                }
+                let tokens: u64 = body["amount"]
+                    .as_str()
+                    .map_or(0, |text| text.parse().unwrap());
+                let mut units = i128::from(tokens * TOKEN);
+                if self.fault.get() == Fault::OtherDeposit {
+                    units += 1;
+                }
+                let step = self.f.runtime.prepare_owner(
+                    &self.i,
+                    OwnerAction::Create {
+                        wasm: Vec::new(),
+                        units,
+                        fee_asset_units: 0,
+                    },
+                    10_000,
+                    NOW,
+                )?;
+                let info = step.0.provider().owner_info(&step.0)?;
+                let payload = String::from_utf8(info.signing_payload).unwrap();
+                let message = STANDARD.decode(&payload).unwrap();
+                let hash: String = allowit_solana::packets::message_hash(&message)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let reply = serde_json::json!({"policyId": "policy-1",
+                    "wallet": self.f.config.wallet,
+                    "step": {"action": "create_wallet", "network": DEVNET,
+                        "payload": payload, "transactionHash": hash}});
+                if self.first.borrow().is_none() {
+                    *self.first.borrow_mut() = Some(reply.clone());
+                } else if self.fault.get() == Fault::FirstStepAgain {
+                    return Ok(self.first.borrow().clone().unwrap());
+                }
+                *self.pending.borrow_mut() = Some(step);
+                Ok(reply)
+            }
+            "/api/native/owner/submit" => {
+                self.calls.borrow_mut().push("submit");
+                if self.fault.get() == Fault::FailsBeforeSending {
+                    self.fault.set(Fault::None);
+                    return Err(Error::uncertain("The server is away"));
+                }
+                let packet = self.pending.borrow_mut().take().expect("a prepared step");
+                let signed = self
+                    .f
+                    .runtime
+                    .read_owner_signed(&packet, body["payload"].as_str().unwrap().as_bytes())?;
+                self.f.runtime.validate_owner_signed(&signed, None, NOW)?;
+                self.f.runtime.broadcast_owner(&signed, None, NOW)?;
+                let receipt = self.f.runtime.observe_owner(&signed)?.expect("a receipt");
+                let status = receipt.0.provider().receipt_info(&receipt.0)?.status;
+                assert_eq!(status, Status::Confirmed);
+                if self.f.runtime.resources(&self.i)?.wallet_present {
+                    Ok(self.installed())
+                } else {
+                    // The engine's answer to a confirmed creation whose wallet it cannot install
+                    // yet.
+                    Err(Error::usage(
+                        "The wallet creation confirmed, but its verification failed. Prepare the deployment again to verify and install the wallet.",
+                    ))
+                }
+            }
+            other => panic!("the deployment asked {other}"),
+        }
+    }
+}
+
+/// A Custom wallet that nothing on the ledger holds yet, of the check program built from
+/// `programs/check` with its sample policy: the fixture, the program's code, the draft that the
+/// owner deploys, and the server.
+struct CustomDeployment {
+    f: VaultFixture,
+    code: Vec<u8>,
+    draft: Vec<u8>,
+}
+
+fn custom_deployment() -> CustomDeployment {
+    custom_deployment_with(0)
+}
+
+/// [`custom_deployment`] with `notes` more values of the owner, texts of 100 bytes that the
+/// policy does not read: with eight of them the stored values take two staged parts.
+fn custom_deployment_with(notes: usize) -> CustomDeployment {
+    CHECK.set("authored_policy.so");
+    VALUES.set(false);
+    SOURCE.set(include_str!("../../../programs/check/policy/policy.rs"));
+    let int = |units: u64| allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(units)));
+    let mut f = fixture_of(Tier::Custom, 0, false);
+    f.config.params = BTreeMap::from([
+        ("payment_limit".to_string(), int(5 * TOKEN)),
+        ("daily_spending_limit".to_string(), int(5 * TOKEN)),
+        ("daily_volume_limit".to_string(), int(6 * TOKEN)),
+        ("payment_cap".to_string(), int(3 * TOKEN)),
+        ("day_payments".to_string(), int(3)),
+    ]);
+    for note in 0..notes {
+        f.config.params.insert(
+            format!("note_{note}"),
+            allowit_core::policy::PolicyValue(AllowitValue::Str(allowit_core::String::from(
+                format!("{note}").repeat(100).as_str(),
+            ))),
+        );
+    }
+    f.config.validate().unwrap();
+    let code = std::fs::read(deployed("authored_policy.so")).unwrap();
+    custom_deployment_of(f, code)
+}
+
+/// The deployment of the Custom wallet of `f`, whose check program is `code`: the owner holds
+/// 10 tokens for the first deposit.
+fn custom_deployment_of(f: VaultFixture, code: Vec<u8>) -> CustomDeployment {
+    {
+        let mut state = f.chain.0.lock().unwrap();
+        let mut account = token_account(&state.svm, &f.vault.mint, &address(&f.owner));
+        account.data[64..72].copy_from_slice(&(10 * TOKEN).to_le_bytes());
+        state
+            .svm
+            .set_account(f.vault.owner_token_account(), account)
+            .unwrap();
+    }
+    let draft = custom_draft(&f.config);
+    CustomDeployment { f, code, draft }
+}
+
+/// The draft of a new Custom wallet that the owner's client deploys as `config`.
+fn custom_draft(config: &WalletConfig) -> Vec<u8> {
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let hash = hex(&config.source_hash);
+    serde_json::to_vec(&serde_json::json!({
+        "id": "policy-1", "revision": 1, "network": DEVNET, "code": config.policy_source,
+        "sourceHash": hash, "walletKind": "custom",
+        "runtime": {"instanceBinding": {"route": "policyWallet", "template": true,
+            "tier": "custom", "policyInstance": hex(&config.policy_instance),
+            "asset": USDC_DEVNET, "assetIssuer": USDC_DEVNET, "assetSymbol": "USDC",
+            "maxFeeUnits": 20_000,
+            "portable": {"sourceHash": hash, "unresolved": [], "params": config.params}}},
+    }))
+    .unwrap()
+}
+
+impl CustomDeployment {
+    fn server(&self) -> DeployServer<'_> {
+        DeployServer {
+            f: &self.f,
+            i: installed_before_creation(&self.f),
+            pending: Default::default(),
+            first: Default::default(),
+            calls: Default::default(),
+            fault: std::cell::Cell::new(Fault::None),
+        }
+    }
+
+    /// The buffer as the server leaves it after its upload: the owner holds it with the code.
+    fn hand_over_the_buffer(&self) {
+        let owner = address(&self.f.owner);
+        let mut data = vec![1, 0, 0, 0, 1];
+        data.extend(owner.to_bytes());
+        data.extend_from_slice(&self.code);
+        let mut state = self.f.chain.0.lock().unwrap();
+        let lamports = state.svm.minimum_balance_for_rent_exemption(data.len());
+        state
+            .svm
+            .set_account(
+                self.f.vault.check_buffer(&address(&self.f.server)),
+                Account {
+                    lamports,
+                    data,
+                    owner: vault::UPGRADEABLE_LOADER,
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+    }
+
+    /// Run the owner's deployment of `tokens` under `request_id` through `server`.
+    fn deploy(
+        &self,
+        server: &DeployServer<'_>,
+        key: &OwnerKey<'_>,
+        kept: &Kept,
+        request_id: &str,
+        tokens: &str,
+        runtime: Option<&Runtime>,
+    ) -> Result<serde_json::Value> {
+        let post = |path: &str, body: &serde_json::Value| server.post(path, body);
+        allowit_solana::vault_client::deploy_with(
+            &allowit_solana::vault_client::Host {
+                server: &post,
+                records: kept,
+                signer: key,
+                runtime,
+            },
+            DEVNET,
+            &self.f.config.server,
+            allowit_core::vendor::owner::Deploy {
+                draft: &self.draft,
+                agent: &self.f.config.agent,
+                server: &self.f.config.server,
+                executable: &self.code,
+                request_id,
+                fee_limit: "10000",
+                amount: Some(tokens),
+                fee_asset_amount: None,
+            },
+        )
+    }
+}
+
+/// The owner's client deploys a Custom wallet in the two transactions of its creation. It tells
+/// them apart by its own endpoint's ledger and signs each only as the rail builds it: the
+/// first deploys the check program from the buffer and creates the vault with the deposit, the
+/// second writes the owner's values. The server's refusal after the first one does not stop
+/// the deployment, and the same request signs nothing twice.
+#[test]
+fn the_owners_client_deploys_a_custom_vault_in_two_transactions() {
+    let d = custom_deployment();
+    let f = &d.f;
+    // The client derives the server's installation from the draft and the built code.
+    let draft: serde_json::Value = serde_json::from_slice(&d.draft).unwrap();
+    assert_eq!(
+        allowit_solana::vault_client::installation(
+            &draft,
+            &f.config.owner,
+            &f.config.agent,
+            &f.config.server,
+            &d.code
+        )
+        .unwrap(),
+        f.config
+    );
+    let server = d.server();
+    let key = OwnerKey(&f.owner, Default::default());
+    let kept = Kept::default();
+    let run = |id: &str, tokens: &str| d.deploy(&server, &key, &kept, id, tokens, Some(&f.runtime));
+
+    // A Custom wallet's deployment reads the ledger: without the owner's endpoint nothing is
+    // asked of the server. Before the server wrote the buffer the server prepares nothing.
+    let error = d
+        .deploy(&server, &key, &kept, "deploy-1", "2", None)
+        .unwrap_err();
+    assert!(error.message.contains("RPC endpoint"), "{}", error.message);
+    assert!(server.calls.borrow().is_empty());
+    let error = run("deploy-1", "2").unwrap_err();
+    assert!(
+        error.message.contains("has not written"),
+        "{}",
+        error.message
+    );
+    assert_eq!((key.signed(), kept.0.borrow().len()), (0, 0));
+
+    d.hand_over_the_buffer();
+    server.calls.borrow_mut().clear();
+    let done = run("deploy-1", "2").unwrap();
+    assert_eq!(done["installed"], true);
+    assert_eq!(done["wallet"], f.config.wallet.as_str());
+    assert_eq!(
+        *server.calls.borrow(),
+        ["prepare", "submit", "prepare", "submit"]
+    );
+    assert_eq!((key.signed(), kept.0.borrow().len()), (2, 2));
+    // The ledger holds the program as the installation names it, the vault with the deposit,
+    // and the owner's values.
+    let program = f.chain.program(&f.vault.check_program()).unwrap().unwrap();
+    assert!(program.immutable);
+    assert_eq!(program.digest, f.config.module_digest);
+    assert_eq!(f.state().kind, vault::CUSTOM);
+    assert_eq!(f.balance(&f.vault.token_account()), 2 * TOKEN);
+    assert_eq!(f.balance(&f.vault.owner_token_account()), 8 * TOKEN);
+    assert!(f.runtime.resources(&server.i).unwrap().wallet_present);
+
+    // The same request again signs nothing: the server says that the wallet is installed. A
+    // new request finds the wallet whole as well.
+    for id in ["deploy-1", "deploy-2"] {
+        server.calls.borrow_mut().clear();
+        assert_eq!(run(id, "2").unwrap()["installed"], true);
+        assert_eq!(*server.calls.borrow(), ["prepare"]);
+    }
+    assert_eq!(key.signed(), 2);
+    // The request ID of this deployment deploys no other funding.
+    let error = run("deploy-1", "3").unwrap_err();
+    assert!(
+        error.message.contains("use a new request ID"),
+        "{}",
+        error.message
+    );
+}
+
+/// The owner signs neither a creation that differs from the rail's own nor, as the second
+/// transaction, anything but the write of the installation's values.
+#[test]
+fn the_owners_client_signs_no_other_step_of_a_custom_deployment() {
+    let d = custom_deployment();
+    let f = &d.f;
+    d.hand_over_the_buffer();
+    let server = d.server();
+    let key = OwnerKey(&f.owner, Default::default());
+    let kept = Kept::default();
+    let run = |id: &str| d.deploy(&server, &key, &kept, id, "2", Some(&f.runtime));
+
+    server.fault.set(Fault::OtherDeposit);
+    let error = run("deploy-1").unwrap_err();
+    assert!(
+        error.message.contains("Nothing was signed"),
+        "{}",
+        error.message
+    );
+    assert_eq!((key.signed(), kept.0.borrow().len()), (0, 0));
+    assert!(f.chain.program(&f.vault.check_program()).unwrap().is_none());
+    server.fault.set(Fault::FirstStepAgain);
+    *server.first.borrow_mut() = None;
+    let error = run("deploy-1").unwrap_err();
+    assert!(
+        error.message.contains("Nothing was signed"),
+        "{}",
+        error.message
+    );
+    // The creation ran, and the second step was refused: the wallet is not present.
+    assert_eq!((key.signed(), kept.0.borrow().len()), (1, 1));
+    assert_eq!(f.state().kind, vault::CUSTOM);
+    assert!(!f.runtime.resources(&server.i).unwrap().wallet_present);
+
+    // The deployment goes on with a new request ID: the creation is on the ledger.
+    server.fault.set(Fault::None);
+    server.calls.borrow_mut().clear();
+    assert_eq!(run("deploy-2").unwrap()["installed"], true);
+    assert_eq!(*server.calls.borrow(), ["prepare", "submit"]);
+    assert_eq!(key.signed(), 2);
+    assert!(f.runtime.resources(&server.i).unwrap().wallet_present);
+}
+
+/// A deployment that stopped goes on with the same request ID and sends the same signed
+/// transaction again: a server that failed before it sent the creation, and a server that
+/// refused the preparation of the second transaction.
+#[test]
+fn a_stopped_custom_deployment_goes_on_with_the_same_request() {
+    let d = custom_deployment();
+    let f = &d.f;
+    d.hand_over_the_buffer();
+    let server = d.server();
+    let key = OwnerKey(&f.owner, Default::default());
+    let kept = Kept::default();
+    let run = || d.deploy(&server, &key, &kept, "deploy-1", "2", Some(&f.runtime));
+
+    server.fault.set(Fault::FailsBeforeSending);
+    let error = run().unwrap_err();
+    assert!(error.message.contains("away"), "{}", error.message);
+    assert_eq!((key.signed(), kept.0.borrow().len()), (1, 1));
+    assert!(f.chain.program(&f.vault.check_program()).unwrap().is_none());
+
+    // The retained creation is sent again as it is, with no new preparation; then the server
+    // refuses the preparation of the second transaction.
+    server.fault.set(Fault::RefusesPreparation);
+    server.calls.borrow_mut().clear();
+    let error = run().unwrap_err();
+    assert!(error.message.contains("away"), "{}", error.message);
+    assert_eq!(*server.calls.borrow(), ["submit", "prepare"]);
+    assert_eq!((key.signed(), kept.0.borrow().len()), (1, 1));
+    assert_eq!(f.state().kind, vault::CUSTOM);
+
+    server.calls.borrow_mut().clear();
+    assert_eq!(run().unwrap()["installed"], true);
+    assert_eq!(*server.calls.borrow(), ["prepare", "submit"]);
+    assert_eq!(key.signed(), 2);
+    assert_eq!(f.balance(&f.vault.token_account()), 2 * TOKEN);
+}
+
+/// The stored values of the check state of `f`'s wallet, where the ledger holds them.
+fn values_on_the_ledger(f: &VaultFixture) -> Option<Vec<u8>> {
+    let state = f.chain.0.lock().unwrap();
+    state
+        .svm
+        .get_account(&f.vault.check_state())
+        .filter(|account| account.owner == f.vault.check_program())
+        .map(|account| {
+            vault::check_state_parts(&account.data, &f.vault.state())
+                .unwrap()
+                .values
+                .to_vec()
+        })
+}
+
+/// The account at `at`, where the ledger holds one with lamports.
+fn account_on_the_ledger(f: &VaultFixture, at: &Address) -> Option<Account> {
+    let state = f.chain.0.lock().unwrap();
+    state
+        .svm
+        .get_account(at)
+        .filter(|account| account.lamports > 0)
+}
+
+/// Values that do not fit one transaction: the owner's client stages them in parts and commits
+/// them, each transaction prepared by the server and checked against the ledger. The check
+/// state holds exactly the values of the installation, the staging account is closed, and a
+/// payment runs through the check program with those values.
+#[test]
+fn the_owners_client_stages_values_that_do_not_fit_one_transaction() {
+    let d = custom_deployment_with(8);
+    let f = &d.f;
+    let stored = vault::check_values(&f.config.params).unwrap();
+    assert!(stored.len() > vault::STAGED_PART && stored.len() <= 2 * vault::STAGED_PART);
+    d.hand_over_the_buffer();
+    let server = d.server();
+    let key = OwnerKey(&f.owner, Default::default());
+    let kept = Kept::default();
+
+    // The creation, two parts and the commit: four transactions of the owner.
+    let done = d
+        .deploy(&server, &key, &kept, "deploy-1", "5", Some(&f.runtime))
+        .unwrap();
+    assert_eq!(done["installed"], true);
+    assert_eq!(
+        *server.calls.borrow(),
+        [
+            "prepare", "submit", "prepare", "submit", "prepare", "submit", "prepare", "submit"
+        ]
+    );
+    assert_eq!((key.signed(), kept.0.borrow().len()), (4, 4));
+    assert_eq!(values_on_the_ledger(f), Some(stored));
+    assert!(account_on_the_ledger(f, &f.vault.check_staging()).is_none());
+    assert!(f.runtime.resources(&server.i).unwrap().wallet_present);
+    // Every transaction of the owner fits one packet.
+    for record in kept.0.borrow().values() {
+        let wire = STANDARD.decode(record["signed"].as_str().unwrap()).unwrap();
+        assert!(wire.len() <= 1_232, "{} bytes", wire.len());
+    }
+
+    // A payment runs through the check program with the committed values: one token passes,
+    // and four are over the owner's cap of three.
+    let i = f.installed();
+    {
+        let mut state = f.chain.0.lock().unwrap();
+        let slot = state.svm.get_sysvar::<solana_clock::Clock>().slot;
+        state.svm.warp_to_slot(slot + 2);
+        let mut clock = state.svm.get_sysvar::<solana_clock::Clock>();
+        clock.unix_timestamp = NOW as i64;
+        state.svm.set_sysvar(&clock);
+    }
+    let (_, paid) = f.signed(&i, 1, TOKEN);
+    f.runtime.broadcast(&paid, NOW).unwrap();
+    assert_eq!(f.runtime.status(&paid).unwrap(), Status::Confirmed);
+    let (_, over) = f.signed(&i, 2, 4 * TOKEN);
+    f.runtime.broadcast(&over, NOW).unwrap();
+    assert_eq!(f.runtime.status(&over).unwrap(), Status::Failed);
+}
+
+/// A staged deployment that stopped leaves the wallet without values, and a deployment of
+/// other values starts the staging again from what the ledger holds: the wallet takes the
+/// values of the installation that completes.
+#[test]
+fn a_stopped_staging_goes_on_and_other_values_start_it_again() {
+    let mut d = custom_deployment_with(8);
+    d.hand_over_the_buffer();
+    let kept = Kept::default();
+    let signed = std::sync::atomic::AtomicUsize::new(0);
+    // The server answers the creation and the first part, then refuses a preparation.
+    {
+        let server = d.server();
+        server.fault.set(Fault::RefusesThirdPreparation);
+        let key = OwnerKey(&d.f.owner, Default::default());
+        let error = d
+            .deploy(&server, &key, &kept, "deploy-1", "5", Some(&d.f.runtime))
+            .unwrap_err();
+        assert!(error.message.contains("away"), "{}", error.message);
+        assert_eq!(key.signed(), 2);
+        signed.fetch_add(key.signed(), std::sync::atomic::Ordering::Relaxed);
+        let staged = account_on_the_ledger(&d.f, &d.f.vault.check_staging()).unwrap();
+        let stored = vault::check_values(&d.f.config.params).unwrap();
+        assert_eq!(
+            vault::staged(&staged.data),
+            Some((
+                d.f.state().created_slot,
+                vault::staging_id(&stored),
+                stored.len(),
+                &stored[..vault::STAGED_PART]
+            ))
+        );
+        assert_eq!(values_on_the_ledger(&d.f), None);
+        assert!(!d.f.runtime.resources(&server.i).unwrap().wallet_present);
+    }
+
+    // The owner deploys the same policy with other values of the same length: the first part
+    // is staged again from the start, over what the account held.
+    for note in 0..8 {
+        d.f.config.params.insert(
+            format!("note_{note}"),
+            allowit_core::policy::PolicyValue(AllowitValue::Str(allowit_core::String::from(
+                "x".repeat(100).as_str(),
+            ))),
+        );
+    }
+    d.f.config.validate().unwrap();
+    d.draft = custom_draft(&d.f.config);
+    let server = d.server();
+    let key = OwnerKey(&d.f.owner, Default::default());
+    let done = d
+        .deploy(&server, &key, &kept, "deploy-2", "5", Some(&d.f.runtime))
+        .unwrap();
+    assert_eq!(done["installed"], true);
+    // Two parts and the commit of the other values.
+    assert_eq!(key.signed(), 3);
+    assert_eq!(
+        values_on_the_ledger(&d.f),
+        Some(vault::check_values(&d.f.config.params).unwrap())
+    );
+    assert!(account_on_the_ledger(&d.f, &d.f.vault.check_staging()).is_none());
+    assert!(d.f.runtime.resources(&server.i).unwrap().wallet_present);
+}
+
+/// Only the wallet's owner stages and commits, a part continues exactly where the last one
+/// ended, and nothing is committed before the staging holds the whole values.
+#[test]
+fn the_check_program_takes_staged_values_only_whole_and_only_from_the_owner() {
+    CHECK.set("authored_policy.so");
+    VALUES.set(false);
+    SOURCE.set(include_str!("../../../programs/check/policy/policy.rs"));
+    let int = |units: u64| allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(units)));
+    let mut f = custom_fixture(10 * TOKEN);
+    f.config.params = BTreeMap::from([
+        ("daily_spending_limit".to_string(), int(5 * TOKEN)),
+        ("daily_volume_limit".to_string(), int(6 * TOKEN)),
+        ("payment_cap".to_string(), int(3 * TOKEN)),
+        ("day_payments".to_string(), int(3)),
+    ]);
+    f.config.validate().unwrap();
+    let stored = vault::check_values(&f.config.params).unwrap();
+    let total = stored.len() as u16;
+    let half = stored.len() / 2;
+    let deposit = |at: &Address, len: usize, payer: &KeySigner| {
+        allowit_solana::loader::transfer(&address(payer), at, f.chain.deposit(len as u64).unwrap())
+    };
+    let staging = f.vault.check_staging();
+    let fund_staging =
+        |payer: &KeySigner| deposit(&staging, vault::CHECK_STAGING_HEAD + stored.len(), payer);
+    let fund_state = |payer: &KeySigner| {
+        deposit(
+            &f.vault.check_state(),
+            vault::check_state_len(&f.config.policy_source, stored.len()).unwrap(),
+            payer,
+        )
+    };
+    let id = vault::staging_id(&stored);
+    // Another id: the one of other values of the same length.
+    let other_id = vault::staging_id(&stored.iter().rev().copied().collect::<Vec<_>>());
+    let stage_of = |id: &[u8; 32], offset: usize, end: usize| {
+        f.vault.stage_check_values(
+            f.state().created_slot,
+            id,
+            total,
+            offset as u16,
+            &stored[offset..end],
+        )
+    };
+    let stage = |offset: usize, end: usize| stage_of(&id, offset, end);
+    let staged_now = || {
+        account_on_the_ledger(&f, &staging).and_then(|held| {
+            vault::staged(&held.data).map(|(_, of, len, part)| {
+                assert_eq!(of, id);
+                (len, part.to_vec())
+            })
+        })
+    };
+    // Another key than the owner's stages nothing.
+    let mut by_server = stage(0, half);
+    by_server.accounts[1] = AccountMeta::new(address(&f.server), true);
+    assert!(!try_send(
+        &f.chain,
+        &[fund_staging(&f.server), by_server],
+        &f.server
+    ));
+    // A part that does not start the staging needs what came before it, and a part past the
+    // whole length is refused.
+    assert!(!try_send(
+        &f.chain,
+        &[fund_staging(&f.owner), stage(half, stored.len())],
+        &f.owner
+    ));
+    let mut long = stage(0, half);
+    // The whole length follows the first byte, the creation slot and the id.
+    long.data[41..43].copy_from_slice(&((half - 1) as u16).to_le_bytes());
+    assert!(!try_send(
+        &f.chain,
+        &[fund_staging(&f.owner), long],
+        &f.owner
+    ));
+    assert_eq!(staged_now(), None);
+
+    assert!(try_send(
+        &f.chain,
+        &[fund_staging(&f.owner), stage(0, half)],
+        &f.owner
+    ));
+    assert_eq!(staged_now(), Some((stored.len(), stored[..half].to_vec())));
+    // Nothing is committed before the staging is whole, and a part that leaves a gap is
+    // refused.
+    let commit_of = |id: &[u8; 32]| {
+        vec![
+            fund_state(&f.owner),
+            f.vault.commit_check_values(f.state().created_slot, id),
+        ]
+    };
+    let commit = || commit_of(&id);
+    assert!(!try_send(&f.chain, &commit(), &f.owner));
+    // A part of another id continues no staging of this one.
+    assert!(!try_send(
+        &f.chain,
+        &[stage_of(&other_id, half, stored.len())],
+        &f.owner
+    ));
+    assert!(!try_send(
+        &f.chain,
+        &[stage(half + 1, stored.len())],
+        &f.owner
+    ));
+    // A part at offset 0 starts the staging again: the account holds that part alone.
+    assert!(try_send(&f.chain, &[stage(0, 1)], &f.owner));
+    assert_eq!(staged_now(), Some((stored.len(), stored[..1].to_vec())));
+    assert!(try_send(&f.chain, &[stage(1, stored.len())], &f.owner));
+    assert_eq!(staged_now(), Some((stored.len(), stored.clone())));
+    assert_eq!(values_on_the_ledger(&f), None);
+    // A commit takes only the staging that it names: the owner's signature of a commit is for
+    // the values of its id, whatever parts reached the account before it. A commit without an
+    // id is no commit.
+    assert!(!try_send(&f.chain, &commit_of(&other_id), &f.owner));
+    let mut bare = commit();
+    bare[1].data.truncate(1);
+    assert!(!try_send(&f.chain, &bare, &f.owner));
+    assert_eq!(values_on_the_ledger(&f), None);
+    // The server commits nothing.
+    let mut by_server = commit();
+    by_server[0] = fund_state(&f.server);
+    by_server[1].accounts[1] = AccountMeta::new(address(&f.server), true);
+    assert!(!try_send(&f.chain, &by_server, &f.server));
+    assert_eq!(values_on_the_ledger(&f), None);
+    // The owner's commit writes the values and closes the staging account.
+    assert!(try_send(&f.chain, &commit(), &f.owner));
+    assert_eq!(values_on_the_ledger(&f), Some(stored.clone()));
+    assert!(account_on_the_ledger(&f, &staging).is_none());
+    // Nothing is left to commit.
+    assert!(!try_send(&f.chain, &commit(), &f.owner));
+}
+
+/// The sample policy of the white paper, as Core holds it: a copy, byte for byte, of
+/// `crates/allowit-core/tests/fixtures/derive/sample-mandate.rs` at Core `b829961`. It has the
+/// owner's limits, which the chain enforces again, and the evidence and the assessment, which
+/// only the server runs.
+const PAPER_SAMPLE: &str = include_str!("fixtures/sample-mandate.rs");
+
+/// The rail's build hook compiles the on-chain part of the white paper's sample policy, the
+/// owner's client deploys a wallet of it, and the wallet's check program enforces the owner's
+/// limits on the ledger: a payment to an approved seller within the limits passes, and a
+/// payment over the limit of one report, one over the day's limit, and one that the agent and
+/// the server did not sign, fail on the ledger. The sample's values do not fit one transaction:
+/// the client stages and commits them.
+///
+/// It needs Docker and the network, so it runs only when asked (`cargo test -- --ignored`).
+#[test]
+#[ignore = "needs Docker and the network: the build hook compiles the paper's sample"]
+fn a_wallet_of_the_papers_sample_pays_and_refuses_on_the_ledger() {
+    use allowit_core::vendor::custom_build::CustomWalletBuild as _;
+    let work = std::env::temp_dir().join("allowit-solana-paper-sample");
+    let built = allowit_solana::custom_build::CUSTOM_BUILD
+        .build(DEVNET, PAPER_SAMPLE, &work)
+        .unwrap();
+    println!("{} bytes; {}", built.code.len(), built.toolchain);
+    // The fixture reads a wallet's check program from the folder of the built programs.
+    std::fs::write(
+        deployed("authored_policy.so").with_file_name("paper_sample.so"),
+        &built.code,
+    )
+    .unwrap();
+    CHECK.set("paper_sample.so");
+    VALUES.set(false);
+    SOURCE.set(PAPER_SAMPLE);
+    let mut f = fixture_of(Tier::Custom, 0, false);
+    assert_eq!(f.config.module_digest, built.code_hash);
+
+    let value = allowit_core::policy::PolicyValue;
+    let int = |units: u64| value(AllowitValue::Int(i128::from(units)));
+    let text = |text: &str| value(AllowitValue::Str(allowit_core::String::from(text)));
+    let at = |address: &Address| {
+        AllowitValue::Addr(allowit_core::Address::new(address.to_string().as_str()))
+    };
+    let key = |seed: u8| at(&Address::new_from_array([seed; 32]));
+    let list = |items: Vec<AllowitValue>| value(AllowitValue::List(items.into()));
+    let mint: Address = USDC_DEVNET.parse().unwrap();
+    f.config.params = [
+        (
+            "operations",
+            list(
+                ["transfer", "swap", "redeem"]
+                    .map(|name| AllowitValue::Str(allowit_core::String::from(name)))
+                    .to_vec(),
+            ),
+        ),
+        ("tokens", list(vec![at(&mint)])),
+        ("expires_at", int(NOW + 30 * 86_400)),
+        ("lifetime_spending_limit", int(1_000 * TOKEN)),
+        ("daily_spending_limit", int(5 * TOKEN)),
+        ("daily_volume_limit", int(6 * TOKEN)),
+        // The fixture's payee and one more approved seller.
+        ("evidence_sellers", list(vec![at(&f.payee_owner), key(8)])),
+        ("report_limit", int(3 * TOKEN)),
+        ("swap_venues", list(vec![key(9)])),
+        ("swap_token", value(key(10))),
+        ("swap_limit", int(3 * TOKEN)),
+        ("reserved_volume", int(TOKEN)),
+        ("swap_output_floor", int(1)),
+        ("vaults", list(vec![key(11)])),
+        ("share_limit", int(0)),
+        ("redeem_output_floor", int(0)),
+        ("deny_below", int(3_000)),
+        ("allow_above", int(7_000)),
+        ("catalog_query", text("independent reports about the vault")),
+        (
+            "report_url",
+            text("https://reports.example.com/vaults/devnet-usdc/latest"),
+        ),
+        (
+            "report_key",
+            text("ed25519:7f3a9c1d2b4e6f8091a2b3c4d5e6f708192a3b4c5d6e7f80"),
+        ),
+        ("web_query", text("devnet usdc vault incident news")),
+        (
+            "report_purchase",
+            text("Does this report answer whether the vault is solvent and redeemable?"),
+        ),
+        (
+            "position_review",
+            text("Do the latest facts support keeping this position?"),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value))
+    .collect();
+    f.config.validate().unwrap();
+    let stored = vault::check_values(&f.config.params).unwrap();
+    println!("the sample's values: {} stored bytes", stored.len());
+    assert!(stored.len() > vault::STAGED_PART);
+
+    let d = custom_deployment_of(f, built.code);
+    let f = &d.f;
+    d.hand_over_the_buffer();
+    let server = d.server();
+    let owner = OwnerKey(&f.owner, Default::default());
+    let kept = Kept::default();
+    let done = d
+        .deploy(&server, &owner, &kept, "deploy-1", "10", Some(&f.runtime))
+        .unwrap();
+    assert_eq!(done["installed"], true);
+    // The creation, two parts and the commit.
+    assert_eq!(owner.signed(), 4);
+    assert_eq!(values_on_the_ledger(f), Some(stored));
+
+    let i = f.installed();
+    {
+        let mut state = f.chain.0.lock().unwrap();
+        let slot = state.svm.get_sysvar::<solana_clock::Clock>().slot;
+        state.svm.warp_to_slot(slot + 2);
+        let mut clock = state.svm.get_sysvar::<solana_clock::Clock>();
+        clock.unix_timestamp = NOW as i64;
+        state.svm.set_sysvar(&clock);
+    }
+    let pay = |id: u8, units: u64| {
+        let (_, signed) = f.signed(&i, id, units);
+        f.runtime.broadcast(&signed, NOW).unwrap();
+        f.runtime.status(&signed).unwrap()
+    };
+    // A report of two tokens from an approved seller passes. One of four is over the limit of
+    // a report. Two more pass, and then two are over the five of a day.
+    assert_eq!(pay(1, 2 * TOKEN), Status::Confirmed);
+    assert_eq!(pay(2, 4 * TOKEN), Status::Failed);
+    assert_eq!(pay(3, 2 * TOKEN), Status::Confirmed);
+    assert_eq!(pay(4, 2 * TOKEN), Status::Failed);
+    assert_eq!(f.balance(&f.payee), 4 * TOKEN);
+    // A request within every limit that the agent and the server did not sign fails on the
+    // ledger: the owner sends the vault's payment with neither signature.
+    let mut unsigned = f.vault.execute(
+        &address(&f.agent),
+        &address(&f.server),
+        &f.payee,
+        TOKEN / 2,
+        vault::Bound::from(&f.state()),
+        NOW as i64 + 60,
+        Some((&f.vault.check_program(), Some(&f.vault.check_state()))),
+    );
+    for at in [1, 2] {
+        unsigned.accounts[at].is_signer = false;
+    }
+    assert!(!try_send(&f.chain, &[unsigned], &f.owner));
+    assert_eq!(f.balance(&f.payee), 4 * TOKEN);
+}
+
+/// An update of an installed Custom wallet to values that do not fit one transaction: the owner
+/// first stages the parts, in steps that are not the update and move no version, and the
+/// wallet pays on with its earlier values. The last step is the update: it moves the version
+/// and commits the staged values together. It commits only the values that the owner signed it
+/// for: where parts of other values reach the staging account before it, it fails and moves
+/// nothing.
+#[test]
+fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
+    use allowit_solana::vault_runtime::{STAGE_PARAMS, UPDATE_PARAMS};
+    CHECK.set("authored_policy.so");
+    VALUES.set(false);
+    SOURCE.set(include_str!("../../../programs/check/policy/policy.rs"));
+    let int = |units: u64| allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(units)));
+    let mut f = custom_fixture(40 * TOKEN);
+    f.config.params = BTreeMap::from([
+        ("payment_limit".to_string(), int(5 * TOKEN)),
+        ("daily_spending_limit".to_string(), int(5 * TOKEN)),
+        ("daily_volume_limit".to_string(), int(6 * TOKEN)),
+        ("payment_cap".to_string(), int(3 * TOKEN)),
+        ("day_payments".to_string(), int(3)),
+    ]);
+    // Eight short texts that the policy does not read: an update changes the values of the
+    // installation's own params.
+    let note = |text: String| {
+        allowit_core::policy::PolicyValue(AllowitValue::Str(allowit_core::String::from(
+            text.as_str(),
+        )))
+    };
+    for at in 0..8 {
+        f.config
+            .params
+            .insert(format!("note_{at}"), note(format!("{at}")));
+    }
+    f.config.validate().unwrap();
+    let i = f.installed();
+    // The creation's second transaction writes the first values with one instruction.
+    let second = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Create {
+                wasm: Vec::new(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(owner_step(&f, &second), Status::Confirmed);
+    let first = vault::check_values(&f.config.params).unwrap();
+    assert!(first.len() <= vault::DIRECT_VALUES);
+    assert_eq!(values_on_the_ledger(&f), Some(first.clone()));
+    let pay = |i: &Installation, id: u8, units: u64| {
+        let (_, signed) = f.signed(i, id, units * TOKEN);
+        f.runtime.broadcast(&signed, NOW).unwrap();
+        f.runtime.status(&signed).unwrap()
+    };
+
+    // The new values: a cap of one token, and each text a hundred times as long.
+    let mut changes = f.config.params.clone();
+    changes.insert("payment_cap".to_string(), int(TOKEN));
+    for at in 0..8 {
+        changes.insert(format!("note_{at}"), note(format!("{at}").repeat(100)));
+    }
+    let stored = vault::check_values(&changes).unwrap();
+    assert!(stored.len() > vault::STAGED_PART);
+    let update = allowit_core::vendor::runtime::ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: Some(0),
+        changes: changes.clone(),
+    };
+    let mut approved = f.config.clone();
+    approved.params = changes.clone();
+    // Other values of the same length, which the owner signed parts for at another time: a
+    // server that kept those transactions back can send them again.
+    let mut abandoned = changes.clone();
+    for at in 0..8 {
+        abandoned.insert(format!("note_{at}"), note("x".repeat(100)));
+    }
+    let abandoned = vault::check_values(&abandoned).unwrap();
+    assert_eq!(abandoned.len(), stored.len());
+    let mut replayed = false;
+    let mut actions = Vec::new();
+    for round in 0..8u8 {
+        let step = f
+            .runtime
+            .prepare_params_update(&i, &update, 10_000, NOW)
+            .unwrap();
+        let info = step.0.provider().owner_info(&step.0).unwrap();
+        let message = STANDARD
+            .decode(String::from_utf8(info.signing_payload).unwrap())
+            .unwrap();
+        assert!(1 + 64 + message.len() <= 1_232, "{} bytes", message.len());
+        // The owner's client signs each step only as the rail builds it for the approved values.
+        allowit_solana::vault_client::check_custom_update(
+            &f.runtime, &f.config, &approved, &message,
+        )
+        .unwrap();
+        actions.push(info.action.clone());
+        if info.action == UPDATE_PARAMS && !replayed {
+            // The update is prepared and checked. Before it is sent, the parts of the
+            // abandoned values reach the staging account, whole. The update commits only the
+            // staging of the values that it names: it fails, the version stays, and the
+            // wallet keeps its earlier values.
+            replayed = true;
+            let id = vault::staging_id(&abandoned);
+            let total = abandoned.len() as u16;
+            for (from, to) in [
+                (0, vault::STAGED_PART),
+                (vault::STAGED_PART, abandoned.len()),
+            ] {
+                let part = f.vault.stage_check_values(
+                    f.state().created_slot,
+                    &id,
+                    total,
+                    from as u16,
+                    &abandoned[from..to],
+                );
+                assert!(try_send(&f.chain, &[part], &f.owner));
+            }
+            let signed = owner_signs(&f, &step);
+            let _ = f.runtime.broadcast_owner(&signed, None, NOW);
+            assert_eq!(
+                account_on_the_ledger(&f, &f.vault.check_staging())
+                    .and_then(|held| vault::staged(&held.data).map(|(_, of, _, _)| of)),
+                Some(id)
+            );
+            assert_eq!(f.state().version, 0);
+            assert_eq!(values_on_the_ledger(&f), Some(first.clone()));
+            // The rail stages the approved values again from the start.
+            continue;
+        }
+        assert_eq!(owner_step(&f, &step), Status::Confirmed);
+        if info.action == UPDATE_PARAMS {
+            break;
+        }
+        // A staged part changes nothing that a payment reads: the version and the values stay,
+        // and the wallet pays with the earlier values.
+        assert_eq!(info.action, STAGE_PARAMS);
+        assert_eq!(f.state().version, 0);
+        assert_eq!(values_on_the_ledger(&f), Some(first.clone()));
+        if round == 0 {
+            assert_eq!(pay(&i, 1, 2), Status::Confirmed);
+        }
+    }
+    assert_eq!(
+        actions,
+        [
+            STAGE_PARAMS,
+            STAGE_PARAMS,
+            UPDATE_PARAMS,
+            STAGE_PARAMS,
+            STAGE_PARAMS,
+            UPDATE_PARAMS
+        ]
+    );
+    assert_eq!(f.state().version, 1);
+    assert_eq!(values_on_the_ledger(&f), Some(stored));
+    assert!(account_on_the_ledger(&f, &f.vault.check_staging()).is_none());
+
+    // The wallet pays with the new values: two tokens are over the new cap of one.
+    let i = Installation {
+        config: serde_json::value::RawValue::from_string(serde_json::to_string(&approved).unwrap())
+            .unwrap(),
+        ..i
+    };
+    assert_eq!(pay(&i, 2, 2), Status::Failed);
+    assert_eq!(pay(&i, 3, 1), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), 3 * TOKEN);
+}
+
+/// A Custom wallet that its owner closed and creates again is a new wallet at the same
+/// addresses: the vault, the check program and the check state all follow from the owner and
+/// the instance. The check state of the closed wallet stays on the ledger, and it is not the
+/// new wallet's: the check state names the slot of its vault's creation. The owner's client
+/// writes the new values, the ledger holds them and no kept state of the closed wallet, and
+/// only then is the wallet present.
+#[test]
+fn a_wallet_created_again_does_not_keep_the_closed_wallets_check_state() {
+    let mut d = custom_deployment();
+    d.hand_over_the_buffer();
+    let kept_bytes = |f: &VaultFixture| {
+        let state = f.chain.0.lock().unwrap();
+        let account = state.svm.get_account(&f.vault.check_state()).unwrap();
+        vault::check_state_parts(&account.data, &f.vault.state())
+            .unwrap()
+            .kept
+            .to_vec()
+    };
+    let old = {
+        let f = &d.f;
+        let server = d.server();
+        let key = OwnerKey(&f.owner, Default::default());
+        let kept = Kept::default();
+        let done = d
+            .deploy(&server, &key, &kept, "deploy-1", "2", Some(&f.runtime))
+            .unwrap();
+        assert_eq!(done["installed"], true);
+        let old = values_on_the_ledger(f).unwrap();
+        assert_eq!(old, vault::check_values(&f.config.params).unwrap());
+        {
+            let mut state = f.chain.0.lock().unwrap();
+            let slot = state.svm.get_sysvar::<solana_clock::Clock>().slot;
+            state.svm.warp_to_slot(slot + 2);
+            let mut clock = state.svm.get_sysvar::<solana_clock::Clock>();
+            clock.unix_timestamp = NOW as i64;
+            state.svm.set_sysvar(&clock);
+        }
+        // A payment: the policy keeps its own state in the check state.
+        let (_, signed) = f.signed(&server.i, 1, TOKEN);
+        f.runtime.broadcast(&signed, NOW).unwrap();
+        assert_eq!(f.runtime.status(&signed).unwrap(), Status::Confirmed);
+        assert!(!vault::kept_state(&kept_bytes(f)).unwrap().is_empty());
+        // The owner closes the wallet. Its check state stays on the ledger.
+        let close = f
+            .runtime
+            .prepare_owner(
+                &server.i,
+                OwnerAction::Recover {
+                    units: None,
+                    recipient: None,
+                },
+                10_000,
+                NOW,
+            )
+            .unwrap();
+        let created = f.state().created_slot;
+        assert_eq!(owner_step(f, &close), Status::Confirmed);
+        assert!(account_on_the_ledger(f, &f.vault.state()).is_none());
+        let left = account_on_the_ledger(f, &f.vault.check_state()).unwrap();
+        // Without the vault the wallet is not present.
+        assert!(!f.runtime.resources(&server.i).unwrap().wallet_present);
+        (old, created, left)
+    };
+    let (old, old_slot, left) = old;
+    {
+        let mut state = d.f.chain.0.lock().unwrap();
+        let slot = state.svm.get_sysvar::<solana_clock::Clock>().slot;
+        state.svm.warp_to_slot(slot + 2);
+    }
+    // The same draft with a lower cap: the owner reviews and deploys the new values.
+    let int = |units: u64| allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(units)));
+    d.f.config
+        .params
+        .insert("payment_cap".to_string(), int(TOKEN));
+    d.f.config.validate().unwrap();
+    d.draft = custom_draft(&d.f.config);
+    let f = &d.f;
+    let new = vault::check_values(&f.config.params).unwrap();
+    assert_ne!(old, new);
+    let server = d.server();
+    let key = OwnerKey(&f.owner, Default::default());
+    let kept = Kept::default();
+    let done = d
+        .deploy(&server, &key, &kept, "deploy-2", "2", Some(&f.runtime))
+        .unwrap();
+    assert_eq!(done["installed"], true);
+    // The vault's creation, with no deployment (the program is there), and the values.
+    assert_eq!(key.signed(), 2);
+    assert_eq!(values_on_the_ledger(f), Some(new.clone()));
+    assert!(vault::kept_state(&kept_bytes(f)).unwrap().is_empty());
+    assert!(f.runtime.resources(&server.i).unwrap().wallet_present);
+
+    // What the owner signed for the closed wallet writes nothing to this one: the check program
+    // takes an instruction only for the vault of the creation that the instruction names.
+    assert_ne!(f.state().created_slot, old_slot);
+    let staging = f.vault.check_staging();
+    let fund = allowit_solana::loader::transfer(
+        &address(&f.owner),
+        &staging,
+        f.chain
+            .deposit((vault::CHECK_STAGING_HEAD + old.len()) as u64)
+            .unwrap(),
+    );
+    let id = vault::staging_id(&old);
+    for late in [
+        vec![f.vault.set_check_values(old_slot, &old)],
+        vec![
+            fund,
+            f.vault
+                .stage_check_values(old_slot, &id, old.len() as u16, 0, &old),
+        ],
+        vec![f.vault.commit_check_values(old_slot, &id)],
+    ] {
+        assert!(!try_send(&f.chain, &late, &f.owner));
+    }
+    assert_eq!(values_on_the_ledger(f), Some(new.clone()));
+    assert!(account_on_the_ledger(f, &staging).is_none());
+
+    // A staging that the closed wallet left names its creation. An instruction that names this
+    // wallet's creation does not continue it and does not commit it. The same staging of this
+    // wallet's creation is continued: the slot in the account alone decides.
+    let new_slot = f.state().created_slot;
+    let total = old.len() as u16;
+    let half = old.len() / 2;
+    let leave = |slot: u64, written: usize| {
+        let mut data = slot.to_le_bytes().to_vec();
+        data.extend_from_slice(&id);
+        data.extend_from_slice(&total.to_le_bytes());
+        data.extend_from_slice(&(written as u16).to_le_bytes());
+        data.extend_from_slice(&old[..written]);
+        data.resize(vault::CHECK_STAGING_HEAD + old.len(), 0);
+        let mut state = f.chain.0.lock().unwrap();
+        let account = Account {
+            lamports: 10_000_000,
+            data,
+            owner: f.vault.check_program(),
+            executable: false,
+            rent_epoch: 0,
+        };
+        state.svm.set_account(staging, account).unwrap();
+    };
+    let go_on = || {
+        f.vault
+            .stage_check_values(new_slot, &id, total, half as u16, &old[half..])
+    };
+    leave(old_slot, half);
+    assert!(!try_send(&f.chain, &[go_on()], &f.owner));
+    leave(old_slot, old.len());
+    assert!(!try_send(
+        &f.chain,
+        &[f.vault.commit_check_values(new_slot, &id)],
+        &f.owner
+    ));
+    assert_eq!(values_on_the_ledger(f), Some(new.clone()));
+    leave(new_slot, half);
+    assert!(try_send(&f.chain, &[go_on()], &f.owner));
+    assert_eq!(values_on_the_ledger(f), Some(new.clone()));
+
+    // On the ledger itself the check state of the closed wallet is not this wallet's: a
+    // payment that meets it is refused by the check program and moves nothing. With the
+    // wallet's own check state the next payment passes.
+    {
+        let mut state = f.chain.0.lock().unwrap();
+        let slot = state.svm.get_sysvar::<solana_clock::Clock>().slot;
+        state.svm.warp_to_slot(slot + 2);
+        let mut clock = state.svm.get_sysvar::<solana_clock::Clock>();
+        clock.unix_timestamp = NOW as i64;
+        state.svm.set_sysvar(&clock);
+    }
+    let own = account_on_the_ledger(f, &f.vault.check_state()).unwrap();
+    assert_eq!(
+        vault::check_state_parts(&left.data, &f.vault.state())
+            .unwrap()
+            .created_slot,
+        old_slot
+    );
+    let put = |account: &Account| {
+        let mut state = f.chain.0.lock().unwrap();
+        state
+            .svm
+            .set_account(f.vault.check_state(), account.clone())
+            .unwrap();
+    };
+    let before = f.balance(&f.payee);
+    let (_, stale) = f.signed(&server.i, 2, TOKEN);
+    put(&left);
+    let sent = f.runtime.broadcast(&stale, NOW);
+    assert!(sent.is_err() || f.runtime.status(&stale).unwrap() == Status::Failed);
+    assert_eq!(f.balance(&f.payee), before);
+    put(&own);
+    let (_, paid) = f.signed(&server.i, 3, TOKEN);
+    f.runtime.broadcast(&paid, NOW).unwrap();
+    assert_eq!(f.runtime.status(&paid).unwrap(), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), before + TOKEN);
+
+    // The staging of this creation, made whole above, is committed: the commit names this
+    // creation.
+    assert!(try_send(
+        &f.chain,
+        &[f.vault.commit_check_values(new_slot, &id)],
+        &f.owner
+    ));
+    assert_eq!(values_on_the_ledger(f), Some(old.clone()));
+    assert!(account_on_the_ledger(f, &staging).is_none());
 }

@@ -99,14 +99,46 @@ alone. They are in the wallet's check state, the account of the check program at
 derives from its state PDA (`find_program_address([state], check_program)`). The vault stores no params of a
 Custom wallet. The rail names the check state in every payment of a Custom wallet.
 
-Only the check program writes the check state, by the owner's instruction: first data byte 0, then the stored
-values. Accounts: state PDA (read-only), owner (signer), check state (writable), System. The program takes it
+Only the check program writes the check state, by the owner's instructions: the write below, or the commit of
+staged values (first data byte 2, further below). The write has first data byte 0, then the slot of the vault's
+creation as `u64`, then the stored values.
+Accounts: state PDA (read-only), owner (signer), check state (writable), System. The program takes it
 only from the owner that the vault's state names, for a Custom vault that pins this program. The owner funds the
 account for its size in the same transaction, before the instruction. A later write replaces the values and
 keeps the policy's kept state.
 
-A check state is one layout byte (2), the 32 bytes of the state PDA, the length of the stored values as `u16`,
-the stored values, and the policy's kept state. The stored values are canonical. All integers are little-endian:
+A check state is one layout byte (3), the 32 bytes of the state PDA, the slot of the vault's creation as `u64`
+(the vault state's bytes 168 to 176), the length of the stored values as `u16`, the stored values, and the policy's
+kept state.
+
+The slot ties a check state to one life of the wallet. Close does not touch the check state, and a vault that its
+owner creates again is at the same address, as are its check program and its check state. That vault has another
+creation slot, so the check state of the closed one is not its own: a check refuses it, the rail and the browser
+package read it as no values, and the owner's next write starts it again with no kept state. So the creation of a
+wallet again writes its values as the first creation does.
+
+Every instruction of the owner to the check program names the slot of the vault's creation, and the program
+refuses it for a vault of another creation. So a transaction that the owner signed for a wallet and that did not
+land before the owner closed it writes nothing to the wallet that is created again at its address. The staging
+account names that slot too: the staging of a closed wallet is not continued and not committed. The browser
+package signs a step after the creation only when the slot that the step names is the slot of the vault on the
+network.
+
+This holds for a check program that is built from this revision on (check state layout 3). A check program is
+immutable, and an earlier build writes a check state without the slot (layout 2) and takes instructions without
+it. The rail and the browser package do not serve a wallet of such a build: the rail refuses its check state as
+unreadable, and the browser package signs no step of it. Its owner withdraws and closes it with the vault's own
+steps, which call no check program. The address of a check program follows from the owner and the policy
+instance, and the program there cannot change: a wallet of a new build needs a new policy instance. The rail and
+the browser package refuse the creation of a vault at an address where a check state of another layout is left.
+Where an earlier build left its program and no check state, the creation is held to the code hash of the
+installation: the owner's build of this revision gives another code than the program there, so the rail refuses
+the creation. Only an installation that still names the code of an earlier build would pass that check: a
+deployment whose buffer an earlier build wrote and which is resumed after this one. Its creation deploys that code
+and makes it immutable, and the values are never written. The owner closes the vault, which returns the deposit;
+the program's own deposit stays with the program. No such deployment exists outside the tests of this repository.
+
+The stored values are canonical. All integers are little-endian:
 `count u16`, then the entries in ascending key order, each `key length u8`, the key and a value. A value is a
 tag and its body: 0 an `i128`, 1 a flag byte, 2 a text (`length u16`, UTF-8), 3 an address (`length u8`, its
 text), 4 a list (`count u16`, its values; at most four lists deep). The bounds are Core's bounds of params. The
@@ -128,14 +160,48 @@ whose own value grows past that bound stops its wallet's payments, a lasting key
 its window ends. The owner can still pause the wallet, withdraw from it and close it; no owner step resets the
 kept state.
 
-A program is not called in the slot of its deployment. So the creation of a Custom wallet is two transactions of
-the owner: the first deploys the check program and creates the vault with its first deposit, and the second
-writes the values. Between them the wallet pays nothing: the check program refuses a check without the values of
-its wallet, and the rail prepares no payment and reads the wallet as not present. An update of the values is one
-transaction that also moves the vault to its next version (UpdatePolicy), so a payment that was prepared with
-the earlier values does not run with the new ones. The rail refuses values that do not fit one transaction: the
-ledger test holds that at least 750 bytes of stored values fit the second transaction of the creation, and at
-least 600 an update.
+A program is not called in the slot of its deployment. So the creation of a Custom wallet is two or more
+transactions of the owner: the first deploys the check program and creates the vault with its first deposit, and
+the next writes the values. Between them the wallet pays nothing: the check program refuses a check without the
+values of its wallet, and the rail prepares no payment and reads the wallet as not present. An update of the
+values moves the vault to its next version (UpdatePolicy) in the transaction that writes or commits them, so a
+payment that was prepared with the earlier values does not run with the new ones. Larger values take
+transactions before that one, which stage them (below).
+
+The owner writes values of at most 600 stored bytes with the one instruction above: the ledger test holds that at
+least 750 bytes fit the second transaction of the creation, and at least 600 an update. Larger values do not fit
+one transaction, so the owner stages them in parts and commits them. The staging account of a wallet is the
+account of the check program at `find_program_address([state, "staging"], check_program)`. It holds the slot of the
+vault's creation (`u64`), the id of the staging (32 bytes), the length of the whole values and the bytes written so far, each as `u16`, and then the
+values. No check reads it. The id of a staging is the SHA-256 of the whole stored values. The program does not
+compute it: it takes a part only with the id of the staging that the part continues, and a commit only for a
+staging of the id that the commit names. The owner's client signs a part or a commit only with the id of the
+values that the owner approved. So a part that the owner once signed for other values, sent again later, starts
+or continues a staging of another id, which the commit of the approved values refuses.
+
+- Stage, first data byte 1: the slot of the vault's creation, the id, then the length of the whole values and the
+  offset of the part, each as `u16`, then the part. Accounts: state PDA (read-only), owner (signer), staging account (writable), System. A
+  part at offset 0 starts the staging again under its slot and id, whatever the account held. Another part must
+  name the slot and the id of the staging and start where its last part ended. The owner funds the staging account for the whole
+  values before the first part, in the same transaction. The rail stages at most 760 bytes a transaction.
+- Commit, first data byte 2, then the slot of the vault's creation and the id. Accounts: state PDA (read-only),
+  owner (signer, writable), check state (writable), System, staging account (writable). The staging account must
+  be of that slot and id and hold the whole values. The program writes them to the check state as the one instruction above writes its data, closes
+  the staging account and gives its lamports to the owner. The owner funds the check state before the commit, in
+  the same transaction.
+
+The program takes both only from the owner that the vault's state names. The values that a check reads change
+only by a whole write, so a wallet whose values are staged and not committed still pays nothing after its
+creation. The rail reads the staging account to find the part that is due: the one after the bytes that the
+account holds of exactly the installation's values, from the start when it holds none or holds other bytes.
+
+An update to values of more than 600 stored bytes is several transactions too. The rail first prepares the
+transactions that stage the parts, each as an owner step with the action `stage_params`: they move no version,
+and the wallet pays on with its earlier values. The step after the last part has the action `update_params`: it
+moves the vault to its next version (UpdatePolicy) and commits the staged values in one transaction. A host
+prepares the update again after each `stage_params` step and records the update only for `update_params`. Only
+a commit closes a staging account. Where the owner stages parts and then installs values that fit the one
+instruction, the staging account stays with its deposit until the owner stages and commits again.
 
 ## Build of a check program
 The check program of a Custom wallet is the crate `programs/check` with the on-chain part of the owner's policy
@@ -160,6 +226,7 @@ included.
 
 The file in the repository is a sample policy. `scripts/build-sbf.sh` builds the crate with it as
 `target/deploy/authored_policy.so` for the tests.
+
 ## Params
 Each value follows the type of its rule in Core: amounts and counts as i128 or u64, `expires_at` as i64,
 `destinations` and `tokens` as lists of 32-byte addresses, `operations` as `*` or a list of names.
