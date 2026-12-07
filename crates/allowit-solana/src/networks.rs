@@ -17,6 +17,10 @@ pub const DEVNET: &str = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
 /// Circle's USDC mint on Solana Devnet, 6 decimals.
 pub const USDC_DEVNET: &str = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
 
+/// The test vault program on Solana Devnet (`programs/test-vault`), deployed immutable. The
+/// price read accepts the vaults of this program on Devnet unless the host approves another.
+pub const TEST_VAULT_DEVNET: &str = "EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H";
+
 /// The networks that this rail serves. Mainnet joins after the Devnet acceptance.
 pub static NETWORKS: &[RailInfo] = &[RailInfo {
     id: DEVNET,
@@ -55,6 +59,12 @@ pub fn tokens(network: &str) -> &'static [Token] {
         Ok(_) => DEVNET_TOKENS,
         Err(_) => &[],
     }
+}
+
+/// The test vault program that this rail approves on `network` for a price read; none on an
+/// unknown network.
+pub fn test_vault_program(network: &str) -> Option<&'static str> {
+    (network == DEVNET).then_some(TEST_VAULT_DEVNET)
 }
 
 /// SOL: 9 decimals. Fees and deposits are in its base unit, the lamport.
