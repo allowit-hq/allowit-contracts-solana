@@ -15,7 +15,9 @@
 //!
 //! 1. The record is read, or started as "not sent". It binds the signed bytes and the
 //!    installation's whole configuration: a record of other bytes or of another configuration
-//!    is refused.
+//!    is refused. Before its first lookup and before a first send, a pass asks the endpoint
+//!    for its network: an endpoint of another network decides nothing and gets no signed
+//!    bytes.
 //! 2. A step that possibly left is closed when the clock has reached its send cutoff, before
 //!    the lookup and again after it, and looked up. Its receipt ends it; the record keeps no
 //!    receipt, so each later pass reads it again.
@@ -132,6 +134,15 @@ fn unread(failed: Error) -> Error {
     ))
 }
 
+/// The answer of the endpoint's network check: a refusal of another network stays as it is, and
+/// a read that failed is an uncertain error.
+fn unread_network(failed: Error) -> Error {
+    if failed.config {
+        return failed;
+    }
+    unread(failed)
+}
+
 impl Runtime {
     pub(super) fn owner_pass(
         &self,
@@ -182,6 +193,7 @@ impl Runtime {
         // A step that ended without a result is looked up once more in every pass: a receipt
         // that answers late is its result. The record keeps no receipt: it stays "ended".
         if record.sent == Progress::Ended {
+            self.endpoint_network().map_err(unread_network)?;
             return Ok(pass(match self.observe_owner(p).map_err(unread)? {
                 Some(receipt) => OwnerStepState::Settled(receipt),
                 None => OwnerStepState::Ended,
@@ -199,6 +211,8 @@ impl Runtime {
                 Ok::<(), Error>(())
             };
             close(&mut record, journal)?;
+            // What an endpoint of another network holds or lacks ends nothing.
+            self.endpoint_network().map_err(unread_network)?;
             // The receipt is the step's result, whatever the clock says now. The record keeps
             // none: a later pass reads the receipt again.
             let missed = match self.observe_owner(p) {
@@ -226,6 +240,9 @@ impl Runtime {
             return Err(step_expired());
         }
         if !possibly_sent {
+            // An endpoint of another network gets no signed bytes, and the record says nothing
+            // of a send to it. A step that possibly left asked before its lookup.
+            self.endpoint_network().map_err(unread_network)?;
             // Recorded as possibly sent before the bytes leave.
             record.sent = Progress::PossiblySent;
             save(journal, &record)?;

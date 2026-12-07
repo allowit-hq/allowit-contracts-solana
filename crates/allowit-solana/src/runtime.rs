@@ -500,6 +500,13 @@ impl Runtime {
         )
     }
 
+    /// The ledger's endpoint serves this runtime's network: the network's id is the head of its
+    /// genesis hash. An endpoint of another network decides nothing of a step and gets no signed
+    /// bytes. A read that fails is the caller's to classify.
+    fn endpoint_network(&self) -> Result<()> {
+        crate::owner::endpoint_network(&*self.chain, self.network)
+    }
+
     fn owner_doc(&self, p: &OwnerSigned) -> Result<(OwnerSignedDoc, Vec<u8>, [u8; 64])> {
         let doc: OwnerSignedDoc = decode(&p.0)?;
         let signature = doc.validate()?;
@@ -895,8 +902,10 @@ impl RuntimeProvider for Runtime {
             Seen::Finalized { failed: false } => Status::Confirmed,
             Seen::Finalized { failed: true } => Status::Failed,
             Seen::Pending => Status::Submitted,
-            // The lapse: the bytes never ran and can no longer run.
+            // The lapse: the bytes never ran and can no longer run. What an endpoint of another
+            // network lacks proves none.
             Seen::Unknown if seen.finalized_height > doc.prepared.last_valid_block_height => {
+                self.endpoint_network()?;
                 Status::Prepared
             }
             Seen::Unknown => Status::SubmissionUnknown,
@@ -935,6 +944,8 @@ impl RuntimeProvider for Runtime {
         if self.chain.bank()?.height <= doc.last_valid_block_height {
             return Ok(false);
         }
+        // The heights and the history of another network's endpoint prove no lapse.
+        self.endpoint_network()?;
         let since = doc.created_at.saturating_sub(HISTORY_CLOCK_MARGIN_SECS);
         let _ = wallet;
         for signature in self.chain.history(&doc.config.token_account()?, since)? {
@@ -1217,6 +1228,8 @@ impl RuntimeProvider for Runtime {
     /// history that proves nothing, or that the node refuses, is no lapse: the step stays.
     fn owner_step_lapsed(&self, p: &OwnerSigned, _: u64) -> Result<bool> {
         let (doc, _, signature) = self.owner_doc(p)?;
+        // What an endpoint of another network holds or lacks proves no lapse.
+        self.endpoint_network()?;
         let seen = self.chain.observe(&signature)?;
         if seen.status != Seen::Unknown
             || seen.finalized_height <= doc.original.last_valid_block_height
@@ -1253,7 +1266,8 @@ impl RuntimeProvider for Runtime {
             ));
         }
         match account {
-            None => Ok(Some(height)),
+            // An account that another network's endpoint lacks is no closed wallet.
+            None => self.endpoint_network().map(|()| Some(height)),
             // A vault's account is checked as every read of a vault checks it.
             Some(_) if config.route == Route::Vault => self.vault_held(&config).map(|_| None),
             Some(account) => Self::held_in(&wallet, &account).map(|_| None),

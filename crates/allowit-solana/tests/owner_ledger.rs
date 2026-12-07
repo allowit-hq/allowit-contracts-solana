@@ -52,6 +52,9 @@ struct Svm {
     absent: Cell<bool>,
 }
 impl Ledger for Svm {
+    fn network_genesis(&self) -> Result<String> {
+        Ok("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG".into())
+    }
     fn account(&self, at: &Address) -> Result<Option<owner::Account>> {
         Ok(self.svm.borrow().get_account(at).map(|a| owner::Account {
             lamports: a.lamports,
@@ -154,6 +157,7 @@ fn fixture() -> Fixture {
 impl Fixture {
     fn send(&self, id: &str, request: &Request) -> Outcome {
         owner::send(
+            allowit_solana::DEVNET,
             &self.ledger,
             &self.book,
             &self.owner,
@@ -274,12 +278,34 @@ fn a_refill_adds_to_what_is_left_and_its_repeat_adds_nothing_more() {
         units: 2_000_001,
         decimals: DECIMALS,
     };
-    assert!(owner::send(&f.ledger, &f.book, &f.owner, &f.wallet, "refill", &other).is_err());
+    assert!(
+        owner::send(
+            allowit_solana::DEVNET,
+            &f.ledger,
+            &f.book,
+            &f.owner,
+            &f.wallet,
+            "refill",
+            &other
+        )
+        .is_err()
+    );
     let nothing = Request::Refill {
         units: 0,
         decimals: DECIMALS,
     };
-    assert!(owner::send(&f.ledger, &f.book, &f.owner, &f.wallet, "nothing", &nothing).is_err());
+    assert!(
+        owner::send(
+            allowit_solana::DEVNET,
+            &f.ledger,
+            &f.book,
+            &f.owner,
+            &f.wallet,
+            "nothing",
+            &nothing
+        )
+        .is_err()
+    );
     // A stopped wallet has nothing left: the refill approves its own amount and resumes it.
     f.send("stop", &Request::Steps(vec![OwnerStep::Stop]));
     assert_eq!(f.approval(), Some((None, 0)));
@@ -347,7 +373,18 @@ fn a_refill_of_a_wallet_that_was_never_set_up_signs_nothing() {
         units: 1,
         decimals: DECIMALS,
     };
-    assert!(owner::send(&f.ledger, &f.book, &f.owner, &f.wallet, "refill", &refill).is_err());
+    assert!(
+        owner::send(
+            allowit_solana::DEVNET,
+            &f.ledger,
+            &f.book,
+            &f.owner,
+            &f.wallet,
+            "refill",
+            &refill
+        )
+        .is_err()
+    );
     assert!(f.book.load("refill").unwrap().is_none());
     assert_eq!(f.ledger.submissions.get(), 0);
 }
@@ -369,7 +406,16 @@ fn the_owner_stops_and_a_failed_step_is_final() {
         decimals: DECIMALS,
     }]);
     assert!(
-        owner::send(&f.ledger, &f.book, &f.owner, &f.wallet, "recover", &recover).is_err(),
+        owner::send(
+            allowit_solana::DEVNET,
+            &f.ledger,
+            &f.book,
+            &f.owner,
+            &f.wallet,
+            "recover",
+            &recover
+        )
+        .is_err(),
         "a recovery into the wallet's own account is refused before signing"
     );
     let submissions = f.ledger.submissions.get();

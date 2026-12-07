@@ -78,7 +78,7 @@ fn settle(
     request: &Request,
 ) {
     for _ in 0..60 {
-        match owner::send(ledger, book, owner, wallet, id, request).unwrap() {
+        match owner::send(DEVNET, ledger, book, owner, wallet, id, request).unwrap() {
             Outcome::Settled { signature } => {
                 println!("{id}: settled {}", tx_link(&signature));
                 return;
@@ -199,6 +199,7 @@ fn a_native_wallet_lives_its_whole_life_on_devnet() {
     assert_eq!(owner::remaining(&ledger, &wallet).unwrap(), USDC);
     // The same request id again signs nothing and reads the same transaction.
     let again = owner::send(
+        DEVNET,
         &ledger,
         &book,
         &owner,
