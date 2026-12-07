@@ -7,9 +7,11 @@
 //! here.
 //!
 //! What an observation rests on:
-//! - **The approved program.** The host names the test vault program that it approved, in its
-//!   own configuration (`testVaultProgram` of its facts). A state account that another program
-//!   owns is refused: an account says nothing true of itself by naming its own program.
+//! - **The approved program.** On Devnet the rail approves the test vault program that this
+//!   repository deployed ([`networks::TEST_VAULT_DEVNET`]). A host may approve another one in
+//!   its own configuration (`testVaultProgram` of its facts); a caller's argument never names
+//!   it. A state account that another program owns is refused: an account says nothing true of
+//!   itself by naming its own program.
 //! - **One finalized bank.** The vault's state, its asset account and the holder's share
 //!   account come from one `getMultipleAccounts` read of the finalized bank. The observation's
 //!   time is the time of that bank's block, and its slot is the answer's `vault.ledger`.
@@ -38,7 +40,8 @@ use solana_address::Address;
 pub const FUNCTION: &str = allowit_core::vendor::price::FUNCTION;
 /// Prices are scaled as Core's common form scales them.
 pub const SCALE: u128 = PRICE_SCALE as u128;
-/// The host's fact that names the test vault program that it approved for the network.
+/// The host's fact that names the test vault program that it approves for the network, in place
+/// of the one that the rail approves.
 pub const APPROVED_PROGRAM: &str = "testVaultProgram";
 /// The public RPC of Solana Devnet, read when the host names no RPC of its own.
 pub const PUBLIC_DEVNET_RPC: &str = "https://api.devnet.solana.com";
@@ -401,11 +404,31 @@ pub fn observe_vault(
     })
 }
 
+/// The test vault program whose vaults a price read on `network` accepts: the host's
+/// `testVaultProgram` when its facts name one, or the program that the rail approves there.
+pub fn approved_program(network: &str, facts: &Value) -> Result<Address, String> {
+    let named = match &facts[APPROVED_PROGRAM] {
+        Value::Null => networks::test_vault_program(network).ok_or_else(|| {
+            format!(
+                "No test vault program is approved on {network}: the host's configuration names none as `{APPROVED_PROGRAM}`, so the Solana rail observes no vault price"
+            )
+        })?,
+        Value::String(named) => named.as_str(),
+        _ => "",
+    };
+    named.parse().map_err(|_| {
+        format!(
+            "The host's `{APPROVED_PROGRAM}` is not a Solana address; correct the host's configuration"
+        )
+    })
+}
+
 /// The `price` function of a server policy. `from` is the state address of a test vault;
 /// `amount` (share units), `to`, `holder` and the band (`price`, `slip`) are optional. The host
-/// names the test vault program that it approved as `testVaultProgram` in its facts: without it
-/// nothing is observed, and a caller's argument never names it. The host may name its own Solana
-/// RPC as `rpc` in its facts; otherwise the public Devnet RPC is read.
+/// may approve a test vault program of its own as `testVaultProgram` in its facts; otherwise the
+/// program that the rail approves on the network is read ([`approved_program`]). A caller's
+/// argument never names it. The host may name its own Solana RPC as `rpc` in its facts;
+/// otherwise the public Devnet RPC is read.
 pub fn price(args: &Value, facts: &Value) -> Result<Value, String> {
     let network = match (facts["network"].as_str(), args["network"].as_str()) {
         (Some(host), Some(asked)) if host != asked => {
@@ -457,17 +480,7 @@ pub fn price(args: &Value, facts: &Value) -> Result<Value, String> {
         ),
         None => None,
     };
-    let program: Address = facts[APPROVED_PROGRAM]
-        .as_str()
-        .ok_or_else(|| {
-            format!(
-                "This host approved no test vault program on {network}: its configuration names none as `{APPROVED_PROGRAM}`, so the Solana rail observes no vault price"
-            )
-        })?
-        .parse()
-        .map_err(|_| {
-            format!("The host's `{APPROVED_PROGRAM}` is not a Solana address; correct the host's configuration")
-        })?;
+    let program = approved_program(network, facts)?;
     let endpoint = facts["rpc"].as_str().unwrap_or(PUBLIC_DEVNET_RPC);
     let transport = allowit_core::vendor::plugin::RailPlugin::connect(
         &crate::plugin::PLUGIN,
@@ -744,22 +757,28 @@ mod tests {
             error.contains("not by the test vault program") && error.contains("approved"),
             "{error}"
         );
-        // The function reads the approved program from the host's facts alone.
+        // The approved program is the host's, or the rail's own on the network: never the
+        // caller's.
+        let rail: Address = networks::TEST_VAULT_DEVNET.parse().unwrap();
+        assert_eq!(
+            approved_program(DEVNET, &json!({"network": DEVNET})),
+            Ok(rail)
+        );
+        assert_eq!(
+            approved_program(DEVNET, &json!({"testVaultProgram": owner.to_string()})),
+            Ok(owner)
+        );
+        let unknown = approved_program("solana:other", &json!({})).unwrap_err();
+        assert!(
+            unknown.contains("No test vault program is approved"),
+            "{unknown}"
+        );
+        let number = approved_program(DEVNET, &json!({"testVaultProgram": 7})).unwrap_err();
+        assert!(
+            number.contains("correct the host's configuration"),
+            "{number}"
+        );
         let from = address.to_string();
-        let unnamed = price(&json!({"from": from}), &json!({"network": DEVNET})).unwrap_err();
-        assert!(
-            unnamed.contains("approved no test vault program"),
-            "{unnamed}"
-        );
-        let argued = price(
-            &json!({"from": from, "testVaultProgram": owner.to_string()}),
-            &json!({"network": DEVNET}),
-        )
-        .unwrap_err();
-        assert!(
-            argued.contains("approved no test vault program"),
-            "{argued}"
-        );
         let odd = price(
             &json!({"from": from}),
             &json!({"network": DEVNET, "testVaultProgram": "x"}),
