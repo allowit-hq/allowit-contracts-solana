@@ -1260,11 +1260,19 @@ impl RuntimeProvider for Runtime {
                 "The signed packet carries another operation than the prepared one",
             ));
         }
-        let accounting = accounting.ok_or_else(|| {
-            Error::config("A Native wallet requires the server's own account of its usage")
-        })?;
+        // A vault refuses a replay by itself (its own nonce in its state): the server keeps no
+        // nonce of it, and Core asks for no next nonce. A Native wallet's server keeps one.
+        let next_nonce = if doc.prepared.vault.is_some() {
+            None
+        } else {
+            let accounting = accounting.ok_or_else(|| {
+                Error::config("A Native wallet requires the server's own account of its usage")
+            })?;
+            Some(accounting.nonce)
+        };
         let receipt: ReceiptDoc = decode(&r.0)?;
         let executed = !receipt.failed;
+        let next_nonce = next_nonce.map(|nonce| nonce + u64::from(executed));
         // A vault operation counts its conversion as spent, not its debit, and no gas: the
         // server's key pays its fee, which the rail states as the host's own.
         if let Some(usage) = Self::vault_op_usage(&doc.prepared) {
@@ -1278,7 +1286,7 @@ impl RuntimeProvider for Runtime {
                 usage: executed.then_some(usage),
                 fee_units: 0,
                 counted_gas: None,
-                next_nonce: Some(accounting.nonce + u64::from(executed)),
+                next_nonce,
                 gas_carry: carry,
                 host_fee_units: Some(u128::from(receipt.fee_lamports)),
             });
@@ -1295,7 +1303,7 @@ impl RuntimeProvider for Runtime {
             usage: None,
             fee_units: 0,
             counted_gas: None,
-            next_nonce: Some(accounting.nonce + u64::from(executed)),
+            next_nonce,
             gas_carry: carry,
             // The fee that the ledger debited from the server's key, also for a failed payment:
             // the caller charges it to the request, apart from the wallet's limits.

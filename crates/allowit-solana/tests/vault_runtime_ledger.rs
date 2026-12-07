@@ -486,6 +486,8 @@ fn a_vault_payment_passes_every_step_and_settles_what_the_vault_moved() {
         .settle_receipt(&prepared, &signed, &receipt, Some(&accounting), 0)
         .unwrap();
     assert_eq!(settlement.outcome, OperationOutcome::Executed);
+    // The vault refuses a replay by itself: the server keeps no nonce of it.
+    assert_eq!(settlement.next_nonce, None);
     // The server's key paid the fee: the request is charged for it, and the wallet nothing.
     assert_eq!(settlement.fee_units, 0);
     assert_eq!(settlement.host_fee_units, Some(10_001));

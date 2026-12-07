@@ -589,7 +589,15 @@ fn a_standard_wallet_deposits_and_redeems_through_every_step() {
     assert_eq!(settlement.usage_for(metadata.debit_units), Some(usage));
     assert_eq!(settlement.fee_units, 0);
     assert_eq!(settlement.host_fee_units, Some(10_001));
-    assert_eq!(settlement.next_nonce, Some(1));
+    // The vault refuses a replay by itself: the server keeps no nonce of it.
+    assert_eq!(settlement.next_nonce, None);
+    assert_eq!(
+        f.runtime
+            .settle_receipt(&prepared, &signed, &receipt, None, 0)
+            .unwrap()
+            .next_nonce,
+        None
+    );
     // A receipt that names fewer shares than the minimum, or none, is not this operation's.
     let verify = |doc: &ReceiptDoc| {
         let packet = packets::receipt(doc).unwrap();
@@ -737,7 +745,7 @@ fn the_vault_refuses_on_chain_what_moved_after_signing() {
         .unwrap();
     assert_eq!(settlement.outcome, OperationOutcome::Failed);
     assert_eq!(settlement.usage_for(i128::from(2 * TOKEN)), None);
-    assert_eq!(settlement.next_nonce, Some(0));
+    assert_eq!(settlement.next_nonce, None);
     assert_eq!(f.balance(&f.vault.token_account()), 10 * TOKEN);
     assert_eq!(f.state().nonce, 0);
     // A new deposit at the new price for 2 shares is refused before it is prepared.
@@ -1009,13 +1017,16 @@ fn the_owner_recovers_the_shares_and_closes_the_wallet() {
     // assets, and closes every account of the wallet.
     f.chain.0.lock().unwrap().svm.warp_to_slot(600);
     let close = f.runtime.prepare_close(&i, 10_000, NOW).unwrap();
+    // A deposit lands after the close was prepared: the close recovers its shares too.
+    let (prepared, _) = f.prepare(&i, 4, deposit(&f.tv, TOKEN, TOKEN)).unwrap();
+    assert_eq!(f.run(&f.sign(&i, &prepared)).0, Status::Confirmed);
     assert_eq!(f.owner_step(&close), Status::Confirmed);
     let owner_shares = f.vault.owner_share_account(&f.tv.share_mint);
-    assert_eq!(f.balance(&owner_shares), 2 * TOKEN);
+    assert_eq!(f.balance(&owner_shares), 3 * TOKEN);
     assert!(!f.exists(&f.vault.share_account(&f.tv.share_mint)));
     assert!(!f.exists(&f.vault.state()));
     assert!(!f.exists(&f.vault.token_account()));
-    assert_eq!(f.balance(&f.vault.owner_token_account()), 8 * TOKEN);
+    assert_eq!(f.balance(&f.vault.owner_token_account()), 7 * TOKEN);
     assert!(f.runtime.wallet_closed(&i, 0).unwrap().is_some());
 }
 

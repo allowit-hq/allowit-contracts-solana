@@ -59,6 +59,7 @@ params: the values of those rules, encoded as in section "Params".
                                       to a token account of that mint that the owner owns, and closes the share
                                       account when it is empty; its lamports go to the owner. Reads the
                                       destination only when `shares` is not zero. Refuses the wallet's own mint.
+                                      `shares` = u64::MAX moves the whole balance at execution.
 Owner instructions never call the check program. Agent and server never act alone.
 
 ## What the program does not bind, and how the rail's transactions bind it
@@ -341,5 +342,17 @@ server's key pays the fee.
 
 The owner's close recovers the wallet's shares of the vaults that the rail knows on the network first
 (RecoverShares, after the idempotent creation of the owner's share account at the owner's cost), then closes the
-wallet. The owner recovers the shares of another vault of the same program with a step of its own
-(`recover_shares`) before the close.
+wallet. The close recovers the whole balance at execution (`shares` = u64::MAX), so a deposit that lands after
+the close was prepared leaves nothing behind. The owner recovers the shares of another vault of the same program
+with a step of its own (`recover_shares`) before the close. A share account that a close leaves behind stays the
+associated account of the state's address, which the owner's key and instance id fix: the owner who creates the
+wallet again with the same instance id holds that account again and recovers its shares.
+
+Limits, before Mainnet:
+- The loss bound reads the tokenized vault's own preview. The Devnet test vault prices a share at what its admin
+  sets and does not hold reserves for every share, so a share that it values can still fail to redeem. A product
+  vault needs a program whose preview a redeem honors, and a new deployment of this program that pins it.
+- An agent that reads no ledger itself takes the server's receipt after it checks it against the signed
+  transaction, as for a transfer: the receipt's credit is the server's word until the agent reads the ledger.
+- Close knows the share accounts of the vaults that the rail lists; a complete close reads every token account
+  that the state owns.

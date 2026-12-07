@@ -721,6 +721,9 @@ fn recover_shares(program_id: &Pubkey, accounts: &[AccountInfo], shares: u64) ->
         return Err(VaultError::InvalidState.into());
     }
     let balance = holding(share_account, state_account.key, share_mint.key)?;
+    // `u64::MAX` moves the whole balance as it is when the step runs: a close that recovers
+    // the shares first leaves none behind, also when a deposit landed after it was prepared.
+    let shares = if shares == u64::MAX { balance } else { shares };
     if shares > balance {
         return Err(VaultError::InsufficientFunds.into());
     }
