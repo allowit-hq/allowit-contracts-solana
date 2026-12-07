@@ -21,7 +21,11 @@ const LIMITS: Limits = Limits {
 
 impl SettlementLedger for Svm {
     fn genesis_hash(&self) -> Result<String> {
-        Ok("EtWTRABZaYq6iMfeYKouRu166VU2xqa1xxxxxxxxxxxx".into())
+        Ok(if OTHER_NETWORK.get() {
+            "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d".into()
+        } else {
+            "EtWTRABZaYq6iMfeYKouRu166VU2xqa1xxxxxxxxxxxx".into()
+        })
     }
     /// LiteSVM accepts its latest blockhash only. The fixture takes it at height 1,000, and the
     /// newest bank lists it for 150 blocks.
@@ -53,6 +57,8 @@ impl SettlementLedger for Svm {
 }
 
 thread_local! {
+    /// The endpoint serves another network than Devnet.
+    static OTHER_NETWORK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The payment's blockhash is newer than the finalized bank, which then does not accept
     /// it, as a ledger answers for a blockhash of its newest blocks.
     static NEWER_THAN_FINAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -198,7 +204,7 @@ fn reason(settled: &Settled) -> &str {
 }
 
 #[test]
-fn a_native_payment_settles_once_with_three_signatures() {
+fn a_native_payment_settles_with_three_signatures() {
     let s = seller();
     let request = s.request(2 * TOKEN, "order 1");
     let identity = address(&s.facilitator).to_string();
@@ -393,11 +399,26 @@ fn a_lapse_is_stated_only_on_the_ledgers_own_evidence() {
     );
     assert_eq!(s.f.chain.0.lock().unwrap().submissions, submissions + 2);
     NEWER_THAN_FINAL.set(false);
+    // The history of the payer's token account: its oldest row is the wallet's setup.
+    let source: allowit_solana::native::Address = kept.authorization.payer.parse().unwrap();
+    let oldest = s.f.chain.0.lock().unwrap().named[&source][0];
     {
         let mut state = s.f.chain.0.lock().unwrap();
         state.height += 151;
         state.lose = false;
+        // The bound is 1,150 and the life of a blockhash 150 blocks, so the blockhash's block
+        // is at 1,000 or below. A history that begins at 830 does not reach back beyond the
+        // margin and the slack of the bound (1,150 - 32 - 150 - 150 = 818): a payment in a
+        // block below it could have run. That is no lapse.
+        state.heights.insert(oldest, 830);
     }
+    let short = s.observe(&request, &kept).unwrap();
+    assert_eq!(
+        (short.outcome, reason(&short)),
+        (Outcome::Pending, service::PENDING)
+    );
+    // A history that reaches back to 818 proves the absence.
+    s.f.chain.0.lock().unwrap().heights.insert(oldest, 818);
     // No bank accepts the blockhash any more, a finalized height is past the bound and the
     // signature has no status: the lapse, with its proof. Every read gives it again,
     // from a service that kept nothing.
@@ -413,6 +434,56 @@ fn a_lapse_is_stated_only_on_the_ledgers_own_evidence() {
         assert_eq!(lapsed.transaction, None);
     }
     assert_eq!(s.paid(), 0);
+}
+
+/// A node that keeps a short history answers no status for a payment that landed. Past the
+/// bound, with a blockhash that no bank accepts, that is still no lapse: the history of the
+/// payer's token account lists the payment. A history that lists nothing proves nothing.
+#[test]
+fn a_landed_payment_whose_status_the_node_forgot_is_no_lapse() {
+    let s = seller();
+    let request = s.request(TOKEN, "order 5");
+    let settled = s.settle(&Service::new(), &request);
+    assert_eq!(settled.outcome, Outcome::Settled);
+    assert_eq!(s.paid(), TOKEN);
+    let kept = record(&settled);
+    let signature: [u8; 64] = kept.signature.clone().try_into().unwrap();
+    {
+        // The node forgets the status, and the blockhash expires.
+        let mut state = s.f.chain.0.lock().unwrap();
+        assert!(state.finalized.remove(&signature).is_some());
+        state.height += 151;
+    }
+    for _ in 0..2 {
+        let read = s.observe(&request, &kept).unwrap();
+        assert_eq!(
+            (read.outcome, reason(&read)),
+            (Outcome::Pending, service::PENDING)
+        );
+    }
+    // A node whose history of the payer's account is empty proves nothing either.
+    let source: allowit_solana::native::Address = kept.authorization.payer.parse().unwrap();
+    s.f.chain.0.lock().unwrap().named.remove(&source);
+    let read = s.observe(&request, &kept).unwrap();
+    assert_eq!(read.outcome, Outcome::Pending);
+}
+
+/// A read at an endpoint of another network is an error: that ledger holds none of the
+/// payment, and its answers would read as a lapse.
+#[test]
+fn a_read_at_another_network_is_an_error() {
+    let s = seller();
+    let request = s.request(TOKEN, "order 6");
+    let settled = s.settle(&Service::new(), &request);
+    let kept = record(&settled);
+    OTHER_NETWORK.set(true);
+    let read = s.observe(&request, &kept);
+    OTHER_NETWORK.set(false);
+    assert!(read.unwrap_err().message.contains("another network"));
+    assert_eq!(
+        s.observe(&request, &kept).unwrap().outcome,
+        Outcome::Settled
+    );
 }
 
 #[test]
