@@ -36,6 +36,10 @@ export const TEST_VAULT_PROGRAM = 'EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H'
 const SHARE_RECOVERY = {
     '49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC': Object.freeze(['523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM']),
 };
+/** The vault programs that run a deposit, a redeem and a share recovery; an earlier program makes transfers only. */
+const VAULT_OP_PROGRAMS = new Set(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC']);
+/** Whether a wallet of `program` deposits, redeems and recovers shares. */
+export const runsVaultOps = (program) => VAULT_OP_PROGRAMS.has(program);
 /** The tokenized vaults whose shares the close of a wallet of `program` recovers. */
 export const closeRecovers = (program) => SHARE_RECOVERY[program] ?? [];
 /** The share mint of the tokenized vault at `state`: `["shares", state]` under the test vault program. */
@@ -54,7 +58,7 @@ export const VAULT_DECIMALS = 6;
  */
 export const STANDARD_PARAMS = Object.freeze(canonicalFunctions.map(fn => fn.name));
 /** The actions of a vault's owner steps, as the rail's runtime names them. Only a Custom wallet has `stage_params`. */
-export const VAULT_ACTIONS = Object.freeze(['create_wallet', 'fund', 'pause', 'resume', 'withdraw', 'close', 'update_params', 'stage_params']);
+export const VAULT_ACTIONS = Object.freeze(['create_wallet', 'fund', 'pause', 'resume', 'withdraw', 'close', 'update_params', 'stage_params', 'recover_shares']);
 /** The memo of an owner step: a tag that tells two preparations of one step apart. */
 const OWNER_TAG = /^allowit:owner:[0-9a-f]{64}$/;
 /** The most entries of one stored list and the most bytes of one operation name: bounds of this reader, above any real policy. */
@@ -257,6 +261,19 @@ function stepInstructions(ids, step) {
             vault(concat([6], version(step.version)), ownerTransfer(ownerTokenAccount)),
         ];
         case 'update_params': return [vault(concat([5], version(step.version), key(step.agent), key(step.server), writePolicy(step.policy)), [w(ids.wallet), ws(ids.owner), r(SYSTEM_PROGRAM)])];
+        case 'recover_shares': {
+            if (!runsVaultOps(ids.program))
+                throw new Error('A wallet of this program holds no shares.');
+            if (step.shareMint === ids.mint)
+                throw new Error("The wallet's own token is no share.");
+            const walletShares = associatedTokenAccount(ids.wallet, step.shareMint), ownerShares = associatedTokenAccount(ids.owner, step.shareMint);
+            return [
+                ...(step.opens ? [{ program: ASSOCIATED_TOKEN_PROGRAM, data: Uint8Array.of(1),
+                        accounts: [ws(ids.owner), w(ownerShares), r(ids.owner), r(step.shareMint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)] }] : []),
+                // RecoverShares of the whole balance at execution (`u64::MAX`), as the rail always asks.
+                vault(concat([8], u64(0xffffffffffffffffn)), [w(ids.wallet), ws(ids.owner), r(step.shareMint), w(walletShares), w(ownerShares), r(TOKEN_PROGRAM)]),
+            ];
+        }
     }
 }
 /** The message of one owner step: its instructions, then the memo `tag`. Only the owner signs, and the owner pays the fee. */
@@ -276,6 +293,11 @@ function readStep(body, program) {
     if (body.length === 2 && first.program === program && first.data.length === 9 && first.data[0] === 4 && first.data.subarray(1).every(byte => byte === 0)
         && first.accounts.length === 6 && isDeposit(second))
         return { step: { kind: 'fund', amount: amountOf(second) }, mint: second.accounts[1].address };
+    // A share recovery: RecoverShares last, after the opening of the owner's share account or alone.
+    const last = body.at(-1);
+    if (last.program === program && last.data[0] === 8 && last.data.length === 9 && last.accounts.length === 6 && body.length <= 2) {
+        return { step: { kind: 'recover_shares', shareMint: last.accounts[2].address, opens: body.length === 2 }, mint: null };
+    }
     // A close is the owner's token account opened, then the vault's Close, after the recovery of the shares that the
     // vault's program names, if any: the caller rebuilds the whole step, recovery included, and compares.
     const [open, close] = body.slice(-2);
@@ -333,10 +355,11 @@ function readStep(body, program) {
  * makes exactly them from what was read: every account is then the vault's own, its token account or the owner's.
  */
 export function vaultStepOf(messageBytesIn, parsed, network, wallet, mint) {
-    // The step is of one of the network's vault programs: the one whose step its bytes are exactly.
+    // The step is of one of the network's vault programs: the one whose step its bytes are exactly. Only the program of
+    // new wallets creates one; only a program with vault operations recovers shares (`stepInstructions` refuses).
     for (const program of vaultPrograms(network)) {
         const facts = stepOfProgram(messageBytesIn, parsed, network, program, wallet, mint);
-        if (facts)
+        if (facts && (facts.step.kind !== 'create_wallet' || program === vaultProgram(network)))
             return facts;
     }
     return null;
@@ -356,6 +379,10 @@ function stepOfProgram(messageBytesIn, parsed, network, program, wallet, mint) {
         const tokens = assets(network).filter(asset => asset.symbol !== 'SOL' && asset.decimals === VAULT_DECIMALS);
         const named = read.mint ?? mint ?? tokens[0]?.id;
         if (!named || !tokens.some(asset => asset.id === named))
+            return null;
+        // A listed token is no share mint: the wallet's own asset account is never a share account.
+        const step = read.step;
+        if (step.kind === 'recover_shares' && assets(network).some(asset => asset.id === step.shareMint))
             return null;
         const ids = { program, wallet, owner: parsed.keys[0], mint: named };
         if (!equal(messageBytes(vaultStepMessage(ids, read.step, tag, parsed.blockhash)), messageBytesIn))
@@ -431,6 +458,9 @@ export function vaultStepHolds(facts, action, installation, expected) {
     }
     if (step.kind === 'fund')
         return statedUnits(expected?.amount) === step.amount;
+    // A share recovery holds for the tokenized vault that the request names: its share mint is the step's.
+    if (step.kind === 'recover_shares')
+        return typeof expected?.vault === 'string' && shareMint(expected.vault) === step.shareMint;
     if (step.kind === 'withdraw')
         return (!stated(expected?.recipient) || expected?.recipient === step.to)
             && (!stated(expected?.amount) || statedUnits(expected?.amount) === step.amount);
@@ -536,6 +566,10 @@ export function describeVaultStep(facts, network) {
             ...closeRecovers(facts.program).map(state => `First every share that the wallet holds of the vault ${state} moves to your share account ${associatedTokenAccount(facts.owner, shareMint(state))}. This step opens that account and the wallet's share account if they are not open, and you pay their deposits; the wallet's emptied share account returns its deposit to you.`),
             `Close the wallet ${facts.wallet}: its whole balance moves to your token account ${facts.ownerTokenAccount}, and the deposits of its accounts return to you.`,
             'If your token account is not open, this step opens it first and you pay its deposit.'
+        ];
+        case 'recover_shares': return [
+            `Move every share of the token ${step.shareMint} that the wallet ${facts.wallet} holds to your share account ${associatedTokenAccount(facts.owner, step.shareMint)}, and close the wallet's share account: its deposit returns to you.`,
+            ...(step.opens ? ['If your share account is not open, this step opens it first and you pay its deposit.'] : [])
         ];
         case 'update_params': return [
             `Replace the rules of the wallet ${facts.wallet}. After this step its agent is ${step.agent} and its server is ${step.server}; what it recorded of earlier payments stays.`,

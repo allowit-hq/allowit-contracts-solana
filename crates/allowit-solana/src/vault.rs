@@ -785,6 +785,19 @@ impl Vault {
         )
     }
 
+    /// The owner's recovery of every share of the vault's share account of `share_mint`, as one
+    /// transaction carries it before its memo: the owner's share account opened, at the owner's
+    /// cost, when `opens` (the wallet holds shares), then `RecoverShares` of the whole balance at
+    /// execution, which closes the emptied share account.
+    pub fn recover_shares_step(&self, share_mint: &Address, opens: bool) -> Vec<Instruction> {
+        let mut ixs = Vec::new();
+        if opens {
+            ixs.push(self.open_owner_share_account(share_mint));
+        }
+        ixs.push(self.recover_shares(share_mint, u64::MAX));
+        ixs
+    }
+
     /// The owner's close at `version`, as one transaction carries it before its memo. A vault of a
     /// program that runs vault operations first recovers every share of each tokenized vault of
     /// `known`, in order, whatever the ledger holds when the step is prepared: the idempotent

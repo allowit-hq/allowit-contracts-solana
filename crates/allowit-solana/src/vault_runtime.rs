@@ -1140,14 +1140,10 @@ impl Runtime {
             return Err(differs("its share account"));
         }
         let shares = u64::from_le_bytes(data[64..72].try_into().expect("8 bytes"));
-        let mut ixs = Vec::new();
-        if shares != 0 {
-            ixs.push(vault.open_owner_share_account(&share_mint));
-        }
         // The whole balance at execution: shares that a deposit added after this read move
         // too. If there were none here and some arrive before the step runs, the owner's share
-        // account is missing and the step fails, so nothing is left behind by a close.
-        ixs.push(vault.recover_shares(&share_mint, u64::MAX));
+        // account is missing and the step fails, so nothing is left behind.
+        let ixs = vault.recover_shares_step(&share_mint, shares != 0);
         Ok(Some(ixs))
     }
 

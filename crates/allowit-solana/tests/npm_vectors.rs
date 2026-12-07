@@ -279,6 +279,32 @@ fn vectors() -> Value {
     let update_custom = || held.update_policy(5, &address(&agent), &address(&server), &custom);
     // The slot of the vault's creation, which every instruction of the check program names.
     const CREATED: u64 = 0x0102_0304_0506;
+    // The steps of a Custom wallet of the earlier program, which the rail serves with that
+    // program: its check state is the check program's address of that program's state.
+    let custom_earlier = || earlier.update_policy(5, &address(&agent), &address(&server), &custom);
+    let earlier_custom_steps = vec![
+        earlier_step(
+            "update_params",
+            vec![custom_earlier(), earlier.set_check_values(CREATED, &stored)],
+        ),
+        earlier_step(
+            "stage_params",
+            vec![earlier.stage_check_values(CREATED, &id, total, half as u16, &stored[half..])],
+        ),
+    ];
+    // The owner's recovery of the shares of the known vault: with the owner's share account
+    // opened (the wallet holds shares), and without (its share account is empty).
+    let share_mint = vault::Tokenized::of(&known[0], &held.mint).share_mint;
+    let recover_steps = vec![
+        step(
+            "recover_shares",
+            held.recover_shares_step(&share_mint, true),
+        ),
+        step(
+            "recover_shares",
+            held.recover_shares_step(&share_mint, false),
+        ),
+    ];
     let custom_steps = vec![
         step(
             "create_wallet",
@@ -378,6 +404,7 @@ fn vectors() -> Value {
                 .iter()
                 .map(|state| vault::Tokenized::of(state, &held.mint).share_mint.to_string())
                 .collect::<Vec<_>>(),
+            "recoverShares": recover_steps,
             "earlier": {
                 "program": earlier.program.to_string(),
                 "wallet": earlier.state().to_string(),
@@ -395,6 +422,12 @@ fn vectors() -> Value {
             "stagingId": hex(&id),
             "half": half,
             "steps": custom_steps,
+            "earlier": {
+                "wallet": earlier.state().to_string(),
+                "checkState": earlier.check_state().to_string(),
+                "staging": earlier.check_staging().to_string(),
+                "steps": earlier_custom_steps,
+            },
         },
     })
 }

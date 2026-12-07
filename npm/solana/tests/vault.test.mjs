@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {node, v} from './helpers.mjs';
 
-const {base64, unbase64, utf8} = await import('../dist/bytes.js');
+const {base64, concat, u64, unbase64, utf8} = await import('../dist/bytes.js');
 const {address, compile, instructionsOf, messageBytes, readMessage} =await import('../dist/message.js');
-const {MEMO_PROGRAM} = await import('../dist/native-wallet.js');
+const {MEMO_PROGRAM, TOKEN_PROGRAM} = await import('../dist/native-wallet.js');
 const {associatedTokenAccount, closeRecovers, describeVaultStep, policyLines, programAddress, shareMint, vaultStepRefusal, vaultProgram, vaultPrograms,
   vaultState, vaultStepHolds, vaultStepMessage, vaultStepOf} = await import('../dist/vault.js');
 
@@ -336,4 +336,60 @@ test('a wallet of the earlier program keeps its steps, and its close recovers no
   assert.equal(readEarlier(withRecovery), null);
   assert.equal(readEarlier(forged(close.message, ixs => {ixs[1].program = v.recipient;})), null);
   assert.equal(read(forged(step('pause').message, ixs => {ixs[0].program = v.recipient;})), null);
+});
+
+test('the recovery of the shares of one vault is read back only as the rail makes it', async () => {
+  const [opening, alone] = vault.recoverShares;
+  const [mint] = vault.shareMints, [tv] = vault.knownVaults;
+  assert.deepEqual(read(opening.message).step, {kind: 'recover_shares', shareMint: mint, opens: true});
+  assert.deepEqual(read(alone.message).step, {kind: 'recover_shares', shareMint: mint, opens: false});
+  for (const made of vault.recoverShares) {
+    const facts = read(made.message);
+    assert.equal(base64(messageBytes(vaultStepMessage(ids, facts.step, vault.tag, v.blockhash))), made.message);
+    assert.match(describeVaultStep(facts, v.network)[0], new RegExp(`to your share account ${associatedTokenAccount(v.owner, mint)}`));
+    // It holds for the vault that the request names, and for no other or none.
+    assert.ok(vaultStepHolds(facts, 'recover_shares', installation, {vault: tv}));
+    assert.ok(!vaultStepHolds(facts, 'recover_shares', installation, {vault: v.recipient}));
+    assert.ok(!vaultStepHolds(facts, 'recover_shares', installation));
+    assert.ok(!vaultStepHolds(facts, 'close', installation, {vault: tv}));
+  }
+  const meta = (address, writable = false, signer = false) => ({address, signer, writable});
+  // Another mint in one account, another destination, a part of the shares, and the recovery of another vault's shares,
+  // made whole: the last reads, and holds for no vault that the request names.
+  assert.equal(read(forged(opening.message, ixs => {ixs[1].accounts[2] = meta(v.recipient);})), null);
+  assert.equal(read(forged(opening.message, ixs => {ixs[1].accounts[4] = meta(associatedTokenAccount(v.recipient, mint), true);})), null);
+  assert.equal(read(forged(opening.message, ixs => {ixs[1].data = Uint8Array.of(8, 1, 0, 0, 0, 0, 0, 0, 0);})), null);
+  assert.equal(read(forged(alone.message, ixs => {ixs[0].data = Uint8Array.of(8, 255, 255, 255, 255, 255, 255, 255, 127);})), null);
+  const other = shareMint(v.recipient);
+  const elsewhere = read(base64(messageBytes(vaultStepMessage(ids, {kind: 'recover_shares', shareMint: other, opens: true}, vault.tag, v.blockhash))));
+  assert.equal(elsewhere.step.shareMint, other);
+  assert.ok(!vaultStepHolds(elsewhere, 'recover_shares', installation, {vault: tv}));
+  // The wallet's own token as a share mint: the vault refuses it, and so does this reader.
+  const own = compile([
+    {program: vault.program, data: concat([8], u64(0xffff_ffff_ffff_ffffn)), accounts: [meta(vault.wallet, true), meta(v.owner, true, true), meta(v.mint),
+      meta(vault.tokenAccount, true), meta(vault.ownerTokenAccount, true), meta(TOKEN_PROGRAM)]},
+    {program: MEMO_PROGRAM, accounts: [], data: utf8(vault.tag)}], v.owner, v.blockhash);
+  assert.equal(read(base64(messageBytes(own))), null);
+  // A wallet of the earlier program holds no shares: no recovery is made or read for it.
+  const earlier = {program: vault.earlier.program, wallet: vault.earlier.wallet, owner: v.owner, mint: v.mint};
+  assert.throws(() => vaultStepMessage(earlier, {kind: 'recover_shares', shareMint: mint, opens: true}, vault.tag, v.blockhash));
+  const earlierStep = forged(opening.message, ixs => {
+    ixs[1].program = vault.earlier.program;
+    ixs[1].accounts[0] = meta(vault.earlier.wallet, true);
+    ixs[1].accounts[3] = meta(associatedTokenAccount(vault.earlier.wallet, mint), true);
+  });
+  const readEarlier = message => {
+    const bytes = unbase64(message);
+    return vaultStepOf(bytes, readMessage(bytes), v.network, vault.earlier.wallet);
+  };
+  assert.equal(readEarlier(earlierStep), null);
+  // On the network the step is signed for a vault of the current program that holds the installation's roles.
+  const state = (program = vault.program) => {
+    const data = new Uint8Array(200);
+    data.set([3, vault.bump, 1, 0, 1, 0, 0, 0]);
+    [v.owner, v.agent, v.server, v.mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
+    return node({getAccountInfo: {value: {lamports: 2_000_000, owner: program, data: [base64(data), 'base64']}}});
+  };
+  assert.equal(await vaultStepRefusal(v.network, read(opening.message), installation, state()), null);
+  assert.match(await vaultStepRefusal(v.network, read(opening.message), installation, state(vault.earlier.program)), /does not exist/);
 });

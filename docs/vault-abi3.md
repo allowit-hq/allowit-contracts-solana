@@ -361,5 +361,9 @@ Limits, before Mainnet:
   vault needs a program whose preview a redeem honors, and a new deployment of this program that pins it.
 - An agent that reads no ledger itself takes the server's receipt after it checks it against the signed
   transaction, as for a transfer: the receipt's credit is the server's word until the agent reads the ledger.
-- Close knows the share accounts of the vaults that the rail lists; a complete close reads every token account
-  that the state owns.
+- A deposit is admitted into any vault state of the pinned test vault program, while a close recovers the shares
+  of the vaults that the rail lists (`networks::test_vault_states`). The owner recovers the shares of another
+  vault with its standalone step (`recover_shares`) before the close; shares of that vault that land after that
+  step stay in the wallet's share account, which the owner holds again by creating the wallet again with the same
+  instance id, and then recovers. A complete close reads every token account of the state
+  (`getTokenAccountsByOwner`) and stops deposits while a close is pending.
