@@ -73,6 +73,8 @@ pub struct State {
     /// What a test states of a program in place of the ledger's own accounts: the program,
     /// or `None` for an address that holds none.
     pub programs: BTreeMap<Address, Option<allowit_solana::runtime::Program>>,
+    /// The block height at which the ledger took each finalized transaction.
+    pub heights: BTreeMap<[u8; 64], u64>,
 }
 pub struct Svm(pub Mutex<State>);
 impl Ledger for Svm {
@@ -140,6 +142,8 @@ impl Ledger for Svm {
         for key in &keys {
             state.named.entry(*key).or_default().push(id);
         }
+        let height = state.height;
+        state.heights.insert(id, height);
         state.finalized.insert(
             id,
             Finalized {
@@ -165,13 +169,23 @@ impl Ledger for Svm {
             finalized_height: state.height,
         })
     }
-    /// The account's history proves an absence when it lists a transaction and not this one.
-    fn never_ran(&self, signature: &[u8; 64], account: &Address, _: u64) -> Result<bool> {
+    /// The account's history proves an absence when it does not list this transaction and
+    /// reaches back to the floor: its oldest row is in a block at or below the last valid height
+    /// less the life of a blockhash, as the RPC's history proves it.
+    fn never_ran(
+        &self,
+        signature: &[u8; 64],
+        account: &Address,
+        last_valid_height: u64,
+    ) -> Result<bool> {
         let state = self.0.lock().unwrap();
-        Ok(state
-            .named
-            .get(account)
-            .is_some_and(|listed| !listed.is_empty() && !listed.contains(signature)))
+        let floor = last_valid_height.saturating_sub(owner::BLOCKHASH_LIFE_BLOCKS);
+        Ok(state.named.get(account).is_some_and(|listed| {
+            !listed.contains(signature)
+                && listed
+                    .first()
+                    .is_some_and(|oldest| state.heights[oldest] <= floor)
+        }))
     }
 }
 impl Receipts for Svm {
@@ -284,6 +298,7 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
         finalized: BTreeMap::new(),
         named: BTreeMap::new(),
         programs: BTreeMap::new(),
+        heights: BTreeMap::new(),
     })));
     let setup = Request::Setup {
         allowance,
