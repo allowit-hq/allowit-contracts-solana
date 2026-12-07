@@ -66,10 +66,12 @@ Addresses:
 | 108 | 32 | name |
 | 140 | 8 | share price (u64, little-endian) |
 
-The rail reads this layout for `allowit price VAULT` (`crates/allowit-solana/src/price.rs`). It
-accepts the state only at the address that its owning program derives from the stored seeds, with
-the share mint that the same program derives. A change of layout changes the version byte, the
-rail's reader and the recorded fixture `crates/allowit-solana/tests/fixtures/test_vault_state.json`
+The rail reads this layout for `allowit price VAULT` (`crates/allowit-solana/src/price.rs`) and
+for a wallet's deposit and redeem. It accepts the state only at the address that its owning program
+derives from the stored seeds, with the share mint that the same program derives. The vault program
+reads the tag, the size, the asset mint and the share mint before its `VaultOp` calls this program
+(`docs/vault-abi3.md`). A change of layout changes the version byte, the rail's reader, the vault
+program and the recorded fixture `crates/allowit-solana/tests/fixtures/test_vault_state.json`
 together.
 
 ## Errors
