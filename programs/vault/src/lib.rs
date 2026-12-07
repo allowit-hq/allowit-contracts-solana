@@ -6,7 +6,7 @@ use allowit_core::DAY;
 use borsh::{BorshDeserialize, BorshSerialize};
 use solana_account_info::AccountInfo;
 use solana_clock::Clock;
-use solana_cpi::{invoke, invoke_signed};
+use solana_cpi::{get_return_data, invoke, invoke_signed};
 use solana_instruction::{AccountMeta, Instruction};
 use solana_program_error::{ProgramError, ProgramResult};
 use solana_program_pack::Pack;
@@ -101,6 +101,30 @@ pub fn process_instruction(
         VaultInstruction::Recover { amount } => {
             owner_transfer(program_id, accounts, OwnerTransfer::Recover(amount))
         }
+        VaultInstruction::VaultOp {
+            op,
+            amount,
+            min_out,
+            conversion,
+            nonce,
+            version,
+            created_slot,
+            expires_at,
+        } => vault_op(
+            program_id,
+            accounts,
+            &VaultOpArgs {
+                op,
+                amount,
+                min_out,
+                conversion,
+                nonce,
+                version,
+                created_slot,
+                expires_at,
+            },
+        ),
+        VaultInstruction::RecoverShares { shares } => recover_shares(program_id, accounts, shares),
         VaultInstruction::UpdatePolicy {
             version,
             agent,
@@ -399,6 +423,359 @@ fn check_custom<'a>(
     invoke_signed(&instruction, &infos, &[&state_seeds(state, &bump)])
 }
 
+struct VaultOpArgs {
+    op: u8,
+    amount: u64,
+    min_out: u64,
+    conversion: u64,
+    nonce: u64,
+    version: u32,
+    created_slot: u64,
+    expires_at: i64,
+}
+
+/// The agent's deposit into, or redeem from, the approved tokenized vault. The wallet holds the
+/// vault's shares in the associated token account of its state for the share mint. Every rule
+/// runs before the call, with the facts of Core's vault operation and `conversion` as spent;
+/// after the call the program checks what the vault moved: exactly `amount` out of the wallet,
+/// at least `min_out` in, and a loss against the vault's own preview of at most `conversion`.
+fn vault_op(program_id: &Pubkey, accounts: &[AccountInfo], args: &VaultOpArgs) -> ProgramResult {
+    let [state_account, agent, server, mint, vault_ata, share_mint, share_account, tokenized_program, tokenized_state, tokenized_assets, token_program] =
+        accounts
+    else {
+        return Err(VaultError::InvalidInvocation.into());
+    };
+    let mut state = load(program_id, state_account)?;
+    require_signer(agent, &state.agent)?;
+    require_signer(server, &state.server)?;
+    if state.paused {
+        return Err(VaultError::Paused.into());
+    }
+    if (args.nonce, args.version, args.created_slot)
+        != (state.nonce, state.version, state.created_slot)
+    {
+        return Err(VaultError::StaleRequest.into());
+    }
+    if args.amount == 0 || args.min_out == 0 {
+        return Err(VaultError::InvalidAmount.into());
+    }
+    if args.op == DEPOSIT && args.conversion > args.amount {
+        return Err(VaultError::InvalidAmount.into());
+    }
+    let now = timestamp(&Clock::get()?)?;
+    let expires_at = u64::try_from(args.expires_at).map_err(|_| VaultError::Expired)?;
+    if expires_at <= now || expires_at - now > MAX_LIFETIME {
+        return Err(VaultError::Expired.into());
+    }
+    // The asset side: the wallet's own token account of its mint.
+    validate_mint(mint, token_program)?;
+    if mint.key.to_bytes() != state.mint
+        || *vault_ata.key != vault_token_address(state_account.key, mint.key)
+        || vault_ata.owner != token_program.key
+    {
+        return Err(VaultError::InvalidState.into());
+    }
+    // The tokenized vault: the approved program, its state of this asset and this share mint.
+    let approved = Pubkey::from_str_const(TOKENIZED_VAULT_PROGRAM);
+    if *tokenized_program.key != approved || !tokenized_program.executable {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    if tokenized_state.owner != &approved {
+        return Err(VaultError::InvalidRecipient.into());
+    }
+    {
+        let data = tokenized_state.try_borrow_data()?;
+        if data.len() != TOKENIZED_VAULT_LEN
+            || data[..8] != TOKENIZED_VAULT_TAG
+            || data[TOKENIZED_VAULT_ASSET_MINT..TOKENIZED_VAULT_ASSET_MINT + 32] != state.mint
+            || data[TOKENIZED_VAULT_SHARE_MINT..TOKENIZED_VAULT_SHARE_MINT + 32]
+                != share_mint.key.to_bytes()
+        {
+            return Err(VaultError::InvalidRecipient.into());
+        }
+    }
+    if share_mint.owner != token_program.key
+        || *share_account.key != vault_token_address(state_account.key, share_mint.key)
+        || share_account.owner != token_program.key
+    {
+        return Err(VaultError::InvalidState.into());
+    }
+    let assets_before = holding(vault_ata, state_account.key, mint.key)?;
+    let shares_before = holding(share_account, state_account.key, share_mint.key)?;
+    let (operation, amount, token_in, token_out) = match args.op {
+        DEPOSIT => {
+            if args.amount > assets_before {
+                return Err(VaultError::InsufficientFunds.into());
+            }
+            (AllowitOp::Deposit, args.amount, *mint.key, *share_mint.key)
+        }
+        REDEEM => {
+            if args.amount > shares_before {
+                return Err(VaultError::InsufficientFunds.into());
+            }
+            (AllowitOp::Redeem, args.min_out, *share_mint.key, *mint.key)
+        }
+        _ => return Err(VaultError::UnsupportedOperation.into()),
+    };
+    let spent = args.conversion;
+    state.figures = match state.kind {
+        SIMPLE => op_figures(&state.figures, amount, spent, now)?,
+        STANDARD => policy::evaluate_facts(
+            &state,
+            &policy::Facts {
+                operation: operation.core(),
+                recipient: *tokenized_state.key,
+                amount: i128::from(amount),
+                token_in,
+                amount_in: i128::from(args.amount),
+                token_out: Some(token_out),
+                min_out: i128::from(args.min_out),
+                spent_units: i128::from(spent),
+            },
+            now,
+            expires_at,
+        )?,
+        // A Custom check program reads a transfer's facts only.
+        _ => return Err(VaultError::UnsupportedOperation.into()),
+    };
+    state.nonce = state.nonce.checked_add(1).ok_or(VaultError::Overflow)?;
+    store(state_account, &state)?;
+
+    let bump = [state.bump];
+    let seeds = state_seeds(&state, &bump);
+    let tokenized = TokenizedVault {
+        program: tokenized_program,
+        state: tokenized_state,
+    };
+    match args.op {
+        DEPOSIT => {
+            invoke_signed(
+                &tokenized.instruction(
+                    2,
+                    args.amount,
+                    &[
+                        (mint.key, false, false),
+                        (share_mint.key, true, false),
+                        (tokenized_assets.key, true, false),
+                        (vault_ata.key, true, false),
+                        (state_account.key, false, true),
+                        (share_account.key, true, false),
+                        (token_program.key, false, false),
+                    ],
+                ),
+                &[
+                    tokenized_state.clone(),
+                    mint.clone(),
+                    share_mint.clone(),
+                    tokenized_assets.clone(),
+                    vault_ata.clone(),
+                    state_account.clone(),
+                    share_account.clone(),
+                    token_program.clone(),
+                    tokenized_program.clone(),
+                ],
+                &[&seeds],
+            )?;
+            let assets_after = holding(vault_ata, state_account.key, mint.key)?;
+            let shares_after = holding(share_account, state_account.key, share_mint.key)?;
+            let minted = shares_after
+                .checked_sub(shares_before)
+                .ok_or(VaultError::InvalidState)?;
+            if assets_before.checked_sub(assets_after) != Some(args.amount) || minted < args.min_out
+            {
+                return Err(VaultError::PolicyDenied.into());
+            }
+            // What the minted shares redeem for now, by the vault's own preview.
+            let value = tokenized.preview_redeem(minted)?;
+            if args.amount - value.min(args.amount) > args.conversion {
+                return Err(VaultError::PolicyDenied.into());
+            }
+        }
+        _ => {
+            let preview = tokenized.preview_redeem(args.amount)?;
+            invoke_signed(
+                &tokenized.instruction(
+                    3,
+                    args.amount,
+                    &[
+                        (mint.key, false, false),
+                        (share_mint.key, true, false),
+                        (tokenized_assets.key, true, false),
+                        (share_account.key, true, false),
+                        (state_account.key, false, true),
+                        (vault_ata.key, true, false),
+                        (token_program.key, false, false),
+                    ],
+                ),
+                &[
+                    tokenized_state.clone(),
+                    mint.clone(),
+                    share_mint.clone(),
+                    tokenized_assets.clone(),
+                    share_account.clone(),
+                    state_account.clone(),
+                    vault_ata.clone(),
+                    token_program.clone(),
+                    tokenized_program.clone(),
+                ],
+                &[&seeds],
+            )?;
+            let assets_after = holding(vault_ata, state_account.key, mint.key)?;
+            let shares_after = holding(share_account, state_account.key, share_mint.key)?;
+            let paid = assets_after
+                .checked_sub(assets_before)
+                .ok_or(VaultError::InvalidState)?;
+            if shares_before.checked_sub(shares_after) != Some(args.amount)
+                || paid < args.min_out
+                || preview - paid.min(preview) > args.conversion
+            {
+                return Err(VaultError::PolicyDenied.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum AllowitOp {
+    Deposit,
+    Redeem,
+}
+impl AllowitOp {
+    fn core(self) -> allowit_core::AllowitOperation {
+        match self {
+            Self::Deposit => allowit_core::AllowitOperation::deposit,
+            Self::Redeem => allowit_core::AllowitOperation::redeem,
+        }
+    }
+}
+
+/// The approved tokenized vault of one operation: its program and its state.
+struct TokenizedVault<'r, 'a> {
+    program: &'r AccountInfo<'a>,
+    state: &'r AccountInfo<'a>,
+}
+impl TokenizedVault<'_, '_> {
+    /// An instruction of the tokenized vault: its tag, one amount, then its accounts after its
+    /// state (key, writable, signer).
+    fn instruction(&self, tag: u8, amount: u64, accounts: &[(&Pubkey, bool, bool)]) -> Instruction {
+        let mut data = vec![tag];
+        data.extend_from_slice(&amount.to_le_bytes());
+        let mut metas = vec![AccountMeta::new_readonly(*self.state.key, false)];
+        metas.extend(accounts.iter().map(|(key, writable, signer)| {
+            if *writable {
+                AccountMeta::new(**key, *signer)
+            } else {
+                AccountMeta::new_readonly(**key, *signer)
+            }
+        }));
+        Instruction {
+            program_id: *self.program.key,
+            accounts: metas,
+            data,
+        }
+    }
+
+    /// The assets that a redeem of `shares` pays now, by the vault's own preview.
+    fn preview_redeem(&self, shares: u64) -> Result<u64, ProgramError> {
+        invoke(
+            &self.instruction(6, shares, &[]),
+            &[self.state.clone(), self.program.clone()],
+        )?;
+        match get_return_data() {
+            Some((program, data)) if program == *self.program.key && data.len() == 8 => Ok(
+                u64::from_le_bytes(data.try_into().map_err(|_| VaultError::InvalidState)?),
+            ),
+            _ => Err(VaultError::InvalidState.into()),
+        }
+    }
+}
+
+/// The balance of a token account that `owner` owns for `mint`.
+fn holding(account: &AccountInfo, owner: &Pubkey, mint: &Pubkey) -> Result<u64, ProgramError> {
+    let held =
+        TokenAccount::unpack(&account.try_borrow_data()?).map_err(|_| VaultError::InvalidState)?;
+    if held.owner != *owner || held.mint != *mint {
+        return Err(VaultError::InvalidState.into());
+    }
+    Ok(held.amount)
+}
+
+/// The owner moves shares of the wallet's share account to a share account of its own, and closes
+/// the wallet's share account when it is empty, so that a closed wallet leaves no shares behind.
+fn recover_shares(program_id: &Pubkey, accounts: &[AccountInfo], shares: u64) -> ProgramResult {
+    let [state_account, owner, share_mint, share_account, destination, token_program] = accounts
+    else {
+        return Err(VaultError::InvalidInvocation.into());
+    };
+    let state = load(program_id, state_account)?;
+    require_signer(owner, &state.owner)?;
+    if !spl_token_interface::check_id(token_program.key)
+        || share_mint.owner != token_program.key
+        || *share_account.key != vault_token_address(state_account.key, share_mint.key)
+        || share_account.owner != token_program.key
+        || destination.owner != token_program.key
+        || destination.key == share_account.key
+    {
+        return Err(VaultError::InvalidState.into());
+    }
+    let decimals = Mint::unpack(&share_mint.try_borrow_data()?)
+        .map_err(|_| VaultError::UnsupportedAsset)?
+        .decimals;
+    let balance = holding(share_account, state_account.key, share_mint.key)?;
+    let target = TokenAccount::unpack(&destination.try_borrow_data()?)
+        .map_err(|_| VaultError::InvalidRecipient)?;
+    if target.owner != *owner.key || target.mint != *share_mint.key {
+        return Err(VaultError::InvalidRecipient.into());
+    }
+    if shares > balance {
+        return Err(VaultError::InsufficientFunds.into());
+    }
+    let bump = [state.bump];
+    let seeds = state_seeds(&state, &bump);
+    if shares != 0 {
+        invoke_signed(
+            &token::transfer_checked(
+                token_program.key,
+                share_account.key,
+                share_mint.key,
+                destination.key,
+                state_account.key,
+                &[],
+                shares,
+                decimals,
+            )?,
+            &[
+                share_account.clone(),
+                share_mint.clone(),
+                destination.clone(),
+                state_account.clone(),
+                token_program.clone(),
+            ],
+            &[&seeds],
+        )?;
+    }
+    if shares == balance {
+        invoke_signed(
+            &token::close_account(
+                token_program.key,
+                share_account.key,
+                owner.key,
+                state_account.key,
+                &[],
+            )?,
+            &[
+                share_account.clone(),
+                owner.clone(),
+                state_account.clone(),
+                token_program.clone(),
+            ],
+            &[&seeds],
+        )?;
+    }
+    Ok(())
+}
+
 enum OwnerTransfer {
     Stop(u32),
     Recover(u64),
@@ -651,17 +1028,28 @@ fn daily_figures(figures: &Figures, day: u64) -> (i128, i128) {
 }
 
 fn transfer_figures(figures: &Figures, amount: u64, now: u64) -> Result<Figures, ProgramError> {
-    let amount = i128::from(amount);
+    op_figures(figures, amount, amount, now)
+}
+
+/// The figures after one operation, as Core's post-flight moves them: one call, `spent` to the
+/// lifetime and the day's spent, `amount` to the day's total.
+fn op_figures(
+    figures: &Figures,
+    amount: u64,
+    spent: u64,
+    now: u64,
+) -> Result<Figures, ProgramError> {
+    let (amount, spent) = (i128::from(amount), i128::from(spent));
     let day = now / DAY;
     let (day_spent, day_total) = daily_figures(figures, day);
     Ok(Figures {
         calls: figures.calls.checked_add(1).ok_or(VaultError::Overflow)?,
         spent: figures
             .spent
-            .checked_add(amount)
+            .checked_add(spent)
             .ok_or(VaultError::Overflow)?,
         day,
-        day_spent: day_spent.checked_add(amount).ok_or(VaultError::Overflow)?,
+        day_spent: day_spent.checked_add(spent).ok_or(VaultError::Overflow)?,
         day_total: day_total.checked_add(amount).ok_or(VaultError::Overflow)?,
     })
 }
