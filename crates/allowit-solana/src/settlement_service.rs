@@ -48,8 +48,9 @@
 //! keeps a short history answers no status for a payment that landed. A history that proves
 //! nothing, or that the node refuses, is no lapse: the answer stays pending. So a payment that
 //! lapsed stays pending for as long as no node gives that proof, as when the payer's account
-//! has a long later history: the answer is never wrong, the payer can pay again with a new
-//! blockhash, and when the host gives up its own record of such a payment is the host's rule.
+//! has a long later history. A pending answer is not a wrong one. The payer can pay again with
+//! a new blockhash, and when the host gives up its own record of such a payment is the host's
+//! rule.
 //! The history must reach back to the block of the payment's blockhash, which the proof takes
 //! from the kept bound: a kept bound that is too high would ask for too short a history, so
 //! the proof trusts the host's record not to raise the bound. The reply carries
@@ -224,8 +225,10 @@ impl SettlementLedger for Rpc {
 pub const FORK_MARGIN_BLOCKS: u64 = 32;
 /// The blocks that the history of a lapse proof reaches back beyond the fork margin: the bound
 /// of a payment can also be above its exact last valid height by the blocks between the two
-/// reads that made it.
-pub const HISTORY_SLACK_BLOCKS: u64 = 16;
+/// reads that made it, which different nodes of a balanced endpoint can answer. It is the life
+/// of a blockhash: a larger slack only asks for an older history, so a lapse takes longer to
+/// prove and is never stated sooner.
+pub const HISTORY_SLACK_BLOCKS: u64 = owner::BLOCKHASH_LIFE_BLOCKS;
 /// The sysvar account that lists the ledger's recent blockhashes, newest first.
 const RECENT_BLOCKHASHES: &str = "SysvarRecentB1ockHashes11111111111111111111";
 

@@ -407,18 +407,18 @@ fn a_lapse_is_stated_only_on_the_ledgers_own_evidence() {
         state.height += 151;
         state.lose = false;
         // The bound is 1,150 and the life of a blockhash 150 blocks, so the blockhash's block
-        // is at 1,000 or below. A history that begins at 960 does not reach back beyond the
-        // margin and the slack of the bound (1,150 - 32 - 16 - 150 = 952): a payment in a
+        // is at 1,000 or below. A history that begins at 830 does not reach back beyond the
+        // margin and the slack of the bound (1,150 - 32 - 150 - 150 = 818): a payment in a
         // block below it could have run. That is no lapse.
-        state.heights.insert(oldest, 960);
+        state.heights.insert(oldest, 830);
     }
     let short = s.observe(&request, &kept).unwrap();
     assert_eq!(
         (short.outcome, reason(&short)),
         (Outcome::Pending, service::PENDING)
     );
-    // A history that reaches back to 952 proves the absence.
-    s.f.chain.0.lock().unwrap().heights.insert(oldest, 952);
+    // A history that reaches back to 818 proves the absence.
+    s.f.chain.0.lock().unwrap().heights.insert(oldest, 818);
     // No bank accepts the blockhash any more, a finalized height is past the bound and the
     // signature has no status: the lapse, with its proof. Every read gives it again,
     // from a service that kept nothing.

@@ -12,6 +12,9 @@
 //! USDC account holds at least 0.2 USDC, the run also funds the wallet from it, gives the server
 //! SOL for the fee, and makes one payment through the rail's runtime, signed by the agent and the
 //! server, back to the owner's associated account. Every transaction is printed with its link.
+//!
+//! A second test pays a seller through the rail's settlement service. It needs 0.3 Devnet USDC
+//! in the owner's associated account.
 use allowit_core::vendor::plugin::RailPlugin as _;
 use allowit_core::vendor::{
     KeyProvider as _, RuntimeProvider as _,
@@ -427,7 +430,7 @@ fn role_keys(roles: &[&str]) -> (KeySigner, Vec<KeySigner>) {
 /// signs and sends it, and the seller's account gains 0.1 USDC. The test takes from the
 /// settlement's answer what a host keeps of it: the authorization of the check, the identity of
 /// the signed message and the signature. A read by that record alone answers the settlement.
-/// The same request again is refused by the check, since the ledger took the payment once.
+/// The same request again is refused by the check.
 ///
 /// With `ALLOWIT_LIVE_REFERENCE_REQUEST` the test also writes a second request of 0.1 USDC to
 /// that file and waits until the seller's account gains it: another facilitator, outside this
@@ -614,7 +617,7 @@ fn a_native_wallet_pays_a_seller_through_the_settlement_service_on_devnet() {
     assert_eq!(again.outcome, Settlement::Settled);
     assert_eq!(again.transaction, Some(transaction));
     assert_eq!(tokens(&ledger, &seller_ata), before + amount);
-    // The ledger took the payment once: the same request does not pass the check again.
+    // The same request does not pass the check again: the ledger's simulation refuses it.
     let repeated = SERVICE
         .verify(DEVNET, &endpoint, facilitator.identity(), &first, &limits)
         .unwrap();
