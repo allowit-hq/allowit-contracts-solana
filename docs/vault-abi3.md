@@ -120,6 +120,29 @@ earlier values does not run with the new ones. The rail refuses values that do n
 ledger test holds that at least 750 bytes of stored values fit the second transaction of the creation, and at
 least 600 an update.
 
+## Build of a check program
+The check program of a Custom wallet is the crate `programs/check` with the on-chain part of the owner's policy
+source in `programs/check/policy/policy.rs`. Core derives that part from the source. The rail's build hook
+(`custom_wallet_build`, `crates/allowit-solana/src/custom_build.rs`) writes the crate, the rail's on-chain policy
+binding (`crates/policy`), the root manifest, the toolchain file and that file to a folder, at the paths that they
+have in this repository, with the manifests of the other workspace members and an empty library for each, and runs
+`cargo build-sbf` there in the pinned image of `scripts/build-sbf.sh`. The image fixes the operating system, the
+tools and the paths, so the owner's device and the server build the same bytes from the same source. The hash of
+a check program is the SHA-256 of those bytes; an installation names it, and the rail compares it with the
+program on the ledger before every payment.
+
+The build needs Docker and the network (crates.io, GitHub and the image's registry). `ALLOWIT_DOCKER_BIN` names
+the Docker binary; `SBF_TOOLS_CACHE` names a host folder that keeps the downloaded platform tools between builds.
+A build is stopped after one hour, and its refusal says so. The image builds as root; before it leaves, it opens the files that it wrote
+to every user, so that the caller can remove the folder.
+The build refuses, before it runs, a source over 262,144 bytes, a source whose on-chain part does not pass Core's
+portable gate or holds `unsafe`, `include!`, `include_str!`, `include_bytes!` or `#[path`, and a source whose
+on-chain part keeps a state key of its own: the wallet stores no state of a policy's own. The five texts are
+matched as plain text, anywhere in the part, a name or a comment included.
+
+The file in the repository is a sample policy. `scripts/build-sbf.sh` builds the crate with it as
+`target/deploy/authored_policy.so` for the tests.
+
 ## Params
 Each value follows the type of its rule in Core: amounts and counts as i128 or u64, `expires_at` as i64,
 `destinations` and `tokens` as lists of 32-byte addresses, `operations` as `*` or a list of names.
@@ -150,8 +173,9 @@ The runtime's own errors stay as they are: `MissingRequiredSignature`, `Incorrec
 Associated Token or check program) and `InvalidInstructionData`.
 
 ## Build
-`scripts/build-sbf.sh` builds the vault program, the test check program and the three Custom check fixtures of
-`sbf-tests/programs/custom-policy` in the verifiable-build image
+`scripts/build-sbf.sh` builds the vault program, the test check program, the three Custom check fixtures of
+`sbf-tests/programs/custom-policy` and the check program of a Custom wallet (`programs/check`) with its sample
+policy in the verifiable-build image
 `solanafoundation/solana-verifiable-build:4.3.0`, pinned by its digest
 (`sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd`, linux/amd64), with platform tools
 v1.57:

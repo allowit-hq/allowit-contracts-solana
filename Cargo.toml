@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/allowit-solana", "crates/policy", "programs/vault"]
-exclude = ["sbf-tests"]
+exclude = ["sbf-tests", "programs/check"]
 resolver = "2"
 
 # Every package in this repository builds at this version.

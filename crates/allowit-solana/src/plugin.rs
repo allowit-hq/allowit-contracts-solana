@@ -116,7 +116,6 @@ static TEST_SUPPORT: TestSupport = TestSupport {
             Feature::UpdateParams,
             "the server keeps a Native wallet's params",
         ),
-        (Feature::CustomBuild, "a Native wallet has no code to build"),
     ],
     fixtures,
 };
@@ -395,6 +394,12 @@ impl RailPlugin for Plugin {
     }
     fn owner(&self) -> &'static dyn OwnerProvider {
         &OWNER
+    }
+    /// The build of a Custom wallet's check program from its policy source.
+    fn custom_wallet_build(
+        &self,
+    ) -> Option<&'static dyn allowit_core::vendor::custom_build::CustomWalletBuild> {
+        Some(&crate::custom_build::CUSTOM_BUILD)
     }
     fn owner_runtime(&self) -> &'static dyn OwnerRuntime {
         &OWNER_RUNTIME
@@ -962,7 +967,7 @@ fn fixtures() -> Fixtures {
         owner_generation: fixture_generation(&bundle.config),
         chain: Some(Arc::new(OfflineLedger)),
         live: None,
-        wallet_code: Vec::new(),
+        wallet_code: crate::custom_build::fixture_wallet_code(),
     }
 }
 
@@ -1298,12 +1303,7 @@ mod tests {
         ] {
             assert!(support.skip(feature).is_none(), "{feature:?}");
         }
-        for feature in [
-            Feature::Deploy,
-            Feature::Swap,
-            Feature::CustomBuild,
-            Feature::Verify,
-        ] {
+        for feature in [Feature::Deploy, Feature::Swap, Feature::Verify] {
             assert!(support.skip(feature).is_some(), "{feature:?}");
         }
         PLUGIN

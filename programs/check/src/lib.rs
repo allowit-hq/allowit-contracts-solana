@@ -1,10 +1,11 @@
-//! A Custom wallet's check program built from an authored policy source.
+//! The check program of a Custom wallet, built from the owner's policy source.
 //!
-//! The policy in [`policy`] is written as an owner writes it: against the crate `allowit`, with
-//! the canonical rules, a param read by key and a typed read through `ok`. Here `allowit` is
-//! the rail's on-chain binding (`crates/policy`), which stops natively on a failed read, so the
-//! source links for SBF. The typed fixtures of `custom-policy` call Core's host binding and
-//! cannot use these reads.
+//! The policy in `policy/policy.rs` is written as an owner writes it: against the crate
+//! `allowit`, with the canonical rules, a param read by key and a typed read through `ok`. Here
+//! `allowit` is the rail's on-chain binding (`crates/policy`), which stops natively on a failed
+//! read, so the source links for SBF. The build of a wallet (`custom_wallet_build` of the rail)
+//! puts the on-chain part of the owner's source in that file and compiles this crate; the file
+//! in the repository is a sample, which the tests build.
 //!
 //! The program runs Core's whole evaluation (`evaluate`): the request's args, the policy and
 //! the next state from the counters that the vault passes. The next state is not stored: a
@@ -44,23 +45,10 @@ const TEST_VAULT: Pubkey = Pubkey::new_from_array([10; 32]);
 const DEVNET_VAULT: Pubkey = Pubkey::from_str_const("4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc");
 const POLICY_DENIED: u32 = 3001;
 
-/// The authored policy source, unchanged from what the owner reviews.
-mod policy {
-    use allowit::prelude::*;
-
-    /// Let my agent pay within a daily budget, and never more than my cap in one payment.
-    pub fn execute(ctx: &AllowitContext) -> allowit::Result {
-        // "within a daily budget"
-        allowit::daily_spending_limit(ctx, &ctx.params[allowit::DAILY_SPENDING_LIMIT])?;
-        allowit::daily_volume_limit(ctx, &ctx.params[allowit::DAILY_VOLUME_LIMIT])?;
-        // "never more than my cap in one payment"
-        let cap: i128 = ctx.params["payment_cap"].ok();
-        if ctx.request.amount > cap {
-            return Err(AllowitError::PaymentLimitExceeded);
-        }
-        Ok(())
-    }
-}
+/// The on-chain part of the owner's policy source, as Core derives it. The build of a wallet
+/// writes it to this file; the repository holds a sample.
+#[path = "../policy/policy.rs"]
+mod policy;
 
 #[derive(BorshDeserialize)]
 struct CheckInput {
