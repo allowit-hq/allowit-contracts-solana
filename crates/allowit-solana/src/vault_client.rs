@@ -1,5 +1,6 @@
 //! The owner's client of a vault (Simple, Standard): the draft of a new vault and its
-//! deployment.
+//! deployment. Of a Custom vault it has the check of the creation only
+//! ([`check_custom_creation`]); the draft and the deployment of one are not built.
 //!
 //! A vault does not exist before its policy: the server drafts it from the network's template
 //! of the vault program, and the deployment creates it. The owner's client trusts the draft it
@@ -232,6 +233,52 @@ pub fn installation(draft: &Value, owner: &str, agent: &str, server: &str) -> Re
 /// this rail builds it: the owner pays and signs alone, and only the server's tag memo and the
 /// blockhash are the server's.
 pub fn check_creation(config: &WalletConfig, units: u64, message: &[u8]) -> Result<()> {
+    creation_is(config, units, message, Vec::new())
+}
+
+/// `message` is the creation of `config`'s Custom vault with a first deposit of `units`, with
+/// the deployment of its check program before it, exactly as this rail builds it from the
+/// ledger of the owner's own endpoint (`runtime`): the program account at the address of the
+/// owner and the policy instance, the deployment from the buffer that the owner holds with the
+/// code of the installation, no upgrade authority, and the buffer's deposit back to the
+/// server. The owner's client reads the buffer itself, so the server chooses neither the code
+/// nor an amount. Where the ledger already holds the program as the installation names it, the
+/// creation deploys nothing.
+///
+/// The runtime must be of the installation's network, and its endpoint is asked for its network
+/// before the read. The buffer's address is the same on every network: a buffer with the same
+/// code and more lamports on another network would make the owner return those lamports here.
+pub fn check_custom_creation(
+    runtime: &crate::runtime::Runtime,
+    config: &WalletConfig,
+    units: u64,
+    message: &[u8],
+) -> Result<()> {
+    if config.kind() != WalletKind::Custom {
+        return Err(Error::usage("Only a Custom wallet deploys a check program"));
+    }
+    if config.network != runtime.network {
+        return Err(Error::config(
+            "The installation belongs to another network than this runtime",
+        ));
+    }
+    runtime.endpoint_network()?;
+    creation_is(
+        config,
+        units,
+        message,
+        runtime.check_program_deployment(config)?,
+    )
+}
+
+/// `message` is `deployment`, then the creation of `config`'s vault with a first deposit of
+/// `units`, then the server's tag memo.
+fn creation_is(
+    config: &WalletConfig,
+    units: u64,
+    message: &[u8],
+    deployment: Vec<Instruction>,
+) -> Result<()> {
     let refused = |what: &str| {
         Error::usage(format!(
             "The server's wallet creation is not the vault of this draft: {what}. Nothing was signed."
@@ -248,12 +295,13 @@ pub fn check_creation(config: &WalletConfig, units: u64, message: &[u8]) -> Resu
     }
     let vault = config.vault()?.ok_or_else(|| refused("not a vault"))?;
     let roles = config.roles()?;
-    let mut ixs = vec![vault.initialize(
+    let mut ixs = deployment;
+    ixs.push(vault.initialize(
         config.kind(),
         &roles.agent,
         &roles.server,
         &config.stored_policy()?,
-    )?];
+    )?);
     if units != 0 {
         ixs.push(vault.deposit(units));
     }

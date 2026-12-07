@@ -1208,18 +1208,12 @@ fn a_custom_vault_pays_through_its_check_program_which_refuses_on_chain() {
     assert_eq!(f.balance(&owner_ata), 15 * TOKEN);
 }
 
-/// The owner's one creation transaction of a Custom wallet: it makes the program account at
-/// the address of the owner and the instance, deploys the code from the buffer that the server
-/// wrote and handed over, removes the upgrade authority, and creates the vault that pins the
-/// program. The loader itself runs it here. Only the owner signs.
-#[test]
-fn the_owner_deploys_the_check_program_and_creates_the_custom_vault_in_one_transaction() {
-    let f = fixture_of(Tier::Custom, 0, false);
-    // The server installs the wallet before anything of it is on the ledger: the installation
-    // names the vault, and with the code hash of the owner's build its check program.
+/// The server installs a Custom wallet before anything of it is on the ledger: the installation
+/// names the vault, and with the code hash of the owner's build its check program.
+fn installed_before_creation(f: &VaultFixture) -> Installation {
     use allowit_core::vendor::plugin::RailPlugin as _;
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let i = allowit_solana::PLUGIN
+    allowit_solana::PLUGIN
         .install(allowit_core::vendor::runtime::PolicyInstallation {
             description: allowit_core::vendor::profiles::Description {
                 network: DEVNET.into(),
@@ -1243,7 +1237,17 @@ fn the_owner_deploys_the_check_program_and_creates_the_custom_vault_in_one_trans
             },
             max_fee_units: 20_000,
         })
-        .unwrap();
+        .unwrap()
+}
+
+/// The owner's one creation transaction of a Custom wallet: it makes the program account at
+/// the address of the owner and the instance, deploys the code from the buffer that the server
+/// wrote and handed over, removes the upgrade authority, and creates the vault that pins the
+/// program. The loader itself runs it here. Only the owner signs.
+#[test]
+fn the_owner_deploys_the_check_program_and_creates_the_custom_vault_in_one_transaction() {
+    let f = fixture_of(Tier::Custom, 0, false);
+    let i = installed_before_creation(&f);
     assert_eq!(WalletConfig::decode(i.native_document()).unwrap(), f.config);
     let (program, buffer_at) = (
         f.vault.check_program(),
@@ -1376,4 +1380,530 @@ fn the_owner_deploys_the_check_program_and_creates_the_custom_vault_in_one_trans
     let (_, over) = f.signed(&i, 2, 3 * TOKEN);
     f.runtime.broadcast(&over, NOW).unwrap();
     assert_eq!(f.runtime.status(&over).unwrap(), Status::Failed);
+}
+
+/// The server's side of a Custom wallet's deployment, through the loader itself: the server
+/// creates the buffer, writes the code in pieces of one packet each and hands the buffer to the
+/// owner. A run that stopped goes on from what the ledger holds. The owner's creation returns
+/// the buffer's deposit to the server, so the owner pays the program's deposit.
+#[test]
+fn the_server_writes_the_buffer_in_pieces_and_the_creation_returns_its_deposit() {
+    use allowit_solana::loader::{self, WRITE_LEN};
+    let f = fixture_of(Tier::Custom, 0, false);
+    let i = installed_before_creation(&f);
+    let code = std::fs::read(deployed("daily_limits.so")).unwrap();
+    let (server, owner) = (address(&f.server), address(&f.owner));
+    let buffer_at = f.vault.check_buffer(&server);
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .airdrop(&server, 2_000_000_000)
+        .unwrap();
+    let lamports = |at: &Address| {
+        let state = f.chain.0.lock().unwrap();
+        state
+            .svm
+            .get_account(at)
+            .map_or(0, |account| account.lamports)
+    };
+    let plan = || f.runtime.check_buffer_upload(&f.config, &code).unwrap();
+
+    // Only the code that the installation names is written.
+    let mut other = code.clone();
+    *other.last_mut().unwrap() ^= 1;
+    let error = f
+        .runtime
+        .check_buffer_upload(&f.config, &other)
+        .unwrap_err();
+    assert!(
+        error.message.contains("not the check program"),
+        "{}",
+        error.message
+    );
+
+    // Each answer is transactions of one packet that only the server signs.
+    let packets = |steps: &[Vec<Instruction>]| {
+        for ixs in steps {
+            let message = Message::new_with_blockhash(ixs, Some(&server), &Default::default());
+            assert_eq!(message.header.num_required_signatures, 1);
+            assert!(1 + 64 + message.serialize().len() <= 1_232);
+        }
+    };
+    // Nothing on the ledger: the creation of the buffer alone.
+    let creation = plan();
+    assert_eq!(creation.len(), 1);
+    packets(&creation);
+    send(&f.chain, &creation[0], &f.server);
+    // Then one write a piece, and no hand-over beside a write. A write fills a packet.
+    let writes = plan();
+    let pieces = code.len().div_ceil(WRITE_LEN);
+    assert_eq!(writes.len(), pieces);
+    packets(&writes);
+    let full = Message::new_with_blockhash(&writes[0], Some(&server), &Default::default());
+    assert_eq!(
+        1 + 64 + full.serialize().len(),
+        1_232,
+        "a write fills a packet"
+    );
+
+    // The run stops after half of the writes. The owner's creation is not prepared from a
+    // buffer that the server still holds.
+    let half = pieces / 2;
+    for ixs in &writes[..half] {
+        send(&f.chain, ixs, &f.server);
+    }
+    let create = || {
+        f.runtime.prepare_owner(
+            &i,
+            OwnerAction::Create {
+                wasm: code.clone(),
+                units: 0,
+                fee_asset_units: 0,
+            },
+            5_000,
+            NOW,
+        )
+    };
+    let error = create().unwrap_err();
+    assert!(
+        error.message.contains("not handed to the owner"),
+        "{}",
+        error.message
+    );
+    // The next run sends only what the ledger does not hold yet.
+    let rest = plan();
+    assert_eq!(rest[..], writes[half..]);
+    for ixs in &rest {
+        send(&f.chain, ixs, &f.server);
+    }
+    // Every piece is written: the hand-over, alone. Then nothing.
+    let last = plan();
+    assert_eq!(
+        last,
+        vec![vec![loader::hand_over(&buffer_at, &server, &owner)]]
+    );
+    packets(&last);
+    send(&f.chain, &last[0], &f.server);
+    assert!(
+        plan().is_empty(),
+        "the owner holds the buffer with the code"
+    );
+    let buffer = f.chain.buffer(&buffer_at).unwrap().unwrap();
+    assert_eq!(buffer.authority, Some(owner));
+    assert_eq!(buffer.digest, f.config.module_digest);
+    // The server cannot write the owner's buffer: other code there is refused, not written.
+    let error = loader::upload(
+        &server,
+        &owner,
+        &buffer_at,
+        &f.vault.check_buffer_seed(),
+        0,
+        &other,
+        loader::BufferAt::Loader(&f.chain.loader_account(&buffer_at).unwrap().unwrap().data),
+    )
+    .unwrap_err();
+    assert!(error.contains("other code"), "{error}");
+
+    // The owner's one transaction deploys from the buffer and returns its deposit to the
+    // server: the server holds what it held before the upload, less the fees of its writes.
+    // With a first deposit of tokens the creation is still one packet.
+    let funded = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Create {
+                wasm: code.clone(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            5_000,
+            NOW,
+        )
+        .unwrap();
+    let info = funded.0.provider().owner_info(&funded.0).unwrap();
+    let message = STANDARD
+        .decode(String::from_utf8(info.signing_payload).unwrap())
+        .unwrap();
+    assert!(1 + 64 + message.len() <= 1_232, "{} bytes", message.len());
+    let deposit = lamports(&buffer_at);
+    assert_eq!(
+        deposit,
+        f.chain
+            .deposit((loader::BUFFER_HEAD + code.len()) as u64)
+            .unwrap()
+    );
+    let before = lamports(&server);
+    let step = create().unwrap();
+    let info = step.0.provider().owner_info(&step.0).unwrap();
+    let message = STANDARD
+        .decode(String::from_utf8(info.signing_payload).unwrap())
+        .unwrap();
+    assert_eq!(message[0], 1, "one required signature");
+    assert!(1 + 64 + message.len() <= 1_232, "{} bytes", message.len());
+    // The owner's client signs only the creation that it builds itself, with the deployment as
+    // its own endpoint's ledger gives it: the server chooses neither the code nor an amount.
+    {
+        use allowit_solana::vault_client::{check_creation, check_custom_creation};
+        check_custom_creation(&f.runtime, &f.config, 0, &message).unwrap();
+        assert!(check_custom_creation(&f.runtime, &f.config, TOKEN, &message).is_err());
+        // The creation without the deployment is another message.
+        assert!(check_creation(&f.config, 0, &message).is_err());
+        // The server asks the owner to return one lamport more than the buffer holds.
+        let more = Message::new_with_blockhash(
+            &{
+                let mut ixs = f.runtime.check_program_deployment(&f.config).unwrap();
+                let last = ixs.len() - 1;
+                ixs[last] = loader::transfer(&owner, &server, deposit + 1);
+                ixs.push(
+                    f.vault
+                        .initialize(
+                            f.config.kind(),
+                            &address(&f.agent),
+                            &server,
+                            &f.config.stored_policy().unwrap(),
+                        )
+                        .unwrap(),
+                );
+                ixs.push(Instruction::new_with_bytes(
+                    allowit_solana::native::MEMO_PROGRAM,
+                    format!("allowit:owner:{}", "0".repeat(64)).as_bytes(),
+                    vec![],
+                ));
+                ixs
+            },
+            Some(&owner),
+            &Default::default(),
+        );
+        let refused = check_custom_creation(&f.runtime, &f.config, 0, &more.serialize());
+        assert!(
+            refused
+                .unwrap_err()
+                .message
+                .contains("its instructions differ")
+        );
+        // The buffer's address is the same on every network, and there the server could give
+        // the buffer more lamports for the owner to return here. An installation of another
+        // network than the runtime's, and an endpoint of another network, are refused before
+        // anything is read or compared.
+        let mut elsewhere = f.config.clone();
+        elsewhere.network = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp".into();
+        for refused in [
+            check_custom_creation(&f.runtime, &elsewhere, 0, &message).map(|_| ()),
+            f.runtime.check_program_deployment(&elsewhere).map(|_| ()),
+            f.runtime.check_buffer_upload(&elsewhere, &code).map(|_| ()),
+        ] {
+            assert!(refused.unwrap_err().message.contains("another network"));
+        }
+        f.chain.0.lock().unwrap().genesis = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d".into();
+        let refused = check_custom_creation(&f.runtime, &f.config, 0, &message).unwrap_err();
+        assert!(refused.config && refused.message.contains("serves another network"));
+        f.chain.0.lock().unwrap().genesis = DEVNET_GENESIS.into();
+        check_custom_creation(&f.runtime, &f.config, 0, &message).unwrap();
+        // A Standard wallet deploys no check program.
+        let standard = vault_fixture(0);
+        assert!(check_custom_creation(&standard.runtime, &standard.config, 0, &message).is_err());
+    }
+    assert_eq!(owner_step(&f, &step), Status::Confirmed);
+    assert_eq!(lamports(&server), before + deposit);
+    assert_eq!(lamports(&buffer_at), 0);
+    assert_eq!(
+        f.chain.program(&f.vault.check_program()).unwrap(),
+        Some(Program {
+            immutable: true,
+            digest: f.config.module_digest
+        })
+    );
+    assert!(
+        plan().is_empty(),
+        "the program is deployed: nothing to write"
+    );
+}
+
+/// Anyone can send lamports to the buffer's address before the server creates the buffer, since
+/// the address is derived. The server takes such an account over: it adds what is missing of the
+/// deposit and makes the account its buffer.
+#[test]
+fn the_server_takes_over_a_buffer_address_that_holds_lamports() {
+    use allowit_solana::loader::{self, WRITE_LEN};
+    let f = fixture_of(Tier::Custom, 0, false);
+    let code = std::fs::read(deployed("daily_limits.so")).unwrap();
+    let server = address(&f.server);
+    let buffer_at = f.vault.check_buffer(&server);
+    let deposit = f
+        .chain
+        .deposit((loader::BUFFER_HEAD + code.len()) as u64)
+        .unwrap();
+    let sent = Account {
+        lamports: 1_000_000,
+        data: vec![],
+        owner: Address::default(),
+        executable: false,
+        rent_epoch: 0,
+    };
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .set_account(buffer_at, sent)
+        .unwrap();
+    let plan = || f.runtime.check_buffer_upload(&f.config, &code).unwrap();
+    let take = plan();
+    assert_eq!(take.len(), 1);
+    assert_eq!(
+        take[0][0],
+        loader::transfer(&server, &buffer_at, deposit - 1_000_000)
+    );
+    send(&f.chain, &take[0], &f.server);
+    // The account is the server's buffer with the whole deposit and room for the code.
+    let held = f.chain.loader_account(&buffer_at).unwrap().unwrap();
+    assert_eq!(held.lamports, deposit);
+    let buffer = loader::buffer(&held.data).unwrap();
+    assert_eq!(buffer.authority, Some(server));
+    assert_eq!(buffer.code_len, code.len() as u64);
+    assert_eq!(plan().len(), code.len().div_ceil(WRITE_LEN));
+
+    // An account at the address that is not only lamports cannot be taken over.
+    let other = fixture_of(Tier::Custom, 0, false);
+    let taken = Account {
+        lamports: 1_000_000,
+        data: vec![0; 8],
+        owner: TOKEN_PROGRAM,
+        executable: false,
+        rent_epoch: 0,
+    };
+    other
+        .chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .set_account(buffer_at, taken)
+        .unwrap();
+    let error = other
+        .runtime
+        .check_buffer_upload(&other.config, &code)
+        .unwrap_err();
+    assert!(
+        error.message.contains("holds another account"),
+        "{}",
+        error.message
+    );
+}
+
+/// The server's sending accounts of a test: one key, which signs whole messages.
+struct OneKey(KeySigner);
+impl allowit_core::vendor::runtime::SendingAccounts for OneKey {
+    fn account(&self) -> Result<String> {
+        Ok(self.0.identity().into())
+    }
+    fn sign(&self, _: &str, _: &[u8; 32]) -> Result<Vec<u8>> {
+        Err(Error::unsupported("This rail signs whole messages"))
+    }
+    fn sign_bytes(&self, account: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+        assert_eq!(account, self.0.identity());
+        self.0.sign_bytes(bytes)
+    }
+}
+
+/// The upload as the server's engine runs it: it asks the rail for the next code transaction,
+/// sends it as any signed operation, follows it to its receipt and asks again, until nothing is
+/// left. The server's own key signs each one. Then the owner's creation deploys from the buffer.
+#[test]
+fn the_upload_runs_as_code_transactions_that_the_servers_key_signs() {
+    use allowit_core::vendor::plugin::RailPlugin as _;
+    use allowit_core::vendor::runtime::Kind;
+    use allowit_solana::loader::WRITE_LEN;
+    let f = fixture_of(Tier::Custom, 0, false);
+    let i = installed_before_creation(&f);
+    let code = std::fs::read(deployed("daily_limits.so")).unwrap();
+    let server = address(&f.server);
+    let buffer_at = f.vault.check_buffer(&server);
+    let with = |key: KeySigner| {
+        Runtime::new(DEVNET, f.chain.clone())
+            .unwrap()
+            .with_sender(Arc::new(OneKey(key)))
+    };
+    // A runtime without a sending account prepares none, and so does one whose account is not
+    // the server's key: the buffer is an account of that key.
+    let refused = f.runtime.prepare_code_within(&i, &code, 5_000, NOW);
+    assert!(refused.unwrap_err().message.contains("no sending account"));
+    let refused = with(signer(9)).prepare_code_within(&i, &code, 5_000, NOW);
+    assert!(refused.unwrap_err().message.contains("server's own key"));
+    let runtime = with(signer(3));
+    assert_eq!(address(&signer(3)), server, "the fixture's server key");
+    // The caller's time bound is the transaction's, at most one blockhash; a bound that is not
+    // after its start signs nothing.
+    let until = |now, expires_at| {
+        runtime.prepare_code_until(&i, &code, 5_000, Validity { now, expires_at })
+    };
+    assert!(
+        until(NOW, NOW)
+            .unwrap_err()
+            .message
+            .contains("nothing was signed")
+    );
+    assert!(until(NOW, NOW - 1).is_err());
+    let bound = |signed: &Signed| {
+        signed
+            .0
+            .provider()
+            .info(&signed.0, Kind::Signed)
+            .unwrap()
+            .expires_at
+    };
+    assert_eq!(bound(&until(NOW, NOW + 10).unwrap().unwrap()), NOW + 10);
+    assert_eq!(bound(&until(NOW, NOW + 600).unwrap().unwrap()), NOW + 60);
+    // A fee limit below one signature's fee prepares none; other code neither.
+    assert!(runtime.prepare_code_within(&i, &code, 4_999, NOW).is_err());
+    let mut other = code.clone();
+    *other.last_mut().unwrap() ^= 1;
+    assert!(runtime.prepare_code_within(&i, &other, 5_000, NOW).is_err());
+
+    let mut ids = std::collections::BTreeSet::new();
+    let mut first = None;
+    // The caller uploads while the wallet's code is not present.
+    assert!(!runtime.resources(&i).unwrap().code_present);
+    while let Some(signed) = runtime.prepare_code_within(&i, &code, 5_000, NOW).unwrap() {
+        assert!(!runtime.resources(&i).unwrap().code_present);
+        // Each transaction is an operation of its own, named by its transaction hash, and the
+        // retained bytes restore to the same one.
+        let info = signed.0.provider().info(&signed.0, Kind::Signed).unwrap();
+        assert_eq!(info.operation_id, info.transaction_hash);
+        assert_eq!(info.wallet, f.config.wallet);
+        assert_eq!(info.expires_at, NOW + 60);
+        assert!(
+            ids.insert(info.operation_id),
+            "another id for every transaction"
+        );
+        let raw = serde_json::value::RawValue::from_string(signed.0.document().get().to_owned());
+        let restored = allowit_solana::PLUGIN
+            .restore(Kind::Signed, raw.unwrap())
+            .unwrap();
+        assert_eq!(
+            restored
+                .provider()
+                .info(&restored, Kind::Signed)
+                .unwrap()
+                .operation_id,
+            info.operation_id
+        );
+        // It is needed until the ledger holds what it does; then it is not sent again.
+        assert!(runtime.code_needed(&signed).unwrap());
+        runtime.validate_signed(&signed, NOW).unwrap();
+        assert!(runtime.validate_signed(&signed, NOW + 60).is_err());
+        assert_eq!(runtime.broadcast(&signed, NOW).unwrap(), Status::Submitted);
+        assert_eq!(runtime.status(&signed).unwrap(), Status::Confirmed);
+        let receipt = runtime.observe(&signed).unwrap().unwrap();
+        let seen = receipt.0.provider().receipt_info(&receipt.0).unwrap();
+        assert_eq!(seen.status, Status::Confirmed);
+        assert_eq!(seen.fee.native_units, 5_000);
+        // The receipt is this transaction's, as the server's engine checks it before it reads
+        // the receipt; it is no other code transaction's.
+        let provider = receipt.0.provider();
+        provider.verify_receipt(&receipt.0, &signed.0).unwrap();
+        if let Some(earlier) = &first {
+            let earlier: &Signed = earlier;
+            assert!(provider.verify_receipt(&receipt.0, &earlier.0).is_err());
+        }
+        assert!(!runtime.code_needed(&signed).unwrap());
+        first.get_or_insert(signed);
+    }
+    // The creation of the buffer, one write a piece, the hand-over.
+    assert_eq!(ids.len(), 1 + code.len().div_ceil(WRITE_LEN) + 1);
+    let buffer = f.chain.buffer(&buffer_at).unwrap().unwrap();
+    assert_eq!(buffer.authority, Some(address(&f.owner)));
+    assert_eq!(buffer.digest, f.config.module_digest);
+    // The owner holds the buffer with the code: the code for the creation is present, and
+    // the wallet is not yet.
+    let resources = runtime.resources(&i).unwrap();
+    assert!(resources.code_present && !resources.wallet_present);
+    // The creation of the buffer is long done and no longer needed.
+    assert!(!runtime.code_needed(&first.unwrap()).unwrap());
+
+    // The owner's creation finds the buffer from the installation alone and deploys from it.
+    let step = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Create {
+                wasm: code.clone(),
+                units: 0,
+                fee_asset_units: 0,
+            },
+            5_000,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(owner_step(&f, &step), Status::Confirmed);
+    assert!(
+        runtime
+            .prepare_code_within(&i, &code, 5_000, NOW)
+            .unwrap()
+            .is_none(),
+        "the program is deployed"
+    );
+    let resources = runtime.resources(&i).unwrap();
+    assert!(resources.code_present && resources.wallet_present);
+}
+
+/// The server closes a buffer that is still its own and takes the deposit back: an upload that
+/// no creation follows. A buffer that the owner holds is not the server's to close.
+#[test]
+fn the_server_closes_its_own_buffer_and_takes_the_deposit_back() {
+    use allowit_solana::loader;
+    let f = fixture_of(Tier::Custom, 0, false);
+    let code = std::fs::read(deployed("daily_limits.so")).unwrap();
+    let (server, owner) = (address(&f.server), address(&f.owner));
+    let buffer_at = f.vault.check_buffer(&server);
+    let lamports = |at: &Address| {
+        let state = f.chain.0.lock().unwrap();
+        state
+            .svm
+            .get_account(at)
+            .map_or(0, |account| account.lamports)
+    };
+    // No buffer: nothing to close.
+    assert!(f.runtime.check_buffer_close(&f.config).unwrap().is_none());
+    let plan = || f.runtime.check_buffer_upload(&f.config, &code).unwrap();
+    send(&f.chain, &plan()[0], &f.server);
+    send(&f.chain, &plan()[0], &f.server);
+    let deposit = lamports(&buffer_at);
+    let before = lamports(&server);
+    let close = f.runtime.check_buffer_close(&f.config).unwrap().unwrap();
+    assert_eq!(
+        close,
+        vec![loader::close_buffer(&buffer_at, &server, &server)]
+    );
+    send(&f.chain, &close, &f.server);
+    assert!(f.chain.loader_account(&buffer_at).unwrap().is_none());
+    assert_eq!(lamports(&server), before + deposit - 5_000, "less the fee");
+    // The upload starts again from nothing.
+    assert_eq!(plan().len(), 1);
+
+    // After the hand-over the buffer is the owner's.
+    loop {
+        let steps = plan();
+        if steps.is_empty() {
+            break;
+        }
+        for ixs in &steps {
+            send(&f.chain, ixs, &f.server);
+        }
+    }
+    assert_eq!(
+        f.chain.buffer(&buffer_at).unwrap().unwrap().authority,
+        Some(owner)
+    );
+    assert!(f.runtime.check_buffer_close(&f.config).unwrap().is_none());
+    // A Standard wallet has no buffer.
+    let standard = vault_fixture(0);
+    assert!(
+        standard
+            .runtime
+            .check_buffer_close(&standard.config)
+            .is_err()
+    );
 }

@@ -242,7 +242,7 @@ impl Chain for Svm {
             .and_then(|data| loader::program_code(&data.data))
             .map(|(immutable, digest)| allowit_solana::runtime::Program { immutable, digest }))
     }
-    fn buffer(&self, at: &Address) -> Result<Option<allowit_solana::loader::CodeBuffer>> {
+    fn loader_account(&self, at: &Address) -> Result<Option<allowit_solana::loader::Held>> {
         Ok(self
             .0
             .lock()
@@ -250,7 +250,10 @@ impl Chain for Svm {
             .svm
             .get_account(at)
             .filter(|account| account.owner == allowit_solana::vault::UPGRADEABLE_LOADER)
-            .and_then(|account| allowit_solana::loader::buffer(&account.data)))
+            .map(|account| allowit_solana::loader::Held {
+                lamports: account.lamports,
+                data: account.data,
+            }))
     }
     fn bank(&self) -> Result<Bank> {
         Ok(Bank {

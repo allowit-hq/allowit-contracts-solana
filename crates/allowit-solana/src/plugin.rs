@@ -412,6 +412,19 @@ impl RailPlugin for Plugin {
     ) -> Result<Box<dyn RuntimeProvider>> {
         Ok(Box::new(Runtime::new(network, Arc::new(Rpc(transport)))?))
     }
+    /// The server's runtime: `sender` signs the code transactions of a Custom wallet's upload.
+    /// On this rail the server's own key sends them, so the runtime refuses another account when
+    /// it prepares one. A payment needs no sending account: the server's key pays its fee.
+    fn sending_runtime(
+        &self,
+        network: &str,
+        transport: Arc<dyn Transport>,
+        sender: Arc<dyn allowit_core::vendor::runtime::SendingAccounts>,
+    ) -> Result<Box<dyn RuntimeProvider>> {
+        Ok(Box::new(
+            Runtime::new(network, Arc::new(Rpc(transport)))?.with_sender(sender),
+        ))
+    }
     /// A vault (Simple, Standard) of the server's portable installation. A Native wallet is
     /// installed by its owner's setup instead, whose document the server registers.
     fn install(&self, i: PolicyInstallation) -> Result<Installation> {
