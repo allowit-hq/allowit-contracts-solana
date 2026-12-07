@@ -118,6 +118,10 @@ test('values that do not fit one instruction are held part by part and by the id
   // The commit of another id, and the one write of values that must be staged.
   assert.equal(made({kind: 'commit_values', funding: 0n, created: 77n, id: 'cd'.repeat(32)}, 'create_wallet'), false);
   assert.equal(made({kind: 'write_values', funding: 0n, created: 77n, values: long.subarray(0, 100)}, 'create_wallet'), false);
+  // Values that no check state holds: the creation is not signed.
+  const huge = {...custom.params, note: {Str: 'n'.repeat(2_048)}};
+  assert.equal(made(facts(0).step, 'create_wallet', {...expected, params: huge}), false);
+  assert.equal(made(facts(0).step, 'create_wallet', expected), true);
   // The reviewed values are others.
   assert.equal(made(part(0, 760), 'create_wallet', reviewed), false);
   assert.equal(made({kind: 'commit_values', funding: 0n, created: 77n, id}, 'create_wallet', reviewed), false);

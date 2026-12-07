@@ -133,7 +133,10 @@ instance, and the program there cannot change: a wallet of a new build needs a n
 the browser package refuse the creation of a vault at an address where a check state of another layout is left.
 Where an earlier build left its program and no check state, the creation is held to the code hash of the
 installation: the owner's build of this revision gives another code than the program there, so the rail refuses
-the creation. Only an installation that still names the code of an earlier build would pass that check.
+the creation. Only an installation that still names the code of an earlier build would pass that check: a
+deployment whose buffer an earlier build wrote and which is resumed after this one. Its creation deploys that code
+and makes it immutable, and the values are never written. The owner closes the vault, which returns the deposit;
+the program's own deposit stays with the program. No such deployment exists outside the tests of this repository.
 
 The stored values are canonical. All integers are little-endian:
 `count u16`, then the entries in ascending key order, each `key length u8`, the key and a value. A value is a

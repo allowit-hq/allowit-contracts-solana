@@ -669,7 +669,7 @@ pub const MAX_STATE_VALUE: usize = 64;
 /// The most state keys that a check program keeps.
 pub const MAX_KEPT_KEYS: usize = 8;
 /// The most bytes of a check state that the rail writes and reads. The head, the kept state's
-/// two lengths and the room of eight keys of 32 bytes are 879 bytes, so the values of one
+/// two lengths and the room of eight keys of 32 bytes are 887 bytes, so the values of one
 /// transaction fit beside them; [`check_state_len`] refuses what does not.
 pub const MAX_CHECK_STATE: usize = 2_048;
 

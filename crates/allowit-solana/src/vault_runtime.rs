@@ -393,6 +393,12 @@ impl Runtime {
         if config.kind() != WalletKind::Custom {
             return Ok(Vec::new());
         }
+        // Values that the check state cannot hold are refused before the first transaction:
+        // that one deploys the program and funds the vault, and the values come after it.
+        vault::check_state_len(
+            &config.policy_source,
+            vault::check_values(&config.params)?.len(),
+        )?;
         let vault = config.vault()?.expect("a vault document");
         let program = vault.check_program();
         if self.chain.program(&program)?.is_some() {

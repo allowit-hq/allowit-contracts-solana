@@ -331,6 +331,9 @@ export function customStepHolds(facts, action, installation, expected) {
         && equal(staged.part, stored.subarray(staged.offset, staged.offset + staged.part.length));
     switch (step.kind) {
         case 'create_wallet':
+            // Values that no check state holds are refused before the creation pays anything: the values come after it.
+            if (stored && CHECK_STATE_HEAD + stored.length + 2 > MAX_CHECK_STATE)
+                return false;
             // The vault refuses an owner that is also its agent or its server, and one key in both roles.
             return action === 'create_wallet' && step.agent !== facts.owner && step.server !== facts.owner && step.agent !== step.server
                 && step.agent === installation.agent && step.server === installation.server
