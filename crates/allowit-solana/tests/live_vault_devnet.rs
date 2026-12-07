@@ -210,10 +210,50 @@ fn installation(
     server: &KeySigner,
     run: u64,
 ) -> PolicyInstallation {
-    installation_of(owner, agent, server, run, Tier::Standard, "")
+    installation_of(owner, agent, server, run, Tier::Standard, "", None)
 }
 
-/// The vault of the run `run` of `tier`; `code_hash` names a Custom vault's check program.
+/// What the Custom wallet of a live run is built from: the policy source of its check program
+/// and the owner's values.
+struct Sample {
+    source: &'static str,
+    params: Vec<(String, PolicyValue)>,
+}
+
+/// The sample policy of `programs/check` with the values that its check program reads from the
+/// wallet's check state: the day's two limits, the cap of one payment and the most payments of
+/// a day. Eight texts that the policy does not read are with them: so the stored values take
+/// two staged parts and a commit.
+fn repository_sample() -> Sample {
+    Sample {
+        source: CHECK_SOURCE,
+        params: [
+            ("daily_spending_limit", 5 * USDC),
+            ("daily_volume_limit", 6 * USDC),
+            ("payment_cap", 3 * USDC),
+            ("day_payments", 3),
+        ]
+        .map(|(key, units)| {
+            (
+                key.to_string(),
+                PolicyValue(AllowitValue::Int(i128::from(units))),
+            )
+        })
+        .into_iter()
+        .chain((0..8).map(|note| {
+            (
+                format!("note_{note}"),
+                PolicyValue(AllowitValue::Str(allowit_core::String::from(
+                    format!("{note}").repeat(100).as_str(),
+                ))),
+            )
+        }))
+        .collect(),
+    }
+}
+
+/// The vault of the run `run` of `tier`; `code_hash` names a Custom vault's check program, and
+/// `sample` its source and values.
 fn installation_of(
     owner: &KeySigner,
     agent: &KeySigner,
@@ -221,6 +261,7 @@ fn installation_of(
     run: u64,
     tier: Tier,
     code_hash: &str,
+    sample: Option<&Sample>,
 ) -> PolicyInstallation {
     PolicyInstallation {
         description: Description {
@@ -232,43 +273,12 @@ fn installation_of(
             server: server.identity().into(),
             asset: USDC_DEVNET.into(),
             asset_symbol: "USDC".into(),
-            source: match tier {
-                // The policy that the check program was built from: its state keys size the
-                // wallet's check state.
-                Tier::Custom => CHECK_SOURCE.into(),
-                _ => SOURCE.into(),
-            },
+            source: sample.map_or(SOURCE, |sample| sample.source).into(),
             source_hash: String::new(),
             module_digest: code_hash.into(),
-            params: match tier {
-                // The values that the check program of `programs/check`, with its sample policy,
-                // reads from the wallet's check state: the day's two limits, the cap of one
-                // payment and the most payments of a day.
-                Tier::Custom => [
-                    ("daily_spending_limit", 5 * USDC),
-                    ("daily_volume_limit", 6 * USDC),
-                    ("payment_cap", 3 * USDC),
-                    ("day_payments", 3),
-                ]
-                .map(|(key, units)| {
-                    (
-                        key.to_string(),
-                        PolicyValue(AllowitValue::Int(i128::from(units))),
-                    )
-                })
-                .into_iter()
-                // Eight texts that the policy does not read: with them the stored values take
-                // two staged parts and a commit.
-                .chain((0..8).map(|note| {
-                    (
-                        format!("note_{note}"),
-                        PolicyValue(AllowitValue::Str(allowit_core::String::from(
-                            format!("{note}").repeat(100).as_str(),
-                        ))),
-                    )
-                }))
-                .collect(),
-                _ => [(
+            params: match sample {
+                Some(sample) => sample.params.iter().cloned().collect(),
+                None => [(
                     "payment_limit".to_string(),
                     PolicyValue(AllowitValue::Int(i128::from(USDC / 10))),
                 )]
@@ -530,7 +540,7 @@ fn send(
 /// 7 Devnet USDC and about 0.6 SOL: the program's deposit, about 0.27 SOL at the Devnet rent of
 /// 2026-12-07, stays on the ledger for good, since the program is immutable, and so does the
 /// small deposit of the check state; the server's deposit for the buffer, which the owner lends
-/// it, returns. A program that keeps its values in its code, such as the fixtures of
+/// it, returns to the server. A program that keeps its values in its code, such as the fixtures of
 /// `sbf-tests/programs/custom-policy`, does not pass this test: it takes no write of the values.
 ///
 /// The server, a key that derives from the owner's seed, installs the wallet, creates the
@@ -548,11 +558,90 @@ fn send(
 #[test]
 #[ignore = "live: needs ALLOWIT_LIVE_RPC, ALLOWIT_LIVE_OWNER_SEED and ALLOWIT_LIVE_CHECK_PROGRAM; leaves the deposit of an immutable program on the ledger"]
 fn a_custom_vault_is_deployed_from_the_servers_buffer_and_pays_on_devnet() {
-    let endpoint = std::env::var("ALLOWIT_LIVE_RPC").expect("ALLOWIT_LIVE_RPC");
     let code = std::fs::read(
         std::env::var("ALLOWIT_LIVE_CHECK_PROGRAM").expect("ALLOWIT_LIVE_CHECK_PROGRAM"),
     )
     .unwrap();
+    let live = deployed_custom(code, &repository_sample());
+    let Live {
+        runtime,
+        ledger,
+        imported,
+        owner,
+        agent,
+        server,
+        vault: v,
+        run,
+    } = &live;
+    let owner_ata = live.owner_ata();
+    let key = |s: &KeySigner| -> Address { s.identity().parse().unwrap() };
+
+    // 3 USDC back to the owner pass the check program. 3 more would be 6 a day: the check
+    // program refuses, so the RPC's simulation keeps the payment off the ledger, and it lapses.
+    let before = tokens(ledger, &owner_ata);
+    let paid = pay(
+        runtime,
+        imported,
+        agent,
+        server,
+        &key(owner),
+        3 * USDC,
+        &format!("pay-{run}"),
+    );
+    assert_eq!(paid, Status::Confirmed);
+    assert_eq!(tokens(ledger, &owner_ata), before + 3 * USDC);
+    // The check program kept the policy's own state on that payment, and the server reads it
+    // in the wallet's snapshot.
+    let snapshot = retry(|| runtime.snapshot(imported, Some(&Accounting::default())));
+    println!("the policy's own state on the ledger: {:?}", snapshot.state);
+    assert!(!snapshot.state.is_empty());
+    let over = pay(
+        runtime,
+        imported,
+        agent,
+        server,
+        &key(owner),
+        3 * USDC,
+        &format!("over-{run}"),
+    );
+    assert_eq!(over, Status::Prepared);
+    assert_eq!(tokens(ledger, &v.token_account()), 4 * USDC);
+
+    // The owner closes it: the balance returns to the owner. The program stays, immutable.
+    let close = retry(|| runtime.prepare_close(imported, 10_000, now()));
+    assert_eq!(
+        owner_step(runtime, owner, &close, "close"),
+        Status::Confirmed
+    );
+    assert_eq!(tokens(ledger, &owner_ata), before + 7 * USDC);
+}
+
+/// A Custom wallet that a live run deployed and the server imported, with 7 USDC in it.
+struct Live {
+    runtime: Runtime,
+    ledger: Rpc,
+    imported: Installation,
+    owner: KeySigner,
+    agent: KeySigner,
+    server: KeySigner,
+    vault: vault::Vault,
+    run: u64,
+}
+
+impl Live {
+    /// The owner's own token account, which the payments of a run pay into.
+    fn owner_ata(&self) -> Address {
+        vault::associated_token_account(
+            &self.owner.identity().parse().unwrap(),
+            &USDC_DEVNET.parse().unwrap(),
+        )
+    }
+}
+
+/// Deploys the Custom wallet of `sample`, whose built check program is `code`, with 7 USDC, as
+/// the test above says it, and imports it on the server's side.
+fn deployed_custom(code: Vec<u8>, sample: &Sample) -> Live {
+    let endpoint = std::env::var("ALLOWIT_LIVE_RPC").expect("ALLOWIT_LIVE_RPC");
     let code_hash: String = Sha256::digest(&code)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -582,6 +671,7 @@ fn a_custom_vault_is_deployed_from_the_servers_buffer_and_pays_on_devnet() {
             run,
             Tier::Custom,
             &code_hash,
+            Some(sample),
         ))
         .unwrap();
     let config = WalletConfig::decode(installed.native_document()).unwrap();
@@ -860,45 +950,195 @@ fn a_custom_vault_is_deployed_from_the_servers_buffer_and_pays_on_devnet() {
     let authority =
         ServerAuthority::validated(DEVNET, "https://allowit.example", server.identity()).unwrap();
     let imported = retry(|| runtime.import(&authority, &bundle));
+    Live {
+        runtime,
+        ledger,
+        imported,
+        owner,
+        agent,
+        server,
+        vault: v,
+        run,
+    }
+}
 
-    // 3 USDC back to the owner pass the check program. 3 more would be 6 a day: the check
-    // program refuses, so the RPC's simulation keeps the payment off the ledger, and it lapses.
-    let before = tokens(&ledger, &owner_ata);
-    let paid = pay(
-        &runtime,
-        &imported,
-        &agent,
-        &server,
-        &key(&owner),
-        3 * USDC,
-        &format!("pay-{run}"),
-    );
-    assert_eq!(paid, Status::Confirmed);
-    assert_eq!(tokens(&ledger, &owner_ata), before + 3 * USDC);
-    // The check program kept the policy's own state on that payment, and the server reads it
-    // in the wallet's snapshot.
-    let snapshot = retry(|| runtime.snapshot(&imported, Some(&Accounting::default())));
-    println!("the policy's own state on the ledger: {:?}", snapshot.state);
-    assert!(!snapshot.state.is_empty());
-    let over = pay(
-        &runtime,
-        &imported,
-        &agent,
-        &server,
-        &key(&owner),
-        3 * USDC,
-        &format!("over-{run}"),
-    );
-    assert_eq!(over, Status::Prepared);
-    assert_eq!(tokens(&ledger, &v.token_account()), 4 * USDC);
+/// The sample policy of the white paper, as Core holds it: the copy of Core's
+/// `sample-mandate.rs` that the ledger tests of this crate use.
+const PAPER_SAMPLE: &str = include_str!("fixtures/sample-mandate.rs");
 
-    // The owner closes it: the balance returns. The program stays, immutable.
-    let close = retry(|| runtime.prepare_close(&imported, 10_000, now()));
+/// A wallet of the white paper's sample policy on Solana Devnet. The rail's build hook compiles
+/// the sample's on-chain part in Docker; the server uploads that code and the owner's client
+/// deploys the wallet as [`deployed_custom`] does, with the sample's values, which do not fit
+/// one transaction. The owner is the approved seller of the reports, so the payments return to
+/// the owner. Of 7 USDC in the wallet: a first report of 4 USDC is within the day's limits
+/// (5 USDC spent, 6 USDC of volume) and over the limit of a report (3 USDC) only; two reports
+/// of 2 USDC pass; 2 USDC more would be 6 in a day, over the day's 5. The node's simulation
+/// refuses the first and the last, so they never reach the ledger and lapse. The test reads
+/// that they lapsed, not the node's reason: the amounts leave one limit to each. A payment within every limit that the agent and the server did not sign
+/// fails in the simulation of the vault program. The owner closes the wallet and every token
+/// returns to the owner.
+///
+/// The owner needs 7 Devnet USDC and about 0.7 SOL. The program's deposit, about 0.3 SOL,
+/// stays on the ledger for good, as in the test above.
+#[test]
+#[ignore = "live: needs Docker, ALLOWIT_LIVE_RPC and ALLOWIT_LIVE_OWNER_SEED; leaves the deposit of an immutable program on the ledger"]
+fn a_wallet_of_the_papers_sample_pays_and_refuses_on_devnet() {
+    use allowit_core::vendor::custom_build::CustomWalletBuild as _;
+    let work = std::env::temp_dir().join("allowit-solana-paper-sample-live");
+    let built = allowit_solana::custom_build::CUSTOM_BUILD
+        .build(DEVNET, PAPER_SAMPLE, &work)
+        .unwrap();
+    println!(
+        "the hook built {} bytes; {}",
+        built.code.len(),
+        built.toolchain
+    );
+    let key = |s: &KeySigner| -> Address { s.identity().parse().unwrap() };
+    let (seller, _, _) = keys();
+
+    let int = |units: u64| PolicyValue(AllowitValue::Int(i128::from(units)));
+    let text = |text: &str| PolicyValue(AllowitValue::Str(allowit_core::String::from(text)));
+    let at = |address: &Address| {
+        AllowitValue::Addr(allowit_core::Address::new(address.to_string().as_str()))
+    };
+    let other = |seed: u8| at(&Address::new_from_array([seed; 32]));
+    let list = |items: Vec<AllowitValue>| PolicyValue(AllowitValue::List(items.into()));
+    let mint: Address = USDC_DEVNET.parse().unwrap();
+    let params = [
+        (
+            "operations",
+            list(
+                ["transfer", "swap", "redeem"]
+                    .map(|name| AllowitValue::Str(allowit_core::String::from(name)))
+                    .to_vec(),
+            ),
+        ),
+        ("tokens", list(vec![at(&mint)])),
+        // A fixed time, 2030-03-17: a run that goes on after a stop has the same values.
+        ("expires_at", int(1_900_000_000)),
+        ("lifetime_spending_limit", int(1_000 * USDC)),
+        ("daily_spending_limit", int(5 * USDC)),
+        ("daily_volume_limit", int(6 * USDC)),
+        // The owner, whom the run pays, and one more approved seller.
+        ("evidence_sellers", list(vec![at(&key(&seller)), other(8)])),
+        ("report_limit", int(3 * USDC)),
+        ("swap_venues", list(vec![other(9)])),
+        ("swap_token", PolicyValue(other(10))),
+        ("swap_limit", int(3 * USDC)),
+        ("reserved_volume", int(USDC)),
+        ("swap_output_floor", int(1)),
+        ("vaults", list(vec![other(11)])),
+        ("share_limit", int(0)),
+        ("redeem_output_floor", int(0)),
+        ("deny_below", int(3_000)),
+        ("allow_above", int(7_000)),
+        ("catalog_query", text("independent reports about the vault")),
+        (
+            "report_url",
+            text("https://reports.example.com/vaults/devnet-usdc/latest"),
+        ),
+        (
+            "report_key",
+            text("ed25519:7f3a9c1d2b4e6f8091a2b3c4d5e6f708192a3b4c5d6e7f80"),
+        ),
+        ("web_query", text("devnet usdc vault incident news")),
+        (
+            "report_purchase",
+            text("Does this report answer whether the vault is solvent and redeemable?"),
+        ),
+        (
+            "position_review",
+            text("Do the latest facts support keeping this position?"),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value))
+    .collect();
+
+    let live = deployed_custom(
+        built.code,
+        &Sample {
+            source: PAPER_SAMPLE,
+            params,
+        },
+    );
+    let Live {
+        runtime,
+        ledger,
+        imported,
+        owner,
+        agent,
+        server,
+        vault: v,
+        run,
+    } = &live;
+    let owner_ata = live.owner_ata();
+    let before = tokens(ledger, &owner_ata);
+    let report = |units: u64, id: &str| {
+        pay(
+            runtime,
+            imported,
+            agent,
+            server,
+            &key(owner),
+            units,
+            &format!("{id}-{run}"),
+        )
+    };
+    assert_eq!(report(4 * USDC, "over-a-report"), Status::Prepared);
+    assert_eq!(tokens(ledger, &owner_ata), before);
+    assert_eq!(report(2 * USDC, "report"), Status::Confirmed);
+    assert_eq!(report(2 * USDC, "second-report"), Status::Confirmed);
+    assert_eq!(report(2 * USDC, "over-the-day"), Status::Prepared);
+    assert_eq!(tokens(ledger, &owner_ata), before + 4 * USDC);
+    assert_eq!(tokens(ledger, &v.token_account()), 3 * USDC);
+
+    // Half a USDC, within every limit, that the agent and the server did not sign: the owner
+    // signs the vault's payment alone, and the node's simulation of it against the finalized
+    // bank fails. Nothing is sent.
+    let state = VaultState::decode(&retry(|| ledger.account(&v.state())).unwrap().data).unwrap();
+    let mut unsigned = v.execute(
+        &key(agent),
+        &key(server),
+        &owner_ata,
+        USDC / 2,
+        vault::Bound::from(&state),
+        now() as i64 + 60,
+        Some((&v.check_program(), Some(&v.check_state()))),
+    );
+    for at in [1, 2] {
+        unsigned.accounts[at].is_signer = false;
+    }
+    let recent = retry(|| ledger.recent());
+    let bytes =
+        Message::new_with_blockhash(&[unsigned], Some(&key(owner)), &recent.blockhash).serialize();
+    let mut wire = vec![1u8];
+    wire.extend_from_slice(&owner.sign_bytes(&bytes).unwrap());
+    wire.extend_from_slice(&bytes);
+    let simulated = retry(|| {
+        ledger.0.call(
+            "simulateTransaction",
+            serde_json::json!([STANDARD.encode(&wire),
+                {"encoding": "base64", "sigVerify": true, "commitment": "finalized"}]),
+        )
+    });
+    println!(
+        "without the agent's and the server's signatures: {} {}",
+        simulated["value"]["err"], simulated["value"]["logs"]
+    );
     assert_eq!(
-        owner_step(&runtime, &owner, &close, "close"),
+        simulated["value"]["err"],
+        serde_json::json!({"InstructionError": [0, "MissingRequiredSignature"]})
+    );
+    assert_eq!(tokens(ledger, &v.token_account()), 3 * USDC);
+
+    // The owner closes it: the balance returns to the owner. The program stays, immutable.
+    let close = retry(|| runtime.prepare_close(imported, 10_000, now()));
+    assert_eq!(
+        owner_step(runtime, owner, &close, "close"),
         Status::Confirmed
     );
-    assert_eq!(tokens(&ledger, &owner_ata), before + 7 * USDC);
+    assert_eq!(tokens(ledger, &owner_ata), before + 7 * USDC);
 }
 
 /// The code buffer at `at`, which the finalized bank must hold.

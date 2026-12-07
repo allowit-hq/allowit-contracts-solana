@@ -768,3 +768,71 @@ test('a vault step is shown in the words of its owner, only as the action and fo
   // Another account than the owner of the step is refused.
   assert.equal(element('owner-sign', {network, step: {action: 'pause', payload: pause.message, hash: pause.hash, expiresAt: later}, summary: [], owner: v.agent, expected: stated}).textContent, invalid);
 });
+
+test('a step of a Custom wallet is shown, and signed only for the code and the wallet that the network holds', async () => {
+  const {UPGRADEABLE_LOADER, checkProgramOf, checkStateOf, customStepMessage, storedValues} = await import('../dist/custom.js');
+  const {programAddress, vaultState} = await import('../dist/vault.js');
+  const {concat, hex, sha256, u32} = await import('../dist/bytes.js');
+  // The Custom wallet of the page's own account: the write of its values, the second transaction of its creation.
+  const instance = Uint8Array.from(v.vault.instance.match(/../g), byte => parseInt(byte, 16));
+  const program = v.vault.program, held = vaultState(program, owner, instance), checkProgram = checkProgramOf(owner, instance);
+  const params = {daily_spending_limit: {Int: '5000000'}, note: {Str: 'a note'}};
+  const code = Uint8Array.from({length: 300}, (_, i) => i % 251);
+  const payload = base64(messageBytes(customStepMessage({program, wallet: held, owner, mint: v.mint, checkProgram},
+    {kind: 'write_values', funding: 1_000_000n, values: storedValues(params)}, v.vault.tag, v.blockhash)));
+  const stated = {wallet: held, agent: v.agent, server: v.server, kind: 'custom', sourceHash: v.vault.sourceHash, codeHash: hex(sha256(code)), params};
+  const later = Math.floor(Date.now() / 1000) + 60;
+  const shown = (expected = stated, action = 'create_wallet') =>
+    element('owner-sign', {network, step: {action, payload, hash: messageHash(unbase64(payload)), expiresAt: later}, summary: [], owner, expected});
+
+  const text = shown().textContent;
+  for (const part of [held, v.agent, v.server, `Check program code hash${stated.codeHash}`, 'A note that names this request.']) assert.ok(text.includes(part), `${part} in ${text}`);
+  // Shown only as a step of the creation, for the reviewed values, the Custom kind and the wallet of the request.
+  const invalid = 'This owner step is invalid.';
+  assert.equal(shown(stated, 'update_params').textContent, invalid);
+  assert.equal(shown({...stated, params: {...params, note: {Str: 'another note'}}}).textContent, invalid);
+  assert.equal(shown({...stated, kind: 'standard'}).textContent, invalid);
+  assert.equal(shown({...stated, wallet: v.vault.wallet}).textContent, invalid);
+  assert.equal(shown({...stated, codeHash: undefined}).textContent, invalid);
+
+  // The network: the program at the wallet's own address without an upgrade authority, and the Custom vault.
+  const account = (of, data, lamports = 2_000_000) => ({value: {lamports, owner: of, data: [base64(data), 'base64']}});
+  const dataAt = programAddress([address(checkProgram)], UPGRADEABLE_LOADER).address;
+  const state = new Uint8Array(240);
+  state.set([3, 255, 3, 0, 1, 0, 0, 0]);
+  [owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
+  state.set(address(checkProgram), 208);
+  const whole = (deployed = code) => ({
+    [checkProgram]: account(UPGRADEABLE_LOADER, concat(u32(2), address(dataAt))),
+    [dataAt]: account(UPGRADEABLE_LOADER, concat(u32(3), new Uint8Array(8), [0], new Uint8Array(32), deployed)),
+    [held]: account(program, state),
+  });
+  const run = async accounts => {
+    const page = wallet();
+    const before = globalThis.fetch;
+    globalThis.fetch = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}, getMinimumBalanceForRentExemption: 20_000_000});
+    try {
+      const made = shown();
+      const seen = events(made, 'allowit-signed', 'allowit-error');
+      await click(made, 'Sign in wallet');
+      return {seen, signed: page.asked.filter(([kind]) => kind === 'transaction')};
+    } finally {globalThis.fetch = before; page.remove();}
+  };
+  const refused = async (accounts, words) => {
+    const {seen, signed} = await run(accounts);
+    assert.equal(seen[0][0], 'allowit-error', JSON.stringify(seen));
+    assert.equal(seen[0][1].code, 'wallet_mismatch');
+    assert.match(seen[0][1].message, words);
+    assert.equal(signed.length, 0);
+  };
+  // The wallet signs exactly the message of the step.
+  const done = await run(whole());
+  assert.equal(done.seen[0][0], 'allowit-signed', JSON.stringify(done.seen));
+  assert.equal(done.signed.length, 1);
+  assert.deepEqual(readWire(done.signed[0][1].transaction).message, unbase64(payload));
+  // Another code than the reviewed one, no vault, and a wallet that has its values already: nothing is signed.
+  await refused(whole(code.subarray(1)), /not the code that was reviewed/);
+  await refused({...whole(), [held]: undefined}, /does not exist/);
+  await refused({...whole(), [checkStateOf(held, checkProgram)]: account(checkProgram, new Uint8Array(300))}, /has its values already/);
+  await refused({}, /not on the network/);
+});

@@ -191,7 +191,8 @@ const RULE_TYPES: readonly VaultParam['type'][] = ['amount', 'amount', 'amount',
 /**
  * Whether the vault takes `policy` for a wallet of `kind` (null: an update, whose kind the bytes do not name). A
  * creation and an update of a Custom wallet name a check program, which the vault would call on every payment:
- * they are no step of this module (`custom.ts` reads them). A Simple vault stores no rules. Each rule is a standard param, named once, with a value of its type.
+ * they are no step of this module (`custom.ts` reads them). A Simple vault stores no rules. Each rule is a standard
+ * param, named once, with a value of its type.
  */
 function policyFits(kind: VaultKind | null, policy: StoredPolicy): boolean {
   if (kind === 'custom' || policy.checkProgram !== NO_CHECK_PROGRAM || policy.rules.length !== policy.params.length) return false;

@@ -363,8 +363,9 @@ async function wholeAccount(network, at, send) {
  * creation that writes or stages values (`action` is `create_wallet`) is signed only while the check state holds no
  * values: with values there it would replace them without moving the vault's version, so a payment that was
  * prepared with the earlier values would run with the new ones. A part under `stage_params` needs those values. The
- * lamports that a step sends to the check state or the staging account are at most the deposit that the network
- * asks for the account.
+ * lamports that a step sends to the staging account are at most the deposit that the network asks for an account of
+ * the staged values. The lamports that a step sends to the check state are at most the deposit of an account of
+ * 2,048 bytes, the most that a check state takes: the step does not say how long the wallet's check state is.
  */
 export async function customStepRefusal(network, facts, installation, expected, action, send) {
     const step = facts.step, code = typeof expected.codeHash === 'string' ? expected.codeHash : '';

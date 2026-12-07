@@ -195,6 +195,7 @@ included.
 
 The file in the repository is a sample policy. `scripts/build-sbf.sh` builds the crate with it as
 `target/deploy/authored_policy.so` for the tests.
+
 ## Params
 Each value follows the type of its rule in Core: amounts and counts as i128 or u64, `expires_at` as i64,
 `destinations` and `tokens` as lists of 32-byte addresses, `operations` as `*` or a list of names.

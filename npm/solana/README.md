@@ -203,8 +203,10 @@ address, without an upgrade authority and with exactly the reviewed code; a step
 vault of this owner and token that pins that program, with the agent and the server shown, at the version before
 an update's; a transaction of the creation that writes or stages values finds no values in the check state (with
 values there it would replace them without moving the vault's version), and a part under `stage_params` finds
-them; and the lamports that a step sends to the check state or the staging account are at most the deposit of that
-account. The read of a buffer or a program is the whole account, up to 390,000 bytes of code.
+them; the lamports that a step sends to the staging account are at most the deposit of an account of the staged
+values; and the lamports that a step sends to the check state are at most the deposit of an account of 2,048 bytes,
+the most that a check state takes (the step does not say how long the wallet's check state is). The read of a buffer
+or a program is the whole account, up to 390,000 bytes of code.
 
 ## Agreement with the rail crate
 
@@ -226,6 +228,9 @@ pnpm run test:browser    # node --test tests/*.test.mjs, against dist
 - The reviewed kind, rules, values and amount of a vault's step are what the host states in `data.expected`. The
   element holds the step to them and shows what the step stores; it does not read the reviewed policy itself.
 
+- The signing element is tested with one step of a Custom wallet, a write of values in a creation: shown, signed
+  for the code and the wallet that the network holds, refused otherwise. The other steps of a Custom wallet are
+  tested in the module that reads them (`custom.ts`), not through the element.
 - No transaction of this package has been sent to a network, and no browser wallet has signed one: the tests use a fake
   RPC node and a fake Wallet Standard wallet.
 - Wallets that add instructions to a transaction before signing (some do for single-signer transactions) cannot sign
