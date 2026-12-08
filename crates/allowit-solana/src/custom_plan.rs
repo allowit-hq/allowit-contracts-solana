@@ -149,42 +149,55 @@ fn readable_key(key: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-/// The first key of a read `ctx.params["KEY"]` by a text in `part`, the arguments of its
-/// macros included, that is no readable key. A text is the same key in every scope; a key named
-/// by a constant is checked where the translator resolves it.
+/// The first key of a read `ctx.params["KEY"]` by a text in `part` that is no readable key. The
+/// tokens are read, not the syntax, so a read inside any macro counts, whatever the macro's own
+/// syntax; parentheses around the text are taken away. A text is the same key in every scope; a
+/// key named by a constant is checked where the translator resolves it.
 fn unreadable_text_key(part: &str) -> Option<String> {
-    struct Texts(Option<String>);
-    impl<'ast> Visit<'ast> for Texts {
-        fn visit_expr_index(&mut self, index: &'ast ExprIndex) {
-            let params = matches!(&*index.expr, Expr::Field(field)
-                if is_name(&field.base, "ctx")
-                    && matches!(&field.member, syn::Member::Named(name) if name == "params"));
+    use proc_macro2::{Delimiter, TokenStream, TokenTree};
+    use syn::ext::IdentExt;
+    fn scan(stream: TokenStream) -> Option<String> {
+        let tokens: Vec<TokenTree> = stream.into_iter().collect();
+        for (at, token) in tokens.iter().enumerate() {
+            let TokenTree::Group(group) = token else {
+                continue;
+            };
+            if let Some(key) = scan(group.stream()) {
+                return Some(key);
+            }
+            let ident = |at: usize, name: &str| matches!(&tokens[at], TokenTree::Ident(ident) if ident.unraw() == name);
+            let read = group.delimiter() == Delimiter::Bracket
+                && at >= 3
+                && ident(at - 1, "params")
+                && matches!(&tokens[at - 2], TokenTree::Punct(punct) if punct.as_char() == '.')
+                && ident(at - 3, "ctx");
+            if !read {
+                continue;
+            }
+            let Ok(index) = syn::parse2::<Expr>(group.stream()) else {
+                continue;
+            };
+            let index = unparenthesized(index);
             if let Expr::Lit(syn::ExprLit {
                 lit: Lit::Str(text),
                 ..
-            }) = &*index.index
-                && params
-                && self.0.is_none()
+            }) = &index
                 && !readable_key(&text.value())
             {
-                self.0 = Some(text.value());
+                return Some(text.value());
             }
-            syn::visit::visit_expr_index(self, index);
         }
-        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-            // The arguments of a macro such as `assert!` are expressions that the visitor does
-            // not see as such: they are read as a list of expressions where they are one.
-            if let Ok(args) = mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated) {
-                for arg in &args {
-                    self.visit_expr(arg);
-                }
-            }
+        None
+    }
+    /// `expr` without the parentheses around it.
+    fn unparenthesized(expr: Expr) -> Expr {
+        match expr {
+            Expr::Paren(inner) => unparenthesized(*inner.expr),
+            Expr::Group(inner) => unparenthesized(*inner.expr),
+            other => other,
         }
     }
-    let file = syn::parse_file(part).ok()?;
-    let mut texts = Texts(None);
-    texts.visit_file(&file);
-    texts.0
+    scan(part.parse().ok()?)
 }
 
 /// Whether `source` has a plan: a custom-policy wallet of it calls the shared rules program.
@@ -962,6 +975,20 @@ mod tests {
             "{:?}",
             plan(in_macro)
         );
+        for body in [
+            "    assert!(matches!(ctx.params[\"a-cap\"], AllowitValue::Int(1) if true));",
+            "    let cap: i128 = ctx.params[(\"a-cap\")].ok();\n    assert!(ctx.request.amount <= cap);",
+            "    let cap: i128 = ctx.params[r\"a-cap\"].ok();\n    assert!(ctx.request.amount <= cap);",
+        ] {
+            let source = format!(
+                "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {{\n{body}\n    Ok(())\n}}\n"
+            );
+            let refused = plan(&source);
+            assert!(
+                matches!(&refused, Err(error) if error.to_string().contains("\"a-cap\"")),
+                "{body}: {refused:?}"
+            );
+        }
     }
 
     /// Every form that a plan expresses, and those that it does not.
