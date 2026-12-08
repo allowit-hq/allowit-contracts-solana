@@ -218,6 +218,12 @@ comparison have one type, as Rust requires), and a `match` on the operation, who
 arm for a transfer is the arm that Rust takes (the vault executes transfers only). Any other statement, a guard, an
 attribute, a suffixed literal or a plan over 768 bytes has no plan: the wallet then takes a program of its own.
 
+The translator is part of every wallet that it made a plan for: the rail derives the plan again from the source before
+each payment and compares the bytes with the check state (`check_values_ready`). Once a wallet of the shared program
+exists on a network, a change of the translator must give the same plan for every source that had one, and must not take
+the plan away from such a source; a change that cannot keep this needs a new plan version, under which the rail reads the
+plan of an existing wallet from its check state.
+
 Stored form of a plan, little-endian: `version u8 = 1`, `count u8`, then the steps. A step is `0` a rule (its index in
 `payment_limit, lifetime_spending_limit, daily_spending_limit, daily_volume_limit, call_limit, destinations, tokens,
 expires_at, operations`, a key), `1` a read (a type `0` i128, `1` u64, `2` u32, a key), `2` an assertion (a condition).
