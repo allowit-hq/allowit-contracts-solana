@@ -290,6 +290,13 @@ test('a wallet of the shared rules program is created without a deployment, writ
   assert.deepEqual([...new Set(planKeys(hexBytes(plan)))].sort(), Object.keys(rules.params).sort());
   assert.equal(planKeys(hexBytes(`${plan}00`)), null);
   assert.equal(planKeys(hexBytes(plan).subarray(0, plan.length / 2 - 1)), null);
+  // A key is what the rules program reads: 1 to 32 ASCII letters, digits or underscores, and no mark before it.
+  const readOf = key => concat(Uint8Array.of(1, 1, 1, 0, key.length), key);
+  assert.deepEqual(planKeys(readOf(new TextEncoder().encode('floor'))), ['floor']);
+  assert.equal(planKeys(readOf(concat(Uint8Array.of(0xef, 0xbb, 0xbf), new TextEncoder().encode('floor')))), null);
+  assert.equal(planKeys(readOf(new TextEncoder().encode('a-floor'))), null);
+  assert.equal(planKeys(readOf(new TextEncoder().encode('f'.repeat(33)))), null);
+  assert.equal(planKeys(Uint8Array.of(1, 1, 1, 0, 0)), null);
   for (const [at, step] of [[0, create], [1, write]]) {
     assert.equal(base64(messageBytes(customStepMessage(step, step.step, vault.tag, v.blockhash))), rules.steps[at].message);
   }
@@ -304,6 +311,12 @@ test('a wallet of the shared rules program is created without a deployment, writ
   const {report_limit: _, ...short} = rules.params;
   assert.equal(customStepHolds(write, 'create_wallet', installation, {...planned, params: short}), false);
   assert.equal(customStepHolds(read(rules.steps[1].message), 'create_wallet', installation, {...planned, params: custom.params}), false);
+  // Nor is the creation: the values that it is created for could never be written.
+  assert.equal(customStepHolds(create, 'create_wallet', installation, {...planned, params: short}), false);
+  // A param that the values do not write, as one that is not enumerable, is no param of them.
+  const hidden = Object.defineProperty({...short}, 'report_limit', {value: rules.params.report_limit, enumerable: false});
+  assert.equal(customStepHolds(write, 'create_wallet', installation, {...planned, params: hidden}), false);
+  assert.equal(customStepHolds(create, 'create_wallet', installation, {...planned, params: hidden}), false);
   assert.equal(customStepHolds(facts(2), 'create_wallet', installation, planned), false);
   // The close: the vault's close with the shared program's close of the check state first, of the vault's creation.
   assert.equal(close, null);

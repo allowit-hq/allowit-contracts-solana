@@ -513,7 +513,7 @@ impl Reader {
     /// `allowit`.
     fn key(&self, index: &Expr) -> std::result::Result<String, PlanRefusal> {
         let refuse = || PlanRefusal("a param read by a key that is not a fixed text".to_owned());
-        match index {
+        let key = match index {
             Expr::Lit(lit) => match &lit.lit {
                 Lit::Str(text) => Ok(text.value()),
                 _ => Err(refuse()),
@@ -536,7 +536,19 @@ impl Reader {
                 }
             }
             _ => Err(refuse()),
+        }?;
+        // The rules program reads a key of 1 to 32 ASCII letters, digits or underscores, as
+        // Core's params hold them: a plan with another key could not be installed.
+        let symbol = (1..=32).contains(&key.len())
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        if !symbol {
+            return Err(PlanRefusal(
+                "a param key that is not 1 to 32 ASCII letters, digits or underscores".to_owned(),
+            ));
         }
+        Ok(key)
     }
 
     /// A `match` on the operation: the statements of its `"transfer"` arm.
@@ -912,6 +924,9 @@ mod tests {
             "    let a: u64 = ctx.params[\"a\"].ok();
     assert!(a > -1);",
             "    assert!(1 < 2);",
+            // A key that the rules program does not read.
+            "    allowit::payment_limit(ctx, &ctx.params[\"\u{feff}cap\"])?;",
+            "    allowit::payment_limit(ctx, &ctx.params[\"a-cap\"])?;",
             // Integers of two types, which Rust does not compare.
             "    let floor: u64 = ctx.params[\"floor\"].ok();
     assert!(ctx.request.amount >= floor);",

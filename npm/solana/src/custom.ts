@@ -343,10 +343,13 @@ export function planKeys(plan: Uint8Array): string[] | null {
     if (at >= plan.length) throw new Error('short');
     return plan[at++];
   };
+  // A key is 1 to 32 ASCII letters, digits or underscores, as the rules program reads it.
   const key = () => {
     const length = byte();
-    if (at + length > plan.length) throw new Error('short');
-    keys.push(new TextDecoder('utf-8', {fatal: true}).decode(plan.subarray(at, at + length)));
+    if (length < 1 || length > 32 || at + length > plan.length) throw new Error('key');
+    const text = String.fromCharCode(...plan.subarray(at, at + length));
+    if (!/^[A-Za-z0-9_]+$/.test(text)) throw new Error('key');
+    keys.push(text);
     at += length;
   };
   const cond = (depth: number): void => {
@@ -393,7 +396,9 @@ function reviewedValues(expected?: CustomExpected | null): Uint8Array | null {
     if (expected.plan === undefined || expected.plan === null) return values;
     const plan = reviewedPlan(expected);
     // Values that lack a param that the plan reads stop every payment at that step: the crate refuses to prepare them.
-    if (!plan || !planKeys(plan)!.every(key => Object.prototype.hasOwnProperty.call(expected.params, key))) return null;
+    // The keys of the values are those that `storedValues` writes: the object's own enumerable ones.
+    const keys = Object.keys(expected.params as object);
+    if (!plan || !planKeys(plan)!.every(key => keys.includes(key))) return null;
     return concat(u16(plan.length), plan, values);
   } catch {
     return null;
@@ -436,7 +441,8 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
       // The check state holds the head, the values, the kept state's length and at least its count of keys; the room
       // of the keys themselves follows from the policy source, which this element does not read, and the rail's own
       // preparation and the owner's Rust client check the whole size.
-      if (stored && CHECK_STATE_HEAD + stored.length + KEPT_MIN > MAX_CHECK_STATE) return false;
+      // Values that this module cannot read, or that lack a param of the plan, are no review: nothing is created for them.
+      if (!stored || CHECK_STATE_HEAD + stored.length + KEPT_MIN > MAX_CHECK_STATE) return false;
       // The vault refuses an owner that is also its agent or its server, and one key in both roles.
       return action === 'create_wallet' && step.agent !== facts.owner && step.server !== facts.owner && step.agent !== step.server
         && step.agent === installation.agent && step.server === installation.server
