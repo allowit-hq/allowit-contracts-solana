@@ -149,14 +149,7 @@ impl Ledger for Svm {
         }
         let (failed, fee) = match &result {
             Ok(meta) => (false, meta.fee),
-            Err(failure) => {
-                if std::env::var_os("LEDGER_LOGS").is_some() {
-                    eprintln!("{:?}
-{}", failure.err, failure.meta.logs.join("
-"));
-                }
-                (true, failure.meta.fee)
-            }
+            Err(failure) => (true, failure.meta.fee),
         };
         let balances = keys
             .iter()

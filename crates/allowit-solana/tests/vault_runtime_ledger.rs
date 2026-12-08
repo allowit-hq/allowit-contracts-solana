@@ -3736,29 +3736,26 @@ fn a_custom_policy_wallet_of_a_rules_plan_pays_through_the_shared_rules_program(
     };
     let mut f = custom_fixture(40 * TOKEN);
     let payee_owner = allowit_core::Address::new(f.payee_owner.to_string());
-    let values = |report: u64, deny_below: i128| {
-        BTreeMap::from([
-            ("payment_limit".to_string(), int(i128::from(5 * TOKEN))),
-            (
-                "operations".to_string(),
-                list(vec![AllowitValue::Str(allowit_core::String::from(
-                    "transfer",
-                ))]),
-            ),
-            (
-                "daily_spending_limit".to_string(),
-                int(i128::from(5 * TOKEN)),
-            ),
-            (
-                "sellers".to_string(),
-                list(vec![AllowitValue::Addr(payee_owner.clone())]),
-            ),
-            ("report_limit".to_string(), int(i128::from(report * TOKEN))),
-            ("deny_below".to_string(), int(deny_below)),
-            ("allow_above".to_string(), int(7_000)),
-        ])
-    };
-    f.config.params = values(3, 3_000);
+    f.config.params = BTreeMap::from([
+        ("payment_limit".to_string(), int(i128::from(5 * TOKEN))),
+        (
+            "operations".to_string(),
+            list(vec![AllowitValue::Str(allowit_core::String::from(
+                "transfer",
+            ))]),
+        ),
+        (
+            "daily_spending_limit".to_string(),
+            int(i128::from(5 * TOKEN)),
+        ),
+        (
+            "sellers".to_string(),
+            list(vec![AllowitValue::Addr(payee_owner.clone())]),
+        ),
+        ("report_limit".to_string(), int(i128::from(3 * TOKEN))),
+        ("deny_below".to_string(), int(3_000)),
+        ("allow_above".to_string(), int(7_000)),
+    ]);
     f.config.validate().unwrap();
     // The wallet's check program is the network's shared rules program, not one of its own.
     assert_eq!(f.vault.rules, Some(vault::RULES_DEVNET));
