@@ -16,7 +16,8 @@ import {address, compile, instructionsOf, messageBytes, withSeed, type AccountMe
 import {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} from './native-wallet.js';
 import {assets} from './networks.js';
 import {call, deposit as rentOf, type Account, type Send} from './rpc.js';
-import {ASSOCIATED_TOKEN_PROGRAM, VAULT_DECIMALS, associatedTokenAccount, programAddress, vaultProgram, vaultState} from './vault.js';
+import {ASSOCIATED_TOKEN_PROGRAM, VAULT_DECIMALS, associatedTokenAccount, isRulesProgram, programAddress, vaultProgram, vaultState} from './vault.js';
+export {RULES_PROGRAMS, isRulesProgram} from './vault.js';
 import {unbase64} from './bytes.js';
 
 /** The upgradeable loader, which owns a check program, its data account and the buffer of its code. */
@@ -169,9 +170,13 @@ function stepInstructions(ids: CustomIds, step: CustomStep): Instruction[] {
   switch (step.kind) {
     case 'create_wallet': {
       const instance = hash32(step.instance);
-      if (vaultState(ids.program, ids.owner, instance) !== ids.wallet || checkProgramOf(ids.owner, instance) !== ids.checkProgram) {
+      // The wallet's check program: its own, of the owner and the instance, or the shared rules program, which nobody
+      // deploys for it.
+      const shared = isRulesProgram(ids.checkProgram);
+      if (vaultState(ids.program, ids.owner, instance) !== ids.wallet || (!shared && checkProgramOf(ids.owner, instance) !== ids.checkProgram)) {
         throw new Error('The wallet is not the one of its owner and instance.');
       }
+      if (shared && step.deployment) throw new Error('The shared rules program is deployed already.');
       const tokenAccount = associatedTokenAccount(ids.wallet, ids.mint);
       const ixs: Instruction[] = [];
       if (step.deployment) {
@@ -312,6 +317,11 @@ export interface CustomExpected {
   codeHash?: unknown;
   /** The reviewed params, as Core states them (`storedValues`). */
   params?: unknown;
+  /**
+   * For a wallet of the shared rules program: the stored form of the rules plan of the reviewed source, as hexadecimal
+   * text (`custom_plan::encode` of the crate). The owner writes it before the values; a wallet of its own program has none.
+   */
+  plan?: unknown;
   /** A creation's first deposit in base units (0 for none). */
   amount?: unknown;
   mint?: unknown;
@@ -319,10 +329,25 @@ export interface CustomExpected {
 const statedUnits = (value: unknown): bigint | null => typeof value === 'bigint' ? (value >= 0n ? value : null)
   : typeof value === 'number' ? (Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null)
   : typeof value === 'string' && /^(0|[1-9][0-9]{0,38})$/.test(value) ? BigInt(value) : null;
-/** The stored form of the reviewed params, or null when the host states none that this module reads. */
+/** The most bytes of a rules plan's stored form. */
+const MAX_PLAN = 768;
+/** The reviewed rules plan, or null when the host states none. */
+function reviewedPlan(expected?: CustomExpected | null): Uint8Array | null {
+  const plan = expected?.plan;
+  if (typeof plan !== 'string' || !/^([0-9a-f]{2})+$/.test(plan) || plan.length / 2 > MAX_PLAN) return null;
+  return Uint8Array.from(plan.match(/../g)!, byte => parseInt(byte, 16));
+}
+/**
+ * The bytes that the owner writes to the check state for the review, or null when the host states none that this module
+ * reads: the stored form of the params, and for a wallet of the shared rules program the plan's length and the plan before it.
+ */
 function reviewedValues(expected?: CustomExpected | null): Uint8Array | null {
   try {
-    return expected?.params === undefined || expected.params === null ? null : storedValues(expected.params);
+    if (expected?.params === undefined || expected.params === null) return null;
+    const values = storedValues(expected.params);
+    if (expected.plan === undefined || expected.plan === null) return values;
+    const plan = reviewedPlan(expected);
+    return plan ? concat(u16(plan.length), plan, values) : null;
   } catch {
     return null;
   }
@@ -349,6 +374,9 @@ const writes = (write: ValuesWrite, stored: Uint8Array): boolean => 'values' in 
 export function customStepHolds(facts: CustomStepFacts, action: string, installation: {wallet: string; agent: string; server: string} | null,
   expected?: CustomExpected | null): boolean {
   if (!installation || installation.wallet !== facts.wallet || expected?.kind !== 'custom') return false;
+  // A reviewed rules plan and the shared rules program go together: a wallet without a plan has a program of its own.
+  const planned = expected.plan !== undefined && expected.plan !== null;
+  if (planned !== isRulesProgram(facts.checkProgram) || (planned && !reviewedPlan(expected))) return false;
   if (expected.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint) return false;
   if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash)) return false;
   const step = facts.step, stored = reviewedValues(expected);

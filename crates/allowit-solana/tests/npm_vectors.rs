@@ -316,6 +316,52 @@ fn vectors() -> Value {
             vec![held.stage_check_values(CREATED, &id, total, half as u16, &stored[half..])],
         ),
     ];
+    // The owner's steps of a custom-policy wallet of the shared rules program: the creation, which
+    // deploys nothing, the write of the plan with the values, and the close, which closes the check
+    // state first.
+    let shared = Vault {
+        rules: Some(vault::RULES_DEVNET),
+        ..held
+    };
+    let shared_policy = StoredPolicy {
+        check_program: vault::RULES_DEVNET.to_bytes(),
+        ..custom.clone()
+    };
+    let plan = allowit_solana::custom_plan::plan(include_str!("fixtures/sample-mandate.rs"))
+        .unwrap()
+        .unwrap();
+    let plan_bytes = allowit_solana::custom_plan::encode(&plan).unwrap();
+    let blob = allowit_solana::custom_plan::values_blob(&plan, &stored).unwrap();
+    let rules_steps = vec![
+        step(
+            "create_wallet",
+            vec![
+                shared
+                    .initialize(
+                        WalletKind::Custom,
+                        &address(&agent),
+                        &address(&server),
+                        &shared_policy,
+                    )
+                    .unwrap(),
+            ],
+        ),
+        step(
+            "create_wallet",
+            vec![
+                lamports(&shared.owner, &shared.check_state(), 1_500_000),
+                shared.set_check_values(CREATED, &blob),
+            ],
+        ),
+        step(
+            "close",
+            vec![
+                shared.open_owner_token_account(),
+                shared.close_check_values(CREATED),
+                shared.close(4),
+            ],
+        ),
+    ];
     json!({
         "network": DEVNET,
         "owner": owner.identity(),
@@ -361,6 +407,14 @@ fn vectors() -> Value {
             "stagingId": hex(&id),
             "half": half,
             "steps": custom_steps,
+        },
+        "rules": {
+            "program": vault::RULES_DEVNET.to_string(),
+            "checkState": shared.check_state().to_string(),
+            "plan": hex(&plan_bytes),
+            "stored": hex(&blob),
+            "created": CREATED.to_string(),
+            "steps": rules_steps,
         },
     })
 }

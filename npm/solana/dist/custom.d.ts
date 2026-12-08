@@ -1,5 +1,6 @@
 import { type Message } from './message.js';
 import { type Send } from './rpc.js';
+export { RULES_PROGRAMS, isRulesProgram } from './vault.js';
 /** The upgradeable loader, which owns a check program, its data account and the buffer of its code. */
 export declare const UPGRADEABLE_LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
 /** The check program of the Custom wallet of `owner` and `instance`: an account of the owner's key and a seed of the instance. */
@@ -110,6 +111,11 @@ export interface CustomExpected {
     codeHash?: unknown;
     /** The reviewed params, as Core states them (`storedValues`). */
     params?: unknown;
+    /**
+     * For a wallet of the shared rules program: the stored form of the rules plan of the reviewed source, as hexadecimal
+     * text (`custom_plan::encode` of the crate). The owner writes it before the values; a wallet of its own program has none.
+     */
+    plan?: unknown;
     /** A creation's first deposit in base units (0 for none). */
     amount?: unknown;
     mint?: unknown;

@@ -272,3 +272,38 @@ test('a step is signed only for the code and the wallet that the network holds',
   // A node that cannot be read.
   await assert.rejects(refusal(2, new Proxy({}, {get: () => new Error('away')})));
 });
+
+test('a wallet of the shared rules program is created without a deployment, written with its plan and closed with its check state', async () => {
+  const {RULES_PROGRAMS, isRulesProgram, vaultStepOf, vaultStepHolds, vaultStepMessage} = await import('../dist/vault.js');
+  const rules = v.rules, plan = rules.plan;
+  assert.equal(RULES_PROGRAMS[v.network], rules.program);
+  assert.ok(isRulesProgram(rules.program) && !isRulesProgram(custom.checkProgram));
+  assert.equal(checkStateOf(vault.wallet, rules.program), rules.checkState);
+  const [create, write, close] = rules.steps.map(made => read(made.message));
+  // The creation names the shared program and deploys nothing; the write is the plan's length, the plan and the values.
+  assert.equal(create.checkProgram, rules.program);
+  assert.equal(create.step.deployment, null);
+  assert.equal(write.step.kind, 'write_values');
+  assert.equal(hex(write.step.values), rules.stored);
+  assert.equal(rules.stored, hex(concat(Uint8Array.of(plan.length / 2 & 0xff, plan.length / 2 >> 8), hexBytes(plan), stored)));
+  for (const [at, step] of [[0, create], [1, write]]) {
+    assert.equal(base64(messageBytes(customStepMessage(step, step.step, vault.tag, v.blockhash))), rules.steps[at].message);
+  }
+  // Held only with the reviewed plan, and the plan only with the shared program.
+  const planned = {...reviewed, amount: '0', plan};
+  assert.equal(customStepHolds(create, 'create_wallet', installation, planned), true);
+  assert.equal(customStepHolds(write, 'create_wallet', installation, planned), true);
+  assert.equal(customStepHolds(write, 'create_wallet', installation, {...planned, plan: undefined}), false);
+  assert.equal(customStepHolds(write, 'create_wallet', installation, {...planned, plan: `${plan.slice(0, 2)}0a${plan.slice(4)}`}), false);
+  assert.equal(customStepHolds(write, 'create_wallet', installation, {...planned, plan: 'zz'}), false);
+  assert.equal(customStepHolds(facts(2), 'create_wallet', installation, planned), false);
+  // The close: the vault's close with the shared program's close of the check state first, of the vault's creation.
+  assert.equal(close, null);
+  const bytes = unbase64(rules.steps[2].message);
+  const closing = vaultStepOf(bytes, readMessage(bytes), v.network, vault.wallet);
+  assert.deepEqual(closing.step, {kind: 'close', version: 4, check: {program: rules.program, created: BigInt(rules.created)}});
+  assert.equal(base64(messageBytes(vaultStepMessage(closing, closing.step, vault.tag, v.blockhash))), rules.steps[2].message);
+  assert.equal(vaultStepHolds(closing, 'close', installation), true);
+  // A close that names another program than the shared one is no step.
+  assert.throws(() => vaultStepMessage(closing, {...closing.step, check: {...closing.step.check, program: custom.checkProgram}}, vault.tag, v.blockhash));
+});

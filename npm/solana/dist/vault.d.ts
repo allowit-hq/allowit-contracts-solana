@@ -28,6 +28,14 @@ export type VaultAction = typeof VAULT_ACTIONS[number];
  * The program address of `seeds` under `program`, with its bump: the first bump from 255 down to 1 that is off the
  * curve, as Solana's `find_program_address` searches. The bump is one of the 16 seeds that an address may have.
  */
+/**
+ * The shared rules program of custom-policy wallets on each network (`programs/check` built with the feature
+ * `rules`, `vault::RULES_DEVNET` of the crate): one immutable program for every wallet whose policy has a rules plan.
+ * The owner writes the plan before the values; the program runs it on every payment (`custom.ts`).
+ */
+export declare const RULES_PROGRAMS: Readonly<Record<string, string>>;
+/** Whether `program` is the shared rules program of a network. */
+export declare const isRulesProgram: (program: string) => boolean;
 export declare function programAddress(seeds: readonly Uint8Array[], program: string): {
     address: string;
     bump: number;
@@ -90,10 +98,17 @@ export type VaultStep =
     amount: bigint;
     to: string;
 }
-/** Open the owner's token account when it is not open, move the balance there and close the vault. */
+/**
+ * Open the owner's token account when it is not open, move the balance there and close the vault. A Custom wallet of
+ * the shared rules program closes its check state first (`check`): its deposit returns to the owner too.
+ */
  | {
     kind: 'close';
     version: number;
+    check?: {
+        program: string;
+        created: bigint;
+    };
 }
 /** Replace the roles and the stored policy at `version`. */
  | {

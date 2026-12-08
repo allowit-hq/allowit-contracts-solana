@@ -208,6 +208,15 @@ values; and the lamports that a step sends to the check state are at most the de
 the most that a check state takes (the step does not say how long the wallet's check state is). The read of a buffer
 or a program is the whole account, up to 390,000 bytes of code.
 
+### Custom wallet of the shared rules program
+
+A Custom wallet whose policy has a rules plan calls the shared rules program of its network (`RULES_PROGRAMS`,
+`docs/vault-abi3.md`, "Shared rules program of custom-policy wallets"). Its creation deploys nothing, and the write of
+its values writes the plan's length and the plan before them. The host states the reviewed plan as `data.expected.plan`
+(hexadecimal text): a step holds only with it and the shared program, and a wallet of its own program has none. Its
+close closes the check state first, in the same transaction; the page signs that instruction only for the shared rules
+program and only for the vault's creation that the network holds.
+
 ## Agreement with the rail crate
 
 `tests/vectors.json` is written by the crate's test `tests/npm_vectors.rs`, which fails when the crate no longer makes
