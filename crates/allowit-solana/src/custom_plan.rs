@@ -121,8 +121,13 @@ pub struct PlanRefusal(pub String);
 pub fn plan(source: &str) -> Result<std::result::Result<Vec<Step>, PlanRefusal>> {
     let part = onchain_part(source)?;
     // A param whose key no owner's values can hold stops every payment that reads it, in the
-    // shared program and in a program of the wallet's own alike: a source whose plan stops at
-    // such a key makes no wallet.
+    // shared program and in a program of the wallet's own alike: a source that reads one by a
+    // text, anywhere in its on-chain part, or whose plan stops at one makes no wallet.
+    if let Some(key) = unreadable_text_key(&part) {
+        return Err(Error::usage(format!(
+            "The policy reads {UNREADABLE_KEY}: {key:?}, which no values can hold"
+        )));
+    }
     match plan_of_part(&part) {
         Err(refusal) if refusal.0.starts_with(UNREADABLE_KEY) => Err(Error::usage(format!(
             "The policy reads {}, which no values can hold",
@@ -142,6 +147,44 @@ fn readable_key(key: &str) -> bool {
         && key
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// The first key of a read `ctx.params["KEY"]` by a text in `part`, the arguments of its
+/// macros included, that is no readable key. A text is the same key in every scope; a key named
+/// by a constant is checked where the translator resolves it.
+fn unreadable_text_key(part: &str) -> Option<String> {
+    struct Texts(Option<String>);
+    impl<'ast> Visit<'ast> for Texts {
+        fn visit_expr_index(&mut self, index: &'ast ExprIndex) {
+            let params = matches!(&*index.expr, Expr::Field(field)
+                if is_name(&field.base, "ctx")
+                    && matches!(&field.member, syn::Member::Named(name) if name == "params"));
+            if let Expr::Lit(syn::ExprLit {
+                lit: Lit::Str(text),
+                ..
+            }) = &*index.index
+                && params
+                && self.0.is_none()
+                && !readable_key(&text.value())
+            {
+                self.0 = Some(text.value());
+            }
+            syn::visit::visit_expr_index(self, index);
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            // The arguments of a macro such as `assert!` are expressions that the visitor does
+            // not see as such: they are read as a list of expressions where they are one.
+            if let Ok(args) = mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated) {
+                for arg in &args {
+                    self.visit_expr(arg);
+                }
+            }
+        }
+    }
+    let file = syn::parse_file(part).ok()?;
+    let mut texts = Texts(None);
+    texts.visit_file(&file);
+    texts.0
 }
 
 /// Whether `source` has a plan: a custom-policy wallet of it calls the shared rules program.
@@ -899,6 +942,26 @@ mod tests {
         // The constant of `execute` holds before its statement too.
         let later = "use allowit::prelude::*;\nconst CAP: &str = \"a-cap\";\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    let cap: i128 = ctx.params[CAP].ok();\n    const CAP: &str = \"cap\";\n    assert!(ctx.request.amount <= cap);\n    Ok(())\n}\n";
         assert!(matches!(plan(later), Ok(Err(_))));
+        // A read by a text is the same key in every scope: an item of `execute` or a macro
+        // around it leaves it an error.
+        let itemized = "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    let cap: i128 = ctx.params[\"a-cap\"].ok();\n    const LIMIT: &str = \"limit\";\n    assert!(ctx.request.amount <= cap);\n    Ok(())\n}\n";
+        assert!(
+            plan(itemized)
+                .unwrap_err()
+                .to_string()
+                .contains("\"a-cap\""),
+            "{:?}",
+            plan(itemized)
+        );
+        let in_macro = "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    assert_eq!(ctx.params[\"a-cap\"], AllowitValue::Int(1));\n    Ok(())\n}\n";
+        assert!(
+            plan(in_macro)
+                .unwrap_err()
+                .to_string()
+                .contains("\"a-cap\""),
+            "{:?}",
+            plan(in_macro)
+        );
     }
 
     /// Every form that a plan expresses, and those that it does not.
