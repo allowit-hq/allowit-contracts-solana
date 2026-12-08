@@ -327,11 +327,38 @@ fn vectors() -> Value {
         check_program: vault::RULES_DEVNET.to_bytes(),
         ..custom.clone()
     };
-    let plan = allowit_solana::custom_plan::plan(include_str!("fixtures/sample-mandate.rs"))
+    // A short source of a rule, a typed read and an assertion: its plan and values take the one
+    // write (the paper's sample takes the staged writes of `custom`).
+    const PLAN_SOURCE: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[\"report_limit\"].ok())?;
+    let floor: i128 = ctx.params[\"floor\"].ok();
+    assert!(ctx.request.amount >= floor || floor == 0);
+    Ok(())
+}
+";
+    let plan = allowit_solana::custom_plan::plan(PLAN_SOURCE)
         .unwrap()
         .unwrap();
     let plan_bytes = allowit_solana::custom_plan::encode(&plan).unwrap();
-    let blob = allowit_solana::custom_plan::values_blob(&plan, &stored).unwrap();
+    // The owner's values: every param that the plan reads, as the crate requires.
+    let rules_values: std::collections::BTreeMap<String, allowit_core::policy::PolicyValue> = [
+        (
+            "report_limit",
+            value(allowit_core::AllowitValue::Int(3_000_000)),
+        ),
+        ("floor", value(allowit_core::AllowitValue::Int(1_000))),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value))
+    .collect();
+    let keys: Vec<&str> = rules_values.keys().map(String::as_str).collect();
+    assert_eq!(
+        allowit_solana::custom_plan::missing_keys(&plan, &keys),
+        Vec::<&str>::new()
+    );
+    let rules_stored = vault::check_values(&rules_values).unwrap();
+    let blob = allowit_solana::custom_plan::values_blob(&plan, &rules_stored).unwrap();
     let rules_steps = vec![
         step(
             "create_wallet",
@@ -412,6 +439,7 @@ fn vectors() -> Value {
             "program": vault::RULES_DEVNET.to_string(),
             "checkState": shared.check_state().to_string(),
             "plan": hex(&plan_bytes),
+            "params": rules_values,
             "stored": hex(&blob),
             "created": CREATED.to_string(),
             "steps": rules_steps,

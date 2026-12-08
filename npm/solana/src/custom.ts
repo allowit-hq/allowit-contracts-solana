@@ -319,7 +319,8 @@ export interface CustomExpected {
   params?: unknown;
   /**
    * For a wallet of the shared rules program: the stored form of the rules plan of the reviewed source, as hexadecimal
-   * text (`custom_plan::encode` of the crate). The owner writes it before the values; a wallet of its own program has none.
+   * text (`custom_plan::encode` of the crate). The owner writes it before the values, which must hold every param that it
+   * reads; a wallet of its own program has none.
    */
   plan?: unknown;
   /** A creation's first deposit in base units (0 for none). */
@@ -331,11 +332,55 @@ const statedUnits = (value: unknown): bigint | null => typeof value === 'bigint'
   : typeof value === 'string' && /^(0|[1-9][0-9]{0,38})$/.test(value) ? BigInt(value) : null;
 /** The most bytes of a rules plan's stored form. */
 const MAX_PLAN = 768;
-/** The reviewed rules plan, or null when the host states none. */
+/**
+ * The params that a rules plan reads, or null when the bytes are not a whole plan of version 1 (`custom_plan::encode` of
+ * the crate: version, step count, then each step; at most 32 steps and conditions 8 deep).
+ */
+export function planKeys(plan: Uint8Array): string[] | null {
+  let at = 2;
+  const keys: string[] = [];
+  const byte = (): number => {
+    if (at >= plan.length) throw new Error('short');
+    return plan[at++];
+  };
+  const key = () => {
+    const length = byte();
+    if (at + length > plan.length) throw new Error('short');
+    keys.push(new TextDecoder('utf-8', {fatal: true}).decode(plan.subarray(at, at + length)));
+    at += length;
+  };
+  const cond = (depth: number): void => {
+    if (depth >= 8) throw new Error('deep');
+    switch (byte()) {
+      case 0: if ((at += 16) > plan.length) throw new Error('short'); return;
+      case 1: if (byte() > 2) throw new Error('type'); key(); return;
+      case 2: if (byte() > 3) throw new Error('field'); return;
+      case 3: if (byte() > 5) throw new Error('comparison'); cond(depth + 1); cond(depth + 1); return;
+      case 4: case 5: cond(depth + 1); cond(depth + 1); return;
+      default: throw new Error('condition');
+    }
+  };
+  try {
+    if (plan.length < 2 || plan[0] !== 1 || plan[1] > 32) return null;
+    for (let step = 0; step < plan[1]; step++) {
+      switch (byte()) {
+        case 0: if (byte() > 8) return null; key(); break;
+        case 1: if (byte() > 2) return null; key(); break;
+        case 2: cond(0); break;
+        default: return null;
+      }
+    }
+    return at === plan.length ? keys : null;
+  } catch {
+    return null;
+  }
+}
+/** The reviewed rules plan, or null when the host states none or its bytes are no plan. */
 function reviewedPlan(expected?: CustomExpected | null): Uint8Array | null {
   const plan = expected?.plan;
   if (typeof plan !== 'string' || !/^([0-9a-f]{2})+$/.test(plan) || plan.length / 2 > MAX_PLAN) return null;
-  return Uint8Array.from(plan.match(/../g)!, byte => parseInt(byte, 16));
+  const bytes = Uint8Array.from(plan.match(/../g)!, byte => parseInt(byte, 16));
+  return planKeys(bytes) ? bytes : null;
 }
 /**
  * The bytes that the owner writes to the check state for the review, or null when the host states none that this module
@@ -347,7 +392,9 @@ function reviewedValues(expected?: CustomExpected | null): Uint8Array | null {
     const values = storedValues(expected.params);
     if (expected.plan === undefined || expected.plan === null) return values;
     const plan = reviewedPlan(expected);
-    return plan ? concat(u16(plan.length), plan, values) : null;
+    // Values that lack a param that the plan reads stop every payment at that step: the crate refuses to prepare them.
+    if (!plan || !planKeys(plan)!.every(key => Object.prototype.hasOwnProperty.call(expected.params, key))) return null;
+    return concat(u16(plan.length), plan, values);
   } catch {
     return null;
   }

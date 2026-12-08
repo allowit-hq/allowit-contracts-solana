@@ -20,8 +20,8 @@
 //! - `let NAME: T = ctx.params[KEY].ok();` with `T` one of `i128`, `u64` and `u32`, as a typed
 //!   read, which stops where the compiled read stops;
 //! - `assert!(CONDITION);` over such names, integer literals and the request's `amount`,
-//!   `amount_in`, `min_out` and `spent_units`: comparisons joined by `&&` and `||`, in
-//!   parentheses as needed;
+//!   `amount_in`, `min_out` and `spent_units` (each an `i128`): comparisons of two integers of
+//!   one type, as Rust compiles them, joined by `&&` and `||`, in parentheses as needed;
 //! - the final `Ok(())`.
 //!
 //! Anything else has no plan: another statement, the policy's own state, arithmetic, a local
@@ -419,6 +419,18 @@ impl Reader {
                             Cond::Param(Type::U64, _) => u64::try_from(value).is_ok(),
                             _ => true,
                         };
+                        // Rust compares two integers of one type only: a request's field is an
+                        // `i128`, a read has the type it names, and a literal takes the other's.
+                        let typed = |cond: &Cond| match cond {
+                            Cond::Param(ty, _) => Some(*ty),
+                            Cond::Field(_) => Some(Type::I128),
+                            _ => None,
+                        };
+                        if let (Some(left), Some(right)) = (typed(&left), typed(&right))
+                            && left != right
+                        {
+                            return refuse("a comparison of integers of two types");
+                        }
                         match (&left, &right) {
                             (Cond::Int(_), Cond::Int(_)) => {
                                 return refuse("a comparison of two literals");
@@ -832,7 +844,7 @@ mod tests {
             )
         };
         let steps = plan_of_part(&source(
-            "    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])?;\n    allowit::destinations(ctx, &ctx.params[SELLERS].ok())?;\n    let left = allowit::call_limit(ctx, &ctx.params[\"calls\"])?;\n    let floor: u64 = ctx.params[\"floor\"].ok();\n    assert!(ctx.request.amount >= floor || (floor == 0 && ctx.request.min_out > -1), \"too small\");",
+            "    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])?;\n    allowit::destinations(ctx, &ctx.params[SELLERS].ok())?;\n    let left = allowit::call_limit(ctx, &ctx.params[\"calls\"])?;\n    let floor: i128 = ctx.params[\"floor\"].ok();\n    assert!(ctx.request.amount >= floor || (floor == 0 && ctx.request.min_out > -1), \"too small\");",
         ))
         .unwrap();
         assert_eq!(
@@ -842,7 +854,7 @@ mod tests {
                 rule("destinations", "sellers"),
                 rule("call_limit", "calls"),
                 Step::Read {
-                    ty: Type::U64,
+                    ty: Type::I128,
                     key: "floor".into()
                 },
             ]
@@ -853,12 +865,12 @@ mod tests {
                 Box::new(Cond::Compare(
                     ">=",
                     Box::new(Cond::Field("amount")),
-                    param(Type::U64, "floor")
+                    param(Type::I128, "floor")
                 )),
                 Box::new(Cond::And(
                     Box::new(Cond::Compare(
                         "==",
-                        param(Type::U64, "floor"),
+                        param(Type::I128, "floor"),
                         Box::new(Cond::Int(0))
                     )),
                     Box::new(Cond::Compare(
@@ -900,6 +912,12 @@ mod tests {
             "    let a: u64 = ctx.params[\"a\"].ok();
     assert!(a > -1);",
             "    assert!(1 < 2);",
+            // Integers of two types, which Rust does not compare.
+            "    let floor: u64 = ctx.params[\"floor\"].ok();
+    assert!(ctx.request.amount >= floor);",
+            "    let a: u32 = ctx.params[\"a\"].ok();
+    let b: u64 = ctx.params[\"b\"].ok();
+    assert!(a < b);",
             "    #[allow(overflowing_literals)]
     allowit::payment_limit(ctx, &ctx.params[\"cap\"])?;",
             "    # [allow(overflowing_literals)]

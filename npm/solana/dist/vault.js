@@ -453,6 +453,11 @@ export async function vaultStepRefusal(network, facts, installation, send, kind)
         if (step.version !== stored + 1)
             return 'This step was prepared for another state of the wallet than the network holds now.';
     }
+    // A wallet that pins the shared rules program closes its check state in the same transaction: the shared program
+    // reads the vault's owner, so after the vault's close the deposits of the check state and its staging stay behind.
+    if (step.kind === 'close' && !step.check && state.data.length >= 240 && state.data[2] === KIND_BYTES.custom && isRulesProgram(at(208))) {
+        return 'This close leaves the deposit of the rules state of the wallet behind: it must close that state too.';
+    }
     // A close that closes a check state closes the one of the program that the wallet pins, of the vault's creation.
     if (step.kind === 'close' && step.check && (state.data.length < 240 || state.data[2] !== KIND_BYTES.custom || at(208) !== step.check.program
         || new DataView(state.data.buffer, state.data.byteOffset, state.data.byteLength).getBigUint64(168, true) !== step.check.created)) {

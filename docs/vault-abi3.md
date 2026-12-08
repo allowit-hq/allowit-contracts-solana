@@ -213,7 +213,8 @@ digest is the shared program's code calls it; a wallet created with a program of
 The rules plan (`custom_plan` of the rail crate, `allowit::plan` of the on-chain binding) is a pure function of the
 source: Core derives the on-chain part, and the rail reads it. A plan expresses canonical rules on the owner's params,
 typed reads of params (`i128`, `u64`, `u32`), assertions of comparisons joined by `&&` and `||` over such reads, integer
-literals and the request's `amount`, `amount_in`, `min_out` and `spent_units`, and a `match` on the operation, whose
+literals and the request's `amount`, `amount_in`, `min_out` and `spent_units` (each an `i128`; both sides of a
+comparison have one type, as Rust requires), and a `match` on the operation, whose
 arm for a transfer is the arm that Rust takes (the vault executes transfers only). Any other statement, a guard, an
 attribute, a suffixed literal or a plan over 768 bytes has no plan: the wallet then takes a program of its own.
 

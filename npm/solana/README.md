@@ -213,9 +213,11 @@ or a program is the whole account, up to 390,000 bytes of code.
 A Custom wallet whose policy has a rules plan calls the shared rules program of its network (`RULES_PROGRAMS`,
 `docs/vault-abi3.md`, "Shared rules program of custom-policy wallets"). Its creation deploys nothing, and the write of
 its values writes the plan's length and the plan before them. The host states the reviewed plan as `data.expected.plan`
-(hexadecimal text): a step holds only with it and the shared program, and a wallet of its own program has none. Its
-close closes the check state first, in the same transaction; the page signs that instruction only for the shared rules
-program and only for the vault's creation that the network holds.
+(hexadecimal text): a step holds only with it and the shared program, and a wallet of its own program has none. The
+plan must be a whole plan (`planKeys`), and the reviewed values must hold every param that it reads: without one, every
+payment would stop at that step. Its close closes the check state first, in the same transaction; the page signs that
+instruction only for the shared rules program and only for the vault's creation that the network holds, and it signs no
+close of a wallet that pins the shared program without it, whose check state would keep its deposit.
 
 ## Agreement with the rail crate
 

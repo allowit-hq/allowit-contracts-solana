@@ -113,13 +113,19 @@ export interface CustomExpected {
     params?: unknown;
     /**
      * For a wallet of the shared rules program: the stored form of the rules plan of the reviewed source, as hexadecimal
-     * text (`custom_plan::encode` of the crate). The owner writes it before the values; a wallet of its own program has none.
+     * text (`custom_plan::encode` of the crate). The owner writes it before the values, which must hold every param that it
+     * reads; a wallet of its own program has none.
      */
     plan?: unknown;
     /** A creation's first deposit in base units (0 for none). */
     amount?: unknown;
     mint?: unknown;
 }
+/**
+ * The params that a rules plan reads, or null when the bytes are not a whole plan of version 1 (`custom_plan::encode` of
+ * the crate: version, step count, then each step; at most 32 steps and conditions 8 deep).
+ */
+export declare function planKeys(plan: Uint8Array): string[] | null;
 /**
  * Whether the step is the one that the request asked for: its action, and what the host states of the request in
  * `expected`. Nothing here is optional:
