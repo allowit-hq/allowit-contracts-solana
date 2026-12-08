@@ -189,6 +189,20 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
         }
     }
     let execute = execute.ok_or_else(|| refuse("the on-chain part has no `execute`"))?;
+    // An item inside `execute`, such as a constant, holds in its whole block, before its own
+    // statement too: a key read before it would be read by the file's constant of that name.
+    // A plan has no such item, and its reads are resolved only without one.
+    struct Items(bool);
+    impl<'ast> Visit<'ast> for Items {
+        fn visit_item(&mut self, _: &'ast Item) {
+            self.0 = true;
+        }
+    }
+    let mut items = Items(false);
+    items.visit_block(execute);
+    if items.0 {
+        return Err(refuse("`execute` has an item of its own"));
+    }
     let mut reader = Reader {
         constants,
         operation: None,
@@ -882,6 +896,9 @@ mod tests {
         // of `execute` that shadows the file's has no plan and is no error.
         let shadowed = "use allowit::prelude::*;\nconst CAP: &str = \"a-cap\";\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    const CAP: &str = \"cap\";\n    let cap: i128 = ctx.params[CAP].ok();\n    assert!(ctx.request.amount <= cap);\n    Ok(())\n}\n";
         assert!(matches!(plan(shadowed), Ok(Err(_))));
+        // The constant of `execute` holds before its statement too.
+        let later = "use allowit::prelude::*;\nconst CAP: &str = \"a-cap\";\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    let cap: i128 = ctx.params[CAP].ok();\n    const CAP: &str = \"cap\";\n    assert!(ctx.request.amount <= cap);\n    Ok(())\n}\n";
+        assert!(matches!(plan(later), Ok(Err(_))));
     }
 
     /// Every form that a plan expresses, and those that it does not.
