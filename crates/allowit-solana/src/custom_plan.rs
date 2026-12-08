@@ -197,7 +197,14 @@ fn unreadable_text_key(part: &str) -> Option<String> {
             other => other,
         }
     }
-    scan(part.parse().ok()?)
+    // A first line `#!` that no `[` follows is a shebang, which Rust and `syn` ignore.
+    let tokens = match part.strip_prefix("#!") {
+        Some(rest) if !rest.trim_start().starts_with('[') => {
+            rest.split_once('\n').map_or("", |(_, after)| after)
+        }
+        _ => part,
+    };
+    scan(tokens.parse().ok()?)
 }
 
 /// Whether `source` has a plan: a custom-policy wallet of it calls the shared rules program.
@@ -974,6 +981,15 @@ mod tests {
                 .contains("\"a-cap\""),
             "{:?}",
             plan(in_macro)
+        );
+        // A shebang is no code.
+        assert_eq!(
+            unreadable_text_key("#! ctx.params[\"a-cap\"];\npub fn execute() {}\n"),
+            None
+        );
+        assert_eq!(
+            unreadable_text_key("#![doc = \"\"]\nfn f() { ctx.params[\"a-cap\"]; }\n"),
+            Some("a-cap".to_owned())
         );
         for body in [
             "    assert!(matches!(ctx.params[\"a-cap\"], AllowitValue::Int(1) if true));",
