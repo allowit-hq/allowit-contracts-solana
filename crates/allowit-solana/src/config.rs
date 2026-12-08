@@ -129,12 +129,44 @@ impl WalletConfig {
             return Ok(None);
         }
         let roles = self.roles()?;
+        // A Custom wallet whose policy has a rules plan calls the shared rules program; the
+        // plan is a pure function of the source, so every reader of the document names the same
+        // program.
+        let rules = match self.kind() {
+            WalletKind::Custom if crate::custom_plan::has_plan(&self.policy_source) => {
+                Some(vault::rules_program(&self.network)?)
+            }
+            _ => None,
+        };
         Ok(Some(Vault {
             program: vault::program(&self.network)?,
             owner: roles.owner,
             instance: self.policy_instance,
             mint: roles.mint,
+            rules,
         }))
+    }
+
+    /// The bytes that the owner writes to a Custom wallet's check state: the stored form of the
+    /// owner's values ([`vault::check_values`]), and for a wallet of the shared rules program,
+    /// the rules plan of its source before them ([`crate::custom_plan::values_blob`]). Values
+    /// that lack a param that the plan reads are refused: every payment would stop.
+    pub fn check_values(&self) -> Result<Vec<u8>> {
+        let values = vault::check_values(&self.params)?;
+        if self.vault()?.and_then(|vault| vault.rules).is_none() {
+            return Ok(values);
+        }
+        let steps = crate::custom_plan::plan(&self.policy_source)?
+            .map_err(|refusal| Error::usage(refusal.0))?;
+        let keys: Vec<&str> = self.params.keys().map(String::as_str).collect();
+        let missing = crate::custom_plan::missing_keys(&steps, &keys);
+        if !missing.is_empty() {
+            return Err(Error::usage(format!(
+                "The values lack params that the policy's rules read: {}",
+                missing.join(", ")
+            )));
+        }
+        crate::custom_plan::values_blob(&steps, &values)
     }
 
     /// The token account that the wallet's payments debit.

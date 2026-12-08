@@ -137,6 +137,7 @@ fn vectors() -> Value {
         owner: address(&owner),
         instance: [9; 32],
         mint: USDC_DEVNET.parse().unwrap(),
+        rules: None,
     };
     let owner_tag = format!("allowit:owner:{}", "5a".repeat(32));
     let step = |action: &str, mut ixs: Vec<Instruction>| {

@@ -572,6 +572,371 @@ pub mod solana {
             })
         }
     }
+
+    /// The rules plan of a custom-policy wallet that the shared rules program runs: the on-chain
+    /// part of the owner's policy source as an ordered list of steps. The rail derives it from
+    /// the source (`custom_plan` of the rail crate); the owner writes it with the values to the
+    /// wallet's check state; the program runs its steps in order for every payment.
+    ///
+    /// A step is a canonical rule on the owner's param of a key, a typed read of a param, or an
+    /// assertion: a condition over the owner's params, the request's amounts and integers, of
+    /// comparisons joined by `&&` and `||`. A failed read or a false assertion stops the
+    /// program, as the compiled source stops.
+    ///
+    /// The stored form is canonical and little-endian: `VERSION: u8`, `count: u8`, then the
+    /// steps. A step is a tag and its body: `0` a rule (its index in [`RULES`], a key), `1` a
+    /// read (a type, a key), `2` an assertion (a condition). A key is `length: u8` and the key;
+    /// a type is `0` `i128`, `1` `u64`, `2` `u32`. A condition is a tag and its body: `0` an
+    /// integer (`i128`), `1` a param (a type, a key), `2` a field of the request (its index in
+    /// [`FIELDS`]), `3` a comparison (its index in [`COMPARISONS`] and two conditions), `4`
+    /// `&&` and `5` `||` (two conditions each). At most [`MAX_STEPS`] steps, conditions at most
+    /// [`MAX_DEPTH`] deep, each key a valid param key.
+    pub mod plan {
+        use super::{
+            AllowitContext, AllowitError, AllowitValue, Result, call_limit, daily_spending_limit,
+            daily_volume_limit, destinations, expires_at, key_ok, lifetime_spending_limit,
+            operations, payment_limit, tokens,
+        };
+        use alloc::boxed::Box;
+        use alloc::string::String as Text;
+        use alloc::vec::Vec as Bytes;
+
+        /// The version of the stored form.
+        pub const VERSION: u8 = 1;
+        /// The most steps of one plan.
+        pub const MAX_STEPS: usize = 32;
+        /// The most nested conditions of one assertion.
+        pub const MAX_DEPTH: u8 = 8;
+        /// The canonical rules that a plan runs, by their index in the stored form.
+        pub const RULES: [&str; 9] = [
+            "payment_limit",
+            "lifetime_spending_limit",
+            "daily_spending_limit",
+            "daily_volume_limit",
+            "call_limit",
+            "destinations",
+            "tokens",
+            "expires_at",
+            "operations",
+        ];
+        /// The integer fields of the request that a condition reads, by their index.
+        pub const FIELDS: [&str; 4] = ["amount", "amount_in", "min_out", "spent_units"];
+        /// The comparisons of a condition, by their index.
+        pub const COMPARISONS: [&str; 6] = ["<", "<=", ">", ">=", "==", "!="];
+
+        /// The integer type of a param read.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Type {
+            I128,
+            U64,
+            U32,
+        }
+
+        /// A condition of an assertion.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub enum Cond {
+            Int(i128),
+            Param(Type, Text),
+            Field(u8),
+            Compare(u8, Box<Cond>, Box<Cond>),
+            And(Box<Cond>, Box<Cond>),
+            Or(Box<Cond>, Box<Cond>),
+        }
+
+        /// One step of a plan.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub enum Step {
+            /// The canonical rule at `rule` in [`RULES`], on the owner's param `key`.
+            Rule { rule: u8, key: Text },
+            /// A read of the owner's param `key` as an integer of `ty`.
+            Read { ty: Type, key: Text },
+            /// An assertion.
+            Assert(Cond),
+        }
+
+        /// The index of the canonical rule `name` in [`RULES`].
+        pub fn rule_index(name: &str) -> Option<u8> {
+            RULES
+                .iter()
+                .position(|rule| *rule == name)
+                .map(|at| at as u8)
+        }
+
+        /// The stored form of `steps`, or `None` beyond the bounds.
+        pub fn encode(steps: &[Step]) -> Option<Bytes<u8>> {
+            if steps.len() > MAX_STEPS {
+                return None;
+            }
+            let mut out = Bytes::from([VERSION, steps.len() as u8]);
+            for step in steps {
+                match step {
+                    Step::Rule { rule, key } => {
+                        if usize::from(*rule) >= RULES.len() {
+                            return None;
+                        }
+                        out.extend_from_slice(&[0, *rule]);
+                        put_key(&mut out, key)?;
+                    }
+                    Step::Read { ty, key } => {
+                        out.extend_from_slice(&[1, type_code(*ty)]);
+                        put_key(&mut out, key)?;
+                    }
+                    Step::Assert(cond) => {
+                        out.push(2);
+                        put_cond(&mut out, cond, 0)?;
+                    }
+                }
+            }
+            Some(out)
+        }
+
+        fn type_code(ty: Type) -> u8 {
+            match ty {
+                Type::I128 => 0,
+                Type::U64 => 1,
+                Type::U32 => 2,
+            }
+        }
+
+        fn put_key(out: &mut Bytes<u8>, key: &str) -> Option<()> {
+            if !key_ok(key) {
+                return None;
+            }
+            out.push(u8::try_from(key.len()).ok()?);
+            out.extend_from_slice(key.as_bytes());
+            Some(())
+        }
+
+        fn put_cond(out: &mut Bytes<u8>, cond: &Cond, depth: u8) -> Option<()> {
+            if depth >= MAX_DEPTH {
+                return None;
+            }
+            match cond {
+                Cond::Int(value) => {
+                    out.push(0);
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+                Cond::Param(ty, key) => {
+                    out.extend_from_slice(&[1, type_code(*ty)]);
+                    put_key(out, key)?;
+                }
+                Cond::Field(field) => {
+                    if usize::from(*field) >= FIELDS.len() {
+                        return None;
+                    }
+                    out.extend_from_slice(&[2, *field]);
+                }
+                Cond::Compare(op, left, right) => {
+                    if usize::from(*op) >= COMPARISONS.len() {
+                        return None;
+                    }
+                    out.extend_from_slice(&[3, *op]);
+                    put_cond(out, left, depth + 1)?;
+                    put_cond(out, right, depth + 1)?;
+                }
+                Cond::And(left, right) | Cond::Or(left, right) => {
+                    out.push(if matches!(cond, Cond::And(..)) { 4 } else { 5 });
+                    put_cond(out, left, depth + 1)?;
+                    put_cond(out, right, depth + 1)?;
+                }
+            }
+            Some(())
+        }
+
+        /// The steps of the stored form `bytes`, or `None` when the bytes are not exactly a
+        /// plan within the bounds.
+        pub fn decode(bytes: &[u8]) -> Option<Bytes<Step>> {
+            let (&[version, count], mut rest) = bytes.split_first_chunk::<2>()?;
+            if version != VERSION || usize::from(count) > MAX_STEPS {
+                return None;
+            }
+            let mut steps = Bytes::with_capacity(usize::from(count));
+            for _ in 0..count {
+                let step = match take(&mut rest, 1)?[0] {
+                    0 => {
+                        let rule = take(&mut rest, 1)?[0];
+                        if usize::from(rule) >= RULES.len() {
+                            return None;
+                        }
+                        Step::Rule {
+                            rule,
+                            key: get_key(&mut rest)?,
+                        }
+                    }
+                    1 => Step::Read {
+                        ty: get_type(&mut rest)?,
+                        key: get_key(&mut rest)?,
+                    },
+                    2 => Step::Assert(get_cond(&mut rest, 0)?),
+                    _ => return None,
+                };
+                steps.push(step);
+            }
+            rest.is_empty().then_some(steps)
+        }
+
+        fn take<'a>(rest: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+            if rest.len() < len {
+                return None;
+            }
+            let (head, tail) = rest.split_at(len);
+            *rest = tail;
+            Some(head)
+        }
+
+        fn get_key(rest: &mut &[u8]) -> Option<Text> {
+            let len = usize::from(take(rest, 1)?[0]);
+            let key = core::str::from_utf8(take(rest, len)?).ok()?;
+            key_ok(key).then(|| Text::from(key))
+        }
+
+        fn get_type(rest: &mut &[u8]) -> Option<Type> {
+            Some(match take(rest, 1)?[0] {
+                0 => Type::I128,
+                1 => Type::U64,
+                2 => Type::U32,
+                _ => return None,
+            })
+        }
+
+        fn get_cond(rest: &mut &[u8], depth: u8) -> Option<Cond> {
+            if depth >= MAX_DEPTH {
+                return None;
+            }
+            Some(match take(rest, 1)?[0] {
+                0 => Cond::Int(i128::from_le_bytes(take(rest, 16)?.try_into().ok()?)),
+                1 => Cond::Param(get_type(rest)?, get_key(rest)?),
+                2 => {
+                    let field = take(rest, 1)?[0];
+                    if usize::from(field) >= FIELDS.len() {
+                        return None;
+                    }
+                    Cond::Field(field)
+                }
+                3 => {
+                    let op = take(rest, 1)?[0];
+                    if usize::from(op) >= COMPARISONS.len() {
+                        return None;
+                    }
+                    Cond::Compare(
+                        op,
+                        Box::new(get_cond(rest, depth + 1)?),
+                        Box::new(get_cond(rest, depth + 1)?),
+                    )
+                }
+                tag @ (4 | 5) => {
+                    let left = Box::new(get_cond(rest, depth + 1)?);
+                    let right = Box::new(get_cond(rest, depth + 1)?);
+                    if tag == 4 {
+                        Cond::And(left, right)
+                    } else {
+                        Cond::Or(left, right)
+                    }
+                }
+                _ => return None,
+            })
+        }
+
+        /// The owner's param `key` as an integer of `ty`, as `ctx.params[key].ok()` reads it.
+        fn read(ctx: &AllowitContext, ty: Type, key: &str) -> Result<i128> {
+            let AllowitValue::Int(value) = ctx.params[key] else {
+                return Err(AllowitError::InvalidParam);
+            };
+            let fits = match ty {
+                Type::I128 => true,
+                Type::U64 => u64::try_from(value).is_ok(),
+                Type::U32 => u32::try_from(value).is_ok(),
+            };
+            if fits {
+                Ok(value)
+            } else {
+                Err(AllowitError::InvalidParam)
+            }
+        }
+
+        /// A condition's value: an integer, or a truth value.
+        enum Seen {
+            Int(i128),
+            Truth(bool),
+        }
+
+        fn eval(ctx: &AllowitContext, cond: &Cond) -> Result<Seen> {
+            Ok(match cond {
+                Cond::Int(value) => Seen::Int(*value),
+                Cond::Param(ty, key) => Seen::Int(read(ctx, *ty, key)?),
+                Cond::Field(field) => Seen::Int(match field {
+                    0 => ctx.request.amount,
+                    1 => ctx.request.amount_in,
+                    2 => ctx.request.min_out,
+                    _ => ctx.request.spent_units,
+                }),
+                Cond::Compare(op, left, right) => {
+                    let (Seen::Int(left), Seen::Int(right)) = (eval(ctx, left)?, eval(ctx, right)?)
+                    else {
+                        return Err(AllowitError::InvalidParam);
+                    };
+                    Seen::Truth(match op {
+                        0 => left < right,
+                        1 => left <= right,
+                        2 => left > right,
+                        3 => left >= right,
+                        4 => left == right,
+                        _ => left != right,
+                    })
+                }
+                Cond::And(left, right) | Cond::Or(left, right) => {
+                    let and = matches!(cond, Cond::And(..));
+                    let Seen::Truth(first) = eval(ctx, left)? else {
+                        return Err(AllowitError::InvalidParam);
+                    };
+                    // `&&` and `||` read their right side only when the left one leaves the
+                    // answer open, as Rust does.
+                    if first != and {
+                        return Ok(Seen::Truth(first));
+                    }
+                    let Seen::Truth(second) = eval(ctx, right)? else {
+                        return Err(AllowitError::InvalidParam);
+                    };
+                    Seen::Truth(second)
+                }
+            })
+        }
+
+        /// Run `steps` in order on `ctx`. A rule that refuses is the result. A failed read and a
+        /// false assertion refuse too, where the compiled source stops: a read of a key that
+        /// the values lack stops here as it does there, and a false assertion is `Panicked`,
+        /// the evaluator's word for a stop.
+        pub fn run(ctx: &AllowitContext, steps: &[Step]) -> Result {
+            for step in steps {
+                match step {
+                    Step::Rule { rule, key } => {
+                        let value = &ctx.params[key.as_str()];
+                        match rule {
+                            0 => payment_limit(ctx, value).map(drop)?,
+                            1 => lifetime_spending_limit(ctx, value).map(drop)?,
+                            2 => daily_spending_limit(ctx, value).map(drop)?,
+                            3 => daily_volume_limit(ctx, value).map(drop)?,
+                            4 => call_limit(ctx, value).map(drop)?,
+                            5 => destinations(ctx, value).map(drop)?,
+                            6 => tokens(ctx, value).map(drop)?,
+                            7 => expires_at(ctx, value).map(drop)?,
+                            8 => operations(ctx, value).map(drop)?,
+                            _ => return Err(AllowitError::InvalidParam),
+                        }
+                    }
+                    Step::Read { ty, key } => {
+                        read(ctx, *ty, key)?;
+                    }
+                    Step::Assert(cond) => {
+                        if !matches!(eval(ctx, cond)?, Seen::Truth(true)) {
+                            return Err(AllowitError::Panicked);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 pub use solana::*;

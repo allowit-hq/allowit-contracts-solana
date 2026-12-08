@@ -56,6 +56,21 @@ pub fn program_digest(network: &str) -> Result<[u8; 32]> {
 }
 
 /// The vault program that a network of the rail serves.
+/// The shared rules program of custom-policy wallets on Solana Devnet (`programs/check` built
+/// with the feature `rules`, `scripts/build-sbf.sh`): one immutable program for every
+/// custom-policy wallet whose policy has a rules plan.
+pub const RULES_DEVNET: Address = address!("35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx");
+
+/// The shared rules program of custom-policy wallets on `network`.
+pub fn rules_program(network: &str) -> Result<Address> {
+    match network {
+        crate::networks::DEVNET => Ok(RULES_DEVNET),
+        _ => Err(Error::usage(format!(
+            "no rules program is deployed on {network}"
+        ))),
+    }
+}
+
 pub fn program(network: &str) -> Result<Address> {
     match crate::networks::network(network)?.id {
         crate::networks::DEVNET => Ok(DEVNET_PROGRAM),
@@ -206,6 +221,11 @@ pub struct Vault {
     pub owner: Address,
     pub instance: [u8; 32],
     pub mint: Address,
+    /// The shared rules program that a Custom wallet calls when its policy has a rules plan
+    /// ([`crate::custom_plan`]): one program of the network for every such wallet. `None` for a
+    /// Custom wallet whose policy has none, which calls a check program of its own, and for the
+    /// other kinds.
+    pub rules: Option<Address>,
 }
 
 fn w(address: Address) -> AccountMeta {
@@ -255,11 +275,18 @@ impl Vault {
         let digest = hash.finalize();
         digest[..16].iter().map(|b| format!("{b:02x}")).collect()
     }
-    /// The check program of a Custom wallet: the account that the owner creates from its own
-    /// key with [`Self::check_program_seed`] under the upgradeable loader. The owner and the
-    /// policy instance name it, as they name the vault, so an installation names its check
-    /// program before anything is deployed, and nobody else can create an account there.
+    /// The check program of a Custom wallet: the shared rules program of the network when its
+    /// policy has a rules plan ([`Self::rules`]), and otherwise its own program
+    /// ([`Self::own_check_program`]), the account that the owner creates from its own key with
+    /// [`Self::check_program_seed`] under the upgradeable loader. The owner and the policy
+    /// instance name it, as they name the vault, so an installation names its check program
+    /// before anything is deployed, and nobody else can create an account there.
     pub fn check_program(&self) -> Address {
+        self.rules.unwrap_or_else(|| self.own_check_program())
+    }
+    /// The check program of the wallet's own: the account that the owner creates from its own
+    /// key with [`Self::check_program_seed`] under the upgradeable loader.
+    pub fn own_check_program(&self) -> Address {
         Address::create_with_seed(&self.owner, &self.check_program_seed(), &UPGRADEABLE_LOADER)
             .expect("a 32-character seed and the loader are valid")
     }
@@ -360,6 +387,22 @@ impl Vault {
     /// the owner's signature of the commit is for exactly the values of the id. The owner
     /// funds the check state for its size before this instruction in the same transaction.
     /// `created` is the slot of the vault's creation: only a staging of that creation commits.
+    /// The owner closes the check state and the staging account of a Custom wallet: their
+    /// deposits return to the owner. The program reads the owner from the vault's state, so the
+    /// close comes before the vault's own close, in the same transaction. A wallet's check is
+    /// refused after it, until the owner writes values again.
+    pub fn close_check_values(&self) -> Instruction {
+        Instruction::new_with_bytes(
+            self.check_program(),
+            &[CLOSE_CHECK_VALUES],
+            vec![
+                r(self.state()),
+                ws(self.owner),
+                w(self.check_state()),
+                w(self.check_staging()),
+            ],
+        )
+    }
     pub fn commit_check_values(&self, created: u64, id: &[u8; 32]) -> Instruction {
         let mut data = vec![COMMIT_CHECK_VALUES];
         data.extend_from_slice(&created.to_le_bytes());
@@ -616,6 +659,9 @@ pub const SET_CHECK_VALUES: u8 = 0;
 pub const STAGE_CHECK_VALUES: u8 = 1;
 /// The first byte of the owner's instruction that commits the staged values.
 pub const COMMIT_CHECK_VALUES: u8 = 2;
+/// The first byte of the owner's instruction that closes a check state and its staging account.
+/// Not 3: a check starts with the vault's ABI byte, 3.
+pub const CLOSE_CHECK_VALUES: u8 = 4;
 /// The seed of a wallet's staging account, after the vault state's address.
 pub const CHECK_STAGING_SEED: &[u8] = b"staging";
 /// The bytes of a staging account before the values: the slot of the vault's creation as
@@ -1091,6 +1137,7 @@ mod tests {
             owner: Address::new_from_array([owner; 32]),
             instance: [instance; 32],
             mint: Address::new_from_array([3; 32]),
+            rules: None,
         };
         let own = vault(1, 5);
         assert_eq!(own.check_program_seed().len(), 32);
@@ -1114,6 +1161,7 @@ mod tests {
             owner: key(11),
             instance: [18; 32],
             mint: key(14),
+            rules: None,
         }
     }
 

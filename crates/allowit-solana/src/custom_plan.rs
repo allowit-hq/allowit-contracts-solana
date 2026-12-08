@@ -1,0 +1,869 @@
+//! The rules plan of a custom-policy wallet: the on-chain part of the owner's policy source as
+//! an ordered list of canonical rules, each on the owner's param of its key, which the shared
+//! rules program runs (`programs/check` with the feature `rules`).
+//!
+//! The plan is a pure function of the source bytes: Core derives the on-chain part
+//! ([`crate::custom_build::onchain_part`]), and this module reads that part. So every client and
+//! the server get the same plan from the same source, and the owner signs the plan that they
+//! review. A source whose on-chain part a plan cannot express has no plan
+//! ([`PlanRefusal`]): its wallet takes a check program of its own, or none.
+//!
+//! What a plan expresses, for the operations that a wallet of this rail executes (a transfer):
+//!
+//! - a statement `allowit::<rule>(ctx, &ctx.params[KEY])?;`, with or without `.ok()` after the
+//!   read, as a step. `KEY` is a string literal, a constant of `allowit` that names a canonical
+//!   param, or a constant of the source whose value is a string literal. The same call as the
+//!   value of a `let` is a step as well;
+//! - a `match` on the name that `allowit::operations` gave: the statements of its `"transfer"`
+//!   arm, as if they stood in its place. The other arms never run on this rail, whose vault
+//!   executes transfers only;
+//! - `let NAME: T = ctx.params[KEY].ok();` with `T` one of `i128`, `u64` and `u32`, as a typed
+//!   read, which stops where the compiled read stops;
+//! - `assert!(CONDITION);` over such names, integer literals and the request's `amount`,
+//!   `amount_in`, `min_out` and `spent_units`: comparisons joined by `&&` and `||`, in
+//!   parentheses as needed;
+//! - the final `Ok(())`.
+//!
+//! Anything else has no plan: another statement, the policy's own state, arithmetic, a local
+//! function, a `match` without a `"transfer"` arm, a branch on anything but the operation, a
+//! name that a rule's result binds in a condition. The plan then never runs where the compiled source would have
+//! allowed or refused otherwise: for a transfer, the steps are exactly the statements that the
+//! compiled source runs, in its order, on the same values.
+use crate::custom_build::onchain_part;
+use allowit_core::vendor::error::{Error, Result};
+use std::collections::BTreeMap;
+use syn::punctuated::Punctuated;
+use syn::{
+    Arm, BinOp, Block, Expr, ExprCall, ExprIndex, ExprMatch, Item, Lit, Pat, Stmt, Token,
+    Type as SynType, UnOp,
+};
+
+/// The version of a plan's stored form.
+pub const VERSION: u8 = 1;
+/// The most steps of one plan, as the rules program reads them.
+pub const MAX_STEPS: usize = 32;
+/// The canonical rules that a plan runs, by their index in the stored form: the order of
+/// `allowit::plan::RULES` of the rail's on-chain binding.
+pub const RULES: [&str; 9] = [
+    "payment_limit",
+    "lifetime_spending_limit",
+    "daily_spending_limit",
+    "daily_volume_limit",
+    "call_limit",
+    "destinations",
+    "tokens",
+    "expires_at",
+    "operations",
+];
+/// The canonical params that a source names by a constant of `allowit`, with their keys.
+const CANONICAL_KEYS: [(&str, &str); 9] = [
+    ("PAYMENT_LIMIT", "payment_limit"),
+    ("LIFETIME_SPENDING_LIMIT", "lifetime_spending_limit"),
+    ("DAILY_SPENDING_LIMIT", "daily_spending_limit"),
+    ("DAILY_VOLUME_LIMIT", "daily_volume_limit"),
+    ("CALL_LIMIT", "call_limit"),
+    ("DESTINATIONS", "destinations"),
+    ("TOKENS", "tokens"),
+    ("EXPIRES_AT", "expires_at"),
+    ("OPERATIONS", "operations"),
+];
+/// The one operation that a wallet of this rail executes.
+const TRANSFER: &str = "transfer";
+/// The integer fields of the request that a condition reads, by their index in the stored form.
+pub const FIELDS: [&str; 4] = ["amount", "amount_in", "min_out", "spent_units"];
+/// The comparisons of a condition, by their index in the stored form.
+pub const COMPARISONS: [&str; 6] = ["<", "<=", ">", ">=", "==", "!="];
+/// The most nested conditions of one assertion.
+pub const MAX_DEPTH: u8 = 8;
+
+/// The integer type of a param read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Type {
+    I128,
+    U64,
+    U32,
+}
+
+/// A condition of an assertion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cond {
+    Int(i128),
+    Param(Type, String),
+    Field(&'static str),
+    Compare(&'static str, Box<Cond>, Box<Cond>),
+    And(Box<Cond>, Box<Cond>),
+    Or(Box<Cond>, Box<Cond>),
+}
+
+/// One step of a plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The canonical rule `rule` on the owner's param `key`.
+    Rule { rule: &'static str, key: String },
+    /// A read of the owner's param `key` as an integer of `ty`.
+    Read { ty: Type, key: String },
+    /// An assertion.
+    Assert(Cond),
+}
+
+/// Why a source has no plan, in the owner's words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanRefusal(pub String);
+
+/// The plan of `source`: `Ok(Ok(steps))` when the shared rules program can run its on-chain
+/// part, `Ok(Err(why))` when it cannot, and an error for a source that no custom-policy wallet
+/// of this rail holds.
+pub fn plan(source: &str) -> Result<std::result::Result<Vec<Step>, PlanRefusal>> {
+    let part = onchain_part(source)?;
+    Ok(plan_of_part(&part))
+}
+
+/// Whether `source` has a plan: a custom-policy wallet of it calls the shared rules program.
+pub fn has_plan(source: &str) -> bool {
+    matches!(plan(source), Ok(Ok(_)))
+}
+
+/// The plan of `part`, the on-chain part that Core derived from a source.
+pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
+    let refuse = |why: &str| PlanRefusal(why.to_owned());
+    let file = syn::parse_file(part).map_err(|_| refuse("the on-chain part does not parse"))?;
+    let mut constants = BTreeMap::new();
+    let mut execute = None;
+    for item in &file.items {
+        match item {
+            Item::Use(_) => {}
+            Item::Const(item) => {
+                let Expr::Lit(lit) = &*item.expr else {
+                    return Err(refuse("a constant of the source is not a text"));
+                };
+                let Lit::Str(text) = &lit.lit else {
+                    return Err(refuse("a constant of the source is not a text"));
+                };
+                constants.insert(item.ident.to_string(), text.value());
+            }
+            Item::Fn(function) if function.sig.ident == "execute" => {
+                execute = Some(&function.block);
+            }
+            _ => return Err(refuse("the on-chain part has an item other than constants")),
+        }
+    }
+    let execute = execute.ok_or_else(|| refuse("the on-chain part has no `execute`"))?;
+    let mut reader = Reader {
+        constants,
+        operation: None,
+        reads: BTreeMap::new(),
+        steps: Vec::new(),
+    };
+    reader.block(execute, true)?;
+    if reader.steps.len() > MAX_STEPS {
+        return Err(refuse("the on-chain part has more rules than a plan holds"));
+    }
+    Ok(reader.steps)
+}
+
+struct Reader {
+    constants: BTreeMap<String, String>,
+    /// The name that `allowit::operations` gave.
+    operation: Option<String>,
+    /// The names that a typed read of a param bound, with the read.
+    reads: BTreeMap<String, (Type, String)>,
+    steps: Vec<Step>,
+}
+
+impl Reader {
+    /// The statements of `block`. `last` is whether the block is `execute`'s own, which ends
+    /// with `Ok(())`.
+    fn block(&mut self, block: &Block, last: bool) -> std::result::Result<(), PlanRefusal> {
+        let refuse = |why: &str| Err(PlanRefusal(why.to_owned()));
+        let count = block.stmts.len();
+        for (at, stmt) in block.stmts.iter().enumerate() {
+            let end = at + 1 == count;
+            match stmt {
+                Stmt::Expr(expr, None) if end && last => {
+                    if !is_ok_unit(expr) {
+                        return refuse("`execute` does not end with `Ok(())`");
+                    }
+                }
+                Stmt::Expr(Expr::Try(tried), Some(_)) => {
+                    let step = self.rule(&tried.expr)?;
+                    self.steps.push(step);
+                }
+                Stmt::Macro(mac) if mac.mac.path.is_ident("assert") => {
+                    let args = mac
+                        .mac
+                        .parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+                        .map_err(|_| PlanRefusal("an assertion that does not parse".to_owned()))?;
+                    let Some(condition) = args.first() else {
+                        return refuse("an assertion without a condition");
+                    };
+                    // A message after the condition is the text of the stop, which a plan does
+                    // not keep.
+                    if args.len() > 2
+                        || args.iter().skip(1).any(
+                            |arg| !matches!(arg, Expr::Lit(lit) if matches!(lit.lit, Lit::Str(_))),
+                        )
+                    {
+                        return refuse("an assertion with a formatted message");
+                    }
+                    let cond = self.truth(condition, 0)?;
+                    self.steps.push(Step::Assert(cond));
+                }
+                Stmt::Expr(Expr::Match(matched), _) => self.operation_match(matched)?,
+                Stmt::Local(local) => {
+                    let Some(init) = &local.init else {
+                        return refuse("a `let` without a value");
+                    };
+                    if init.diverge.is_some() {
+                        return refuse("a `let ... else`");
+                    }
+                    if let Pat::Type(typed) = &local.pat {
+                        let Pat::Ident(name) = &*typed.pat else {
+                            return refuse("a param read bound by a pattern");
+                        };
+                        if name.mutability.is_some() || name.by_ref.is_some() {
+                            return refuse("a param read bound to a mutable name");
+                        }
+                        let ty = integer_type(&typed.ty).ok_or_else(|| {
+                            PlanRefusal("a param read of another type than an integer".to_owned())
+                        })?;
+                        let key = self.typed_read(&init.expr)?;
+                        self.reads.insert(name.ident.to_string(), (ty, key.clone()));
+                        self.steps.push(Step::Read { ty, key });
+                        continue;
+                    }
+                    let Expr::Try(tried) = &*init.expr else {
+                        return refuse("a `let` that is not the result of a canonical rule");
+                    };
+                    let step = self.rule(&tried.expr)?;
+                    if matches!(
+                        step,
+                        Step::Rule {
+                            rule: "operations",
+                            ..
+                        }
+                    ) {
+                        let Pat::Ident(name) = &local.pat else {
+                            return refuse("the operation is bound by a pattern");
+                        };
+                        self.operation = Some(name.ident.to_string());
+                    }
+                    self.steps.push(step);
+                }
+                _ => return refuse("a statement other than a canonical rule"),
+            }
+        }
+        if last && count == 0 {
+            return refuse("`execute` does not end with `Ok(())`");
+        }
+        Ok(())
+    }
+
+    /// A call `allowit::<rule>(ctx, &ctx.params[KEY])`, with or without `.ok()` after the read.
+    fn rule(&self, expr: &Expr) -> std::result::Result<Step, PlanRefusal> {
+        let refuse = |why: &str| PlanRefusal(why.to_owned());
+        let Expr::Call(ExprCall { func, args, .. }) = expr else {
+            return Err(refuse("a call other than a canonical rule"));
+        };
+        let Expr::Path(path) = &**func else {
+            return Err(refuse("a call other than a canonical rule"));
+        };
+        let segments: Vec<String> = path
+            .path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        let generic = path
+            .path
+            .segments
+            .iter()
+            .any(|segment| !segment.arguments.is_none());
+        let rule = match segments.as_slice() {
+            [namespace, name] if namespace == "allowit" && !generic => RULES
+                .iter()
+                .find(|rule| *rule == name)
+                .copied()
+                .ok_or_else(|| refuse("a call of `allowit` that is not a canonical rule"))?,
+            _ => return Err(refuse("a call other than a canonical rule")),
+        };
+        let [ctx, value] = [args.first(), args.get(1)];
+        if args.len() != 2 || !is_name(ctx.expect("two args"), "ctx") {
+            return Err(refuse("a canonical rule called on other arguments"));
+        }
+        let Some(Expr::Reference(reference)) = value else {
+            return Err(refuse("a canonical rule on another value than a param"));
+        };
+        if reference.mutability.is_some() {
+            return Err(refuse("a canonical rule on another value than a param"));
+        }
+        let read = match &*reference.expr {
+            Expr::MethodCall(call) if call.method == "ok" && call.args.is_empty() => {
+                &*call.receiver
+            }
+            other => other,
+        };
+        let Expr::Index(ExprIndex {
+            expr: of, index, ..
+        }) = read
+        else {
+            return Err(refuse("a canonical rule on another value than a param"));
+        };
+        let Expr::Field(field) = &**of else {
+            return Err(refuse("a canonical rule on another value than a param"));
+        };
+        if !is_name(&field.base, "ctx")
+            || !matches!(&field.member, syn::Member::Named(name) if name == "params")
+        {
+            return Err(refuse("a canonical rule on another value than a param"));
+        }
+        Ok(Step::Rule {
+            rule,
+            key: self.key(index)?,
+        })
+    }
+
+    /// The key of `ctx.params[KEY].ok()`.
+    fn typed_read(&self, expr: &Expr) -> std::result::Result<String, PlanRefusal> {
+        let refuse = || PlanRefusal("a `let` that reads something other than a param".to_owned());
+        let Expr::MethodCall(call) = expr else {
+            return Err(refuse());
+        };
+        if call.method != "ok" || !call.args.is_empty() || call.turbofish.is_some() {
+            return Err(refuse());
+        }
+        let Expr::Index(ExprIndex {
+            expr: of, index, ..
+        }) = &*call.receiver
+        else {
+            return Err(refuse());
+        };
+        match &**of {
+            Expr::Field(field)
+                if is_name(&field.base, "ctx")
+                    && matches!(&field.member, syn::Member::Named(name) if name == "params") =>
+            {
+                self.key(index)
+            }
+            _ => Err(refuse()),
+        }
+    }
+
+    /// A condition that is a truth value.
+    fn truth(&self, expr: &Expr, depth: u8) -> std::result::Result<Cond, PlanRefusal> {
+        let refuse = |why: &str| Err(PlanRefusal(why.to_owned()));
+        if depth >= MAX_DEPTH {
+            return refuse("an assertion nested too deep");
+        }
+        match expr {
+            Expr::Paren(inner) => self.truth(&inner.expr, depth),
+            Expr::Binary(binary) => {
+                let (left, right) = (&*binary.left, &*binary.right);
+                match &binary.op {
+                    BinOp::And(_) => Ok(Cond::And(
+                        Box::new(self.truth(left, depth + 1)?),
+                        Box::new(self.truth(right, depth + 1)?),
+                    )),
+                    BinOp::Or(_) => Ok(Cond::Or(
+                        Box::new(self.truth(left, depth + 1)?),
+                        Box::new(self.truth(right, depth + 1)?),
+                    )),
+                    op => {
+                        let op = match op {
+                            BinOp::Lt(_) => "<",
+                            BinOp::Le(_) => "<=",
+                            BinOp::Gt(_) => ">",
+                            BinOp::Ge(_) => ">=",
+                            BinOp::Eq(_) => "==",
+                            BinOp::Ne(_) => "!=",
+                            _ => return refuse("an assertion with arithmetic"),
+                        };
+                        Ok(Cond::Compare(
+                            op,
+                            Box::new(self.integer(left, depth + 1)?),
+                            Box::new(self.integer(right, depth + 1)?),
+                        ))
+                    }
+                }
+            }
+            _ => refuse("an assertion that is not a comparison"),
+        }
+    }
+
+    /// A condition that is an integer: a literal, a name of a typed read, or a field of the
+    /// request.
+    fn integer(&self, expr: &Expr, depth: u8) -> std::result::Result<Cond, PlanRefusal> {
+        let refuse = |why: &str| Err(PlanRefusal(why.to_owned()));
+        if depth >= MAX_DEPTH {
+            return refuse("an assertion nested too deep");
+        }
+        match expr {
+            Expr::Paren(inner) => self.integer(&inner.expr, depth),
+            Expr::Lit(lit) => match &lit.lit {
+                Lit::Int(int) => int
+                    .base10_parse::<i128>()
+                    .map(Cond::Int)
+                    .or_else(|_| refuse("an integer out of range")),
+                _ => refuse("a literal that is not an integer"),
+            },
+            Expr::Unary(unary) if matches!(unary.op, UnOp::Neg(_)) => match &*unary.expr {
+                Expr::Lit(lit) => match &lit.lit {
+                    Lit::Int(int) => int
+                        .base10_parse::<i128>()
+                        .ok()
+                        .and_then(i128::checked_neg)
+                        .map(Cond::Int)
+                        .ok_or_else(|| PlanRefusal("an integer out of range".to_owned())),
+                    _ => refuse("a literal that is not an integer"),
+                },
+                _ => refuse("an assertion with arithmetic"),
+            },
+            Expr::Path(path) if path.qself.is_none() && path.path.get_ident().is_some() => {
+                let name = path.path.get_ident().expect("an ident").to_string();
+                self.reads
+                    .get(&name)
+                    .map(|(ty, key)| Cond::Param(*ty, key.clone()))
+                    .ok_or_else(|| {
+                        PlanRefusal("a condition on a name that is not a param read".to_owned())
+                    })
+            }
+            Expr::Field(field) => {
+                let Expr::Field(request) = &*field.base else {
+                    return refuse("a condition on another value than the request's amounts");
+                };
+                let named = |member: &syn::Member, name: &str| matches!(member, syn::Member::Named(ident) if ident == name);
+                if !is_name(&request.base, "ctx") || !named(&request.member, "request") {
+                    return refuse("a condition on another value than the request's amounts");
+                }
+                FIELDS
+                    .iter()
+                    .find(|field_name| named(&field.member, field_name))
+                    .map(|field_name| Cond::Field(field_name))
+                    .ok_or_else(|| {
+                        PlanRefusal("a condition on another field of the request".to_owned())
+                    })
+            }
+            _ => refuse("a condition on another value than a param, an integer or the request"),
+        }
+    }
+
+    /// The key of a param read: a text, a constant of the source, or a canonical constant of
+    /// `allowit`.
+    fn key(&self, index: &Expr) -> std::result::Result<String, PlanRefusal> {
+        let refuse = || PlanRefusal("a param read by a key that is not a fixed text".to_owned());
+        match index {
+            Expr::Lit(lit) => match &lit.lit {
+                Lit::Str(text) => Ok(text.value()),
+                _ => Err(refuse()),
+            },
+            Expr::Path(path) => {
+                let segments: Vec<String> = path
+                    .path
+                    .segments
+                    .iter()
+                    .map(|segment| segment.ident.to_string())
+                    .collect();
+                match segments.as_slice() {
+                    [name] => self.constants.get(name).cloned().ok_or_else(refuse),
+                    [namespace, name] if namespace == "allowit" => CANONICAL_KEYS
+                        .iter()
+                        .find(|(constant, _)| constant == name)
+                        .map(|(_, key)| (*key).to_owned())
+                        .ok_or_else(refuse),
+                    _ => Err(refuse()),
+                }
+            }
+            _ => Err(refuse()),
+        }
+    }
+
+    /// A `match` on the operation: the statements of its `"transfer"` arm.
+    fn operation_match(&mut self, matched: &ExprMatch) -> std::result::Result<(), PlanRefusal> {
+        let refuse = |why: &str| Err(PlanRefusal(why.to_owned()));
+        let Some(operation) = &self.operation else {
+            return refuse("a `match` before the operation is known");
+        };
+        if !is_name(&matched.expr, operation) {
+            return refuse("a `match` on another value than the operation");
+        }
+        let arm = matched
+            .arms
+            .iter()
+            .find(|arm| arm.guard.is_none() && pattern_names(&arm.pat, TRANSFER));
+        let Some(Arm { body, .. }) = arm else {
+            return refuse("the policy has no rules for a transfer");
+        };
+        match &**body {
+            Expr::Block(block) => self.block(&block.block, false),
+            _ => refuse("the transfer arm is not a block"),
+        }
+    }
+}
+
+/// The integer type that a typed read names.
+fn integer_type(ty: &SynType) -> Option<Type> {
+    let SynType::Path(path) = ty else {
+        return None;
+    };
+    match path.path.get_ident()?.to_string().as_str() {
+        "i128" => Some(Type::I128),
+        "u64" => Some(Type::U64),
+        "u32" => Some(Type::U32),
+        _ => None,
+    }
+}
+
+/// Whether `pattern` matches the text `name`: the literal, or an alternative that holds it.
+fn pattern_names(pattern: &Pat, name: &str) -> bool {
+    match pattern {
+        Pat::Lit(lit) => matches!(&lit.lit, Lit::Str(text) if text.value() == name),
+        Pat::Or(or) => or.cases.iter().any(|case| pattern_names(case, name)),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is the plain name `name`.
+fn is_name(expr: &Expr, name: &str) -> bool {
+    matches!(expr, Expr::Path(path) if path.qself.is_none() && path.path.is_ident(name))
+}
+
+/// Whether `expr` is `Ok(())`.
+fn is_ok_unit(expr: &Expr) -> bool {
+    let Expr::Call(call) = expr else {
+        return false;
+    };
+    is_name(&call.func, "Ok")
+        && call.args.len() == 1
+        && matches!(&call.args[0], Expr::Tuple(tuple) if tuple.elems.is_empty())
+}
+
+/// The stored form of `steps`, as the rules program reads it (`allowit::plan` of the rail's
+/// on-chain binding): `VERSION: u8`, `count: u8`, then each step as a tag and its body.
+pub fn encode(steps: &[Step]) -> Result<Vec<u8>> {
+    if steps.len() > MAX_STEPS {
+        return Err(Error::usage("The rules plan has too many steps"));
+    }
+    let mut out = vec![VERSION, steps.len() as u8];
+    for step in steps {
+        match step {
+            Step::Rule { rule, key } => {
+                let rule = RULES
+                    .iter()
+                    .position(|known| known == rule)
+                    .ok_or_else(|| Error::usage("The rules plan names an unknown rule"))?;
+                out.extend_from_slice(&[0, rule as u8]);
+                put_key(&mut out, key)?;
+            }
+            Step::Read { ty, key } => {
+                out.extend_from_slice(&[1, type_code(*ty)]);
+                put_key(&mut out, key)?;
+            }
+            Step::Assert(cond) => {
+                out.push(2);
+                put_cond(&mut out, cond, 0)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn type_code(ty: Type) -> u8 {
+    match ty {
+        Type::I128 => 0,
+        Type::U64 => 1,
+        Type::U32 => 2,
+    }
+}
+
+fn put_key(out: &mut Vec<u8>, key: &str) -> Result<()> {
+    let len =
+        u8::try_from(key.len()).map_err(|_| Error::usage("A key of the rules plan is too long"))?;
+    out.push(len);
+    out.extend_from_slice(key.as_bytes());
+    Ok(())
+}
+
+fn put_cond(out: &mut Vec<u8>, cond: &Cond, depth: u8) -> Result<()> {
+    if depth >= MAX_DEPTH {
+        return Err(Error::usage(
+            "An assertion of the rules plan is nested too deep",
+        ));
+    }
+    let index = |list: &[&str], name: &str| {
+        list.iter()
+            .position(|known| *known == name)
+            .map(|at| at as u8)
+    };
+    match cond {
+        Cond::Int(value) => {
+            out.push(0);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        Cond::Param(ty, key) => {
+            out.extend_from_slice(&[1, type_code(*ty)]);
+            put_key(out, key)?;
+        }
+        Cond::Field(field) => {
+            let at =
+                index(&FIELDS, field).ok_or_else(|| Error::usage("An unknown request field"))?;
+            out.extend_from_slice(&[2, at]);
+        }
+        Cond::Compare(op, left, right) => {
+            let at =
+                index(&COMPARISONS, op).ok_or_else(|| Error::usage("An unknown comparison"))?;
+            out.extend_from_slice(&[3, at]);
+            put_cond(out, left, depth + 1)?;
+            put_cond(out, right, depth + 1)?;
+        }
+        Cond::And(left, right) | Cond::Or(left, right) => {
+            out.push(if matches!(cond, Cond::And(..)) { 4 } else { 5 });
+            put_cond(out, left, depth + 1)?;
+            put_cond(out, right, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// The values blob that the owner writes to the check state of a wallet of the shared rules
+/// program: `plan length: u16`, the plan's stored form, then the stored values
+/// ([`crate::vault::check_values`]).
+pub fn values_blob(steps: &[Step], values: &[u8]) -> Result<Vec<u8>> {
+    let plan = encode(steps)?;
+    let len = u16::try_from(plan.len()).expect("a plan of at most 32 short steps");
+    let mut out = len.to_le_bytes().to_vec();
+    out.extend_from_slice(&plan);
+    out.extend_from_slice(values);
+    Ok(out)
+}
+
+/// The keys of the owner's params that `steps` read, which the values must hold: a step whose
+/// key the values lack stops every payment.
+pub fn missing_keys<'a>(steps: &'a [Step], keys: &[&str]) -> Vec<&'a str> {
+    fn cond_keys<'a>(cond: &'a Cond, out: &mut Vec<&'a str>) {
+        match cond {
+            Cond::Param(_, key) => out.push(key),
+            Cond::Compare(_, left, right) | Cond::And(left, right) | Cond::Or(left, right) => {
+                cond_keys(left, out);
+                cond_keys(right, out);
+            }
+            Cond::Int(_) | Cond::Field(_) => {}
+        }
+    }
+    let mut read = Vec::new();
+    for step in steps {
+        match step {
+            Step::Rule { key, .. } | Step::Read { key, .. } => read.push(key.as_str()),
+            Step::Assert(cond) => cond_keys(cond, &mut read),
+        }
+    }
+    let mut missing = Vec::new();
+    for key in read {
+        if !keys.contains(&key) && !missing.contains(&key) {
+            missing.push(key);
+        }
+    }
+    missing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAPER: &str = include_str!("../tests/fixtures/sample-mandate.rs");
+    const STATEFUL: &str = include_str!("../../../programs/check/policy/policy.rs");
+
+    fn rule(rule: &'static str, key: &str) -> Step {
+        Step::Rule {
+            rule,
+            key: key.to_owned(),
+        }
+    }
+    fn param(ty: Type, key: &str) -> Box<Cond> {
+        Box::new(Cond::Param(ty, key.to_owned()))
+    }
+
+    /// The white paper's sample: the on-chain part branches on the operation, and a transfer
+    /// runs the shared checks and the rules of its own arm, on keys of the source's constants;
+    /// then the reads and the assertion on the owner's decision thresholds.
+    #[test]
+    fn the_papers_sample_has_a_plan_of_its_transfer_checks() {
+        let steps = plan(PAPER).unwrap().unwrap();
+        assert_eq!(
+            steps,
+            [
+                rule("operations", "operations"),
+                rule("tokens", "tokens"),
+                rule("expires_at", "expires_at"),
+                rule("lifetime_spending_limit", "lifetime_spending_limit"),
+                rule("daily_spending_limit", "daily_spending_limit"),
+                rule("daily_volume_limit", "daily_volume_limit"),
+                rule("destinations", "evidence_sellers"),
+                rule("payment_limit", "report_limit"),
+                Step::Read {
+                    ty: Type::U32,
+                    key: "deny_below".into()
+                },
+                Step::Read {
+                    ty: Type::U32,
+                    key: "allow_above".into()
+                },
+                Step::Assert(Cond::And(
+                    Box::new(Cond::Compare(
+                        "<=",
+                        param(Type::U32, "deny_below"),
+                        param(Type::U32, "allow_above")
+                    )),
+                    Box::new(Cond::Compare(
+                        "<=",
+                        param(Type::U32, "allow_above"),
+                        Box::new(Cond::Int(10_000))
+                    )),
+                )),
+            ]
+        );
+    }
+
+    /// A source that keeps state of its own, or computes, has no plan.
+    #[test]
+    fn a_source_with_its_own_state_or_arithmetic_has_no_plan() {
+        let refused = plan(STATEFUL).unwrap().unwrap_err();
+        assert!(!refused.0.is_empty());
+        let compare = "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    let cap: i128 = ctx.params[\"cap\"].ok();\n    if ctx.request.amount > cap {\n        return Err(AllowitError::PaymentLimitExceeded);\n    }\n    Ok(())\n}\n";
+        assert!(plan_of_part(compare).is_err());
+    }
+
+    /// Every form that a plan expresses, and those that it does not.
+    #[test]
+    fn the_forms_of_a_rule_a_read_and_an_assertion() {
+        let source = |body: &str| {
+            format!(
+                "use allowit::prelude::*;\nconst SELLERS: &str = \"sellers\";\npub fn execute(ctx: &AllowitContext) -> allowit::Result {{\n{body}\n    Ok(())\n}}\n"
+            )
+        };
+        let steps = plan_of_part(&source(
+            "    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])?;\n    allowit::destinations(ctx, &ctx.params[SELLERS].ok())?;\n    let left = allowit::call_limit(ctx, &ctx.params[\"calls\"])?;\n    let floor: u64 = ctx.params[\"floor\"].ok();\n    assert!(ctx.request.amount >= floor || (floor == 0 && ctx.request.min_out > -1), \"too small\");",
+        ))
+        .unwrap();
+        assert_eq!(
+            steps[..4],
+            [
+                rule("payment_limit", "payment_limit"),
+                rule("destinations", "sellers"),
+                rule("call_limit", "calls"),
+                Step::Read {
+                    ty: Type::U64,
+                    key: "floor".into()
+                },
+            ]
+        );
+        assert_eq!(
+            steps[4],
+            Step::Assert(Cond::Or(
+                Box::new(Cond::Compare(
+                    ">=",
+                    Box::new(Cond::Field("amount")),
+                    param(Type::U64, "floor")
+                )),
+                Box::new(Cond::And(
+                    Box::new(Cond::Compare(
+                        "==",
+                        param(Type::U64, "floor"),
+                        Box::new(Cond::Int(0))
+                    )),
+                    Box::new(Cond::Compare(
+                        ">",
+                        Box::new(Cond::Field("min_out")),
+                        Box::new(Cond::Int(-1))
+                    )),
+                )),
+            ))
+        );
+        for body in [
+            // Another value than a param, a key that is not fixed, another call.
+            "    allowit::payment_limit(ctx, &AllowitValue::Int(5))?;",
+            "    let key = \"cap\";\n    allowit::payment_limit(ctx, &ctx.params[key])?;",
+            "    allowit::set_state(ctx, \"n\", 1)?;",
+            "    allowit::payment_limit::<>(ctx, &ctx.params[\"cap\"])?;",
+            // A branch on anything but the operation, and no rules for a transfer.
+            "    if ctx.request.amount > 5 { return Err(AllowitError::PaymentLimitExceeded); }",
+            "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;\n    match op { \"swap\" => {} _ => return Err(AllowitError::OperationNotAllowed) }",
+            // Arithmetic, a rule's result, another type, a formatted message, another field.
+            "    let a: i128 = ctx.params[\"a\"].ok();\n    assert!(a + 1 > 2);",
+            "    let left = allowit::call_limit(ctx, &ctx.params[\"calls\"])?;\n    assert!(left > 0);",
+            "    let a: bool = ctx.params[\"a\"].ok();",
+            "    let a: i128 = ctx.params[\"a\"].ok();\n    assert!(a > 0, \"{}\", a);",
+            "    assert!(ctx.request.gas_units > 0);",
+        ] {
+            assert!(plan_of_part(&source(body)).is_err(), "{body}");
+        }
+        // An alternative that holds the transfer is its arm.
+        let steps = plan_of_part(&source(
+            "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;\n    match op { \"transfer\" | \"swap\" => { allowit::tokens(ctx, &ctx.params[allowit::TOKENS])?; } _ => return Err(AllowitError::OperationNotAllowed) }",
+        ))
+        .unwrap();
+        assert_eq!(steps[1], rule("tokens", "tokens"));
+    }
+
+    fn onchain(step: &Step) -> allowit_onchain::plan::Step {
+        use allowit_onchain::plan as p;
+        fn ty(ty: Type) -> p::Type {
+            match ty {
+                Type::I128 => p::Type::I128,
+                Type::U64 => p::Type::U64,
+                Type::U32 => p::Type::U32,
+            }
+        }
+        fn cond(of: &Cond) -> p::Cond {
+            let at = |list: &[&str], name: &str| {
+                list.iter().position(|known| *known == name).unwrap() as u8
+            };
+            match of {
+                Cond::Int(value) => p::Cond::Int(*value),
+                Cond::Param(t, key) => p::Cond::Param(ty(*t), key.clone()),
+                Cond::Field(field) => p::Cond::Field(at(&FIELDS, field)),
+                Cond::Compare(op, l, r) => {
+                    p::Cond::Compare(at(&COMPARISONS, op), Box::new(cond(l)), Box::new(cond(r)))
+                }
+                Cond::And(l, r) => p::Cond::And(Box::new(cond(l)), Box::new(cond(r))),
+                Cond::Or(l, r) => p::Cond::Or(Box::new(cond(l)), Box::new(cond(r))),
+            }
+        }
+        match step {
+            Step::Rule { rule, key } => p::Step::Rule {
+                rule: p::rule_index(rule).unwrap(),
+                key: key.clone(),
+            },
+            Step::Read { ty: t, key } => p::Step::Read {
+                ty: ty(*t),
+                key: key.clone(),
+            },
+            Step::Assert(c) => p::Step::Assert(cond(c)),
+        }
+    }
+
+    /// The rail's stored form of a plan is the on-chain binding's, byte for byte.
+    #[test]
+    fn the_stored_form_is_the_programs() {
+        let steps = plan(PAPER).unwrap().unwrap();
+        let ours = encode(&steps).unwrap();
+        let theirs: Vec<_> = steps.iter().map(onchain).collect();
+        assert_eq!(allowit_onchain::plan::encode(&theirs).unwrap(), ours);
+        assert_eq!(allowit_onchain::plan::decode(&ours).unwrap(), theirs);
+        assert_eq!(RULES, allowit_onchain::plan::RULES);
+        assert_eq!(FIELDS, allowit_onchain::plan::FIELDS);
+        assert_eq!(COMPARISONS, allowit_onchain::plan::COMPARISONS);
+        let blob = values_blob(&steps, &[0, 0]).unwrap();
+        assert_eq!(&blob[2..2 + ours.len()], &ours[..]);
+        assert_eq!(
+            missing_keys(&steps, &["operations", "tokens", "allow_above"]),
+            [
+                "expires_at",
+                "lifetime_spending_limit",
+                "daily_spending_limit",
+                "daily_volume_limit",
+                "evidence_sellers",
+                "report_limit",
+                "deny_below"
+            ]
+        );
+    }
+}

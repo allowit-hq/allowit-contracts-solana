@@ -360,7 +360,7 @@ impl Runtime {
             None => Err(Error::usage(
                 "The owner has not written the wallet's values to the ledger yet: the wallet pays nothing before that",
             )),
-            Some(held) if held != vault::check_values(&config.params)? => Err(Error::config(
+            Some(held) if held != config.check_values()? => Err(Error::config(
                 "The wallet's values on the ledger are not the values that the installation names",
             )),
             Some(_) => Ok(()),
@@ -395,10 +395,7 @@ impl Runtime {
         }
         // Values that the check state cannot hold are refused before the first transaction:
         // that one deploys the program and funds the vault, and the values come after it.
-        vault::check_state_len(
-            &config.policy_source,
-            vault::check_values(&config.params)?.len(),
-        )?;
+        vault::check_state_len(&config.policy_source, config.check_values()?.len())?;
         let vault = config.vault()?.expect("a vault document");
         let program = vault.check_program();
         if self.chain.program(&program)?.is_some() {
@@ -712,11 +709,11 @@ impl Runtime {
     }
 }
 
-/// The action of the owner's step that updates a vault's params.
-pub const UPDATE_PARAMS: &str = "update_params";
-/// The action of an owner's step that stages a part of the new values of a Custom vault before
-/// the update: it changes nothing that a payment reads.
-pub const STAGE_PARAMS: &str = "stage_params";
+/// The actions of the owner's steps that update a vault's params, as Core names them: the
+/// update (`update_params`), and before it, for a Custom vault whose new values do not fit the
+/// update's transaction, the steps that stage a part of them (`stage_params`), which change
+/// nothing that a payment reads.
+pub use allowit_core::vendor::runtime::{STAGE_PARAMS, UPDATE_PARAMS};
 
 impl Runtime {
     /// The owner's step `action` of instructions `ixs`: one transaction that the owner signs and
@@ -947,7 +944,7 @@ impl Runtime {
         vault: &vault::Vault,
         created: u64,
     ) -> Result<Vec<Instruction>> {
-        let values = vault::check_values(&config.params)?;
+        let values = config.check_values()?;
         let roles = config.roles()?;
         let check_state = vault.check_state();
         // Refused before anything is staged: values that the check state cannot hold.

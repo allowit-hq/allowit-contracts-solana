@@ -154,6 +154,7 @@ dependencies = [
  "solana-message",
  "solana-signature",
  "solana-transaction",
+ "syn 2.0.119",
  "wincode",
  "zeroize",
 ]

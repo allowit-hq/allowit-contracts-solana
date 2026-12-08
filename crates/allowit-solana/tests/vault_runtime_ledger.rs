@@ -105,7 +105,7 @@ fn mint_to_vault(chain: &Svm, vault: &Vault, owner: &KeySigner, balance: u64) {
 /// of `vault`, as its check program writes them. The fixtures of `custom-policy` keep their
 /// values in the code and write no check state.
 fn hold_values(chain: &Svm, vault: &Vault, config: &WalletConfig) {
-    let values = vault::check_values(&config.params).unwrap();
+    let values = config.check_values().unwrap();
     let mut data = vec![vault::CHECK_STATE_LAYOUT];
     data.extend_from_slice(vault.state().as_ref());
     // The slot of the vault's creation, as its state holds it: the check state is this vault's.
@@ -214,7 +214,12 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
     let payee = vault::associated_token_account(&payee_owner, &mint);
     let account = token_account(&svm, &mint, &payee_owner);
     svm.set_account(payee, account).unwrap();
-    let source = SOURCE.get();
+    // A Custom wallet of these tests calls a check program of its own unless the test names a
+    // source: the default source has a rules plan, which the shared rules program runs.
+    let source = match (tier, SOURCE.get()) {
+        (Tier::Custom, STANDARD_SOURCE) => OWN_SOURCE,
+        (_, source) => source,
+    };
     let mut config = WalletConfig {
         network: DEVNET.into(),
         policy_instance: [5; 32],
@@ -753,6 +758,17 @@ fn an_owner_step_of_a_vault_runs_in_passes_through_the_journal() {
     assert_eq!(f.chain.0.lock().unwrap().submissions, before + 1);
     assert!(f.state().paused);
 }
+
+/// A source that no rules plan expresses (it computes), so a Custom wallet of it calls a check
+/// program of its own.
+const OWN_SOURCE: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])?;
+    let cap: i128 = ctx.params[allowit::PAYMENT_LIMIT].ok();
+    assert!(ctx.request.amount * 2 <= cap * 2);
+    Ok(())
+}
+";
 
 const STANDARD_SOURCE: &str = "use allowit::prelude::*;
 pub fn execute(ctx: &AllowitContext) -> allowit::Result {
@@ -3680,4 +3696,245 @@ fn a_wallet_created_again_does_not_keep_the_closed_wallets_check_state() {
     ));
     assert_eq!(values_on_the_ledger(f), Some(old.clone()));
     assert!(account_on_the_ledger(f, &staging).is_none());
+}
+
+/// A custom-policy source whose on-chain part a rules plan expresses: the operations, the day's
+/// spending, a transfer to the owner's sellers within the limit of one report, and the owner's
+/// decision thresholds, read and compared.
+const PLAN_SOURCE: &str = "use allowit::prelude::*;
+const SELLERS: &str = \"sellers\";
+const REPORT_LIMIT: &str = \"report_limit\";
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let operation = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS].ok())?;
+    allowit::daily_spending_limit(ctx, &ctx.params[allowit::DAILY_SPENDING_LIMIT].ok())?;
+    match operation {
+        \"transfer\" => {
+            allowit::destinations(ctx, &ctx.params[SELLERS].ok())?;
+            allowit::payment_limit(ctx, &ctx.params[REPORT_LIMIT].ok())?;
+        }
+        _ => return Err(AllowitError::OperationNotAllowed),
+    }
+    let deny_below: u32 = ctx.params[\"deny_below\"].ok();
+    let allow_above: u32 = ctx.params[\"allow_above\"].ok();
+    assert!(deny_below <= allow_above && allow_above <= 10_000);
+    Ok(())
+}
+";
+
+/// A custom-policy wallet whose policy has a rules plan calls the shared rules program of the
+/// network, which nobody deploys for it: the wallet's check program is that program, the
+/// creation uploads nothing, and the owner writes the plan with the values. The program runs
+/// the plan on chain and refuses what the policy refuses.
+#[test]
+fn a_custom_policy_wallet_of_a_rules_plan_pays_through_the_shared_rules_program() {
+    CHECK.set("allowit_rules.so");
+    VALUES.set(false);
+    SOURCE.set(PLAN_SOURCE);
+    let int = |value: i128| allowit_core::policy::PolicyValue(AllowitValue::Int(value));
+    let list = |items: Vec<AllowitValue>| {
+        allowit_core::policy::PolicyValue(AllowitValue::List(items.into_iter().collect()))
+    };
+    let mut f = custom_fixture(40 * TOKEN);
+    let payee_owner = allowit_core::Address::new(f.payee_owner.to_string());
+    let values = |report: u64, deny_below: i128| {
+        BTreeMap::from([
+            ("payment_limit".to_string(), int(i128::from(5 * TOKEN))),
+            (
+                "operations".to_string(),
+                list(vec![AllowitValue::Str(allowit_core::String::from(
+                    "transfer",
+                ))]),
+            ),
+            (
+                "daily_spending_limit".to_string(),
+                int(i128::from(5 * TOKEN)),
+            ),
+            (
+                "sellers".to_string(),
+                list(vec![AllowitValue::Addr(payee_owner.clone())]),
+            ),
+            ("report_limit".to_string(), int(i128::from(report * TOKEN))),
+            ("deny_below".to_string(), int(deny_below)),
+            ("allow_above".to_string(), int(7_000)),
+        ])
+    };
+    f.config.params = values(3, 3_000);
+    f.config.validate().unwrap();
+    // The wallet's check program is the network's shared rules program, not one of its own.
+    assert_eq!(f.vault.rules, Some(vault::RULES_DEVNET));
+    assert_eq!(f.vault.check_program(), vault::RULES_DEVNET);
+    assert_ne!(f.vault.own_check_program(), vault::RULES_DEVNET);
+    let i = f.installed();
+    // Nothing to upload: the code is on the ledger already.
+    assert!(f.runtime.resources(&i).unwrap().code_present);
+    let error = f
+        .runtime
+        .prepare(
+            &i,
+            &f.runtime
+                .request(
+                    &i,
+                    [1; 32],
+                    Action::Transfer {
+                        recipient: f.payee_owner.to_string(),
+                        units: i128::from(TOKEN),
+                    },
+                    Some(&Accounting::default()),
+                )
+                .unwrap(),
+            &Terms::default(),
+            Some(&Accounting::default()),
+            f.validity(),
+        )
+        .unwrap_err();
+    assert!(
+        error.message.contains("has not written"),
+        "{}",
+        error.message
+    );
+
+    // The creation's next transaction writes the plan and the values: the owner's client takes
+    // exactly the write that it builds from its own installation.
+    let step = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Create {
+                wasm: Vec::new(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    let info = step.0.provider().owner_info(&step.0).unwrap();
+    let message = STANDARD
+        .decode(String::from_utf8(info.signing_payload).unwrap())
+        .unwrap();
+    allowit_solana::vault_client::check_custom_values(&f.runtime, &f.config, &message).unwrap();
+    assert_eq!(owner_step(&f, &step), Status::Confirmed);
+    let stored = {
+        let state = f.chain.0.lock().unwrap();
+        let account = state.svm.get_account(&f.vault.check_state()).unwrap();
+        assert_eq!(account.owner, vault::RULES_DEVNET);
+        vault::check_state_parts(&account.data, &f.vault.state())
+            .unwrap()
+            .values
+            .to_vec()
+    };
+    assert_eq!(stored, f.config.check_values().unwrap());
+    let plan = allowit_solana::custom_plan::plan(PLAN_SOURCE)
+        .unwrap()
+        .unwrap();
+    let encoded = allowit_solana::custom_plan::encode(&plan).unwrap();
+    assert_eq!(&stored[2..2 + encoded.len()], &encoded[..]);
+    assert!(f.runtime.resources(&i).unwrap().wallet_present);
+
+    let pay = |i: &Installation, nonce, units: u64| {
+        let (_, signed) = f.signed(i, nonce, units * TOKEN);
+        f.runtime.broadcast(&signed, NOW).unwrap();
+        f.runtime.status(&signed).unwrap()
+    };
+    // Four tokens are within the server's five a payment and over the report limit of three:
+    // the program runs the plan's `payment_limit` on the owner's `report_limit` and refuses.
+    assert_eq!(pay(&i, 3, 4), Status::Failed);
+    assert_eq!(f.balance(&f.payee), 0);
+    // Three pass; three more would be six of the day's five.
+    assert_eq!(pay(&i, 4, 3), Status::Confirmed);
+    assert_eq!(pay(&i, 5, 3), Status::Failed);
+    assert_eq!(pay(&i, 6, 2), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), 5 * TOKEN);
+
+    // The owner closes the wallet: the check state's deposit returns with the vault's own, and
+    // nobody else can close it.
+    let lamports = |at: &Address| {
+        let state = f.chain.0.lock().unwrap();
+        state
+            .svm
+            .get_account(at)
+            .map_or(0, |account| account.lamports)
+    };
+    let held = lamports(&f.vault.check_state());
+    assert!(held > 0);
+    let mut by_server = f.vault.close_check_values();
+    by_server.accounts[1] = AccountMeta::new(address(&f.server), true);
+    assert!(!try_send(&f.chain, &[by_server], &f.server));
+    // The vault takes no close in the slot of its creation.
+    f.chain.0.lock().unwrap().svm.warp_to_slot(510);
+    let before = lamports(&address(&f.owner));
+    send(
+        &f.chain,
+        &[
+            f.vault.open_owner_token_account(),
+            f.vault.close_check_values(),
+            f.vault.close(f.state().version + 1),
+        ],
+        &f.owner,
+    );
+    assert_eq!(lamports(&f.vault.check_state()), 0);
+    assert_eq!(lamports(&f.vault.state()), 0);
+    assert!(lamports(&address(&f.owner)) > before + held - 10_000);
+}
+
+/// The plan's assertion runs on chain: values whose thresholds the policy asserts against stop
+/// every payment, as the compiled source stops. Here the ledger holds such values, written
+/// around the owner's client, which refuses them.
+#[test]
+fn the_shared_rules_program_runs_the_plans_assertion_on_chain() {
+    CHECK.set("allowit_rules.so");
+    VALUES.set(false);
+    SOURCE.set(PLAN_SOURCE);
+    let int = |value: i128| allowit_core::policy::PolicyValue(AllowitValue::Int(value));
+    let list = |items: Vec<AllowitValue>| {
+        allowit_core::policy::PolicyValue(AllowitValue::List(items.into_iter().collect()))
+    };
+    let values = |deny_below: i128, payee: &Address| {
+        BTreeMap::from([
+            ("payment_limit".to_string(), int(i128::from(5 * TOKEN))),
+            (
+                "operations".to_string(),
+                list(vec![AllowitValue::Str(allowit_core::String::from(
+                    "transfer",
+                ))]),
+            ),
+            (
+                "daily_spending_limit".to_string(),
+                int(i128::from(5 * TOKEN)),
+            ),
+            (
+                "sellers".to_string(),
+                list(vec![AllowitValue::Addr(allowit_core::Address::new(
+                    payee.to_string(),
+                ))]),
+            ),
+            ("report_limit".to_string(), int(i128::from(3 * TOKEN))),
+            ("deny_below".to_string(), int(deny_below)),
+            ("allow_above".to_string(), int(7_000)),
+        ])
+    };
+    // The test writes the values straight to the ledger: a payee that the sellers hold, and
+    // thresholds in order. One payment passes.
+    let mut f = custom_fixture(40 * TOKEN);
+    f.config.params = values(3_000, &f.payee_owner);
+    f.config.validate().unwrap();
+    hold_values(&f.chain, &f.vault, &f.config);
+    let i = f.installed();
+    let pay = |i: &Installation, nonce, units: u64| {
+        let (_, signed) = f.signed(i, nonce, units * TOKEN);
+        f.runtime.broadcast(&signed, NOW).unwrap();
+        f.runtime.status(&signed).unwrap()
+    };
+    assert_eq!(pay(&i, 1, 1), Status::Confirmed);
+    // Thresholds out of order on the ledger: the assertion is false and the program stops.
+    // The rail signs no payment while the ledger's values differ from the installation's, so
+    // the payment is signed first and the values change after, as values that reached the
+    // ledger around the owner's client would.
+    let (_, signed) = f.signed(&i, 2, TOKEN);
+    let mut bad = f.config.clone();
+    bad.params = values(8_000, &f.payee_owner);
+    hold_values(&f.chain, &f.vault, &bad);
+    f.runtime.broadcast(&signed, NOW).unwrap();
+    assert_eq!(f.runtime.status(&signed).unwrap(), Status::Failed);
+    assert_eq!(f.balance(&f.payee), TOKEN);
 }
