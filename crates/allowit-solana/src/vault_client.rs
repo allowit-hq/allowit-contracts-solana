@@ -217,7 +217,10 @@ pub fn installation(
                 "A Custom wallet is deployed with the check program that was built from its policy source: build the policy first",
             ));
         }
-        Tier::Custom => hex32::encode(&crate::custom_build::check_program_hash(code)?),
+        Tier::Custom => hex32::encode(&crate::custom_build::wallet_code_hash(
+            draft["network"].as_str().unwrap_or_default(),
+            code,
+        )?),
         _ => String::new(),
     };
     let config = config::vault_installation(&PolicyInstallation {

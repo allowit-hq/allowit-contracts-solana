@@ -129,11 +129,13 @@ impl WalletConfig {
             return Ok(None);
         }
         let roles = self.roles()?;
-        // A Custom wallet whose policy has a rules plan calls the shared rules program; the
-        // plan is a pure function of the source, so every reader of the document names the same
-        // program.
+        // A Custom wallet whose installation names the shared rules program's code calls that
+        // program. The installation decides, not the source: a wallet created with a program of
+        // its own keeps it, also when its source has a rules plan.
         let rules = match self.kind() {
-            WalletKind::Custom if crate::custom_plan::has_plan(&self.policy_source) => {
+            WalletKind::Custom
+                if vault::rules_program_sha256(&self.network).ok() == Some(self.module_digest) =>
+            {
                 Some(vault::rules_program(&self.network)?)
             }
             _ => None,
@@ -156,8 +158,12 @@ impl WalletConfig {
         if self.vault()?.and_then(|vault| vault.rules).is_none() {
             return Ok(values);
         }
-        let steps = crate::custom_plan::plan(&self.policy_source)?
-            .map_err(|refusal| Error::usage(refusal.0))?;
+        let steps = crate::custom_plan::plan(&self.policy_source)?.map_err(|refusal| {
+            Error::usage(format!(
+                "The wallet names the shared rules program, and its policy has no rules plan: {}",
+                refusal.0
+            ))
+        })?;
         let keys: Vec<&str> = self.params.keys().map(String::as_str).collect();
         let missing = crate::custom_plan::missing_keys(&steps, &keys);
         if !missing.is_empty() {

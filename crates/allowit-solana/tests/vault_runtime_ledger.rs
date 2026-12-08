@@ -214,12 +214,7 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
     let payee = vault::associated_token_account(&payee_owner, &mint);
     let account = token_account(&svm, &mint, &payee_owner);
     svm.set_account(payee, account).unwrap();
-    // A Custom wallet of these tests calls a check program of its own unless the test names a
-    // source: the default source has a rules plan, which the shared rules program runs.
-    let source = match (tier, SOURCE.get()) {
-        (Tier::Custom, STANDARD_SOURCE) => OWN_SOURCE,
-        (_, source) => source,
-    };
+    let source = SOURCE.get();
     let mut config = WalletConfig {
         network: DEVNET.into(),
         policy_instance: [5; 32],
@@ -245,25 +240,26 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
         )]),
         max_fee_lamports: 20_000,
     };
+    // A Custom vault's code is its check program: the shared rules program when the
+    // installation names its code, and otherwise one at the address of its owner and instance.
+    let file = deployed(CHECK.get());
+    let digest: [u8; 32] = Sha256::digest(std::fs::read(&file).unwrap()).into();
+    if tier == Tier::Custom {
+        config.module_digest = digest;
+    }
     let vault = config.vault().unwrap().unwrap();
     config.wallet = vault.state().to_string();
-    // A Custom vault's code is its check program, at the address of its owner and instance.
     let mut programs = BTreeMap::new();
-    if tier == Tier::Custom {
-        let file = deployed(CHECK.get());
-        let digest: [u8; 32] = Sha256::digest(std::fs::read(&file).unwrap()).into();
-        config.module_digest = digest;
-        if created {
-            svm.add_program_from_file(vault.check_program(), file)
-                .unwrap();
-            programs.insert(
-                vault.check_program(),
-                Some(Program {
-                    immutable: true,
-                    digest,
-                }),
-            );
-        }
+    if tier == Tier::Custom && created {
+        svm.add_program_from_file(vault.check_program(), file)
+            .unwrap();
+        programs.insert(
+            vault.check_program(),
+            Some(Program {
+                immutable: true,
+                digest,
+            }),
+        );
     }
     config.validate().unwrap();
     let chain = Arc::new(Svm(Mutex::new(State {
@@ -758,17 +754,6 @@ fn an_owner_step_of_a_vault_runs_in_passes_through_the_journal() {
     assert_eq!(f.chain.0.lock().unwrap().submissions, before + 1);
     assert!(f.state().paused);
 }
-
-/// A source that no rules plan expresses (it computes), so a Custom wallet of it calls a check
-/// program of its own.
-const OWN_SOURCE: &str = "use allowit::prelude::*;
-pub fn execute(ctx: &AllowitContext) -> allowit::Result {
-    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])?;
-    let cap: i128 = ctx.params[allowit::PAYMENT_LIMIT].ok();
-    assert!(ctx.request.amount * 2 <= cap * 2);
-    Ok(())
-}
-";
 
 const STANDARD_SOURCE: &str = "use allowit::prelude::*;
 pub fn execute(ctx: &AllowitContext) -> allowit::Result {
@@ -3854,7 +3839,8 @@ fn a_custom_policy_wallet_of_a_rules_plan_pays_through_the_shared_rules_program(
     };
     let held = lamports(&f.vault.check_state());
     assert!(held > 0);
-    let mut by_server = f.vault.close_check_values();
+    let created = f.state().created_slot;
+    let mut by_server = f.vault.close_check_values(created);
     by_server.accounts[1] = AccountMeta::new(address(&f.server), true);
     assert!(!try_send(&f.chain, &[by_server], &f.server));
     // The vault takes no close in the slot of its creation.
@@ -3864,7 +3850,7 @@ fn a_custom_policy_wallet_of_a_rules_plan_pays_through_the_shared_rules_program(
         &f.chain,
         &[
             f.vault.open_owner_token_account(),
-            f.vault.close_check_values(),
+            f.vault.close_check_values(created),
             f.vault.close(f.state().version + 1),
         ],
         &f.owner,

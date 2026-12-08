@@ -320,16 +320,17 @@ fn allocate<'a>(
 /// from the vault's state.
 ///
 /// Accounts: the vault's state, the owner (signer, writable), the check state and the staging
-/// account (both writable). No data. An account that this program does not hold is left as it
-/// is.
+/// account (both writable). The data after the first byte is the slot of the vault's creation:
+/// a close that the owner signed for a wallet never closes the accounts of one created again at
+/// its address. An account that this program does not hold is left as it is.
 fn close_values(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     let [vault, owner, check_state, staging] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    if !data.is_empty() {
+    let header = owner_of(program, vault, owner)?;
+    if !of_creation(&header, data)?.is_empty() {
         return Err(ProgramError::InvalidInstructionData);
     }
-    owner_of(program, vault, owner)?;
     if !owner.is_writable {
         return Err(ProgramError::InvalidArgument);
     }

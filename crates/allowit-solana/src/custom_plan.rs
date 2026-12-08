@@ -75,6 +75,9 @@ pub const FIELDS: [&str; 4] = ["amount", "amount_in", "min_out", "spent_units"];
 pub const COMPARISONS: [&str; 6] = ["<", "<=", ">", ">=", "==", "!="];
 /// The most nested conditions of one assertion.
 pub const MAX_DEPTH: u8 = 8;
+/// The most bytes of a plan's stored form: the check state holds the plan beside the owner's
+/// values, within its 2,048 bytes.
+pub const MAX_PLAN_BYTES: usize = 768;
 
 /// The integer type of a param read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +130,11 @@ pub fn has_plan(source: &str) -> bool {
 pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
     let refuse = |why: &str| PlanRefusal(why.to_owned());
     let file = syn::parse_file(part).map_err(|_| refuse("the on-chain part does not parse"))?;
+    // An attribute can change what the code means, such as one that allows an overflowing
+    // literal: a plan reads plain code only.
+    if part.contains("#[") || part.contains("#!") {
+        return Err(refuse("the on-chain part has an attribute"));
+    }
     let mut constants = BTreeMap::new();
     let mut execute = None;
     for item in &file.items {
@@ -157,6 +165,12 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
     reader.block(execute, true)?;
     if reader.steps.len() > MAX_STEPS {
         return Err(refuse("the on-chain part has more rules than a plan holds"));
+    }
+    // The plan leaves room for the owner's values in the check state.
+    if encode(&reader.steps).map_or(true, |stored| stored.len() > MAX_PLAN_BYTES) {
+        return Err(refuse(
+            "the on-chain part needs more bytes than a plan holds",
+        ));
     }
     Ok(reader.steps)
 }
@@ -227,7 +241,11 @@ impl Reader {
                             PlanRefusal("a param read of another type than an integer".to_owned())
                         })?;
                         let key = self.typed_read(&init.expr)?;
-                        self.reads.insert(name.ident.to_string(), (ty, key.clone()));
+                        let bound = name.ident.to_string();
+                        if self.operation.as_deref() == Some(bound.as_str()) {
+                            self.operation = None;
+                        }
+                        self.reads.insert(bound, (ty, key.clone()));
                         self.steps.push(Step::Read { ty, key });
                         continue;
                     }
@@ -235,6 +253,13 @@ impl Reader {
                         return refuse("a `let` that is not the result of a canonical rule");
                     };
                     let step = self.rule(&tried.expr)?;
+                    // The name now holds the rule's result: no earlier read or operation of the
+                    // same name is read through it.
+                    let Pat::Ident(name) = &local.pat else {
+                        return refuse("a rule's result bound by a pattern");
+                    };
+                    let bound = name.ident.to_string();
+                    self.reads.remove(&bound);
                     if matches!(
                         step,
                         Step::Rule {
@@ -242,10 +267,9 @@ impl Reader {
                             ..
                         }
                     ) {
-                        let Pat::Ident(name) = &local.pat else {
-                            return refuse("the operation is bound by a pattern");
-                        };
-                        self.operation = Some(name.ident.to_string());
+                        self.operation = Some(bound);
+                    } else if self.operation.as_deref() == Some(bound.as_str()) {
+                        self.operation = None;
                     }
                     self.steps.push(step);
                 }
@@ -377,11 +401,31 @@ impl Reader {
                             BinOp::Ne(_) => "!=",
                             _ => return refuse("an assertion with arithmetic"),
                         };
-                        Ok(Cond::Compare(
-                            op,
-                            Box::new(self.integer(left, depth + 1)?),
-                            Box::new(self.integer(right, depth + 1)?),
-                        ))
+                        let (left, right) = (
+                            self.integer(left, depth + 1)?,
+                            self.integer(right, depth + 1)?,
+                        );
+                        // An integer literal takes the type of the other side, as Rust infers it:
+                        // it must fit that type, and two literals are no comparison of the wallet.
+                        let fits = |value: i128, other: &Cond| match other {
+                            Cond::Param(Type::U32, _) => u32::try_from(value).is_ok(),
+                            Cond::Param(Type::U64, _) => u64::try_from(value).is_ok(),
+                            _ => true,
+                        };
+                        match (&left, &right) {
+                            (Cond::Int(_), Cond::Int(_)) => {
+                                return refuse("a comparison of two literals");
+                            }
+                            (Cond::Int(value), other) | (other, Cond::Int(value))
+                                if !fits(*value, other) =>
+                            {
+                                return refuse(
+                                    "an integer that does not fit the type it is compared with",
+                                );
+                            }
+                            _ => {}
+                        }
+                        Ok(Cond::Compare(op, Box::new(left), Box::new(right)))
                     }
                 }
             }
@@ -399,7 +443,7 @@ impl Reader {
         match expr {
             Expr::Paren(inner) => self.integer(&inner.expr, depth),
             Expr::Lit(lit) => match &lit.lit {
-                Lit::Int(int) => int
+                Lit::Int(int) if int.suffix().is_empty() => int
                     .base10_parse::<i128>()
                     .map(Cond::Int)
                     .or_else(|_| refuse("an integer out of range")),
@@ -407,7 +451,7 @@ impl Reader {
             },
             Expr::Unary(unary) if matches!(unary.op, UnOp::Neg(_)) => match &*unary.expr {
                 Expr::Lit(lit) => match &lit.lit {
-                    Lit::Int(int) => int
+                    Lit::Int(int) if int.suffix().is_empty() => int
                         .base10_parse::<i128>()
                         .ok()
                         .and_then(i128::checked_neg)
@@ -485,17 +529,34 @@ impl Reader {
         if !is_name(&matched.expr, operation) {
             return refuse("a `match` on another value than the operation");
         }
-        let arm = matched
-            .arms
-            .iter()
-            .find(|arm| arm.guard.is_none() && pattern_names(&arm.pat, TRANSFER));
-        let Some(Arm { body, .. }) = arm else {
+        // The arm that Rust takes for a transfer: the first whose pattern matches it. Every
+        // arm before it must be texts that are not the transfer, and no arm up to it may have a
+        // guard: anything else could take the transfer, or refuse it, where a plan would not.
+        let mut taken = None;
+        for arm in &matched.arms {
+            if arm.guard.is_some() {
+                return refuse("an arm of the operation's `match` has a guard");
+            }
+            let Some(names) = pattern_texts(&arm.pat) else {
+                return refuse("an arm of the operation's `match` is not a list of texts");
+            };
+            if names.iter().any(|name| name == TRANSFER) {
+                taken = Some(arm);
+                break;
+            }
+        }
+        let Some(Arm { body, .. }) = taken else {
             return refuse("the policy has no rules for a transfer");
         };
-        match &**body {
-            Expr::Block(block) => self.block(&block.block, false),
-            _ => refuse("the transfer arm is not a block"),
-        }
+        let Expr::Block(block) = &**body else {
+            return refuse("the transfer arm is not a block");
+        };
+        // The arm's names end with it.
+        let (reads, operation) = (self.reads.clone(), self.operation.clone());
+        self.block(&block.block, false)?;
+        self.reads = reads;
+        self.operation = operation;
+        Ok(())
     }
 }
 
@@ -512,12 +573,22 @@ fn integer_type(ty: &SynType) -> Option<Type> {
     }
 }
 
-/// Whether `pattern` matches the text `name`: the literal, or an alternative that holds it.
-fn pattern_names(pattern: &Pat, name: &str) -> bool {
+/// The texts of `pattern` when it is a text literal or alternatives of text literals, and
+/// `None` for any other pattern.
+fn pattern_texts(pattern: &Pat) -> Option<Vec<String>> {
     match pattern {
-        Pat::Lit(lit) => matches!(&lit.lit, Lit::Str(text) if text.value() == name),
-        Pat::Or(or) => or.cases.iter().any(|case| pattern_names(case, name)),
-        _ => false,
+        Pat::Lit(lit) => match &lit.lit {
+            Lit::Str(text) => Some(vec![text.value()]),
+            _ => None,
+        },
+        Pat::Or(or) => {
+            let mut texts = Vec::new();
+            for case in &or.cases {
+                texts.extend(pattern_texts(case)?);
+            }
+            Some(texts)
+        }
+        _ => None,
     }
 }
 
@@ -792,6 +863,24 @@ mod tests {
             "    let a: bool = ctx.params[\"a\"].ok();",
             "    let a: i128 = ctx.params[\"a\"].ok();\n    assert!(a > 0, \"{}\", a);",
             "    assert!(ctx.request.gas_units > 0);",
+            // A guarded arm, and an arm before the transfer's that is not a text.
+            "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
+    match op { \"transfer\" if ctx.request.amount > 10 => return Err(AllowitError::OperationNotAllowed), \"transfer\" => {} _ => {} }",
+            "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
+    match op { _ => return Err(AllowitError::OperationNotAllowed), }",
+            // A read shadowed by a rule's result, and a literal with a suffix or out of its type.
+            "    let cap: i128 = ctx.params[\"cap\"].ok();
+    let cap = allowit::payment_limit(ctx, &ctx.params[\"limit\"])?;
+    assert!(cap >= 10);",
+            "    let a: u32 = ctx.params[\"a\"].ok();
+    assert!(a != 0_u32);",
+            "    let a: u32 = ctx.params[\"a\"].ok();
+    assert!(a < 5_000_000_000);",
+            "    let a: u64 = ctx.params[\"a\"].ok();
+    assert!(a > -1);",
+            "    assert!(1 < 2);",
+            "    #[allow(overflowing_literals)]
+    allowit::payment_limit(ctx, &ctx.params[\"cap\"])?;",
         ] {
             assert!(plan_of_part(&source(body)).is_err(), "{body}");
         }

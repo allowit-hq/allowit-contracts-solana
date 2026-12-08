@@ -61,6 +61,19 @@ pub fn program_digest(network: &str) -> Result<[u8; 32]> {
 /// custom-policy wallet whose policy has a rules plan.
 pub const RULES_DEVNET: Address = address!("35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx");
 
+/// The SHA-256 of the shared rules program's code on Solana Devnet (`4d2301e9…20b4`, 120,440
+/// bytes, built by `scripts/build-sbf.sh`): an installation that names it as its module digest
+/// is a wallet of the shared rules program ([`Vault::rules`]).
+pub const RULES_DEVNET_SHA256: [u8; 32] = [
+    0x4d, 0x23, 0x01, 0xe9, 0x16, 0x88, 0xf2, 0x61, 0x6e, 0xd1, 0x9c, 0xdc, 0x94, 0x69, 0xaf, 0x75,
+    0x03, 0x85, 0x46, 0x50, 0xa6, 0xd8, 0x5e, 0x8a, 0x95, 0xc6, 0xec, 0x59, 0x91, 0x6e, 0x20, 0xb4,
+];
+
+/// The SHA-256 of the shared rules program's code on `network`.
+pub fn rules_program_sha256(network: &str) -> Result<[u8; 32]> {
+    rules_program(network).map(|_| RULES_DEVNET_SHA256)
+}
+
 /// The shared rules program of custom-policy wallets on `network`.
 pub fn rules_program(network: &str) -> Result<Address> {
     match network {
@@ -390,11 +403,14 @@ impl Vault {
     /// The owner closes the check state and the staging account of a Custom wallet: their
     /// deposits return to the owner. The program reads the owner from the vault's state, so the
     /// close comes before the vault's own close, in the same transaction. A wallet's check is
-    /// refused after it, until the owner writes values again.
-    pub fn close_check_values(&self) -> Instruction {
+    /// refused after it, until the owner writes values again. `created` is the slot of the
+    /// vault's creation: the close never reaches a wallet created again at the address.
+    pub fn close_check_values(&self, created: u64) -> Instruction {
+        let mut data = vec![CLOSE_CHECK_VALUES];
+        data.extend_from_slice(&created.to_le_bytes());
         Instruction::new_with_bytes(
             self.check_program(),
-            &[CLOSE_CHECK_VALUES],
+            &data,
             vec![
                 r(self.state()),
                 ws(self.owner),

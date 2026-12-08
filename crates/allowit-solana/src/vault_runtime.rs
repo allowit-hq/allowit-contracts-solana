@@ -868,7 +868,17 @@ impl Runtime {
                 recipient: None,
             } => (
                 "close",
-                vec![vault.open_owner_token_account(), vault.close(next)],
+                // A wallet of the shared rules program closes its check state first: its deposit
+                // returns to the owner with the vault's own. The program reads the owner from the
+                // vault's state, which the vault's close removes.
+                match vault.rules {
+                    Some(_) => vec![
+                        vault.open_owner_token_account(),
+                        vault.close_check_values(held.state.created_slot),
+                        vault.close(next),
+                    ],
+                    None => vec![vault.open_owner_token_account(), vault.close(next)],
+                },
             ),
             OwnerAction::Recover { .. } => {
                 return Err(Error::usage("A withdrawal names its recipient"));
