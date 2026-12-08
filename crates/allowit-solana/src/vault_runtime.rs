@@ -773,7 +773,13 @@ impl Runtime {
             fee_asset_units,
         } = &a
         {
-            if !wasm.is_empty() && <[u8; 32]>::from(Sha256::digest(wasm)) != config.module_digest {
+            // The reviewed code's identity as the network records it: the shared rules program's
+            // code for the code of a rules plan, and the code's own hash otherwise.
+            let identity = |code: &[u8]| match code.starts_with(crate::custom_build::PLAN_CODE) {
+                true => crate::custom_build::wallet_code_hash(&config.network, code),
+                false => Ok(<[u8; 32]>::from(Sha256::digest(code))),
+            };
+            if !wasm.is_empty() && identity(wasm)? != config.module_digest {
                 return Err(Error::usage(
                     "The reviewed code is not the vault program that the installation names",
                 ));

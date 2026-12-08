@@ -29,7 +29,7 @@ serde_json = "1"
 # The request proof signs the canonical form of a request body, as the server reads it.
 serde_json_canonicalizer = "0.3"
 # The rules plan of a custom-policy wallet reads the on-chain part that Core derived.
-syn = { version = "2", default-features = false, features = ["full", "parsing"] }
+syn = { version = "2", default-features = false, features = ["full", "parsing", "visit"] }
 zeroize = "1"
 
 [dev-dependencies]

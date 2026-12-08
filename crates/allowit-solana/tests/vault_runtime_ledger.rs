@@ -3782,7 +3782,10 @@ fn a_custom_policy_wallet_of_a_rules_plan_pays_through_the_shared_rules_program(
         .prepare_owner(
             &i,
             OwnerAction::Create {
-                wasm: Vec::new(),
+                // The code that the engine holds from the owner's build: the plan.
+                wasm: allowit_solana::custom_build::plan_code(PLAN_SOURCE)
+                    .unwrap()
+                    .unwrap(),
                 units: i128::from(TOKEN),
                 fee_asset_units: 0,
             },

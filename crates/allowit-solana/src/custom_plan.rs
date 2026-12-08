@@ -32,7 +32,9 @@
 use crate::custom_build::onchain_part;
 use allowit_core::vendor::error::{Error, Result};
 use std::collections::BTreeMap;
+use syn::ext::IdentExt as _;
 use syn::punctuated::Punctuated;
+use syn::visit::Visit;
 use syn::{
     Arm, BinOp, Block, Expr, ExprCall, ExprIndex, ExprMatch, Item, Lit, Pat, Stmt, Token,
     Type as SynType, UnOp,
@@ -131,8 +133,18 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
     let refuse = |why: &str| PlanRefusal(why.to_owned());
     let file = syn::parse_file(part).map_err(|_| refuse("the on-chain part does not parse"))?;
     // An attribute can change what the code means, such as one that allows an overflowing
-    // literal: a plan reads plain code only.
-    if part.contains("#[") || part.contains("#!") {
+    // literal: a plan reads plain code only. Doc comments are attributes too, and change nothing.
+    struct Attributes(bool);
+    impl<'ast> Visit<'ast> for Attributes {
+        fn visit_attribute(&mut self, attribute: &'ast syn::Attribute) {
+            if !attribute.path().is_ident("doc") {
+                self.0 = true;
+            }
+        }
+    }
+    let mut attributes = Attributes(false);
+    attributes.visit_file(&file);
+    if attributes.0 {
         return Err(refuse("the on-chain part has an attribute"));
     }
     let mut constants = BTreeMap::new();
@@ -147,7 +159,7 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
                 let Lit::Str(text) = &lit.lit else {
                     return Err(refuse("a constant of the source is not a text"));
                 };
-                constants.insert(item.ident.to_string(), text.value());
+                constants.insert(item.ident.unraw().to_string(), text.value());
             }
             Item::Fn(function) if function.sig.ident == "execute" => {
                 execute = Some(&function.block);
@@ -231,17 +243,13 @@ impl Reader {
                         return refuse("a `let ... else`");
                     }
                     if let Pat::Type(typed) = &local.pat {
-                        let Pat::Ident(name) = &*typed.pat else {
+                        let Some(bound) = plain_name(&typed.pat) else {
                             return refuse("a param read bound by a pattern");
                         };
-                        if name.mutability.is_some() || name.by_ref.is_some() {
-                            return refuse("a param read bound to a mutable name");
-                        }
                         let ty = integer_type(&typed.ty).ok_or_else(|| {
                             PlanRefusal("a param read of another type than an integer".to_owned())
                         })?;
                         let key = self.typed_read(&init.expr)?;
-                        let bound = name.ident.to_string();
                         if self.operation.as_deref() == Some(bound.as_str()) {
                             self.operation = None;
                         }
@@ -255,10 +263,9 @@ impl Reader {
                     let step = self.rule(&tried.expr)?;
                     // The name now holds the rule's result: no earlier read or operation of the
                     // same name is read through it.
-                    let Pat::Ident(name) = &local.pat else {
+                    let Some(bound) = plain_name(&local.pat) else {
                         return refuse("a rule's result bound by a pattern");
                     };
-                    let bound = name.ident.to_string();
                     self.reads.remove(&bound);
                     if matches!(
                         step,
@@ -295,7 +302,7 @@ impl Reader {
             .path
             .segments
             .iter()
-            .map(|segment| segment.ident.to_string())
+            .map(|segment| segment.ident.unraw().to_string())
             .collect();
         let generic = path
             .path
@@ -462,7 +469,7 @@ impl Reader {
                 _ => refuse("an assertion with arithmetic"),
             },
             Expr::Path(path) if path.qself.is_none() && path.path.get_ident().is_some() => {
-                let name = path.path.get_ident().expect("an ident").to_string();
+                let name = path.path.get_ident().expect("an ident").unraw().to_string();
                 self.reads
                     .get(&name)
                     .map(|(ty, key)| Cond::Param(*ty, key.clone()))
@@ -504,7 +511,7 @@ impl Reader {
                     .path
                     .segments
                     .iter()
-                    .map(|segment| segment.ident.to_string())
+                    .map(|segment| segment.ident.unraw().to_string())
                     .collect();
                 match segments.as_slice() {
                     [name] => self.constants.get(name).cloned().ok_or_else(refuse),
@@ -592,9 +599,23 @@ fn pattern_texts(pattern: &Pat) -> Option<Vec<String>> {
     }
 }
 
-/// Whether `expr` is the plain name `name`.
+/// Whether `expr` is the plain name `name`, raw or not.
 fn is_name(expr: &Expr, name: &str) -> bool {
-    matches!(expr, Expr::Path(path) if path.qself.is_none() && path.path.is_ident(name))
+    matches!(expr, Expr::Path(path) if path.qself.is_none()
+        && path.path.get_ident().is_some_and(|ident| ident.unraw() == name))
+}
+
+/// The name that `pattern` binds when it is a plain name: no `mut`, no `ref`, no subpattern. A
+/// raw name is its plain spelling, as Rust reads it.
+fn plain_name(pattern: &Pat) -> Option<String> {
+    match pattern {
+        Pat::Ident(name)
+            if name.by_ref.is_none() && name.mutability.is_none() && name.subpat.is_none() =>
+        {
+            Some(name.ident.unraw().to_string())
+        }
+        _ => None,
+    }
 }
 
 /// Whether `expr` is `Ok(())`.
@@ -881,6 +902,15 @@ mod tests {
             "    assert!(1 < 2);",
             "    #[allow(overflowing_literals)]
     allowit::payment_limit(ctx, &ctx.params[\"cap\"])?;",
+            "    # [allow(overflowing_literals)]
+    allowit::payment_limit(ctx, &ctx.params[\"cap\"])?;",
+            // A rule's result bound by a subpattern, or under a raw name, ends the earlier read too.
+            "    let cap: i128 = ctx.params[\"cap\"].ok();
+    let left @ cap = allowit::payment_limit(ctx, &ctx.params[\"limit\"])?;
+    assert!(cap >= 10);",
+            "    let cap: i128 = ctx.params[\"cap\"].ok();
+    let r#cap = allowit::payment_limit(ctx, &ctx.params[\"limit\"])?;
+    assert!(cap >= 10);",
         ] {
             assert!(plan_of_part(&source(body)).is_err(), "{body}");
         }
