@@ -120,7 +120,77 @@ pub struct PlanRefusal(pub String);
 /// of this rail holds.
 pub fn plan(source: &str) -> Result<std::result::Result<Vec<Step>, PlanRefusal>> {
     let part = onchain_part(source)?;
+    // A param whose key no owner's values can hold stops every payment that reads it, in the
+    // shared program and in a program of the wallet's own alike: no wallet is made of it.
+    if let Some(key) = unreadable_key(&part) {
+        return Err(Error::usage(format!(
+            "The policy reads the param {key:?}, which no values can hold: a key is 1 to 32 ASCII letters, digits or underscores"
+        )));
+    }
     Ok(plan_of_part(&part))
+}
+
+/// Whether `key` is a key that the owner's values hold and the rules program reads: 1 to 32
+/// ASCII letters, digits or underscores.
+fn readable_key(key: &str) -> bool {
+    (1..=32).contains(&key.len())
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// The first key of a read `ctx.params[KEY]` in `part` that is a text, or a constant of the
+/// part whose value is a text, and that is no readable key.
+fn unreadable_key(part: &str) -> Option<String> {
+    let file = syn::parse_file(part).ok()?;
+    let constants: BTreeMap<String, String> = file
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Const(item) => match &*item.expr {
+                Expr::Lit(syn::ExprLit {
+                    lit: Lit::Str(text),
+                    ..
+                }) => Some((item.ident.unraw().to_string(), text.value())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    struct Reads<'a> {
+        constants: &'a BTreeMap<String, String>,
+        found: Option<String>,
+    }
+    impl<'ast> Visit<'ast> for Reads<'_> {
+        fn visit_expr_index(&mut self, index: &'ast ExprIndex) {
+            let params = matches!(&*index.expr, Expr::Field(field)
+                if is_name(&field.base, "ctx")
+                    && matches!(&field.member, syn::Member::Named(name) if name == "params"));
+            if params && self.found.is_none() {
+                let key = match &*index.index {
+                    Expr::Lit(syn::ExprLit {
+                        lit: Lit::Str(text),
+                        ..
+                    }) => Some(text.value()),
+                    Expr::Path(path) => path
+                        .path
+                        .get_ident()
+                        .and_then(|name| self.constants.get(&name.unraw().to_string()).cloned()),
+                    _ => None,
+                };
+                if let Some(key) = key.filter(|key| !readable_key(key)) {
+                    self.found = Some(key);
+                }
+            }
+            syn::visit::visit_expr_index(self, index);
+        }
+    }
+    let mut reads = Reads {
+        constants: &constants,
+        found: None,
+    };
+    reads.visit_file(&file);
+    reads.found
 }
 
 /// Whether `source` has a plan: a custom-policy wallet of it calls the shared rules program.
@@ -539,11 +609,7 @@ impl Reader {
         }?;
         // The rules program reads a key of 1 to 32 ASCII letters, digits or underscores, as
         // Core's params hold them: a plan with another key could not be installed.
-        let symbol = (1..=32).contains(&key.len())
-            && key
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-        if !symbol {
+        if !readable_key(&key) {
             return Err(PlanRefusal(
                 "a param key that is not 1 to 32 ASCII letters, digits or underscores".to_owned(),
             ));
@@ -845,6 +911,24 @@ mod tests {
         assert!(!refused.0.is_empty());
         let compare = "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    let cap: i128 = ctx.params[\"cap\"].ok();\n    if ctx.request.amount > cap {\n        return Err(AllowitError::PaymentLimitExceeded);\n    }\n    Ok(())\n}\n";
         assert!(plan_of_part(compare).is_err());
+    }
+
+    /// A source that reads a param by a key that no values hold makes no wallet: neither a plan
+    /// nor a program of its own.
+    #[test]
+    fn a_source_that_reads_an_unreadable_key_makes_no_wallet() {
+        for key in ["a-cap", "\u{feff}cap", ""] {
+            let source = format!(
+                "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {{\n    allowit::payment_limit(ctx, &ctx.params[{key:?}].ok())?;\n    Ok(())\n}}\n"
+            );
+            assert!(plan(&source).is_err(), "{key:?}");
+            let named = format!(
+                "use allowit::prelude::*;\nconst CAP: &str = {key:?};\npub fn execute(ctx: &AllowitContext) -> allowit::Result {{\n    let cap: i128 = ctx.params[CAP].ok();\n    assert!(ctx.request.amount <= cap);\n    Ok(())\n}}\n"
+            );
+            assert!(plan(&named).is_err(), "{key:?}");
+        }
+        let fine = "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    allowit::payment_limit(ctx, &ctx.params[\"cap\"].ok())?;\n    Ok(())\n}\n";
+        assert!(matches!(plan(fine), Ok(Ok(_))));
     }
 
     /// Every form that a plan expresses, and those that it does not.
