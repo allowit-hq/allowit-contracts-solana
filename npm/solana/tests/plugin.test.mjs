@@ -853,7 +853,7 @@ test('every step of a Custom wallet is signed through the element, only for the 
   // The Custom wallet of the page's own account, with values that take more than one transaction.
   const instance = Uint8Array.from(v.vault.instance.match(/../g), byte => parseInt(byte, 16));
   const program = v.vault.program, held = vaultState(program, owner, instance), checkProgram = checkProgramOf(owner, instance);
-  const params = {daily_spending_limit: {Int: '5000000'}, note: {Str: 'n'.repeat(900)}};
+  const params = {daily_spending_limit: {Int: '5000000'}, ...Object.fromEntries([0, 1, 2, 3].map(i => [`note_${i}`, {Str: 'n'.repeat(225)}]))};
   const stored = storedValues(params), id = hex(sha256(stored)), half = 760;
   assert.ok(stored.length > half && stored.length < 2 * half);
   const code = Uint8Array.from({length: 300}, (_, i) => i % 251);
@@ -875,8 +875,9 @@ test('every step of a Custom wallet is signed through the element, only for the 
     state.set([3, 255, 3, 0, ...u32(version)]);
     [owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
     state.set(address(checkProgram), 208);
-    // The slot of the vault's creation, which every later step names.
+    // The slot of the vault's creation, which every later step names, and the source that it runs.
     state[168] = 7;
+    state.set(Uint8Array.from(v.vault.sourceHash.match(/../g), byte => parseInt(byte, 16)), 176);
     return {[held]: account(program, state)};
   };
   const valuesWritten = () => {
@@ -899,7 +900,7 @@ test('every step of a Custom wallet is signed through the element, only for the 
     const payload = base64(messageBytes(customStepMessage(ids, step, v.vault.tag, v.blockhash)));
     const page = wallet();
     const before = globalThis.fetch;
-    globalThis.fetch = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}, getMinimumBalanceForRentExemption: RENT});
+    globalThis.fetch = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}, getMinimumBalanceForRentExemption: ([length]) => length === 44 + stored.length ? 3_000_000 : RENT});
     try {
       const made = element('owner-sign', {network, step: {action, payload, hash: messageHash(unbase64(payload)), expiresAt: later}, summary: [], owner, expected});
       const text = made.textContent;
@@ -954,7 +955,7 @@ test('every step of a Custom wallet is signed through the element, only for the 
   await refused(part(half, stored.length), 'create_wallet', created, /not the ones that this step goes on with/);
   await refused(part(half, stored.length), 'create_wallet', {...created, ...staged(half - 1)}, /not the ones that this step goes on with/);
   await refused(part(half, stored.length), 'create_wallet', {...created, ...staged(half, 'cd'.repeat(32))}, /not the ones that this step goes on with/);
-  await refused(part(0, half, BigInt(RENT + 1)), 'create_wallet', created, /more lamports/);
+  await refused(part(0, half, BigInt(RENT + 1)), 'create_wallet', created, /deposit lacks/);
   const commit = {kind: 'commit_values', funding: 1_000_000n, created: 7n, id};
   await signs(commit, 'create_wallet', {...created, ...staged(stored.length)});
   await refused(commit, 'create_wallet', {...created, ...staged(half)}, /not the ones that this step goes on with/);

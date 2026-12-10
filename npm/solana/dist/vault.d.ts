@@ -100,7 +100,9 @@ export type VaultStep =
 }
 /**
  * Open the owner's token account when it is not open, move the balance there and close the vault. A Custom wallet of
- * the shared rules program closes its check state first (`check`): its deposit returns to the owner too.
+ * the shared rules program closes its check state first (`check`): its deposit returns to the owner too. The shared
+ * program closes the check state only of a paused wallet, so the close of a wallet that is not paused pauses it
+ * first (`pause`), at the version before the close's own.
  */
  | {
     kind: 'close';
@@ -108,6 +110,7 @@ export type VaultStep =
     check?: {
         program: string;
         created: bigint;
+        pause?: true;
     };
 }
 /** Replace the roles and the stored policy at `version`. */

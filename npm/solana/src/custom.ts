@@ -76,10 +76,22 @@ function i128(value: bigint): Uint8Array {
   for (let i = 0; i < 16; i++, rest >>= 8n) out[i] = Number(rest & 0xffn);
   return out;
 }
+/** Core's bounds of the owner's values: params, the bytes of a text, and the items of the lists of one value. */
+const MAX_PARAMS = 32, MAX_TEXT = 256, MAX_ITEMS = 64;
+/**
+ * Core's budget of the params' encoded size (`check_params`): at most `MAX_PARAM_BYTES` in all, of `KEY_BYTES` a key
+ * and `VALUE_BYTES` a value, a list and each of its items too, beside a text padded to four bytes.
+ */
+const MAX_PARAM_BYTES = 16 * 1024, KEY_BYTES = 40, VALUE_BYTES = 80;
+/** A key of the values: 1 to 32 ASCII letters, digits or underscores, as Core and the check program read it. */
+const KEY = /^[A-Za-z0-9_]{1,32}$/;
+/** What Core counts of one value: the values nested in it so far, and the budget bytes of the params so far. */
+interface Counted {count: number; bytes: number}
 /** One value in its stored form: a tag and its body, as the check program reads it. */
-function storedValue(value: unknown, depth: number): Uint8Array {
+function storedValue(value: unknown, depth: number, items: Counted): Uint8Array {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 1) throw new Error('A value is unreadable.');
   const [type, body] = Object.entries(value as Record<string, unknown>)[0];
+  items.bytes += VALUE_BYTES;
   switch (type) {
     case 'Int': {
       if (typeof body !== 'string' || !/^-?(0|[1-9][0-9]{0,39})$/.test(body)) throw new Error('A number is unreadable.');
@@ -91,6 +103,8 @@ function storedValue(value: unknown, depth: number): Uint8Array {
     case 'Str': {
       if (typeof body !== 'string') throw new Error('A text is unreadable.');
       const text = utf8(body);
+      if (text.length > MAX_TEXT) throw new Error('A text is too long.');
+      items.bytes += Math.ceil(text.length / 4) * 4;
       return concat([2], u16(text.length), text);
     }
     case 'Addr': {
@@ -101,8 +115,10 @@ function storedValue(value: unknown, depth: number): Uint8Array {
     }
     case 'List':
       if (!Array.isArray(body) || depth === 4) throw new Error('A list is unreadable.');
+      // Every item of the lists of one value counts, at any depth.
+      if ((items.count += body.length) > MAX_ITEMS) throw new Error('A list has too many items.');
       // The list is walked by its length: `map` of an array with holes skips them.
-      return concat([4], u16(body.length), ...Array.from({length: body.length}, (_, i) => storedValue(body[i], depth + 1)));
+      return concat([4], u16(body.length), ...Array.from({length: body.length}, (_, i) => storedValue(body[i], depth + 1, items)));
     default: throw new Error('A value has an unknown type.');
   }
 }
@@ -119,8 +135,20 @@ export function storedValues(params: unknown): Uint8Array {
     return a.length - b.length;
   };
   entries.sort((a, b) => order(a.name, b.name));
-  if (entries.some(entry => entry.name.length > 255)) throw new Error('A key is too long.');
-  return concat(u16(entries.length), ...entries.flatMap(entry => [Uint8Array.of(entry.name.length), entry.name, storedValue(entry.value, 0)]));
+  // Values that the check program refuses would fail the write after the creation paid its deposit, and the crate
+  // prepares no step for values that Core refuses.
+  if (entries.length > MAX_PARAMS) throw new Error('The values have too many params.');
+  if (Object.keys(params).some(name => !KEY.test(name))) throw new Error('A key is not 1 to 32 letters, digits or underscores.');
+  let bytes = 0;
+  const stored = entries.flatMap(entry => {
+    // The items of the lists of one value count together; the budget bytes count over all the params.
+    const counted = {count: 0, bytes: 0};
+    const value = storedValue(entry.value, 0, counted);
+    bytes += KEY_BYTES + counted.bytes;
+    return [Uint8Array.of(entry.name.length), entry.name, value];
+  });
+  if (bytes > MAX_PARAM_BYTES) throw new Error('The values are larger than a wallet stores.');
+  return concat(u16(entries.length), ...stored);
 }
 
 /** The deployment of a check program in the transaction that creates its wallet. */
@@ -334,7 +362,7 @@ const statedUnits = (value: unknown): bigint | null => typeof value === 'bigint'
 const MAX_PLAN = 768;
 /**
  * The params that a rules plan reads, or null when the bytes are not a whole plan of version 1 (`custom_plan::encode` of
- * the crate: version, step count, then each step; at most 32 steps and conditions 8 deep).
+ * the crate: version, step count, then each step; at most 32 steps, conditions 8 deep and 64 in all).
  */
 export function planKeys(plan: Uint8Array): string[] | null {
   let at = 2;
@@ -352,8 +380,9 @@ export function planKeys(plan: Uint8Array): string[] | null {
     keys.push(text);
     at += length;
   };
+  let conds = 64;
   const cond = (depth: number): void => {
-    if (depth >= 8) throw new Error('deep');
+    if (depth >= 8 || --conds < 0) throw new Error('deep');
     switch (byte()) {
       case 0: if ((at += 16) > plan.length) throw new Error('short'); return;
       case 1: if (byte() > 2) throw new Error('type'); key(); return;
@@ -431,7 +460,9 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
   if (planned !== isRulesProgram(facts.checkProgram) || (planned && !reviewedPlan(expected))) return false;
   if (expected.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint) return false;
   if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash)) return false;
-  const step = facts.step, stored = reviewedValues(expected);
+  const step = facts.step, reviewed = reviewedValues(expected);
+  // Values that no check state of the rail holds are no review, for any step that writes or stages them.
+  const stored = reviewed && CHECK_STATE_HEAD + reviewed.length + KEPT_MIN <= MAX_CHECK_STATE ? reviewed : null;
   const part = (staged: Extract<CustomStep, {kind: 'stage_values'}>) => !!stored && stored.length > DIRECT_VALUES && staged.total === stored.length
     && staged.id === hex(sha256(stored)) && staged.part.length > 0 && staged.part.length <= STAGED_PART
     && equal(staged.part, stored.subarray(staged.offset, staged.offset + staged.part.length));
@@ -442,7 +473,7 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
       // of the keys themselves follows from the policy source, which this element does not read, and the rail's own
       // preparation and the owner's Rust client check the whole size.
       // Values that this module cannot read, or that lack a param of the plan, are no review: nothing is created for them.
-      if (!stored || CHECK_STATE_HEAD + stored.length + KEPT_MIN > MAX_CHECK_STATE) return false;
+      if (!stored) return false;
       // The vault refuses an owner that is also its agent or its server, and one key in both roles.
       return action === 'create_wallet' && step.agent !== facts.owner && step.server !== facts.owner && step.agent !== step.server
         && step.agent === installation.agent && step.server === installation.server
@@ -531,6 +562,9 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
   if (at(104) !== facts.mint) return 'This wallet holds another token than this step names.';
   if (at(40) !== installation.agent || at(72) !== installation.server) return 'The agent or the server of this wallet on the network differs from the ones shown.';
   if (step.kind === 'update_params' && step.version !== readU32(state.data, 4) + 1) return 'This step was prepared for another state of the wallet than the network holds now.';
+  // An update keeps the wallet's source: the one that the vault holds is the reviewed one. Wallets of the shared rules
+  // program share their check program, so the program does not tell their policies apart.
+  if (step.kind === 'update_params' && hex(state.data.subarray(176, 208)) !== step.sourceHash) return 'This wallet runs another policy than the one that was reviewed.';
   // The check program takes the step only for the vault of the creation that the step names.
   if (step.created !== readU64(state.data, 168)) return 'This step was prepared for another creation of this wallet than the network holds now.';
   {
@@ -545,6 +579,12 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
     // An update needs them as a part under `stage_params` does: before the creation's own write there is nothing to update.
     if (step.kind !== 'update_params' && action === 'create_wallet' && written) return 'This wallet has its values already: they change only by an update.';
     if ((step.kind === 'update_params' || action !== 'create_wallet') && !written) return 'The creation of this wallet is not complete: it has no values to update yet.';
+    // The shared rules program keeps a wallet's plan for its life: a write with another plan fails.
+    if (written && isRulesProgram(facts.checkProgram)) {
+      const plan = reviewedPlan(expected), at = CHECK_STATE_HEAD + 2;
+      const held = values.data.length >= at ? values.data.subarray(at, at + (values.data[CHECK_STATE_HEAD] | values.data[CHECK_STATE_HEAD + 1] << 8)) : null;
+      if (!plan || !held || !equal(held, plan)) return 'This wallet holds another rules plan than the one that was reviewed: a plan does not change.';
+    }
   }
   // A part that continues a staging, and a commit, act on the staging account as the network holds it: of this
   // creation of the vault, of the id that the step names, written up to where the part starts, or whole for a
@@ -563,9 +603,24 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
         : hex(head.subarray(8, 40)) === commit && written === total);
     if (!holds) return 'The values that are prepared on the network are not the ones that this step goes on with.';
   }
-  // The owner's lamports stay in the account that the step writes: no more of them than the account's deposit.
-  const stores = step.kind === 'stage_values' ? STAGING_HEAD + step.total : MAX_CHECK_STATE;
-  if (step.funding > await rentOf(network, stores, send)) return 'This step sends more lamports to the wallet than its deposit asks.';
+  // The owner's lamports stay in the account that the step writes: exactly what its deposit lacks, where its size is
+  // known (a staging, and the check state of a wallet of the shared rules program), and no more than the largest
+  // deposit otherwise, since a program of the wallet's own keeps a state whose room this module does not read.
+  const shortfall = async (at: string, len: number) => {
+    const deposit = await rentOf(network, len, send), held = (await wholeAccount(network, at, send))?.lamports ?? 0n;
+    return deposit > held ? deposit - held : 0n;
+  };
+  const reviewed = reviewedValues(expected);
+  if (step.kind === 'stage_values') {
+    const need = step.offset === 0 ? await shortfall(checkStagingOf(facts.wallet, facts.checkProgram), STAGING_HEAD + step.total) : 0n;
+    if (step.funding !== need) return 'This step sends other lamports to the wallet than its deposit lacks.';
+  } else if (isRulesProgram(facts.checkProgram)) {
+    if (!reviewed) return 'The values that were reviewed are unreadable.';
+    const need = await shortfall(checkStateOf(facts.wallet, facts.checkProgram), CHECK_STATE_HEAD + reviewed.length + KEPT_MIN);
+    if (step.funding !== need) return 'This step sends other lamports to the wallet than its deposit lacks.';
+  } else if (step.funding > await rentOf(network, MAX_CHECK_STATE, send)) {
+    return 'This step sends more lamports to the wallet than its deposit asks.';
+  }
   return null;
 }
 

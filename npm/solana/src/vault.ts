@@ -114,9 +114,11 @@ export type VaultStep =
   | {kind: 'withdraw'; amount: bigint; to: string}
   /**
    * Open the owner's token account when it is not open, move the balance there and close the vault. A Custom wallet of
-   * the shared rules program closes its check state first (`check`): its deposit returns to the owner too.
+   * the shared rules program closes its check state first (`check`): its deposit returns to the owner too. The shared
+   * program closes the check state only of a paused wallet, so the close of a wallet that is not paused pauses it
+   * first (`pause`), at the version before the close's own.
    */
-  | {kind: 'close'; version: number; check?: {program: string; created: bigint}}
+  | {kind: 'close'; version: number; check?: {program: string; created: bigint; pause?: true}}
   /** Replace the roles and the stored policy at `version`. */
   | {kind: 'update_params'; version: number; agent: string; server: string; policy: StoredPolicy};
 
@@ -258,7 +260,9 @@ function stepInstructions(ids: VaultIds, step: VaultStep): Instruction[] {
       if (!isRulesProgram(step.check.program)) throw new Error('A close names no other program than the shared rules program.');
       const stateAt = programAddress([key(ids.wallet)], step.check.program).address;
       const stagingAt = programAddress([key(ids.wallet), utf8('staging')], step.check.program).address;
-      return [open, {program: step.check.program, data: concat([4], u64(step.check.created)),
+      // The pause of a wallet that is not paused, one version before the close.
+      const pause = step.check.pause ? [vault(concat([2], [1], version(step.version - 1)), [w(ids.wallet), rs(ids.owner)])] : [];
+      return [open, ...pause, {program: step.check.program, data: concat([4], u64(step.check.created)),
         accounts: [r(ids.wallet), ws(ids.owner), w(stateAt), w(stagingAt)]}, close];
     }
     case 'update_params': return [vault(concat([5], version(step.version), key(step.agent), key(step.server), writePolicy(step.policy)),
@@ -290,15 +294,18 @@ function readStep(body: Instruction[], program: string): {step: VaultStep; mint:
   // vault's return of nothing, then the deposit.
   if (body.length === 2 && first.program === program && first.data.length === 9 && first.data[0] === 4 && first.data.subarray(1).every(byte => byte === 0)
     && first.accounts.length === 6 && isDeposit(second)) return {step: {kind: 'fund', amount: amountOf(second)}, mint: second.accounts[1].address};
-  if ((body.length === 2 || body.length === 3) && first.program === ASSOCIATED_TOKEN_PROGRAM && body.at(-1)!.program === program) {
+  if (body.length >= 2 && body.length <= 4 && first.program === ASSOCIATED_TOKEN_PROGRAM && body.at(-1)!.program === program) {
     const reader = new Reader(body.at(-1)!.data);
     if (reader.byte() !== 6 || first.accounts.length !== 6) return null;
     const at = readSigned(reader.take(4));
     if (!reader.done) return null;
-    let check: {program: string; created: bigint} | undefined;
-    if (body.length === 3) {
-      if (second.data.length !== 9 || second.data[0] !== 4) return null;
-      check = {program: second.program, created: BigInt.asUintN(64, readSigned(second.data.subarray(1, 9)))};
+    let check: {program: string; created: bigint; pause?: true} | undefined;
+    if (body.length > 2) {
+      // The close of the check state is right before the vault's close. An instruction before it is the pause: the
+      // caller rebuilds the step and compares, so it is the vault's pause of this wallet at the version before.
+      const closing = body.at(-2)!;
+      if (closing.data.length !== 9 || closing.data[0] !== 4) return null;
+      check = {program: closing.program, created: BigInt.asUintN(64, readSigned(closing.data.subarray(1, 9))), ...(body.length === 4 ? {pause: true as const} : {})};
     }
     return {step: {kind: 'close', version: Number(BigInt.asUintN(32, at)), ...(check ? {check} : {})}, mint: first.accounts[3].address};
   }
@@ -350,7 +357,7 @@ export function vaultStepOf(messageBytesIn: Uint8Array, parsed: Message, network
     const ixs = instructionsOf(parsed);
     const memo = ixs.at(-1), body = ixs.slice(0, -1);
     if (!program || !address(wallet) || parsed.signers !== 1 || !memo || memo.program !== MEMO_PROGRAM || memo.accounts.length !== 0
-      || body.length === 0 || body.length > 3) return null;
+      || body.length === 0 || body.length > 4) return null;
     const tag = new TextDecoder('utf-8', {fatal: true}).decode(memo.data);
     const read = readStep(body, program);
     if (!read) return null;
@@ -468,7 +475,9 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
   const step = facts.step;
   if (step.kind === 'pause' || step.kind === 'resume' || step.kind === 'close' || step.kind === 'update_params') {
     const stored = new DataView(state.data.buffer, state.data.byteOffset, state.data.byteLength).getUint32(4, true);
-    if (step.version !== stored + 1) return 'This step was prepared for another state of the wallet than the network holds now.';
+    // A close that pauses the wallet first moves two versions: the pause's and its own.
+    const moves = step.kind === 'close' && step.check?.pause ? 2 : 1;
+    if (step.version !== stored + moves) return 'This step was prepared for another state of the wallet than the network holds now.';
   }
   // A wallet that pins the shared rules program closes its check state in the same transaction: the shared program
   // reads the vault's owner, so after the vault's close the deposits of the check state and its staging stay behind.
@@ -481,6 +490,10 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
     return 'This close names another check program or another creation of the wallet than the network holds.';
   }
   const paused = state.data[3] === 1;
+  // The shared rules program closes the check state only of a paused wallet: the close pauses a wallet that is not
+  // paused, and only such a wallet.
+  if (step.kind === 'close' && step.check && !step.check.pause && !paused) return 'This close does not pause the wallet first: the rules state of a wallet that is not paused does not close.';
+  if (step.kind === 'close' && step.check?.pause && paused) return 'This wallet is paused already.';
   if (step.kind === 'pause' && paused) return 'This wallet is paused already.';
   if (step.kind === 'resume' && !paused) return 'This wallet is not paused.';
   return null;
@@ -536,6 +549,7 @@ export function describeVaultStep(facts: VaultStepFacts, network: string): strin
     // The vault moves tokens only to a token account that its owner owns; this page cannot read whose account it is.
     case 'withdraw': return [`Move ${tokens(step.amount)} ${symbol} from the wallet ${facts.wallet} to the token account ${step.to}. The wallet refuses an account that you do not own.`];
     case 'close': return [`Close the wallet ${facts.wallet}: its whole balance moves to your token account ${facts.ownerTokenAccount}, and the deposits of its accounts${step.check ? ', its check state among them,' : ''} return to you.`,
+      ...(step.check?.pause ? ['The step pauses the wallet first: its check state closes only while it is paused.'] : []),
       'If your token account is not open, this step opens it first and you pay its deposit.'];
     case 'update_params': return [
       `Replace the rules of the wallet ${facts.wallet}. After this step its agent is ${step.agent} and its server is ${step.server}; what it recorded of earlier payments stays.`,

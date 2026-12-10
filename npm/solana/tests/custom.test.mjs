@@ -14,6 +14,8 @@ const instance = hexBytes(vault.instance), stored = hexBytes(custom.stored);
 const installation = {wallet: vault.wallet, agent: v.agent, server: v.server};
 // A reviewed code hash: the hash of the code that the fake node holds.
 const code = Uint8Array.from({length: 300}, (_, i) => i % 251);
+/** `count` texts of `length` bytes each, under the keys `note_0` and on: Core's texts are at most 256 bytes. */
+const notes = (count, length) => Object.fromEntries(Array.from({length: count}, (_, i) => [`note_${i}`, {Str: 'n'.repeat(length)}]));
 const reviewed = {kind: 'custom', sourceHash: vault.sourceHash, codeHash: hex(sha256(code)), params: custom.params, amount: '200000'};
 const read = (message, wallet = vault.wallet) => {
   const bytes = unbase64(message);
@@ -94,7 +96,7 @@ test('a step is held to the reviewed kind, roles, source, code hash and values',
 
 test('values that do not fit one instruction are held part by part and by the id of their commit', () => {
   const ids = {program: vault.program, wallet: vault.wallet, owner: v.owner, mint: v.mint, checkProgram: custom.checkProgram};
-  const params = {...custom.params, note: {Str: 'n'.repeat(900)}};
+  const params = {...custom.params, ...notes(4, 225)};
   const long = storedValues(params), id = hex(sha256(long));
   assert.ok(long.length > 760 && long.length < 1_520);
   const expected = {...reviewed, params};
@@ -119,13 +121,15 @@ test('values that do not fit one instruction are held part by part and by the id
   assert.equal(made({kind: 'commit_values', funding: 0n, created: 77n, id: 'cd'.repeat(32)}, 'create_wallet'), false);
   assert.equal(made({kind: 'write_values', funding: 0n, created: 77n, values: long.subarray(0, 100)}, 'create_wallet'), false);
   // Values that no check state holds: the creation is not signed.
-  const huge = {...custom.params, note: {Str: 'n'.repeat(2_048)}};
+  const huge = {...custom.params, ...notes(8, 256)};
   assert.equal(made(facts(0).step, 'create_wallet', {...expected, params: huge}), false);
   // At the bound: the head, the values and the kept state's length and count fill 2,048 bytes exactly; one byte
   // more is refused.
+  // Values of exactly `length` stored bytes: the count, then texts of at most 256 bytes, each 10 bytes beside its text.
   const sized = length => {
-    const base = storedValues({note: {Str: ''}}).length;
-    return {note: {Str: 'n'.repeat(length - base)}};
+    const count = Math.ceil((length - 2) / 266), text = length - 2 - 10 * count;
+    return Object.fromEntries(Array.from({length: count}, (_, i) =>
+      [`note_${i}`, {Str: 'n'.repeat(Math.floor(text / count) + (i === 0 ? text % count : 0))}]));
   };
   assert.equal(storedValues(sized(2_048 - 43 - 4)).length, 2_048 - 43 - 4);
   assert.equal(made(facts(0).step, 'create_wallet', {...expected, params: sized(2_048 - 43 - 4)}), true);
@@ -148,17 +152,20 @@ test('a step is signed only for the code and the wallet that the network holds',
   // The slot of the vault's creation that the steps of the vectors name, and a slot as eight bytes.
   const CREATED = 0x0102_0304_0506n;
   const slotBytes = slot => Uint8Array.from({length: 8}, (_, i) => Number(slot >> BigInt(8 * i) & 0xffn));
-  const state = ({kind = 3, owner = v.owner, agent = v.agent, server = v.server, mint = v.mint, check = custom.checkProgram, version = 4, created = CREATED} = {}) => {
+  const state = ({kind = 3, owner = v.owner, agent = v.agent, server = v.server, mint = v.mint, check = custom.checkProgram, version = 4, created = CREATED,
+    source = vault.sourceHash} = {}) => {
     const data = new Uint8Array(240);
     data.set([3, vault.bump, kind, 0, version, 0, 0, 0]);
     [owner, agent, server, mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
     data.set(slotBytes(created), 168);
+    data.set(hexBytes(source), 176);
     data.set(address(check), 208);
     return account(vault.program, data);
   };
   const ledger = (accounts, rent = 1_141_440) => node({
     getAccountInfo: ([at]) => accounts[at] ?? {value: null},
-    getMinimumBalanceForRentExemption: ([length]) => length === 36 ? rent : 20_000_000,
+    // The deposit of the staging of the vectors' values is the 2,000,000 lamports that their first part sends.
+    getMinimumBalanceForRentExemption: ([length]) => length === 36 ? rent : length === 44 + stored.length ? 2_000_000 : 20_000_000,
   });
   const whole = (changes = {}) => ({[custom.checkProgram]: program, [dataAt]: programData(), [vault.wallet]: state(), ...changes});
   const ACTIONS = ['create_wallet', 'create_wallet', 'create_wallet', 'create_wallet', 'create_wallet', 'create_wallet', 'update_params', 'update_params', 'stage_params'];
@@ -233,7 +240,8 @@ test('a step is signed only for the code and the wallet that the network holds',
   // The check state of a vault at this address that its owner closed names another creation slot: it holds no
   // values of this wallet. The creation writes them, and an update finds none.
   const closed = {[custom.checkState]: checkState({slot: 9n})};
-  for (const at of [2, 3, 4, 5]) assert.equal(await refusal(at, whole({...closed, ...(at === 5 ? full : half)})), null, `step ${at}`);
+  // A first part goes to a staging address without lamports: on one that holds its deposit, it would send none.
+  for (const at of [2, 3, 4, 5]) assert.equal(await refusal(at, whole({...closed, ...(at === 5 ? full : at === 3 ? {} : half)})), null, `step ${at}`);
   assert.match(await refusal(8, whole({...closed, ...half})), /not complete/);
   // An update writes values too: it is not signed before the creation wrote them, whatever a closed vault left.
   for (const at of [6, 7]) {
@@ -252,6 +260,12 @@ test('a step is signed only for the code and the wallet that the network holds',
   for (const at of [6, 7, 8]) {
     assert.match(await refusal(at, whole({...again, [custom.checkState]: checkState({slot: 9n})})), /another creation/, `step ${at}`);
   }
+  // An update is signed only for the wallet of the reviewed source: the shared rules program serves many policies.
+  for (const at of [6, 7]) {
+    assert.match(await refusal(at, whole({...values, [vault.wallet]: state({source: 'cd'.repeat(32)}), ...(at === 7 ? full : {})})), /another policy/, `step ${at}`);
+  }
+  // A first part sends exactly what the staging's deposit lacks: less when the address holds lamports already.
+  assert.match(await refusal(3, whole({[custom.staging]: {value: {lamports: 1, owner: '11111111111111111111111111111111', data: ['', 'base64']}}})), /deposit lacks/);
   // Lamports that someone sent to the check state's address are no values.
   assert.equal(await refusal(2, whole({[custom.checkState]: account('11111111111111111111111111111111', new Uint8Array(0))})), null);
   assert.match(await refusal(2, whole({[custom.checkProgram]: undefined})), /not on the network/);
@@ -273,13 +287,35 @@ test('a step is signed only for the code and the wallet that the network holds',
   await assert.rejects(refusal(2, new Proxy({}, {get: () => new Error('away')})));
 });
 
+test('values are stored only within the bounds that Core and the check program hold', () => {
+  assert.throws(() => storedValues({'extra-field': {Int: '1'}}), /letters, digits or underscores/);
+  assert.throws(() => storedValues({['k'.repeat(33)]: {Int: '1'}}), /letters, digits or underscores/);
+  assert.throws(() => storedValues({note: {Str: 'n'.repeat(257)}}), /too long/);
+  assert.ok(storedValues({note: {Str: 'n'.repeat(256)}}));
+  assert.throws(() => storedValues(Object.fromEntries(Array.from({length: 33}, (_, i) => [`k${i}`, {Int: '1'}]))), /too many params/);
+  const list = count => ({List: Array.from({length: count}, () => ({Int: '1'}))});
+  assert.ok(storedValues({flags: {List: [list(31), list(31)]}}));
+  assert.throws(() => storedValues({flags: {List: [list(31), list(32)]}}), /too many items/);
+  // The items of each value count for themselves.
+  assert.ok(storedValues({a: list(64), b: list(64)}));
+  // Core's budget of the params: 40 bytes a key and 80 a value, a list and each of its items too. Three lists of 64
+  // numbers are 3 * (40 + 80 + 64 * 80) = 15,720 of the 16,384 bytes; five numbers more fill 16,320, and a sixth is over.
+  const lists = Object.fromEntries(['a', 'b', 'c'].map(name => [name, list(64)]));
+  const numbers = count => Object.fromEntries(Array.from({length: count}, (_, i) => [`n${i}`, {Int: '1'}]));
+  assert.ok(storedValues({...lists, ...numbers(5)}));
+  assert.throws(() => storedValues({...lists, ...numbers(6)}), /larger than a wallet stores/);
+  // A text counts padded to four bytes: one of 64 bytes beside four numbers is 40 + 80 + 64, the last of the budget.
+  assert.ok(storedValues({...lists, ...numbers(4), note: {Str: 'n'.repeat(64)}}));
+  assert.throws(() => storedValues({...lists, ...numbers(4), note: {Str: 'n'.repeat(65)}}), /larger than a wallet stores/);
+});
+
 test('a wallet of the shared rules program is created without a deployment, written with its plan and closed with its check state', async () => {
-  const {RULES_PROGRAMS, isRulesProgram, vaultStepOf, vaultStepHolds, vaultStepMessage, vaultStepRefusal} = await import('../dist/vault.js');
+  const {RULES_PROGRAMS, isRulesProgram, describeVaultStep, vaultStepOf, vaultStepHolds, vaultStepMessage, vaultStepRefusal} = await import('../dist/vault.js');
   const rules = v.rules, plan = rules.plan;
   assert.equal(RULES_PROGRAMS[v.network], rules.program);
   assert.ok(isRulesProgram(rules.program) && !isRulesProgram(custom.checkProgram));
   assert.equal(checkStateOf(vault.wallet, rules.program), rules.checkState);
-  const [create, write, close] = rules.steps.map(made => read(made.message));
+  const [create, write, close] = rules.steps.slice(0, 3).map(made => read(made.message));
   // The creation names the shared program and deploys nothing; the write is the plan's length, the plan and the values.
   assert.equal(create.checkProgram, rules.program);
   assert.equal(create.step.deployment, null);
@@ -297,6 +333,10 @@ test('a wallet of the shared rules program is created without a deployment, writ
   assert.equal(planKeys(readOf(new TextEncoder().encode('a-floor'))), null);
   assert.equal(planKeys(readOf(new TextEncoder().encode('f'.repeat(33)))), null);
   assert.equal(planKeys(Uint8Array.of(1, 1, 1, 0, 0)), null);
+  // At most 64 conditions in all: an assertion `amount > 0` is three of them.
+  const asserted = count => concat(Uint8Array.of(1, count), ...Array.from({length: count}, () => concat(Uint8Array.of(2, 3, 2, 2, 0, 0), new Uint8Array(16))));
+  assert.deepEqual(planKeys(asserted(21)), []);
+  assert.equal(planKeys(asserted(22)), null);
   for (const [at, step] of [[0, create], [1, write]]) {
     assert.equal(base64(messageBytes(customStepMessage(step, step.step, vault.tag, v.blockhash))), rules.steps[at].message);
   }
@@ -329,15 +369,31 @@ test('a wallet of the shared rules program is created without a deployment, writ
   assert.throws(() => vaultStepMessage(closing, {...closing.step, check: {...closing.step.check, program: custom.checkProgram}}, vault.tag, v.blockhash));
   // On the network: the close is held to the program that the wallet pins and to its creation, and a wallet that pins
   // the shared program is not closed without its check state, whose deposit would stay behind.
-  const pinned = ({check = rules.program, created = BigInt(rules.created), version = 3} = {}) => {
+  const pinned = ({check = rules.program, created = BigInt(rules.created), version = 3, paused = 1} = {}) => {
     const data = new Uint8Array(240);
-    data.set([3, vault.bump, 3, 0, version, 0, 0, 0]);
+    data.set([3, vault.bump, 3, paused, version, 0, 0, 0]);
     [v.owner, v.agent, v.server, v.mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
     data.set(Uint8Array.from({length: 8}, (_, i) => Number(created >> BigInt(8 * i) & 0xffn)), 168);
     data.set(address(check), 208);
     return node({getAccountInfo: {value: {lamports: 2_000_000, owner: vault.program, data: [base64(data), 'base64']}}});
   };
   assert.equal(await vaultStepRefusal(v.network, closing, installation, pinned()), null);
+  // The shared program closes the check state only of a paused wallet: a close that does not pause a wallet that is
+  // not paused would fail, and the close that pauses it first is one version later.
+  assert.match(await vaultStepRefusal(v.network, closing, installation, pinned({paused: 0})), /does not pause the wallet first/);
+  const pausingBytes = unbase64(rules.steps[3].message);
+  const pausing = vaultStepOf(pausingBytes, readMessage(pausingBytes), v.network, vault.wallet);
+  assert.deepEqual(pausing.step, {kind: 'close', version: 5, check: {program: rules.program, created: BigInt(rules.created), pause: true}});
+  assert.equal(base64(messageBytes(vaultStepMessage(pausing, pausing.step, vault.tag, v.blockhash))), rules.steps[3].message);
+  assert.equal(vaultStepHolds(pausing, 'close', installation), true);
+  assert.ok(describeVaultStep(pausing, v.network).some(line => /pauses the wallet first/.test(line)));
+  assert.ok(!describeVaultStep(closing, v.network).some(line => /pauses the wallet first/.test(line)));
+  assert.equal(await vaultStepRefusal(v.network, pausing, installation, pinned({paused: 0})), null);
+  assert.match(await vaultStepRefusal(v.network, pausing, installation, pinned()), /paused already/);
+  assert.match(await vaultStepRefusal(v.network, pausing, installation, pinned({paused: 0, version: 4})), /another state/);
+  assert.match(await vaultStepRefusal(v.network, closing, installation, pinned({version: 4})), /another state/);
+  // The pause is one version before the close: a close at version 0 has no version to pause at.
+  assert.throws(() => vaultStepMessage(pausing, {...pausing.step, version: 0}, vault.tag, v.blockhash), /version/);
   assert.match(await vaultStepRefusal(v.network, closing, installation, pinned({created: 9n})), /another creation/);
   assert.match(await vaultStepRefusal(v.network, closing, installation, pinned({check: custom.checkProgram})), /another check program/);
   const plainBytes = unbase64(vault.steps.find(made => made.action === 'close').message);
@@ -345,4 +401,27 @@ test('a wallet of the shared rules program is created without a deployment, writ
   assert.equal(plain.step.check, undefined);
   assert.match(await vaultStepRefusal(v.network, plain, installation, pinned({version: plain.step.version - 1})), /rules state of the wallet behind/);
   assert.equal(await vaultStepRefusal(v.network, plain, installation, pinned({check: custom.checkProgram, version: plain.step.version - 1})), null);
+  // The write of the plan and values sends exactly what the check state's deposit lacks: its size is the head, the
+  // plan's length, the plan, the values and the kept state's length and count.
+  const account = (owner, data, lamports = 2_000_000) => ({value: {lamports, owner, data: [base64(data), 'base64']}});
+  const dataAt = programAddress([address(rules.program)], UPGRADEABLE_LOADER).address;
+  const vaultState = new Uint8Array(240);
+  vaultState.set([3, vault.bump, 3, 0, 3, 0, 0, 0]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => vaultState.set(address(key), 8 + 32 * i));
+  vaultState.set(Uint8Array.from({length: 8}, (_, i) => Number(BigInt(rules.created) >> BigInt(8 * i) & 0xffn)), 168);
+  vaultState.set(hexBytes(vault.sourceHash), 176);
+  vaultState.set(address(rules.program), 208);
+  const size = 43 + rules.stored.length / 2 + 4;
+  const shared = (held = {}) => node({
+    getAccountInfo: ([at]) => ({
+      [rules.program]: account(UPGRADEABLE_LOADER, concat(u32(2), address(dataAt))),
+      [dataAt]: account(UPGRADEABLE_LOADER, concat(u32(3), new Uint8Array(8), [0], new Uint8Array(32), code)),
+      [vault.wallet]: account(vault.program, vaultState),
+      ...held,
+    })[at] ?? {value: null},
+    getMinimumBalanceForRentExemption: ([length]) => length === size ? 1_500_000 : 20_000_000,
+  });
+  assert.equal(await customStepRefusal(v.network, write, installation, planned, 'create_wallet', shared()), null);
+  const someLamports = {[rules.checkState]: account('11111111111111111111111111111111', new Uint8Array(0), 1)};
+  assert.match(await customStepRefusal(v.network, write, installation, planned, 'create_wallet', shared(someLamports)), /deposit lacks/);
 });

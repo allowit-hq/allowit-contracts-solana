@@ -218,7 +218,19 @@ plan must be a whole plan (`planKeys`; each key 1 to 32 ASCII letters, digits or
 it), and the reviewed values must hold every param that it reads among their own enumerable keys, which are the ones
 written: without one, every payment would stop at that step, and neither the creation nor the write is signed. Its close closes the check state first, in the same transaction; the page signs that
 instruction only for the shared rules program and only for the vault's creation that the network holds, and it signs no
-close of a wallet that pins the shared program without it, whose check state would keep its deposit.
+close of a wallet that pins the shared program without it, whose check state would keep its deposit. The shared program
+closes the check state only of a paused wallet: the close of a wallet that is not paused pauses it first, one version
+before the vault's own close, and the page signs that pause only in such a close and only for a wallet that is not
+paused on the network.
+
+The page holds the owner's values to the bounds of Core and of the check program (`storedValues`): keys of 1 to 32
+ASCII letters, digits or underscores, at most 32 params, texts of at most 256 bytes, at most 64 list items in one value,
+Core's size of all the params (at most 16,384 bytes, of 40 a key and 80 a value or list item beside its text),
+and a check state of at most 2,048 bytes for every step that writes or stages them. A step funds the account that it
+writes with exactly what its deposit lacks on the network where the size is known (a staging, and the check state of a
+wallet of the shared program), and with no more than the largest deposit otherwise. An update is signed only for the
+wallet whose source on the network is the reviewed one, and a write to a wallet of the shared program only with the plan
+that its check state holds: the program keeps a wallet's plan for its life.
 
 ## Agreement with the rail crate
 

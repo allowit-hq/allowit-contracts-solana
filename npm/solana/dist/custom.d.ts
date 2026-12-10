@@ -123,7 +123,7 @@ export interface CustomExpected {
 }
 /**
  * The params that a rules plan reads, or null when the bytes are not a whole plan of version 1 (`custom_plan::encode` of
- * the crate: version, step count, then each step; at most 32 steps and conditions 8 deep).
+ * the crate: version, step count, then each step; at most 32 steps, conditions 8 deep and 64 in all).
  */
 export declare function planKeys(plan: Uint8Array): string[] | null;
 /**
