@@ -160,6 +160,8 @@ export interface VaultIds {
     owner: string;
     mint: string;
 }
+/** The type of the value that the vault stores for the rule of each index. */
+export declare const RULE_TYPES: readonly VaultParam['type'][];
 /** The message of one owner step: its instructions, then the memo `tag`. Only the owner signs, and the owner pays the fee. */
 export declare function vaultStepMessage(ids: VaultIds, step: VaultStep, tag: string, blockhash: string): Message;
 /** What an owner step of a vault does, read from its bytes. */

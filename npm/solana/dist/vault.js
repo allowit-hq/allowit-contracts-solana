@@ -217,7 +217,7 @@ function readPolicy(reader) {
     return { sourceHash, checkProgram, rules, params };
 }
 /** The type of the value that the vault stores for the rule of each index. */
-const RULE_TYPES = ['amount', 'amount', 'amount', 'amount', 'count', 'addresses', 'addresses', 'expiry', 'operations'];
+export const RULE_TYPES = ['amount', 'amount', 'amount', 'amount', 'count', 'addresses', 'addresses', 'expiry', 'operations'];
 /**
  * Whether the vault takes `policy` for a wallet of `kind` (null: an update, whose kind the bytes do not name). A
  * creation and an update of a Custom wallet name a check program, which the vault would call on every payment:

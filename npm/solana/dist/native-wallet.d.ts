@@ -49,6 +49,11 @@ export interface WalletAddresses {
  * sign: with one key as both agent and server, one signature would meet the two-of-two delegate.
  */
 export declare function walletOf({ owner, mint, agent, server }: Roles): WalletAddresses;
+/**
+ * The wallet address of an owner, a token and an agent, or null for keys that make none: the owner's token account,
+ * whose seed leaves the server out. So the owner's account, the token and the agent's key of a request name one wallet.
+ */
+export declare function walletAddressOf(owner: string, mint: string, agent: string): string | null;
 /** What a setup finds at one of the wallet's two addresses. */
 export type Found = 
 /** No account: create it with its deposit, in lamports. */
@@ -137,6 +142,8 @@ export interface OwnerStepsFacts extends Roles {
  * acts on the wallet of those roles and approves only its delegate, and the message holds nothing else.
  */
 export declare function ownerStepsOf(messageBytesIn: Uint8Array, parsed: Message, network: string): OwnerStepsFacts | null;
+/** Base units of a decimal amount with at most `decimals` decimals, or null. */
+export declare function units(amount: unknown, decimals: number): bigint | null;
 /** Decimal text of base units as a person writes it: no trailing zeros. */
 export declare function plainDecimal(value: bigint, decimals: number): string;
 /** Whether `data` is the wallet's token account: the mint, the owner, initialized, not frozen, closable by the owner. */
@@ -237,6 +244,8 @@ export type HeldWallet = 'absent' | 'foreign' | {
     mint: string;
     delegated: boolean;
     installation: HeldInstallation | null;
+    /** What the named delegate may still spend, in base units: 0 without a delegate. */
+    allowance: bigint;
 };
 /**
  * Whether the delegate address of `roles` is free for them: no account sits there, or the rail's two-of-two multisig
@@ -244,6 +253,12 @@ export type HeldWallet = 'absent' | 'foreign' | {
  * other signers would get the allowance. An unreadable node throws.
  */
 export declare function delegateIsTheirs(network: string, roles: Roles, send?: Send): Promise<boolean>;
+/**
+ * Whether the delegate address of `roles` holds the rail's two-of-two multisig of exactly their agent and server. The
+ * address is an account of the owner's key, so only a transaction that the owner signed opened it: the owner set this
+ * wallet up with this server before. An unreadable node throws.
+ */
+export declare function delegateIsSetUp(network: string, roles: Roles, send?: Send): Promise<boolean>;
 /** Whether `facts` are the owner steps of the action `action` of the request. */
 export declare function stepsAre(facts: OwnerStepsFacts, action: string): boolean;
 export declare function walletOnChain(network: string, wallet: string, send?: Send): Promise<HeldWallet>;

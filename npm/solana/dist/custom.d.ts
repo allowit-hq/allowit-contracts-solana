@@ -107,7 +107,7 @@ export interface CustomExpected {
     /** The reviewed kind: `custom`. */
     kind?: unknown;
     sourceHash?: unknown;
-    /** The SHA-256 of the check program that the owner's build of the source gave, as hexadecimal text. */
+    /** The SHA-256 of the check program that the owner's build of the source gave, as hexadecimal text. A creation needs it. */
     codeHash?: unknown;
     /** The reviewed params, as Core states them (`storedValues`). */
     params?: unknown;
@@ -138,7 +138,9 @@ export declare function planKeys(plan: Uint8Array): string[] | null;
  * - `update_params` moves the vault's version with the same roles and source hash and writes exactly the reviewed
  *   params, by the one write or by the commit of their id.
  *
- * The code of the check program is not in the bytes: `customStepRefusal` compares it on the network.
+ * The code of the check program is not in the bytes: `customStepRefusal` compares it on the network. `expected.codeHash`
+ * is required for every transaction of a creation. For a later step it is compared when the host states it; without
+ * it the step is held to the program that the wallet pins, whose code cannot change.
  */
 export declare function customStepHolds(facts: CustomStepFacts, action: string, installation: {
     wallet: string;

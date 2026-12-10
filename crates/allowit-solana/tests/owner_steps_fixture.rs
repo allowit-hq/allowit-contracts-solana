@@ -1,0 +1,861 @@
+//! The fixture of owner steps that the browser package `npm/solana` ships
+//! (`tests/fixtures/owner-steps.json`): for each wallet kind, the owner steps that this crate
+//! makes, each with the owner's intent, with what the finalized bank answers for the reads of
+//! the package's signing element and with the owner's signed bytes; and steps with a changed
+//! amount, agent, recipient, value or action, each with a part of the text that the element
+//! refuses it with. The package's own tests and a host's browser tests of the real element
+//! read it. The file is committed; this test fails when the crate no longer makes it, and
+//! writes it anew with `ALLOWIT_WRITE_VECTORS=1`.
+//!
+//! The keys are test keys: account `n` is the key of the seed of 32 bytes `n`.
+use allowit_core::policy::PolicyValue;
+use allowit_core::vendor::kinds::WalletKind;
+use allowit_core::vendor::{KeyProvider, runtime::Signer};
+use allowit_solana::{
+    DEVNET, KEYS, KeySigner, USDC_DEVNET, custom_build, custom_plan,
+    native::{Address, MEMO_PROGRAM, OwnerStep, Prepared, TOKEN_PROGRAM, Wallet},
+    packets::message_hash,
+    vault::{self, StoredPolicy, Vault},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
+use solana_hash::Hash;
+use solana_instruction::{AccountMeta, Instruction};
+use std::collections::BTreeMap;
+
+/// The time of the fixture, in Unix seconds: its steps are prepared for it.
+const NOW: u64 = 1_800_000_000;
+/// The slot of the bank that answers every read, and of every settled step.
+const SLOT: u64 = 4_242;
+/// The slot of the creation of every vault.
+const CREATED: u64 = 0x0102_0304_0506;
+/// The public RPC endpoint of Solana Devnet, as a browser requests it.
+const RPC: &str = "https://api.devnet.solana.com/";
+/// The upgradeable loader, which owns a program and its data account.
+const LOADER: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
+/// The deposit that the fixture's bank asks for every account.
+const RENT: u64 = 1_500_000;
+/// One policy source for every kind: one canonical check on the owner's param of its name.
+const SOURCE: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[\"payment_limit\"].ok())?;
+    Ok(())
+}
+";
+/// The wallet of the fixture's owner: a function that registers a wallet with the page through
+/// the Wallet Standard. A host's test calls it with `{owner, sign}` before the page loads.
+const WALLET: &str = r#"({owner, sign}) => {
+  const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  const key = text => {
+    let value = 0n;
+    for (const letter of text) value = value * 58n + BigInt(alphabet.indexOf(letter));
+    const out = new Uint8Array(32);
+    for (let i = 31; i >= 0; i--, value >>= 8n) out[i] = Number(value & 0xffn);
+    return out;
+  };
+  const base64 = bytes => btoa(String.fromCharCode(...bytes));
+  const chains = ['solana:devnet'];
+  const account = {address: owner, publicKey: key(owner), chains, features: ['solana:signMessage', 'solana:signTransaction']};
+  const wallet = {version: '1.0.0', name: 'Fixture wallet', icon: 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciLz4=', chains, accounts: [account], features: {
+    'standard:connect': {version: '1.0.0', connect: async () => ({accounts: [account]})},
+    'standard:events': {version: '1.0.0', on: () => () => {}},
+    'solana:signMessage': {version: '1.0.0', signMessage: async () => {throw new Error('The fixture wallet signs no message.');}},
+    'solana:signTransaction': {version: '1.0.0', signTransaction: async input => {
+      // The page gives the transaction with one empty signature: the count, 64 bytes, then the message.
+      const signed = await sign(base64(Uint8Array.from(input.transaction).slice(65)));
+      if (!signed) throw new Error('The fixture wallet signs no such transaction.');
+      return [{signedTransaction: Uint8Array.from(atob(signed), letter => letter.charCodeAt(0))}];
+    }},
+  }};
+  const register = api => api.register(wallet);
+  window.addEventListener('wallet-standard:app-ready', event => register(event.detail));
+  window.dispatchEvent(new CustomEvent('wallet-standard:register-wallet', {detail: register}));
+}"#;
+
+fn key(seed: u8) -> KeySigner {
+    KeySigner(KEYS.derive(&[seed; 32]).unwrap())
+}
+fn at(signer: &KeySigner) -> Address {
+    signer.identity().parse().unwrap()
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What the finalized bank holds: each address with its account, or `None` for no account.
+#[derive(Clone, Default)]
+struct Bank(BTreeMap<String, Option<(u64, String, Vec<u8>)>>);
+impl Bank {
+    fn with(mut self, at: &Address, owner: &str, data: Vec<u8>) -> Self {
+        self.0
+            .insert(at.to_string(), Some((RENT, owner.to_string(), data)));
+        self
+    }
+    fn without(mut self, at: &Address) -> Self {
+        self.0.insert(at.to_string(), None);
+        self
+    }
+    /// The reads of the bank, as the package's element asks them: each account, and the
+    /// deposit of an account of each length in `lengths`.
+    fn reads(&self, lengths: &[usize]) -> Value {
+        let call = |method: &str, params: Value, result: Value| {
+            json!({
+                "url": RPC,
+                "body": {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                "reply": {"jsonrpc": "2.0", "id": 1, "result": result},
+            })
+        };
+        let mut reads: Vec<Value> = self
+            .0
+            .iter()
+            .map(|(at, held)| {
+                let value = held.as_ref().map(|(lamports, owner, data)| {
+                    json!({"lamports": lamports, "owner": owner, "data": [STANDARD.encode(data), "base64"],
+                        "executable": false, "rentEpoch": 0, "space": data.len()})
+                });
+                call(
+                    "getAccountInfo",
+                    json!([at, {"encoding": "base64", "commitment": "finalized"}]),
+                    json!({"context": {"slot": SLOT}, "value": value}),
+                )
+            })
+            .collect();
+        reads.extend(lengths.iter().map(|length| {
+            call(
+                "getMinimumBalanceForRentExemption",
+                json!([length, {"commitment": "finalized"}]),
+                json!(RENT),
+            )
+        }));
+        json!(reads)
+    }
+}
+
+/// The state of a vault as the vault program writes its fixed head (`docs/vault-abi3.md`).
+fn vault_state(
+    vault: &Vault,
+    kind: u8,
+    paused: bool,
+    version: u32,
+    agent: &Address,
+    server: &Address,
+    policy: &StoredPolicy,
+) -> Vec<u8> {
+    let mut data = vec![0u8; 256];
+    data[0] = 3;
+    data[1] = vault.state_and_bump().1;
+    data[2] = kind;
+    data[3] = u8::from(paused);
+    data[4..8].copy_from_slice(&version.to_le_bytes());
+    data[8..40].copy_from_slice(vault.owner.as_ref());
+    data[40..72].copy_from_slice(agent.as_ref());
+    data[72..104].copy_from_slice(server.as_ref());
+    data[104..136].copy_from_slice(vault.mint.as_ref());
+    data[168..176].copy_from_slice(&CREATED.to_le_bytes());
+    data[176..208].copy_from_slice(&policy.source_hash);
+    data[208..240].copy_from_slice(&policy.check_program);
+    data
+}
+
+/// The transaction of a case: the instructions of a vault's step, which take the memo of the
+/// case's tag, or the message of a Native wallet's steps as the crate makes it.
+enum Body {
+    Instructions(Vec<Instruction>),
+    Ready(Prepared),
+}
+
+/// One case of the fixture.
+struct Case {
+    name: String,
+    action: &'static str,
+    body: Body,
+    intent: Value,
+    bank: Bank,
+    lengths: Vec<usize>,
+    refusal: Option<&'static str>,
+}
+
+fn fixture() -> Value {
+    let (owner, agent, server, other) = (key(1), key(2), key(3), key(4));
+    let (owner_at, agent_at, server_at, other_at) =
+        (at(&owner), at(&agent), at(&server), at(&other));
+    let mint: Address = USDC_DEVNET.parse().unwrap();
+    let blockhash = Hash::new_from_array([7; 32]);
+    let source_hash: [u8; 32] = Sha256::digest(SOURCE.as_bytes()).into();
+    let values = |units: i128| -> BTreeMap<String, PolicyValue> {
+        [(
+            "payment_limit".to_string(),
+            PolicyValue(allowit_core::AllowitValue::Int(units)),
+        )]
+        .into()
+    };
+    let params = |units: i128| json!({"payment_limit": {"Int": units.to_string()}});
+    let asset = json!({"symbol": "USDC", "issuer": USDC_DEVNET});
+    let mut cases: Vec<Case> = Vec::new();
+
+    // The vault kinds: one wallet of each, of the owner and an installation of its own.
+    let rules = vault::standard_rules(SOURCE).unwrap();
+    assert_eq!(rules, ["payment_limit"]);
+    let plan = custom_plan::plan(SOURCE).unwrap().unwrap();
+    let code = custom_build::fixture_wallet_code();
+    let code_hash = hex(&Sha256::digest(&code));
+    let rules_program = vault::RULES_DEVNET;
+    let loader: Address = LOADER.parse().unwrap();
+    let program_data = Address::find_program_address(&[rules_program.as_ref()], &loader).0;
+    for (kind, name, instance) in [
+        (WalletKind::Simple, "simple", [9u8; 32]),
+        (WalletKind::Standard, "standard", [10; 32]),
+        (WalletKind::Custom, "custom", [11; 32]),
+    ] {
+        let custom = kind == WalletKind::Custom;
+        let held = Vault {
+            program: vault::DEVNET_PROGRAM,
+            owner: owner_at,
+            instance,
+            mint,
+            rules: custom.then_some(rules_program),
+        };
+        let policy = |units: i128| {
+            let (rules, params) = if kind == WalletKind::Standard {
+                vault::standard_policy(&rules, &values(units)).unwrap()
+            } else {
+                (vec![], vec![])
+            };
+            StoredPolicy {
+                source_hash,
+                check_program: if custom {
+                    rules_program.to_bytes()
+                } else {
+                    [0; 32]
+                },
+                rules,
+                params,
+            }
+        };
+        let byte = match kind {
+            WalletKind::Simple => 1,
+            WalletKind::Standard => 2,
+            _ => 3,
+        };
+        let state = |paused: bool, version: u32| {
+            vault_state(
+                &held,
+                byte,
+                paused,
+                version,
+                &agent_at,
+                &server_at,
+                &policy(8_000_000),
+            )
+        };
+        let wallet = held.state();
+        let intent = |action: &str, more: Value| {
+            let mut intent = json!({
+                "action": action, "owner": owner_at.to_string(), "walletKind": name,
+                "reviewed": {"source": SOURCE, "params": params(8_000_000), "asset": asset},
+                "installation": hex(&instance), "agent": agent_at.to_string(),
+            });
+            if action != "create_wallet" {
+                intent["wallet"] = json!(wallet.to_string());
+            }
+            for (key, value) in more.as_object().cloned().unwrap_or_default() {
+                intent[key] = value;
+            }
+            intent
+        };
+        // The rules program as the bank holds it for a Custom wallet: immutable, with the code of
+        // the owner's build. The fixture's code is the smallest that the rail hashes.
+        let mut program = 2u32.to_le_bytes().to_vec();
+        program.extend_from_slice(program_data.as_ref());
+        let mut program_code = 3u32.to_le_bytes().to_vec();
+        program_code.extend_from_slice(&SLOT.to_le_bytes());
+        program_code.extend_from_slice(&[0; 33]);
+        program_code.extend_from_slice(&code);
+        let none = Bank::default();
+        let coded = || {
+            Bank::default()
+                .with(&rules_program, LOADER, program.clone())
+                .with(&program_data, LOADER, program_code.clone())
+        };
+        let active = || {
+            let bank = if custom { coded() } else { Bank::default() };
+            bank.with(&wallet, &held.program.to_string(), state(false, 1))
+        };
+        let paused = || Bank::default().with(&wallet, &held.program.to_string(), state(true, 2));
+        let create = |agent: &Address, units: i128, deposit: u64| {
+            let mut ixs = vec![
+                held.initialize(kind, agent, &server_at, &policy(units))
+                    .unwrap(),
+            ];
+            if deposit > 0 {
+                ixs.push(held.deposit(deposit));
+            }
+            ixs
+        };
+        let creation = |more: Value| {
+            let mut stated = json!({"amount": "25"});
+            if custom {
+                stated["codeHash"] = json!(code_hash);
+            }
+            for (key, value) in more.as_object().cloned().unwrap_or_default() {
+                stated[key] = value;
+            }
+            intent("create_wallet", stated)
+        };
+        let created = || {
+            if custom {
+                coded().without(&held.check_state())
+            } else {
+                none.clone()
+            }
+        };
+        let mut add = |case: &str,
+                       action: &'static str,
+                       ixs: Vec<Instruction>,
+                       intent: Value,
+                       bank: Bank,
+                       lengths: Vec<usize>,
+                       refusal: Option<&'static str>| {
+            cases.push(Case {
+                name: if case.is_empty() {
+                    format!("{name} {}", intent["action"].as_str().unwrap())
+                } else {
+                    format!("{name} {case}")
+                },
+                action,
+                body: Body::Instructions(ixs),
+                intent,
+                bank,
+                lengths,
+                refusal,
+            });
+        };
+        let pause = || vec![held.set_pause(true, 2)];
+        let to_owner = || vec![held.recover(7_000_000, &held.owner_token_account())];
+        let fund = |units: u64| vec![held.holds_state(), held.deposit(units)];
+        add(
+            "",
+            "create_wallet",
+            create(&agent_at, 8_000_000, 25_000_000),
+            creation(json!({})),
+            created(),
+            vec![],
+            None,
+        );
+        add(
+            "",
+            "fund",
+            fund(1_500_000),
+            intent("fund", json!({"amount": "1.5"})),
+            active(),
+            vec![],
+            None,
+        );
+        add(
+            "",
+            "pause",
+            pause(),
+            intent("pause", json!({})),
+            active(),
+            vec![],
+            None,
+        );
+        add(
+            "",
+            "resume",
+            vec![held.set_pause(false, 3)],
+            intent("resume", json!({})),
+            paused(),
+            vec![],
+            None,
+        );
+        add(
+            "",
+            "withdraw",
+            to_owner(),
+            intent("return", json!({})),
+            active(),
+            vec![],
+            None,
+        );
+        // The close as the runtime makes it: the recovery of the shares of the vaults that the rail
+        // knows, the owner's token account and, for a wallet of the shared rules program, its pause
+        // and the close of its check state before the vault's own close.
+        let known: Vec<Address> = allowit_solana::networks::test_vault_states(DEVNET)
+            .iter()
+            .map(|state| state.parse().unwrap())
+            .collect();
+        add(
+            "",
+            "close",
+            held.close_step(2, CREATED, false, &known).unwrap(),
+            intent("close", json!({})),
+            active(),
+            vec![],
+            None,
+        );
+        add(
+            &format!("close: the step of {name} pause"),
+            "pause",
+            pause(),
+            intent("close", json!({})),
+            active(),
+            vec![],
+            Some("Pause the wallet"),
+        );
+        add(
+            "create_wallet: another agent",
+            "create_wallet",
+            create(&other_at, 8_000_000, 25_000_000),
+            creation(json!({})),
+            created(),
+            vec![],
+            Some("its agent key is not"),
+        );
+        add(
+            "create_wallet: another amount",
+            "create_wallet",
+            create(&agent_at, 8_000_000, 25_000_001),
+            creation(json!({})),
+            created(),
+            vec![],
+            Some("its funding is not"),
+        );
+        add(
+            "fund: another amount",
+            "fund",
+            fund(1_500_001),
+            intent("fund", json!({"amount": "1.5"})),
+            active(),
+            vec![],
+            Some("1.500001"),
+        );
+        add(
+            "pause: a resume",
+            "pause",
+            vec![held.set_pause(false, 2)],
+            intent("pause", json!({})),
+            active(),
+            vec![],
+            Some("Resume the wallet"),
+        );
+        add(
+            "resume: a pause",
+            "resume",
+            vec![held.set_pause(true, 3)],
+            intent("resume", json!({})),
+            paused(),
+            vec![],
+            Some("Pause the wallet"),
+        );
+        let stranger = vault::associated_token_account(&other_at, &mint);
+        add(
+            "return: another recipient",
+            "withdraw",
+            vec![held.recover(7_000_000, &stranger)],
+            intent("return", json!({})),
+            active(),
+            vec![],
+            Some("which is not the token account of your account"),
+        );
+        add(
+            &format!("pause: the step of {name} return"),
+            "withdraw",
+            to_owner(),
+            intent("pause", json!({})),
+            active(),
+            vec![],
+            Some("Move 7 USDC from the wallet"),
+        );
+        add(
+            &format!("return: the step of {name} pause"),
+            "pause",
+            pause(),
+            intent("return", json!({})),
+            active(),
+            vec![],
+            Some("Pause the wallet"),
+        );
+        add(
+            &format!("resume: the step of {name} fund"),
+            "fund",
+            fund(1_500_000),
+            intent("resume", json!({})),
+            paused(),
+            vec![],
+            Some("Move 1.5 USDC from your token account"),
+        );
+        add(
+            &format!("fund: the step of {name} pause"),
+            "pause",
+            pause(),
+            intent("fund", json!({"amount": "1.5"})),
+            active(),
+            vec![],
+            Some("Pause the wallet"),
+        );
+        add(
+            &format!("create_wallet: the step of {name} fund"),
+            "fund",
+            fund(1_500_000),
+            creation(json!({})),
+            created(),
+            vec![],
+            Some("Move 1.5 USDC from your token account"),
+        );
+        let changed = intent(
+            "update_params",
+            json!({"reviewed": {"source": SOURCE, "params": params(2_000_000), "asset": asset}}),
+        );
+        match kind {
+            // A Simple wallet stores no values: a change of its values is no transaction of its own.
+            WalletKind::Simple => {}
+            WalletKind::Standard => {
+                let update = |units: i128| {
+                    vec![held.update_policy(2, &agent_at, &server_at, &policy(units))]
+                };
+                add(
+                    "create_wallet: other values",
+                    "create_wallet",
+                    create(&agent_at, 9_000_000, 25_000_000),
+                    creation(json!({})),
+                    created(),
+                    vec![],
+                    Some("its set of values is not"),
+                );
+                add(
+                    "",
+                    "update_params",
+                    update(2_000_000),
+                    changed.clone(),
+                    active(),
+                    vec![],
+                    None,
+                );
+                add(
+                    "update_params: other values",
+                    "update_params",
+                    update(3_000_000),
+                    changed.clone(),
+                    active(),
+                    vec![],
+                    Some("its set of values is not"),
+                );
+            }
+            _ => {
+                // The owner writes the plan and the values after the creation, and an update writes
+                // the values of the change with the same plan.
+                let blob = |units: i128| {
+                    custom_plan::values_blob(&plan, &vault::check_values(&values(units)).unwrap())
+                        .unwrap()
+                };
+                let length = 43 + blob(8_000_000).len() + 4;
+                let write = |units: i128| {
+                    vec![
+                        allowit_solana::loader::transfer(&owner_at, &held.check_state(), RENT),
+                        held.set_check_values(CREATED, &blob(units)),
+                    ]
+                };
+                let unwritten = || active().without(&held.check_state());
+                let mut check_state = vec![3u8];
+                check_state.extend_from_slice(wallet.as_ref());
+                check_state.extend_from_slice(&CREATED.to_le_bytes());
+                check_state.extend_from_slice(&(blob(8_000_000).len() as u16).to_le_bytes());
+                check_state.extend_from_slice(&blob(8_000_000));
+                check_state.extend_from_slice(&[0; 4]);
+                let written = || {
+                    active().with(
+                        &held.check_state(),
+                        &rules_program.to_string(),
+                        check_state.clone(),
+                    )
+                };
+                let update = |units: i128| {
+                    vec![
+                        held.update_policy(2, &agent_at, &server_at, &policy(units)),
+                        held.set_check_values(CREATED, &blob(units)),
+                    ]
+                };
+                add(
+                    "create_wallet values",
+                    "create_wallet",
+                    write(8_000_000),
+                    creation(json!({})),
+                    unwritten(),
+                    vec![length],
+                    None,
+                );
+                add(
+                    "create_wallet: other values",
+                    "create_wallet",
+                    write(9_000_000),
+                    creation(json!({})),
+                    unwritten(),
+                    vec![length],
+                    Some("its set of values is not"),
+                );
+                add(
+                    "",
+                    "update_params",
+                    update(2_000_000),
+                    changed.clone(),
+                    written(),
+                    vec![length],
+                    None,
+                );
+                add(
+                    "update_params: other values",
+                    "update_params",
+                    update(3_000_000),
+                    changed.clone(),
+                    written(),
+                    vec![length],
+                    Some("its set of values is not"),
+                );
+            }
+        }
+    }
+
+    // The Native wallet: the owner's token account for the agent, with the delegate of the agent
+    // and the server. It holds 7 USDC, of which its delegate may still spend 3.
+    let native = Wallet {
+        owner: owner_at,
+        mint,
+        agent: agent_at,
+        server: server_at,
+    };
+    let mut account = vec![0u8; 165];
+    account[0..32].copy_from_slice(mint.as_ref());
+    account[32..64].copy_from_slice(owner_at.as_ref());
+    account[64..72].copy_from_slice(&7_000_000u64.to_le_bytes());
+    account[72..76].copy_from_slice(&1u32.to_le_bytes());
+    account[76..108].copy_from_slice(native.delegate().as_ref());
+    account[108] = 1;
+    account[121..129].copy_from_slice(&3_000_000u64.to_le_bytes());
+    let mut multisig = vec![0u8; 355];
+    multisig[0..3].copy_from_slice(&[2, 2, 1]);
+    multisig[3..35].copy_from_slice(agent_at.as_ref());
+    multisig[35..67].copy_from_slice(server_at.as_ref());
+    let bank = || {
+        Bank::default()
+            .with(
+                &native.token_account(),
+                &TOKEN_PROGRAM.to_string(),
+                account.clone(),
+            )
+            .with(
+                &native.delegate(),
+                &TOKEN_PROGRAM.to_string(),
+                multisig.clone(),
+            )
+    };
+    let home = vault::associated_token_account(&owner_at, &mint);
+    let stranger = vault::associated_token_account(&other_at, &mint);
+    let steps = |steps: &[OwnerStep]| {
+        Body::Ready(
+            native
+                .owner_steps_tagged(steps, "allowit:owner:fixture", blockhash)
+                .unwrap(),
+        )
+    };
+    let intent = |action: &str, more: Value| {
+        let mut intent = json!({
+            "action": action, "owner": owner_at.to_string(), "walletKind": "native",
+            "reviewed": {"source": SOURCE, "params": params(8_000_000), "asset": asset},
+            "wallet": native.token_account().to_string(), "installation": hex(&[12; 32]), "agent": agent_at.to_string(),
+        });
+        for (key, value) in more.as_object().cloned().unwrap_or_default() {
+            intent[key] = value;
+        }
+        intent
+    };
+    let approve = |allowance: u64| OwnerStep::Approve {
+        allowance,
+        decimals: 6,
+    };
+    let recover = |to: Address| OwnerStep::Recover {
+        to,
+        amount: 7_000_000,
+        decimals: 6,
+    };
+    let memo = format!("allowit:steps:{agent_at}:{server_at}:allowit:owner:fixture");
+    // A close that sends the wallet's deposit to another account than the owner's: no step that
+    // the rail makes.
+    let close_to = |to: &Address| {
+        Body::Instructions(vec![
+            Instruction::new_with_bytes(
+                TOKEN_PROGRAM,
+                &[9],
+                vec![
+                    AccountMeta::new(native.token_account(), false),
+                    AccountMeta::new(*to, false),
+                    AccountMeta::new_readonly(owner_at, true),
+                ],
+            ),
+            Instruction::new_with_bytes(MEMO_PROGRAM, memo.as_bytes(), vec![]),
+        ])
+    };
+    for (case, action, body, intent, refusal) in [
+        (
+            "",
+            "fund",
+            steps(&[approve(4_500_000)]),
+            intent("fund", json!({"amount": "1.5"})),
+            None,
+        ),
+        (
+            "",
+            "pause",
+            steps(&[OwnerStep::Stop]),
+            intent("pause", json!({})),
+            None,
+        ),
+        (
+            "",
+            "withdraw",
+            steps(&[recover(home)]),
+            intent("return", json!({})),
+            None,
+        ),
+        (
+            "",
+            "close",
+            steps(&[OwnerStep::Close]),
+            intent("close", json!({})),
+            None,
+        ),
+        (
+            ": another amount",
+            "fund",
+            steps(&[approve(4_500_001)]),
+            intent("fund", json!({"amount": "1.5"})),
+            Some("spend up to 4.500001 USDC"),
+        ),
+        (
+            ": another destination",
+            "withdraw",
+            steps(&[recover(stranger)]),
+            intent("return", json!({})),
+            Some("which is not the token account of your account"),
+        ),
+        (
+            ": another destination",
+            "close",
+            close_to(&other_at),
+            intent("close", json!({})),
+            Some("is no step of the wallet"),
+        ),
+        (
+            ": the step of native return USDC",
+            "withdraw",
+            steps(&[recover(home)]),
+            intent("pause", json!({})),
+            Some("Move 7 USDC from the wallet"),
+        ),
+        (
+            ": the step of native close USDC",
+            "close",
+            steps(&[OwnerStep::Close]),
+            intent("return", json!({})),
+            Some("Close the empty wallet"),
+        ),
+        (
+            ": the step of native return USDC",
+            "withdraw",
+            steps(&[recover(home)]),
+            intent("fund", json!({"amount": "1.5"})),
+            Some("Move 7 USDC from the wallet"),
+        ),
+        (
+            ": the step of native pause USDC",
+            "pause",
+            steps(&[OwnerStep::Stop]),
+            intent("close", json!({})),
+            Some("Stop the wallet"),
+        ),
+    ] {
+        cases.push(Case {
+            name: format!("native {} USDC{case}", intent["action"].as_str().unwrap()),
+            action,
+            body,
+            intent,
+            bank: bank(),
+            lengths: vec![],
+            refusal,
+        });
+    }
+
+    let written: Vec<Value> = cases
+        .into_iter()
+        .map(|case| {
+            // A vault's step ends with the memo of its tag; a Native wallet's steps hold theirs.
+            let prepared = match case.body {
+                Body::Ready(prepared) => prepared,
+                Body::Instructions(mut ixs) => {
+                    if ixs.last().is_none_or(|ix| ix.program_id != MEMO_PROGRAM) {
+                        let tag = format!("allowit:owner:{}", hex(&Sha256::digest(case.name.as_bytes())));
+                        ixs.push(Instruction::new_with_bytes(MEMO_PROGRAM, tag.as_bytes(), vec![]));
+                    }
+                    Prepared::new(&ixs, &owner_at, blockhash).unwrap()
+                }
+            };
+            let hash = hex(&message_hash(prepared.message_bytes()));
+            let mut entry = Map::new();
+            entry.insert("name".into(), json!(case.name));
+            entry.insert("step".into(), json!({"action": case.action, "payload": STANDARD.encode(prepared.message_bytes()), "hash": hash, "expiresAt": NOW + 240}));
+            entry.insert("intent".into(), case.intent);
+            entry.insert("reads".into(), case.bank.reads(&case.lengths));
+            match case.refusal {
+                Some(refusal) => {
+                    entry.insert("refusal".into(), json!(refusal));
+                }
+                None => {
+                    let signature = prepared.sign(&owner).unwrap();
+                    let signed = prepared.wire(&[signature]).unwrap();
+                    // The network names a transaction by its signature: the record of the settled step.
+                    entry.insert("settled".into(), json!([{
+                        "url": RPC,
+                        "body": {"jsonrpc": "2.0", "id": 1, "method": "getSignatureStatuses",
+                            "params": [[bs58::encode(&signed[1..65]).into_string()], {"searchTransactionHistory": true}]},
+                        "reply": {"jsonrpc": "2.0", "id": 1, "result": {"context": {"slot": SLOT},
+                            "value": [{"slot": SLOT, "confirmations": null, "err": null, "confirmationStatus": "finalized"}]}},
+                    }]));
+                    entry.insert("signed".into(), json!(STANDARD.encode(&signed)));
+                }
+            }
+            Value::Object(entry)
+        })
+        .collect();
+    json!({
+        "about": "Owner steps of the tests of the owner-sign element. crates/allowit-solana/tests/owner_steps_fixture.rs writes this file (ALLOWIT_WRITE_VECTORS=1). The keys are test keys: account n is the key of the seed of 32 bytes n.",
+        "network": DEVNET,
+        "now": NOW,
+        "owner": owner_at.to_string(),
+        "accounts": {"owner": 1, "agent": 2, "server": 3, "other": 4},
+        "codeHash": code_hash,
+        "plan": hex(&custom_plan::encode(&plan).unwrap()),
+        "wallet": {"install": WALLET},
+        "cases": written,
+    })
+}
+
+#[test]
+fn the_browser_package_ships_the_owner_steps_that_this_crate_makes() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../npm/solana/tests/fixtures/owner-steps.json"
+    );
+    let text = format!("{}\n", serde_json::to_string_pretty(&fixture()).unwrap());
+    if std::env::var_os("ALLOWIT_WRITE_VECTORS").is_some() {
+        std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+        std::fs::write(path, &text).unwrap();
+    }
+    let committed = std::fs::read_to_string(path).expect(
+        "npm/solana/tests/fixtures/owner-steps.json; write it with ALLOWIT_WRITE_VECTORS=1",
+    );
+    assert!(
+        committed.replace("\r\n", "\n") == text,
+        "npm/solana/tests/fixtures/owner-steps.json differs from what the crate makes"
+    );
+}

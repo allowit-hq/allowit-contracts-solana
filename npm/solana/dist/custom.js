@@ -474,7 +474,9 @@ const writes = (write, stored) => 'values' in write
  * - `update_params` moves the vault's version with the same roles and source hash and writes exactly the reviewed
  *   params, by the one write or by the commit of their id.
  *
- * The code of the check program is not in the bytes: `customStepRefusal` compares it on the network.
+ * The code of the check program is not in the bytes: `customStepRefusal` compares it on the network. `expected.codeHash`
+ * is required for every transaction of a creation. For a later step it is compared when the host states it; without
+ * it the step is held to the program that the wallet pins, whose code cannot change.
  */
 export function customStepHolds(facts, action, installation, expected) {
     if (!installation || installation.wallet !== facts.wallet || expected?.kind !== 'custom')
@@ -485,7 +487,11 @@ export function customStepHolds(facts, action, installation, expected) {
         return false;
     if (expected.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint)
         return false;
-    if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash))
+    // A transaction of the creation is held to the code of the owner's build. A later step names the program that the
+    // wallet pins, whose code cannot change: a host that states its hash again has it compared, and one that states none
+    // leaves it to that pin.
+    const coded = typeof expected.codeHash === 'string' && /^[0-9a-f]{64}$/.test(expected.codeHash);
+    if (!coded && (action === 'create_wallet' || (expected.codeHash !== undefined && expected.codeHash !== null)))
         return false;
     const step = facts.step, reviewed = reviewedValues(expected);
     // Values that no check state of the rail holds are no review, for any step that writes or stages them.
@@ -582,7 +588,7 @@ export async function customStepRefusal(network, facts, installation, expected, 
         return 'The check program of this wallet is not on the network.';
     if (data.data[12] !== 0)
         return 'The code of the check program can still change: it has an upgrade authority.';
-    if (hex(sha256(data.data.subarray(PROGRAM_DATA_HEAD))) !== code)
+    if ((code || action === 'create_wallet') && hex(sha256(data.data.subarray(PROGRAM_DATA_HEAD))) !== code)
         return otherCode;
     if (step.kind === 'create_wallet') {
         // A check state that this program left in another layout: the program is of an earlier build, which takes none

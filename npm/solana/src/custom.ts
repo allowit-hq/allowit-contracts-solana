@@ -355,7 +355,7 @@ export interface CustomExpected {
   /** The reviewed kind: `custom`. */
   kind?: unknown;
   sourceHash?: unknown;
-  /** The SHA-256 of the check program that the owner's build of the source gave, as hexadecimal text. */
+  /** The SHA-256 of the check program that the owner's build of the source gave, as hexadecimal text. A creation needs it. */
   codeHash?: unknown;
   /** The reviewed params, as Core states them (`storedValues`). */
   params?: unknown;
@@ -464,7 +464,9 @@ const writes = (write: ValuesWrite, stored: Uint8Array): boolean => 'values' in 
  * - `update_params` moves the vault's version with the same roles and source hash and writes exactly the reviewed
  *   params, by the one write or by the commit of their id.
  *
- * The code of the check program is not in the bytes: `customStepRefusal` compares it on the network.
+ * The code of the check program is not in the bytes: `customStepRefusal` compares it on the network. `expected.codeHash`
+ * is required for every transaction of a creation. For a later step it is compared when the host states it; without
+ * it the step is held to the program that the wallet pins, whose code cannot change.
  */
 export function customStepHolds(facts: CustomStepFacts, action: string, installation: {wallet: string; agent: string; server: string} | null,
   expected?: CustomExpected | null): boolean {
@@ -473,7 +475,11 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
   const planned = expected.plan !== undefined && expected.plan !== null;
   if (planned !== isRulesProgram(facts.checkProgram) || (planned && !reviewedPlan(expected))) return false;
   if (expected.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint) return false;
-  if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash)) return false;
+  // A transaction of the creation is held to the code of the owner's build. A later step names the program that the
+  // wallet pins, whose code cannot change: a host that states its hash again has it compared, and one that states none
+  // leaves it to that pin.
+  const coded = typeof expected.codeHash === 'string' && /^[0-9a-f]{64}$/.test(expected.codeHash);
+  if (!coded && (action === 'create_wallet' || (expected.codeHash !== undefined && expected.codeHash !== null))) return false;
   const step = facts.step, reviewed = reviewedValues(expected);
   // Values that no check state of the rail holds are no review, for any step that writes or stages them.
   const stored = reviewed && CHECK_STATE_HEAD + reviewed.length + KEPT_MIN <= MAX_CHECK_STATE ? reviewed : null;
@@ -559,7 +565,7 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
   const data = await wholeAccount(network, dataAt, send);
   if (!data || data.owner !== UPGRADEABLE_LOADER || data.data.length <= PROGRAM_DATA_HEAD || readU32(data.data, 0) !== 3) return 'The check program of this wallet is not on the network.';
   if (data.data[12] !== 0) return 'The code of the check program can still change: it has an upgrade authority.';
-  if (hex(sha256(data.data.subarray(PROGRAM_DATA_HEAD))) !== code) return otherCode;
+  if ((code || action === 'create_wallet') && hex(sha256(data.data.subarray(PROGRAM_DATA_HEAD))) !== code) return otherCode;
   if (step.kind === 'create_wallet') {
     // A check state that this program left in another layout: the program is of an earlier build, which takes none
     // of the steps that write the values. The vault would be created, with its deposit, and never get its values.

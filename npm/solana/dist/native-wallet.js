@@ -45,6 +45,15 @@ export function walletOf({ owner, mint, agent, server }) {
     const tokenSeed = seed('token', [mint, agent]), delegateSeed = seed('delegate', [agent, server]);
     return { tokenSeed, delegateSeed, tokenAccount: withSeed(owner, tokenSeed, TOKEN_PROGRAM), delegate: withSeed(owner, delegateSeed, TOKEN_PROGRAM) };
 }
+/**
+ * The wallet address of an owner, a token and an agent, or null for keys that make none: the owner's token account,
+ * whose seed leaves the server out. So the owner's account, the token and the agent's key of a request name one wallet.
+ */
+export function walletAddressOf(owner, mint, agent) {
+    if (!canSign(owner) || !canSign(agent) || owner === agent || !address(mint))
+        return null;
+    return withSeed(owner, seed('token', [mint, agent]), TOKEN_PROGRAM);
+}
 const w = (at) => ({ address: at, signer: false, writable: true });
 const r = (at) => ({ address: at, signer: false, writable: false });
 const rs = (at) => ({ address: at, signer: true, writable: false });
@@ -239,7 +248,7 @@ function listedToken(network, asset) {
     return { mint: listed.id, symbol: listed.symbol, decimals: listed.decimals };
 }
 /** Base units of a decimal amount with at most `decimals` decimals, or null. */
-function units(amount, decimals) {
+export function units(amount, decimals) {
     const match = typeof amount === 'string' ? new RegExp(`^([0-9]{1,15})(?:\\.([0-9]{1,${decimals}}))?$`).exec(amount) : null;
     return match ? BigInt(match[1]) * 10n ** BigInt(decimals) + BigInt((match[2] ?? '').padEnd(decimals, '0')) : null;
 }
@@ -363,6 +372,15 @@ export async function delegateIsTheirs(network, roles, send) {
     return !held || (held.owner === TOKEN_PROGRAM && isDelegate(held.data, roles.agent, roles.server));
 }
 /**
+ * Whether the delegate address of `roles` holds the rail's two-of-two multisig of exactly their agent and server. The
+ * address is an account of the owner's key, so only a transaction that the owner signed opened it: the owner set this
+ * wallet up with this server before. An unreadable node throws.
+ */
+export async function delegateIsSetUp(network, roles, send) {
+    const held = await account(network, walletOf(roles).delegate, send);
+    return !!held && held.owner === TOKEN_PROGRAM && isDelegate(held.data, roles.agent, roles.server);
+}
+/**
  * The owner steps that each action of the rail's runtime makes: one step, of one kind. A transaction under one of
  * these actions that does anything else is not that action.
  */
@@ -384,7 +402,7 @@ export async function walletOnChain(network, wallet, send) {
     if (!isTokenAccount(held.data, mint, owner))
         return 'foreign';
     const delegated = equal(held.data.subarray(72, 76), Uint8Array.of(1, 0, 0, 0));
-    const none = { owner, mint, delegated, installation: null };
+    const none = { owner, mint, delegated, installation: null, allowance: delegated ? readU64(held.data, 121) : 0n };
     if (!delegated)
         return none;
     const signers = await account(network, delegate, send);

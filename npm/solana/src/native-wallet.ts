@@ -66,6 +66,15 @@ export function walletOf({owner, mint, agent, server}: Roles): WalletAddresses {
   return {tokenSeed, delegateSeed, tokenAccount: withSeed(owner, tokenSeed, TOKEN_PROGRAM), delegate: withSeed(owner, delegateSeed, TOKEN_PROGRAM)};
 }
 
+/**
+ * The wallet address of an owner, a token and an agent, or null for keys that make none: the owner's token account,
+ * whose seed leaves the server out. So the owner's account, the token and the agent's key of a request name one wallet.
+ */
+export function walletAddressOf(owner: string, mint: string, agent: string): string | null {
+  if (!canSign(owner) || !canSign(agent) || owner === agent || !address(mint)) return null;
+  return withSeed(owner, seed('token', [mint, agent]), TOKEN_PROGRAM);
+}
+
 /** What a setup finds at one of the wallet's two addresses. */
 export type Found =
   /** No account: create it with its deposit, in lamports. */
@@ -285,7 +294,7 @@ function listedToken(network: string, asset: WalletAsset | null | undefined): {m
 }
 
 /** Base units of a decimal amount with at most `decimals` decimals, or null. */
-function units(amount: unknown, decimals: number): bigint | null {
+export function units(amount: unknown, decimals: number): bigint | null {
   const match = typeof amount === 'string' ? new RegExp(`^([0-9]{1,15})(?:\\.([0-9]{1,${decimals}}))?$`).exec(amount) : null;
   return match ? BigInt(match[1]) * 10n ** BigInt(decimals) + BigInt((match[2] ?? '').padEnd(decimals, '0')) : null;
 }
@@ -436,7 +445,9 @@ export async function installationOnChain(network: string, wallet: string, send?
  * multisig of an agent and a server establishes none: `delegated` is then true and `installation` null.
  * An unreadable node throws.
  */
-export type HeldWallet = 'absent' | 'foreign' | {owner: string; mint: string; delegated: boolean; installation: HeldInstallation | null};
+export type HeldWallet = 'absent' | 'foreign' | {owner: string; mint: string; delegated: boolean; installation: HeldInstallation | null;
+  /** What the named delegate may still spend, in base units: 0 without a delegate. */
+  allowance: bigint};
 /**
  * Whether the delegate address of `roles` is free for them: no account sits there, or the rail's two-of-two multisig
  * of exactly their agent and server. An approval names the delegate by its address alone, so an account there with
@@ -445,6 +456,15 @@ export type HeldWallet = 'absent' | 'foreign' | {owner: string; mint: string; de
 export async function delegateIsTheirs(network: string, roles: Roles, send?: Send): Promise<boolean> {
   const held = await account(network, walletOf(roles).delegate, send);
   return !held || (held.owner === TOKEN_PROGRAM && isDelegate(held.data, roles.agent, roles.server));
+}
+/**
+ * Whether the delegate address of `roles` holds the rail's two-of-two multisig of exactly their agent and server. The
+ * address is an account of the owner's key, so only a transaction that the owner signed opened it: the owner set this
+ * wallet up with this server before. An unreadable node throws.
+ */
+export async function delegateIsSetUp(network: string, roles: Roles, send?: Send): Promise<boolean> {
+  const held = await account(network, walletOf(roles).delegate, send);
+  return !!held && held.owner === TOKEN_PROGRAM && isDelegate(held.data, roles.agent, roles.server);
 }
 /**
  * The owner steps that each action of the rail's runtime makes: one step, of one kind. A transaction under one of
@@ -464,7 +484,7 @@ export async function walletOnChain(network: string, wallet: string, send?: Send
   // The wallet's token account as the rail knows it: initialized, not frozen, and closable by its owner alone.
   if (!isTokenAccount(held.data, mint, owner)) return 'foreign';
   const delegated = equal(held.data.subarray(72, 76), Uint8Array.of(1, 0, 0, 0));
-  const none = {owner, mint, delegated, installation: null};
+  const none = {owner, mint, delegated, installation: null, allowance: delegated ? readU64(held.data, 121) : 0n};
   if (!delegated) return none;
   const signers = await account(network, delegate, send);
   if (!signers || signers.owner !== TOKEN_PROGRAM || signers.data.length !== MULTISIG_LEN
