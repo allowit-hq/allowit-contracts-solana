@@ -649,3 +649,136 @@ fn the_fee_that_the_server_pays_counts_against_no_limit_of_the_wallet() {
             .is_err()
     );
 }
+
+#[test]
+fn a_transaction_is_looked_up_by_its_signed_packet() {
+    let f = fixture(5 * TOKEN, 10 * TOKEN);
+    let i = f.installed();
+    let accounting = Accounting::default();
+    let signed = |nonce: u8, units: u64| {
+        let request = f
+            .runtime
+            .request(&i, [nonce; 32], f.transfer(units), Some(&accounting))
+            .unwrap();
+        let prepared = f
+            .runtime
+            .prepare(
+                &i,
+                &request,
+                &Terms::default(),
+                Some(&accounting),
+                f.validity(),
+            )
+            .unwrap();
+        let signatures = [
+            f.runtime.sign(&i, &prepared, &f.agent, NOW).unwrap(),
+            f.runtime.sign(&i, &prepared, &f.server, NOW).unwrap(),
+        ];
+        f.runtime
+            .authorize(&i, &prepared, &signatures, NOW)
+            .unwrap()
+    };
+    let (settled, failing, unknown) = (signed(4, 2 * TOKEN), signed(5, TOKEN), signed(6, TOKEN));
+    let hash = settled.info().unwrap().transaction_hash;
+    // A 32-byte hash names no transaction of this ledger; the signed packet does. Before the
+    // ledger holds the transaction the answer is none.
+    assert!(f.runtime.observe_hash(&hash).is_err());
+    assert!(f.runtime.observe_transaction(&settled).unwrap().is_none());
+
+    assert_eq!(
+        f.runtime.broadcast(&settled, NOW).unwrap(),
+        Status::Submitted
+    );
+    let receipt = f.runtime.observe_transaction(&settled).unwrap().unwrap();
+    receipt.verify_operation(&settled).unwrap();
+    let info = receipt.info().unwrap();
+    assert_eq!(info.status, Status::Confirmed);
+    assert_eq!(info.transaction_hash, hash);
+    assert_eq!(info.debits[0].units, i128::from(2 * TOKEN));
+    // It is the receipt that the checked read gives, and the receipt of no other packet.
+    let checked = f.runtime.observe(&settled).unwrap().unwrap();
+    assert_eq!(
+        receipt.0.document().get(),
+        checked.0.document().get(),
+        "one transaction, one receipt"
+    );
+    assert!(receipt.verify_operation(&unknown).is_err());
+
+    // The owner stops the wallet: the second payment then fails on the ledger, which keeps it
+    // and its fee. Its receipt says so.
+    let step = f
+        .runtime
+        .prepare_owner(&i, OwnerAction::SetPause { paused: true }, 5_000, NOW)
+        .unwrap();
+    let message = STANDARD
+        .decode(step.info().unwrap().signing_payload)
+        .unwrap();
+    let mut wire = vec![1u8];
+    wire.extend(f.owner.sign_bytes(&message).unwrap());
+    wire.extend(message);
+    let stop = f
+        .runtime
+        .read_owner_signed(&step, STANDARD.encode(wire).as_bytes())
+        .unwrap();
+    assert_eq!(
+        f.runtime.broadcast_owner(&stop, Some(&i), NOW).unwrap(),
+        Status::Submitted
+    );
+    assert_eq!(
+        f.runtime.broadcast(&failing, NOW).unwrap(),
+        Status::Submitted
+    );
+    assert_eq!(f.runtime.status(&failing).unwrap(), Status::Failed);
+    let failed = f.runtime.observe_transaction(&failing).unwrap().unwrap();
+    failed.verify_operation(&failing).unwrap();
+    let info = failed.info().unwrap();
+    assert_eq!(info.status, Status::Failed);
+    assert_eq!(info.fee.native_units, 10_001);
+    assert!(info.debits.is_empty(), "a failed payment moved nothing");
+    assert_eq!(f.balance(&f.payee), 2 * TOKEN);
+
+    // A packet that never left has no transaction, also after its blockhash expired.
+    assert!(f.runtime.observe_transaction(&unknown).unwrap().is_none());
+    f.chain.0.lock().unwrap().height = 9_000;
+    assert!(f.runtime.observe_transaction(&unknown).unwrap().is_none());
+
+    // The receipt is the ledger's answer, not checked against the packet: where the ledger's
+    // balances show another amount than the payment, the checked read refuses, this read
+    // states what the ledger shows, and the caller's verification refuses that.
+    {
+        let mut state = f.chain.0.lock().unwrap();
+        let signature: [u8; 64] =
+            STANDARD
+                .decode(
+                    serde_json::from_str::<serde_json::Value>(settled.0.document().get()).unwrap()
+                        ["wire"]
+                        .as_str()
+                        .unwrap(),
+                )
+                .unwrap()[1..65]
+                .try_into()
+                .unwrap();
+        for balance in &mut state.finalized.get_mut(&signature).unwrap().balances {
+            if balance.after > balance.before {
+                balance.after -= 1;
+            } else {
+                balance.before -= 1;
+            }
+        }
+    }
+    assert!(f.runtime.observe(&settled).unwrap_err().config);
+    let other = f.runtime.observe_transaction(&settled).unwrap().unwrap();
+    assert_eq!(
+        other.info().unwrap().debits[0].units,
+        i128::from(2 * TOKEN - 1)
+    );
+    assert!(other.verify_operation(&settled).is_err());
+
+    // An endpoint of another network answers nothing of the transaction.
+    f.chain.0.lock().unwrap().genesis = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d".into();
+    assert!(f.runtime.observe_transaction(&settled).unwrap_err().config);
+    assert!(f.runtime.observe_transaction(&unknown).unwrap_err().config);
+    f.chain.0.lock().unwrap().genesis = DEVNET_GENESIS.into();
+    // The lookup by a hash still refuses.
+    assert!(f.runtime.observe_hash(&hash).is_err());
+}

@@ -432,11 +432,15 @@ impl Runtime {
         Ok((doc, wallet, message))
     }
 
-    /// The receipt of the finalized transaction `finalized` whose signed bytes are `wire`.
+    /// The receipt of the finalized transaction `finalized`. With `wire`, the retained signed
+    /// bytes, the receipt is checked: the ledger's transaction is those bytes, and a payment
+    /// that succeeded moved exactly what its request asks. Without `wire` the receipt is the
+    /// ledger's answer as it is: it states what the token balances show, or no transfer where
+    /// they show none, and the caller verifies it against its own packet.
     fn receipt_of(
         &self,
         finalized: &Finalized,
-        wire: &[u8],
+        wire: Option<&[u8]>,
         transfer: Option<(&Wallet, &WalletConfig, &Request)>,
     ) -> Result<Receipt> {
         let differs = |what: &str| {
@@ -444,58 +448,34 @@ impl Runtime {
                 "The ledger's transaction differs from the retained one: {what}"
             ))
         };
-        if finalized.wire != wire {
+        let checked = wire.is_some();
+        if wire.is_some_and(|wire| finalized.wire != wire) {
             return Err(differs("its bytes"));
         }
-        let signatures = usize::from(wire[0]);
-        let message = &wire[1 + 64 * signatures..];
+        let wire = &finalized.wire[..];
+        let signatures = usize::from(*wire.first().unwrap_or(&0));
+        let message = wire
+            .get(1 + 64 * signatures..)
+            .filter(|message| signatures > 0 && !message.is_empty())
+            .ok_or_else(|| differs("its form"))?;
         let mut received = None;
         let moved = match transfer {
             Some((wallet, config, request)) if !finalized.failed => {
-                let keys = payment::account_keys(message)?;
-                let change_of = |account: &Address, mint: &Address| {
-                    let index = keys.iter().position(|key| key == account)?;
-                    finalized
-                        .balances
-                        .iter()
-                        .find(|balance| balance.index == index && balance.mint == *mint)
-                        .map(|balance| (balance.before, balance.after))
-                };
-                if let Some(operation) = &request.operation {
-                    let (moved, back) =
-                        Self::vault_op_effects(config, request, operation, &change_of)
-                            .map_err(differs)?;
-                    received = Some(back);
-                    Some(moved)
-                } else {
-                    // A vault payment credits the associated token account of the payee it names.
-                    let recipient: Address = match config.route {
-                        Route::Native => request
-                            .recipient
-                            .parse()
-                            .map_err(|_| differs("the recipient"))?,
-                        Route::Vault => Self::vault_destination(config, &request.recipient)
-                            .map_err(|_| differs("the recipient"))?,
-                    };
-                    let change = |account: &Address| change_of(account, &wallet.mint);
-                    let (before, after) = change(&config.token_account()?)
-                        .ok_or_else(|| differs("the wallet's balance"))?;
-                    let debit = before
-                        .checked_sub(after)
-                        .ok_or_else(|| differs("the wallet's balance"))?;
-                    let (before, after) =
-                        change(&recipient).ok_or_else(|| differs("the recipient's balance"))?;
-                    let credit = after
-                        .checked_sub(before)
-                        .ok_or_else(|| differs("the recipient's balance"))?;
-                    if debit != request.units || credit != request.units {
-                        return Err(differs("the amount that moved"));
+                match Self::effects(finalized, message, wallet, config, request) {
+                    Ok((moved, back)) => {
+                        let short = match (&request.operation, &back) {
+                            (Some(operation), Some(back)) => back.units < operation.min_out,
+                            (None, None) => false,
+                            _ => true,
+                        };
+                        if checked && (moved.units != request.units || short) {
+                            return Err(differs("the amount that moved"));
+                        }
+                        received = back;
+                        Some(moved)
                     }
-                    Some(Transfer {
-                        mint: config.mint.clone(),
-                        recipient: request.recipient.clone(),
-                        units: debit,
-                    })
+                    Err(what) if checked => return Err(differs(what)),
+                    Err(_) => None,
                 }
             }
             _ => None,
@@ -515,10 +495,60 @@ impl Runtime {
         })
     }
 
+    /// What the payment of `request` moved in the finalized transaction whose message is
+    /// `message`, as the ledger's token balances show it: what left the wallet, and what a vault
+    /// operation gave back. A transfer's debit is its recipient's credit. Balances that show no
+    /// such movement are an error that names what is missing.
+    fn effects(
+        finalized: &Finalized,
+        message: &[u8],
+        wallet: &Wallet,
+        config: &WalletConfig,
+        request: &Request,
+    ) -> std::result::Result<(Transfer, Option<Received>), &'static str> {
+        let keys = payment::account_keys(message).map_err(|_| "its form")?;
+        let change_of = |account: &Address, mint: &Address| {
+            let index = keys.iter().position(|key| key == account)?;
+            finalized
+                .balances
+                .iter()
+                .find(|balance| balance.index == index && balance.mint == *mint)
+                .map(|balance| (balance.before, balance.after))
+        };
+        if let Some(operation) = &request.operation {
+            let (moved, back) = Self::vault_op_effects(config, request, operation, &change_of)?;
+            return Ok((moved, Some(back)));
+        }
+        // A vault payment credits the associated token account of the payee it names.
+        let recipient: Address = match config.route {
+            Route::Native => request.recipient.parse().map_err(|_| "the recipient")?,
+            Route::Vault => {
+                Self::vault_destination(config, &request.recipient).map_err(|_| "the recipient")?
+            }
+        };
+        let change = |account: &Address| change_of(account, &wallet.mint);
+        let source = config.token_account().map_err(|_| "the wallet's balance")?;
+        let (before, after) = change(&source).ok_or("the wallet's balance")?;
+        let debit = before.checked_sub(after).ok_or("the wallet's balance")?;
+        let (before, after) = change(&recipient).ok_or("the recipient's balance")?;
+        let credit = after.checked_sub(before).ok_or("the recipient's balance")?;
+        if debit != credit {
+            return Err("the amount that moved");
+        }
+        Ok((
+            Transfer {
+                mint: config.mint.clone(),
+                recipient: request.recipient.clone(),
+                units: debit,
+            },
+            None,
+        ))
+    }
+
     /// What a vault operation that succeeded moved, from the change of each token account of
-    /// the wallet (`change` gives an account's balance before and after for a mint): exactly
-    /// `units` out of the wallet, the assets of a deposit or the shares of a redeem, and at
-    /// least the minimum back. Anything else is a ledger that differs from the operation.
+    /// the wallet (`change` gives an account's balance before and after for a mint): what left
+    /// the wallet, the assets of a deposit or the shares of a redeem, and what came back. The
+    /// caller compares them with the operation's amount and minimum.
     fn vault_op_effects(
         config: &WalletConfig,
         request: &Request,
@@ -547,9 +577,6 @@ impl Runtime {
         let credit = after
             .checked_sub(before)
             .ok_or("what the vault gave back")?;
-        if debit != request.units || credit < operation.min_out {
-            return Err("the amount that moved");
-        }
         Ok((
             Transfer {
                 mint: out.to_string(),
@@ -768,11 +795,41 @@ impl RuntimeProvider for Runtime {
     }
 
     /// A Solana transaction is looked up by its signature, which a 32-byte name does not hold:
-    /// the caller observes the signed packet instead.
+    /// the caller observes the signed packet instead ([`Self::observe_transaction`]).
     fn observe_hash(&self, _: &[u8; 32]) -> Result<Option<Receipt>> {
         Err(Error::unsupported(
             "The Solana rail looks a transaction up by its signed packet, not by a 32-byte hash",
         ))
+    }
+
+    /// The receipt of the transaction of the signed packet `p`, found by the packet's own
+    /// signature, or `None` while the finalized ledger holds none. The receipt is the ledger's
+    /// answer and is not checked against `p`: it states the transaction that the ledger holds
+    /// under that signature and what its token balances show, and the caller verifies it. An
+    /// endpoint of another network answers nothing of the transaction, so it is refused before
+    /// the read.
+    fn observe_transaction(&self, p: &Signed) -> Result<Option<Receipt>> {
+        let doc = SignedPacket::read(&p.0)?;
+        let signature = doc.validate()?;
+        if doc.network() != self.network {
+            return Err(Error::config("The payment belongs to another network"));
+        }
+        self.endpoint_network()?;
+        let Some(finalized) = self.chain.transaction(&signature)? else {
+            return Ok(None);
+        };
+        let doc = match doc {
+            SignedPacket::Payment(doc) => doc,
+            // A code transaction moves no tokens: its receipt is its status and its fee.
+            SignedPacket::Code(_) => return self.receipt_of(&finalized, None, None).map(Some),
+        };
+        let wallet = doc.prepared.config.roles()?;
+        self.receipt_of(
+            &finalized,
+            None,
+            Some((&wallet, &doc.prepared.config, &doc.prepared.request)),
+        )
+        .map(Some)
     }
 
     /// Import a wallet's public profile for the server `authority`: the installation is valid,
@@ -1196,12 +1253,14 @@ impl RuntimeProvider for Runtime {
         let doc = match doc {
             SignedPacket::Payment(doc) => doc,
             // A code transaction moves no tokens: its receipt is its status and its fee.
-            SignedPacket::Code(_) => return self.receipt_of(&finalized, &wire, None).map(Some),
+            SignedPacket::Code(_) => {
+                return self.receipt_of(&finalized, Some(&wire), None).map(Some);
+            }
         };
         let wallet = doc.prepared.config.roles()?;
         self.receipt_of(
             &finalized,
-            &wire,
+            Some(&wire),
             Some((&wallet, &doc.prepared.config, &doc.prepared.request)),
         )
         .map(Some)
@@ -1514,7 +1573,7 @@ impl RuntimeProvider for Runtime {
         let Some(finalized) = self.chain.transaction(&signature)? else {
             return Ok(None);
         };
-        self.receipt_of(&finalized, &wire, None).map(Some)
+        self.receipt_of(&finalized, Some(&wire), None).map(Some)
     }
 
     fn validate_owner_signed(
