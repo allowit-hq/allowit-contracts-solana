@@ -77,6 +77,9 @@ pub const FIELDS: [&str; 4] = ["amount", "amount_in", "min_out", "spent_units"];
 pub const COMPARISONS: [&str; 6] = ["<", "<=", ">", ">=", "==", "!="];
 /// The most nested conditions of one assertion.
 pub const MAX_DEPTH: u8 = 8;
+/// The most conditions of one plan, all assertions together, as the rules program decodes
+/// them: its heap holds them beside the owner's values.
+pub const MAX_CONDS: usize = 64;
 /// The most bytes of a plan's stored form: the check state holds the plan beside the owner's
 /// values, within its 2,048 bytes.
 pub const MAX_PLAN_BYTES: usize = 768;
@@ -149,10 +152,13 @@ fn readable_key(key: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-/// The first key of a read `ctx.params["KEY"]` by a text in `part` that is no readable key. The
-/// tokens are read, not the syntax, so a read inside any macro counts, whatever the macro's own
-/// syntax; parentheses around the text are taken away. A text is the same key in every scope; a
-/// key named by a constant is checked where the translator resolves it.
+/// The first key of a read by a text in `part` that is no readable key: `ctx.params["KEY"]`, or
+/// any other value indexed by a text, such as `(ctx).params["KEY"]` or a name that holds the
+/// params. Only a map is indexed by a text, and no map of a policy holds such a key, so the
+/// read stops wherever it runs. The tokens are read, not the syntax, so a read inside any macro
+/// counts, whatever the macro's own syntax; parentheses and a block around the text are taken
+/// away. A text is the same key in every scope; a key named by a constant is checked where the
+/// translator resolves it.
 fn unreadable_text_key(part: &str) -> Option<String> {
     use proc_macro2::{Delimiter, TokenStream, TokenTree};
     use syn::ext::IdentExt;
@@ -165,12 +171,29 @@ fn unreadable_text_key(part: &str) -> Option<String> {
             if let Some(key) = scan(group.stream()) {
                 return Some(key);
             }
-            let ident = |at: usize, name: &str| matches!(&tokens[at], TokenTree::Ident(ident) if ident.unraw() == name);
+            // An index: brackets after the end of an expression, which is a name, a group in
+            // parentheses or brackets, or `?`. Brackets after anything else, such as a keyword,
+            // an operator or a macro's `!`, are a list of their own, and the brackets of an
+            // attribute hold no value.
+            let punct = |at: usize, sign: char| matches!(&tokens[at], TokenTree::Punct(punct) if punct.as_char() == sign);
+            let attribute = |at: usize| {
+                (at >= 1 && punct(at - 1, '#'))
+                    || (at >= 2 && punct(at - 1, '!') && punct(at - 2, '#'))
+            };
             let read = group.delimiter() == Delimiter::Bracket
-                && at >= 3
-                && ident(at - 1, "params")
-                && matches!(&tokens[at - 2], TokenTree::Punct(punct) if punct.as_char() == '.')
-                && ident(at - 3, "ctx");
+                && at >= 1
+                && match &tokens[at - 1] {
+                    TokenTree::Ident(ident) => {
+                        !NOT_A_VALUE.contains(&ident.unraw().to_string().as_str())
+                    }
+                    TokenTree::Group(before) => match before.delimiter() {
+                        Delimiter::Parenthesis => true,
+                        Delimiter::Bracket => !attribute(at - 1),
+                        _ => false,
+                    },
+                    TokenTree::Punct(_) => punct(at - 1, '?'),
+                    TokenTree::Literal(_) => false,
+                };
             if !read {
                 continue;
             }
@@ -189,11 +212,26 @@ fn unreadable_text_key(part: &str) -> Option<String> {
         }
         None
     }
-    /// `expr` without the parentheses around it.
+    /// The keywords that a list in brackets follows where a name would be indexed.
+    const NOT_A_VALUE: [&str; 16] = [
+        "as", "break", "const", "else", "if", "in", "let", "match", "move", "mut", "ref", "return",
+        "static", "unsafe", "while", "yield",
+    ];
+    /// `expr` without the parentheses around it, and without a block that holds it alone.
     fn unparenthesized(expr: Expr) -> Expr {
         match expr {
             Expr::Paren(inner) => unparenthesized(*inner.expr),
             Expr::Group(inner) => unparenthesized(*inner.expr),
+            Expr::Block(mut block)
+                if block.label.is_none()
+                    && block.attrs.is_empty()
+                    && matches!(block.block.stmts.as_slice(), [Stmt::Expr(_, None)]) =>
+            {
+                match block.block.stmts.pop() {
+                    Some(Stmt::Expr(inner, None)) => unparenthesized(inner),
+                    _ => unreachable!("one expression"),
+                }
+            }
             other => other,
         }
     }
@@ -276,6 +314,27 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
     if reader.steps.len() > MAX_STEPS {
         return Err(refuse("the on-chain part has more rules than a plan holds"));
     }
+    fn conds(cond: &Cond) -> usize {
+        1 + match cond {
+            Cond::Compare(_, left, right) | Cond::And(left, right) | Cond::Or(left, right) => {
+                conds(left) + conds(right)
+            }
+            Cond::Int(_) | Cond::Param(..) | Cond::Field(_) => 0,
+        }
+    }
+    let all: usize = reader
+        .steps
+        .iter()
+        .map(|step| match step {
+            Step::Assert(cond) => conds(cond),
+            _ => 0,
+        })
+        .sum();
+    if all > MAX_CONDS {
+        return Err(refuse(
+            "the on-chain part has more conditions than a plan holds",
+        ));
+    }
     // The plan leaves room for the owner's values in the check state.
     if encode(&reader.steps).map_or(true, |stored| stored.len() > MAX_PLAN_BYTES) {
         return Err(refuse(
@@ -300,6 +359,11 @@ impl Reader {
     fn block(&mut self, block: &Block, last: bool) -> std::result::Result<(), PlanRefusal> {
         let refuse = |why: &str| Err(PlanRefusal(why.to_owned()));
         let count = block.stmts.len();
+        // `execute` returns its last expression: a body that ends with a statement, even a
+        // rule's `?;`, returns `()` and does not compile.
+        if last && !matches!(block.stmts.last(), Some(Stmt::Expr(expr, None)) if is_ok_unit(expr)) {
+            return refuse("`execute` does not end with `Ok(())`");
+        }
         for (at, stmt) in block.stmts.iter().enumerate() {
             let end = at + 1 == count;
             match stmt {
@@ -991,7 +1055,44 @@ mod tests {
             unreadable_text_key("#![doc = \"\"]\nfn f() { ctx.params[\"a-cap\"]; }\n"),
             Some("a-cap".to_owned())
         );
+        // A text indexes a map, whatever names the map: the params behind another name, in
+        // parentheses, after a call, and a text in a block of its own.
+        for read in [
+            "let held = &ctx.params; held[\"a-cap\"].ok()",
+            "(&ctx.params)[\"a-cap\"].ok()",
+            "params(ctx)[\"a-cap\"].ok()",
+            "ctx.params[{ \"a-cap\" }].ok()",
+            "ctx.params[{ (\"a-cap\") }].ok()",
+            "list[0][\"a-cap\"]",
+            "held()?[\"a-cap\"]",
+        ] {
+            assert_eq!(
+                unreadable_text_key(&format!("fn f() {{ {read}; }}\n")),
+                Some("a-cap".to_owned()),
+                "{read}"
+            );
+        }
+        // Brackets that index nothing are a list of texts, which is no key.
+        for list in [
+            "for name in [\"a-cap\"] {}",
+            "let names = [\"a-cap\"];",
+            "let names = vec![\"a-cap\"];",
+            "if names == [\"a-cap\"] {}",
+            "call(ctx, [\"a-cap\"]);",
+            "return [\"a-cap\"];",
+            "match [\"a-cap\"] { _ => {} }",
+            "let cap = ctx.params[\"cap\"].ok();",
+            "#[allow(unused)] [\"a-cap\"];",
+            "#![allow(unused)] [\"a-cap\"];",
+        ] {
+            assert_eq!(
+                unreadable_text_key(&format!("fn f() {{ {list} }}\n")),
+                None,
+                "{list}"
+            );
+        }
         for body in [
+            "    let cap: i128 = (ctx).params[\"a-cap\"].ok();\n    assert!(ctx.request.amount <= cap);",
             "    assert!(matches!(ctx.params[\"a-cap\"], AllowitValue::Int(1) if true));",
             "    let cap: i128 = ctx.params[(\"a-cap\")].ok();\n    assert!(ctx.request.amount <= cap);",
             "    let cap: i128 = ctx.params[r\"a-cap\"].ok();\n    assert!(ctx.request.amount <= cap);",
@@ -1005,6 +1106,49 @@ mod tests {
                 "{body}: {refused:?}"
             );
         }
+        // Other spellings of the read make no wallet either: Core's gate refuses the source, or
+        // where it takes one, the key is found.
+        for read in [
+            "(ctx.params)[\"a-cap\"]",
+            "(&ctx.params)[\"a-cap\"]",
+            "(*ctx).params[\"a-cap\"]",
+            "{ ctx }.params[\"a-cap\"]",
+            "ctx.params[{ \"a-cap\" }]",
+            "held[\"a-cap\"]",
+        ] {
+            let source = format!(
+                "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {{\n    let held = &ctx.params;\n    let cap: i128 = {read}.ok();\n    assert!(ctx.request.amount <= cap);\n    Ok(())\n}}\n"
+            );
+            let refused = plan(&source).expect_err(read).to_string();
+            assert!(
+                onchain_part(&source).is_err() || refused.contains("\"a-cap\""),
+                "{read}: {refused}"
+            );
+        }
+    }
+
+    /// A body that does not end with `Ok(())` does not compile, and has no plan; nor does one
+    /// of more conditions than the program decodes.
+    #[test]
+    fn a_plan_ends_with_ok_and_holds_at_most_its_conditions() {
+        let ends = |end: &str| {
+            format!(
+                "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {{\n    allowit::payment_limit(ctx, &ctx.params[\"cap\"])?;\n{end}}}\n"
+            )
+        };
+        assert!(plan_of_part(&ends("    Ok(())\n")).is_ok());
+        assert!(plan_of_part(&ends("")).is_err());
+        assert!(plan_of_part(&ends("    Ok(());\n")).is_err());
+        // An assertion of one comparison is three conditions, the comparison and its two
+        // sides: 21 of them are 63, 22 are 66.
+        let compared = |count: usize| {
+            let body = "    assert!(ctx.request.amount > 0);\n".repeat(count);
+            format!(
+                "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {{\n{body}    Ok(())\n}}\n"
+            )
+        };
+        assert!(plan_of_part(&compared(21)).is_ok());
+        assert!(plan_of_part(&compared(22)).is_err());
     }
 
     /// Every form that a plan expresses, and those that it does not.
