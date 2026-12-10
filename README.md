@@ -34,6 +34,38 @@ The earlier implementation is in the Git history, last at commit
 the vault program (ABI 2) and its policy helper, the PaySH and mandate programs, the host crates, the native SDK
 and the verification set. That code is not maintained.
 
+## Paid calls
+
+A seller answers a request for a paid resource with HTTP 402. The rail reads two offers for Solana Devnet (`x402`).
+
+- The proof of a settled transfer: the `X-PAYMENT-REQUIRED` header, x402 version 1 with `extra.proof:
+  settled-transaction`. The payer settles. The wallet's server sends the transfer, and the proof (`X-PAYMENT`) names
+  the signature of the settled transaction and the seller's challenge id. A wallet of every kind pays it.
+- x402 version 2 `exact`: the `PAYMENT-REQUIRED` header. The seller's facilitator settles. The agent and the server
+  of a Native wallet sign a payment authorization with the facilitator as fee payer, the proof (`PAYMENT-SIGNATURE`)
+  carries it, and the server sends nothing. A contract wallet is refused before anything is signed, with a message
+  that names Native.
+
+A reply that states the first offer is read as it, also beside an `exact` offer: the rail reads a challenge before
+it knows the wallet, and that is the offer that every wallet pays. So a Native wallet pays an `exact` offer only
+where the seller states no proof offer.
+
+The request of a paid call names the seller's wallet address, as the challenge names it. The policy evaluates that
+address. A contract wallet's transfer pays that address's associated token account already. A Native wallet's
+request marks the purchase (`purchase`), and its payment then credits the associated token account of the address
+and not the address itself. The rail refuses, before anyone signs, a seller without that account.
+
+An `exact` request also names the facilitator's key, the purchase memo and the seller's settlement time. The
+server signs on the newest finalized blockhash and takes no older one, so it pays no seller that allows less than
+75 seconds. The outcome of the operation is `submitted` with the authorization. The server then reads the wallet's
+history for the transaction that carried the authorization: its receipt settles the operation, and the facilitator
+paid its fee. Past the blockhash's last valid height with no such transaction, the authorization failed and moved
+nothing.
+
+An operation gets only the context of its challenge, which does not name the facilitator. The hook keeps the
+challenges that its process read, and a later run of a request goes on with the facilitator that the journal
+retains for the same purchase. A request that no journal retains needs a new challenge.
+
 ## The facilitator
 
 The crate's settlement service (`settlement_service`) is the rail's adapter of the Allowit facilitator for x402

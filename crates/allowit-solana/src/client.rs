@@ -12,10 +12,17 @@
 //! before the prepare call, the agent's signature before the submit call. A repeat of a request
 //! id continues that record and never signs a second payment. An unanswered call is unknown, not
 //! failed: the same request id reads its status.
+//!
+//! A payment of a seller's challenge ([`Client::pay_seller`]) carries what it buys to the
+//! server with its preparation and states it in its outcome, where the proof for the seller
+//! reads it. When the seller's facilitator settles (x402 `exact`), the outcome holds the
+//! payment authorization once the agent and the server signed it, and its status is
+//! `submitted`: the client presents it to the seller and does not wait. The status of the same
+//! request id later reads the settlement.
 use crate::agent;
 use crate::config::hex32;
 use crate::networks;
-use crate::packets::{self, PACKETS, PreparedDoc, ReceiptDoc, Request, SignedDoc};
+use crate::packets::{self, Facilitator, PACKETS, PreparedDoc, ReceiptDoc, Request, SignedDoc};
 use crate::runtime::{Bundle, Runtime};
 use allowit_core::{
     client::store::Store,
@@ -28,13 +35,13 @@ use allowit_core::{
         error::{Error, Result},
         execution::{EXPLORER_KEY, Outcome, Quantity, Settlement},
         input::asset::AssetDisplay,
+        paid_service::PaidService,
         plugin::LinkKind,
         request_proof,
         runtime::{PacketProvider as _, Signer, Status},
         typed_request::operation_nonce,
     },
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::time::{Duration, Instant};
@@ -43,6 +50,9 @@ use std::time::{Duration, Instant};
 pub const EXECUTE_PATH: &str = "/api/native/execute";
 /// The backend route that reads an operation.
 pub const STATUS_PATH: &str = "/api/native/execute/status";
+/// The key of what a payment buys, in the preparation that the client sends and in an outcome
+/// document.
+pub const PAID_SERVICE_KEY: &str = "paidService";
 /// How long the client waits between two reads of a pending operation.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// The longest wait that a caller may ask for.
@@ -92,6 +102,9 @@ pub struct Record {
     pub prepared: Option<PreparedDoc>,
     /// The agent's signature of that payment's message, base58.
     pub agent_signature: Option<String>,
+    /// What the payment buys, when it pays a seller's challenge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_service: Option<PaidService>,
 }
 
 /// The backend's answer to an execute or status call. Fields that the client does not read are
@@ -105,6 +118,9 @@ struct Reply {
     signed_operation: Option<SignedDoc>,
     #[serde(default)]
     receipt: Option<ReceiptDoc>,
+    /// What the server recorded that the operation pays for.
+    #[serde(default)]
+    paid_service: Option<Value>,
 }
 #[derive(Deserialize)]
 struct Operation {
@@ -261,8 +277,12 @@ impl Client<'_> {
     }
 
     /// The record of `request_id`, checked against this client: the same backend and profile,
-    /// and the same request when the caller states one, or a refusal.
-    fn retained(&self, request: Option<&Request>, request_id: &str) -> Result<Option<Record>> {
+    /// and the same request and purchase when the caller states them, or a refusal.
+    fn retained(
+        &self,
+        request: Option<(&Request, Option<&PaidService>)>,
+        request_id: &str,
+    ) -> Result<Option<Record>> {
         let name = hex32::encode(&operation_nonce(&self.profile.policy_id, request_id));
         let Some(record) = self.load(&name)? else {
             return Ok(None);
@@ -272,7 +292,9 @@ impl Client<'_> {
             || record.request_id != request_id
             || record.profile != *self.profile
             || record_name(&record.request) != name
-            || request.is_some_and(|request| record.request != *request)
+            || request.is_some_and(|(request, paid)| {
+                record.request != *request || record.paid_service.as_ref() != paid
+            })
         {
             return Err(Error::config(
                 "The original request ID already binds different input",
@@ -299,25 +321,49 @@ impl Client<'_> {
                 "The Allowit server returned another prepared payment than the agent signed.",
             ));
         }
+        // What the payment buys is the agent's own record of it. A server that states its
+        // record, which the owner reads, must state the same purchase; an answer without it
+        // states nothing.
+        if let Some(stated) = reply
+            .paid_service
+            .as_ref()
+            .filter(|stated| !stated.is_null())
+            && serde_json::from_value::<PaidService>(stated.clone()).ok() != record.paid_service
+        {
+            return Err(uncertain(
+                "The Allowit server recorded another purchase than the agent's payment buys.",
+            ));
+        }
         let network = prepared.config.network.clone();
+        // The seller's facilitator settles the payment: the signed payment is an authorization.
+        let seller_settles = prepared.request.facilitator().is_some();
         let mut signature = None;
+        let mut authorization = None;
         let mut receipt = None;
         let mut lapsed = false;
         if let Some(signed) = &reply.signed_operation {
             let transaction = signed.validate()?;
-            let wire = STANDARD
-                .decode(&signed.wire)
-                .map_err(|_| uncertain("The signed payment is not readable."))?;
             let ours = record
                 .agent_signature
                 .as_deref()
                 .and_then(|text| bs58::decode(text).into_vec().ok());
-            if signed.prepared != prepared || ours.as_deref() != Some(&wire[65..129]) {
+            if signed.prepared != prepared
+                || ours.as_deref() != Some(&signed.agent_signature()?[..])
+            {
                 return Err(uncertain(
                     "The Allowit server returned a signed payment that the agent did not sign.",
                 ));
             }
-            signature = Some(transaction);
+            signature = transaction.map(|signature| bs58::encode(signature).into_string());
+            if transaction.is_none() {
+                // The record of the authorization, as the proof for the seller reads it: the
+                // signed bytes and the block heights that the server read for their blockhash.
+                authorization = Some(json!({
+                    "transaction": signed.wire,
+                    "lastValidBlockHeight": prepared.last_valid_block_height,
+                    "blockHeight": prepared.observed_height,
+                }));
+            }
             let packet = packets::signed(signed)?;
             if let Some(chain) = self.chain {
                 // The agent's own ledger read decides.
@@ -325,7 +371,15 @@ impl Client<'_> {
                     .observe(&packet)?
                     .map(|receipt| packets::decode::<ReceiptDoc>(&receipt.0))
                     .transpose()?;
-                lapsed = receipt.is_none() && chain.status(&packet)? == Status::Prepared;
+                // The lapse: a payment that the server sends is `prepared` again, and an
+                // authorization, which nobody can settle any more, has failed.
+                lapsed = receipt.is_none()
+                    && chain.status(&packet)?
+                        == if seller_settles {
+                            Status::Failed
+                        } else {
+                            Status::Prepared
+                        };
             } else if let Some(claimed) = &reply.receipt {
                 PACKETS.verify_receipt(&packets::receipt(claimed)?.0, &packet.0)?;
                 receipt = Some(claimed.clone());
@@ -335,10 +389,15 @@ impl Client<'_> {
                 "The Allowit server returned a receipt without the signed payment.",
             ));
         }
+        // The transaction of a settled authorization is the facilitator's: its receipt names it.
+        if let Some(receipt) = receipt.as_ref().filter(|_| signature.is_none()) {
+            signature = Some(receipt.signature.clone());
+        }
         let status = match (&receipt, reply.operation.status.clone()) {
             (Some(receipt), _) if receipt.failed => Status::Failed,
             (Some(_), _) => Status::Confirmed,
             // The lapse that the agent's own RPC proved: the bytes never ran and cannot run.
+            (None, _) if lapsed && seller_settles => Status::Failed,
             (None, _) if lapsed => Status::Prepared,
             // A final status needs its receipt. Without one the outcome is still open.
             (None, Status::Confirmed | Status::Failed) => Status::SubmissionUnknown,
@@ -354,8 +413,7 @@ impl Client<'_> {
             "network": network,
             "transactionHash": hex32::encode(&prepared.transaction_hash),
         });
-        if let Some(signature) = signature {
-            let text = bs58::encode(signature).into_string();
+        if let Some(text) = signature {
             if let Some(link) = networks::explorer(&network, LinkKind::Transaction, &text) {
                 document[EXPLORER_KEY] = link.into();
             }
@@ -363,6 +421,13 @@ impl Client<'_> {
         }
         if lapsed {
             document["lapsed"] = true.into();
+        }
+        if let Some(context) = &record.paid_service {
+            document[PAID_SERVICE_KEY] = serde_json::to_value(context)
+                .map_err(|_| Error::config("Cannot encode the purchase"))?;
+        }
+        if let Some(authorization) = authorization {
+            document[crate::x402::AUTHORIZATION_KEY] = authorization;
         }
         if let Some(receipt) = &receipt {
             let asset = AssetDisplay {
@@ -445,10 +510,61 @@ impl Client<'_> {
     ) -> Result<Outcome> {
         self.check()?;
         let request = agent::operation(self.profile, request_id, recipient, units, op)?;
-        let mut record = match self.retained(Some(&request), request_id)? {
+        self.run(request_id, request, None, wait)
+    }
+
+    /// Pay the seller's challenge whose operation context is `context`, under `request_id`:
+    /// its amount to its recipient, the seller's wallet address. When the payer settles, the
+    /// wallet's server sends the payment, and the outcome is the settled transaction that the
+    /// proof presents; a wallet of every kind pays so. When the seller settles (x402 `exact`),
+    /// a Native wallet signs a payment authorization with `facilitator`, the seller's
+    /// facilitator as the challenge names it; the outcome is `submitted` with that
+    /// authorization, and this call does not wait for the settlement. A contract wallet is
+    /// refused such an offer before anything is signed.
+    pub fn pay_seller(
+        &self,
+        request_id: &str,
+        context: &PaidService,
+        facilitator: Option<Facilitator>,
+        wait: Duration,
+    ) -> Result<Outcome> {
+        self.check()?;
+        let request = agent::purchase(self.profile, request_id, context, facilitator)?;
+        self.run(request_id, request, Some(context), wait)
+    }
+
+    /// The facilitator that the retained request of `request_id` names, when that request pays
+    /// the challenge of `context`: what a later run of the request continues with.
+    pub fn retained_facilitator(
+        &self,
+        request_id: &str,
+        context: &PaidService,
+    ) -> Result<Option<Facilitator>> {
+        Ok(self
+            .retained(None, request_id)?
+            .filter(|record| record.paid_service.as_ref() == Some(context))
+            .and_then(|record| record.request.facilitator().cloned()))
+    }
+
+    /// Take `request` from the agent's intent to its outcome. `paid` is what it buys, when it
+    /// pays a seller's challenge.
+    fn run(
+        &self,
+        request_id: &str,
+        request: Request,
+        paid: Option<&PaidService>,
+        wait: Duration,
+    ) -> Result<Outcome> {
+        // A payment authorization waits for the seller, not for this call: its outcome is read
+        // once, and waiting would only spend its validity.
+        let seller_settles = request.facilitator().is_some();
+        let mut record = match self.retained(Some((&request, paid)), request_id)? {
             // The agent signed already: this call reads, and signs nothing more.
             Some(record) if record.agent_signature.is_some() => {
                 let outcome = self.read(&record)?;
+                if seller_settles {
+                    return Ok(outcome);
+                }
                 return self.poll(&record, outcome, wait);
             }
             Some(record) => record,
@@ -460,15 +576,19 @@ impl Client<'_> {
                 request: request.clone(),
                 prepared: None,
                 agent_signature: None,
+                paid_service: paid.cloned(),
             },
         };
         // The intent is retained before the backend hears of it.
         self.save(&record)?;
-        let reply = self.call(
-            EXECUTE_PATH,
-            json!({"policyId": self.profile.policy_id, "requestId": request_id,
-                "phase": "prepare", "request": request}),
-        )?;
+        let mut body = json!({"policyId": self.profile.policy_id, "requestId": request_id,
+            "phase": "prepare", "request": request});
+        // Only the payment of a seller's challenge names what it buys.
+        if let Some(context) = paid {
+            body[PAID_SERVICE_KEY] = serde_json::to_value(context)
+                .map_err(|_| Error::config("Cannot encode the purchase"))?;
+        }
+        let reply = self.call(EXECUTE_PATH, body)?;
         if reply.operation.status != Status::Prepared || reply.signed_operation.is_some() {
             return Err(uncertain(
                 "The Allowit server answered a prepare call with another state than prepared.",
@@ -488,6 +608,9 @@ impl Client<'_> {
                 "phase": "submit", "agentSignature": signature}),
         )?;
         let outcome = self.outcome(&record, &reply)?;
+        if seller_settles {
+            return Ok(outcome);
+        }
         self.poll(&record, outcome, wait)
     }
 

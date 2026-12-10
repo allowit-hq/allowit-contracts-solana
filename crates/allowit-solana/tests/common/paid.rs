@@ -1,0 +1,344 @@
+//! The other parties of a paid call, for the ledger tests: a seller that states its offers in
+//! a 402 reply and checks a proof as the project's Devnet test sellers do, the seller's
+//! facilitator, and a server that takes the agent's preparation with what it buys, as the
+//! Allowit server does, over the rail's own runtime.
+use super::*;
+use allowit_core::vendor::{
+    paid_service::{Challenge, PaidService, Proof, SellerReply, SettledBy},
+    runtime::{Prepared, Signature as RoleSignature, Signed},
+    typed_request::operation_nonce,
+};
+use allowit_solana::client::{Backend, EXECUTE_PATH, Records, STATUS_PATH, Sent};
+use allowit_solana::x402;
+use serde_json::{Value, json};
+use std::cell::RefCell;
+
+pub const RESOURCE: &str = "https://seller.example/northwind/pricing/acme";
+/// A Unix time that no test reaches: the seller accepts its challenges until then.
+pub const OFFER_EXPIRY: u64 = 4_000_000_000;
+
+#[derive(Default)]
+pub struct Kept(pub RefCell<BTreeMap<String, Value>>);
+impl Records for Kept {
+    fn load(&self, name: &str) -> Result<Option<Value>> {
+        Ok(self.0.borrow().get(name).cloned())
+    }
+    fn save(&self, name: &str, record: &Value) -> Result<()> {
+        self.0.borrow_mut().insert(name.into(), record.clone());
+        Ok(())
+    }
+}
+
+/// A seller that is paid `units` of Devnet USDC at the wallet address `pay_to`.
+pub struct Seller {
+    pub pay_to: Address,
+    pub units: u64,
+    pub challenge_id: &'static str,
+    /// The key of the seller's facilitator, when the seller offers x402 `exact`.
+    pub facilitator: Option<Address>,
+    /// Whether the seller also takes the proof of a settled transfer.
+    pub settled: bool,
+    /// The seller's `maxTimeoutSeconds`.
+    pub timeout: u64,
+}
+
+impl Seller {
+    /// The requirement of the version 2 `exact` offer.
+    pub fn accepted(&self) -> Value {
+        json!({
+            "scheme": "exact", "network": DEVNET, "amount": self.units.to_string(),
+            "asset": USDC_DEVNET, "payTo": self.pay_to.to_string(),
+            "maxTimeoutSeconds": self.timeout,
+            "extra": {
+                "feePayer": self.facilitator.map(|key| key.to_string()),
+                "challengeId": self.challenge_id, "expiresAt": OFFER_EXPIRY,
+            },
+        })
+    }
+    /// The headers of the seller's HTTP 402: the version 2 challenge when it has a facilitator,
+    /// and beside it the version 1 challenge that takes the proof of a settled transfer.
+    pub fn headers(&self) -> Vec<(String, String)> {
+        let encode = |document: Value| STANDARD.encode(serde_json::to_vec(&document).unwrap());
+        let mut headers = Vec::new();
+        if self.facilitator.is_some() {
+            headers.push((
+                "payment-required".to_owned(),
+                encode(json!({
+                    "x402Version": 2, "error": "",
+                    "resource": {"url": RESOURCE, "description": "Acme", "mimeType": "text/plain"},
+                    "accepts": [self.accepted()],
+                })),
+            ));
+        }
+        if self.settled {
+            headers.push((
+                "x-payment-required".to_owned(),
+                encode(json!({
+                    "x402Version": 1, "error": "",
+                    "accepts": [{
+                        "scheme": "exact", "network": DEVNET,
+                        "maxAmountRequired": self.units.to_string(), "resource": RESOURCE,
+                        "description": "Acme", "mimeType": "text/plain",
+                        "payTo": self.pay_to.to_string(), "asset": USDC_DEVNET,
+                        "maxTimeoutSeconds": self.timeout,
+                        "extra": {
+                            "proof": "settled-transaction", "challengeId": self.challenge_id,
+                            "expiresAt": OFFER_EXPIRY,
+                        },
+                    }],
+                })),
+            ));
+        }
+        headers
+    }
+    /// The challenge that the rail's hook reads from the seller's 402.
+    pub fn challenge(&self) -> Result<Challenge> {
+        use allowit_core::vendor::plugin::RailPlugin as _;
+        allowit_solana::PLUGIN.paid_service().unwrap().challenge(
+            DEVNET,
+            RESOURCE,
+            &SellerReply {
+                status: 402,
+                headers: &self.headers(),
+                body: b"",
+            },
+        )
+    }
+    /// The seller's check of the proof of a settled transfer, as the project's test sellers
+    /// make it: the header names the challenge and a finalized transaction that succeeded and
+    /// credited at least the asked amount of the mint to the token accounts that the pay-to
+    /// address owns.
+    pub fn takes_settled(&self, chain: &Svm, proof: &Proof) -> std::result::Result<(), String> {
+        if proof.header != "X-PAYMENT" {
+            return Err(format!("header {}", proof.header));
+        }
+        let document: Value = serde_json::from_slice(&STANDARD.decode(&proof.value).unwrap())
+            .map_err(|_| "invalid payment proof")?;
+        if document["x402Version"] != 1
+            || document["scheme"] != "exact"
+            || document["network"] != DEVNET
+            || document["payload"]["settled"] != true
+        {
+            return Err("invalid payment proof".into());
+        }
+        if document["payload"]["challengeId"] != self.challenge_id {
+            return Err("unknown challenge".into());
+        }
+        let signature: [u8; 64] =
+            bs58::decode(document["payload"]["transaction"].as_str().unwrap())
+                .into_vec()
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or("invalid transaction signature")?;
+        let state = chain.0.lock().unwrap();
+        let Some(finalized) = state.finalized.get(&signature) else {
+            return Err("the Solana RPC knows no finalized transaction of this signature".into());
+        };
+        if finalized.failed {
+            return Err("transaction failed".into());
+        }
+        let tx: Transaction = wincode::deserialize(&finalized.wire).unwrap();
+        let mint: Address = USDC_DEVNET.parse().unwrap();
+        let credited: i128 = finalized
+            .balances
+            .iter()
+            .filter(|balance| {
+                balance.mint == mint
+                    && state
+                        .svm
+                        .get_account(&tx.message.account_keys[balance.index])
+                        .is_some_and(|held| held.data[32..64] == self.pay_to.to_bytes())
+            })
+            .map(|balance| i128::from(balance.after) - i128::from(balance.before))
+            .sum();
+        if credited < i128::from(self.units) {
+            return Err(format!("credited {credited} of {}", self.units));
+        }
+        Ok(())
+    }
+    /// The seller's facilitator settles the `exact` proof: it checks the payment against the
+    /// seller's own requirement, signs it as fee payer and sends it. Returns the signature of
+    /// the transaction.
+    pub fn settles(&self, chain: &Svm, facilitator: &KeySigner, proof: &Proof) -> [u8; 64] {
+        assert_eq!(proof.header, "PAYMENT-SIGNATURE");
+        let document: Value =
+            serde_json::from_slice(&STANDARD.decode(&proof.value).unwrap()).unwrap();
+        assert_eq!(document["x402Version"], 2);
+        assert_eq!(document["accepted"], self.accepted());
+        let mut wire = STANDARD
+            .decode(document["payload"]["transaction"].as_str().unwrap())
+            .unwrap();
+        let checked = x402::check_payment(&wire, &self.accepted(), 20_000).unwrap();
+        assert_eq!(checked.fee_payer, address(facilitator));
+        assert_eq!(checked.units, self.units);
+        assert_eq!(checked.signatures, 3);
+        let signature: [u8; 64] = facilitator
+            .sign_bytes(&wire[193..])
+            .unwrap()
+            .try_into()
+            .unwrap();
+        wire[1..65].copy_from_slice(&signature);
+        chain.submit(&wire).unwrap();
+        signature
+    }
+}
+
+/// The ledger holds the associated token account of `owner` for Devnet USDC. Returns it.
+pub fn open_account(chain: &Svm, owner: &Address) -> Address {
+    let mint: Address = USDC_DEVNET.parse().unwrap();
+    let at = x402::associated_token_account(owner, &mint);
+    let mut data = vec![0u8; 165];
+    data[0..32].copy_from_slice(mint.as_ref());
+    data[32..64].copy_from_slice(owner.as_ref());
+    data[108] = 1;
+    let mut state = chain.0.lock().unwrap();
+    let account = Account {
+        lamports: state.svm.minimum_balance_for_rent_exemption(165),
+        data,
+        owner: TOKEN_PROGRAM,
+        executable: false,
+        rent_epoch: 0,
+    };
+    state.svm.set_account(at, account).unwrap();
+    at
+}
+
+/// The wallet's server behind the two backend routes. It admits what a preparation buys as the
+/// Allowit server does: the context describes exactly the transfer that the policy evaluates,
+/// and the prepared payment and the context agree on who settles.
+pub struct Server<'a> {
+    pub runtime: &'a Runtime,
+    pub installation: Installation,
+    pub key: &'a KeySigner,
+    /// The server answers no receipt and says `Failed` for every signed payment.
+    pub claims_lapse: std::cell::Cell<bool>,
+    pub prepared: RefCell<BTreeMap<String, Prepared>>,
+    pub signed: RefCell<BTreeMap<String, Signed>>,
+    paid: RefCell<BTreeMap<String, Value>>,
+    /// The bodies of the calls, in order.
+    pub calls: RefCell<Vec<Value>>,
+}
+
+impl<'a> Server<'a> {
+    pub fn new(runtime: &'a Runtime, installation: Installation, key: &'a KeySigner) -> Self {
+        Self {
+            runtime,
+            installation,
+            key,
+            claims_lapse: std::cell::Cell::new(false),
+            prepared: RefCell::default(),
+            signed: RefCell::default(),
+            paid: RefCell::default(),
+            calls: RefCell::default(),
+        }
+    }
+    pub fn phases(&self) -> Vec<String> {
+        self.calls
+            .borrow()
+            .iter()
+            .map(|body| body["phase"].as_str().unwrap_or("status").to_owned())
+            .collect()
+    }
+    fn answer(&self, id: &str, status: Status) -> Result<Value> {
+        let prepared = self.prepared.borrow().get(id).cloned().unwrap();
+        let signed = self.signed.borrow().get(id).cloned();
+        let receipt = match &signed {
+            Some(signed) if !self.claims_lapse.get() => self.runtime.observe(signed)?,
+            _ => None,
+        };
+        let mut reply = json!({"prepared": prepared, "operation": {"status": status},
+            "signedOperation": signed, "receipt": receipt});
+        if let Some(context) = self.paid.borrow().get(id) {
+            reply["paidService"] = context.clone();
+        }
+        Ok(reply)
+    }
+    fn handle(&self, path: &str, body: &Value) -> Result<Value> {
+        let (rt, i) = (self.runtime, &self.installation);
+        let id = body["requestId"].as_str().unwrap().to_owned();
+        assert_eq!(body["policyId"], "policy-1");
+        if path == STATUS_PATH {
+            let status = match self.signed.borrow().get(&id) {
+                Some(_) if self.claims_lapse.get() => Status::Failed,
+                Some(signed) => rt.status(signed)?,
+                None => Status::Prepared,
+            };
+            return self.answer(&id, status);
+        }
+        assert_eq!(path, EXECUTE_PATH);
+        match body["phase"].as_str().unwrap() {
+            "prepare" => {
+                let request = rt.read_request(i, &serde_json::to_vec(&body["request"]).unwrap())?;
+                assert_eq!(request.operation_id()?, operation_nonce("policy-1", &id));
+                let context: Option<PaidService> = body
+                    .get("paidService")
+                    .map(|context| serde_json::from_value(context.clone()).unwrap());
+                if let Some(context) = &context {
+                    // The context is what the policy evaluates: the challenge's recipient and
+                    // amount, as the transfer of the request.
+                    context.validate()?;
+                    let Action::Transfer { recipient, units } = rt.action(i, &request)? else {
+                        panic!("only a transfer pays for a service");
+                    };
+                    assert_eq!(recipient, context.pay_to);
+                    assert_eq!(units.to_string(), context.amount);
+                    assert_eq!(context.asset, USDC_DEVNET);
+                }
+                let prepared = rt.prepare(
+                    i,
+                    &request,
+                    &Terms::default(),
+                    Some(&Accounting::default()),
+                    Validity {
+                        now: NOW,
+                        expires_at: NOW + 60,
+                    },
+                )?;
+                // The request and its context agree on who settles the payment.
+                assert_eq!(
+                    prepared.metadata()?.seller_settles,
+                    context
+                        .as_ref()
+                        .is_some_and(|context| context.settled_by == SettledBy::Seller)
+                );
+                self.prepared.borrow_mut().insert(id.clone(), prepared);
+                if let Some(context) = body.get("paidService") {
+                    self.paid.borrow_mut().insert(id.clone(), context.clone());
+                }
+                self.answer(&id, Status::Prepared)
+            }
+            "submit" => {
+                let prepared = self.prepared.borrow().get(&id).cloned().unwrap();
+                let agent: RoleSignature =
+                    serde_json::from_value(body["agentSignature"].clone()).unwrap();
+                let prepared = rt.revalidate(i, &prepared, NOW)?;
+                let server = rt.sign(i, &prepared, self.key, NOW)?;
+                let signed = rt.authorize(i, &prepared, &[agent, server], NOW)?;
+                self.signed.borrow_mut().insert(id.clone(), signed.clone());
+                let status = rt.broadcast(&signed, NOW)?;
+                self.answer(&id, status)
+            }
+            other => panic!("unknown phase {other}"),
+        }
+    }
+}
+
+impl Backend for Server<'_> {
+    fn origin(&self) -> &str {
+        "https://allowit.example"
+    }
+    fn post(&self, path: &str, body: &Value) -> Result<Sent> {
+        self.calls.borrow_mut().push(body.clone());
+        Ok(match self.handle(path, body) {
+            Ok(reply) => Sent::Reply(200, serde_json::to_vec(&reply).unwrap()),
+            Err(error) => Sent::Reply(
+                409,
+                serde_json::to_vec(&json!({
+                    "error": error.message,
+                    "code": error.api_code.unwrap_or_else(|| "operation_refused".into()),
+                }))
+                .unwrap(),
+            ),
+        })
+    }
+}

@@ -1001,6 +1001,7 @@ fn only_a_simple_or_standard_wallet_converts_and_only_with_a_vault_of_its_progra
             kind: packets::OpKind::Deposit,
             min_out: 1,
         }),
+        purchase: None,
     };
     let refused = packets::check_request(&custom.roles().unwrap(), &custom, &request).unwrap_err();
     assert!(refused.message.contains("Custom"), "{}", refused.message);

@@ -28,6 +28,8 @@ pub use solana_transaction::Transaction;
 pub use std::collections::BTreeMap;
 pub use std::sync::{Arc, Mutex};
 
+pub mod paid;
+
 pub const DECIMALS: u8 = 6;
 pub const TOKEN: u64 = 1_000_000;
 pub const NOW: u64 = 1_800_000_000;

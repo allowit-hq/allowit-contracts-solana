@@ -4668,3 +4668,99 @@ fn the_shared_rules_program_runs_the_plans_assertion_on_chain() {
     assert_eq!(f.runtime.status(&signed).unwrap(), Status::Failed);
     assert_eq!(f.balance(&f.payee), TOKEN);
 }
+
+/// A contract wallet pays a seller that takes the proof of a settled transfer: the server sends
+/// its transfer to the seller's wallet address, and the proof names the settled transaction. An
+/// x402 `exact` offer is not for it: the refusal names the wallet kind that pays one, before
+/// the server hears of the payment.
+#[test]
+fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
+    use allowit_core::vendor::paid_service::SettledBy;
+    use common::paid::{Kept as Journal, Seller, Server};
+    use std::time::Duration;
+    const PRICE: u64 = 20_000;
+    for tier in [Tier::Simple, Tier::Standard] {
+        let f = fixture(tier, 10 * TOKEN);
+        let profile: Bundle = serde_json::from_slice(&f.bundle()).unwrap();
+        let journal = Journal::default();
+        let server = Server::new(&f.runtime, f.installed(), &f.server);
+        let client = allowit_solana::client::Client {
+            backend: &server,
+            records: &journal,
+            profile: &profile,
+            agent: &f.agent,
+            clock: &|| Ok(NOW),
+            chain: Some(&f.runtime),
+            sleep: &|_| {},
+        };
+        // The seller offers both forms, as the Devnet test sellers do.
+        let seller = Seller {
+            pay_to: f.payee_owner,
+            units: PRICE,
+            challenge_id: "northwind.0.1800000000.a1b2c3",
+            facilitator: Some(address(&signer(40))),
+            settled: true,
+            timeout: 600,
+        };
+        let challenge = seller.challenge().unwrap();
+        assert_eq!(challenge.settled_by, SettledBy::Payer);
+        let context = challenge.context();
+        let outcome = client
+            .pay_seller("call-0001", &context, None, Duration::ZERO)
+            .unwrap();
+        assert_eq!(outcome.status, Status::Confirmed, "{tier:?}");
+        assert_eq!(f.balance(&f.payee), PRICE);
+        assert_eq!(f.balance(&f.vault.token_account()), 10 * TOKEN - PRICE);
+        // The request is the wallet's transfer to the seller's wallet address, which the vault
+        // checks on the ledger; the preparation names what it buys.
+        let calls = server.calls.borrow().clone();
+        assert_eq!(server.phases(), ["prepare", "submit"]);
+        assert_eq!(calls[0]["request"]["recipient"], f.payee_owner.to_string());
+        assert!(calls[0]["request"].get("purchase").is_none());
+        assert_eq!(calls[0]["paidService"], serde_json::json!(context));
+        assert_eq!(outcome.document["paidService"], serde_json::json!(context));
+        assert_eq!(
+            outcome.document["settlement"]["amount"]["units"],
+            PRICE.to_string()
+        );
+        let proof = allowit_solana::x402::proof(&challenge, &outcome.document).unwrap();
+        assert_eq!(proof.header, "X-PAYMENT");
+        seller.takes_settled(&f.chain, &proof).unwrap();
+        // The same request ID reads the payment and pays nothing more.
+        let again = client
+            .pay_seller("call-0001", &context, None, Duration::ZERO)
+            .unwrap();
+        assert_eq!(again.document["signature"], outcome.document["signature"]);
+        assert_eq!(f.balance(&f.payee), PRICE);
+
+        // A seller that offers x402 `exact` only.
+        let exact = Seller {
+            settled: false,
+            challenge_id: "quickfx.1.1800000000.0a0b0c",
+            ..seller
+        };
+        let offer = exact.challenge().unwrap();
+        assert_eq!(offer.settled_by, SettledBy::Seller);
+        let asked = server.calls.borrow().len();
+        let refused = client
+            .pay_seller("call-0002", &offer.context(), None, Duration::ZERO)
+            .err()
+            .unwrap();
+        assert_eq!(refused.message, allowit_solana::packets::EXACT_NEEDS_NATIVE);
+        assert!(refused.message.contains("Native wallet"));
+        let (fee_payer, memo, settle_within) =
+            allowit_solana::x402::facilitated(&offer, "call-0002").unwrap();
+        let named = allowit_solana::packets::Facilitator {
+            fee_payer: fee_payer.to_string(),
+            memo,
+            settle_within,
+        };
+        let refused = client
+            .pay_seller("call-0002", &offer.context(), Some(named), Duration::ZERO)
+            .err()
+            .unwrap();
+        assert_eq!(refused.message, allowit_solana::packets::EXACT_NEEDS_NATIVE);
+        assert_eq!(server.calls.borrow().len(), asked, "nothing was asked");
+        assert_eq!(f.balance(&f.payee), PRICE);
+    }
+}

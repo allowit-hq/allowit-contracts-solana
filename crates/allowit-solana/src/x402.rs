@@ -14,6 +14,19 @@
 //! and builds the proof header from the signed payment that the operation recorded. Version 1,
 //! whose network names are not CAIP-2 ids, is refused.
 //!
+//! A seller can also take the proof of a settled transfer: the payer sends the transfer itself
+//! and presents its signature. Such a seller states the offer in the `X-PAYMENT-REQUIRED`
+//! header: x402 version 1 with the CAIP-2 network id, one `exact` entry and
+//! `extra.proof: settled-transaction`. The payer settles ([`SettledBy::Payer`]), so a wallet of
+//! every kind pays it, a contract wallet too. A reply that states this offer is read as it,
+//! also beside a version 2 offer: the rail reads a challenge before it knows the wallet, and
+//! this is the offer that every wallet pays. The proof is the `X-PAYMENT` header with the
+//! signature of the settled transaction and the seller's challenge id.
+//!
+//! An operation gets only the context of its challenge ([`Challenge::context`]), which does not
+//! name the facilitator. The payment of an `exact` offer names it as fee payer, so the hook
+//! keeps the challenges that this process read ([`remembered`]).
+//!
 //! A payment names its purchase and expires at a block height. Its memo binds the challenge and
 //! the request ID of the operation that pays it, which a retry of the operation keeps: two
 //! purchases on the same terms sign two transactions, and a retry signs the same one for the same
@@ -68,6 +81,12 @@ pub const SCHEME: &str = "exact";
 pub const CHALLENGE_HEADER: &str = "PAYMENT-REQUIRED";
 /// The request header of a proof.
 pub const PROOF_HEADER: &str = "PAYMENT-SIGNATURE";
+/// The response header of a challenge that takes the proof of a settled transfer.
+pub const SETTLED_CHALLENGE_HEADER: &str = "X-PAYMENT-REQUIRED";
+/// The request header of the proof of a settled transfer.
+pub const SETTLED_PROOF_HEADER: &str = "X-PAYMENT";
+/// The mark of a requirement that takes the proof of a settled transfer: its `extra.proof`.
+pub const SETTLED_PROOF: &str = "settled-transaction";
 /// The key under which an operation's outcome holds the signed payment that the facilitator
 /// submits.
 pub const AUTHORIZATION_KEY: &str = "paymentAuthorization";
@@ -250,16 +269,12 @@ fn encoded_within(value: &Value, max: usize) -> Option<Vec<u8>> {
     Some(out.0)
 }
 
-/// The requirements document of a 402 reply: the version 2 header.
-fn requirements(reply: &SellerReply<'_>) -> Result<Value> {
-    if reply.status != 402 {
-        return Err(Error::usage(
-            "The seller's reply is not a payment challenge (HTTP 402).",
-        ));
-    }
-    let header = reply
-        .header(CHALLENGE_HEADER)
-        .ok_or_else(|| unsupported("The seller's payment challenge is not x402 version 2."))?;
+/// The requirements document that a 402 reply states in the header `name`, or `None` for a
+/// reply without that header.
+fn requirements(reply: &SellerReply<'_>, name: &str) -> Result<Option<Value>> {
+    let Some(header) = reply.header(name) else {
+        return Ok(None);
+    };
     if header.len() > MAX_CHALLENGE_BYTES {
         return Err(Error::usage("The seller's payment challenge is too large."));
     }
@@ -274,7 +289,7 @@ fn requirements(reply: &SellerReply<'_>) -> Result<Value> {
     if !value.is_object() {
         return Err(invalid());
     }
-    Ok(value)
+    Ok(Some(value))
 }
 
 /// The token of `network` whose mint is `asset`, with its display.
@@ -373,23 +388,8 @@ fn requirement(resource: &str, document: &Value, accepted: &Value) -> Result<Opt
             "The seller's payment challenge names an account of the payment as the fee payer.",
         ));
     }
-    // A null id is an absent one.
-    let named = |key: &str| extra.get(key).filter(|value| !value.is_null());
-    let id = match named("challengeId").or_else(|| named("nonce")) {
-        None => None,
-        Some(value) => {
-            let id = value.as_str().unwrap_or_default();
-            challenge_id(id)
-                .map_err(|_| Error::usage("The seller's payment challenge has an invalid id."))?;
-            Some(id.to_owned())
-        }
-    };
-    let expires_at = match extra.get("expiresAt") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(value.as_u64().ok_or_else(|| {
-            Error::usage("The seller's payment challenge has an invalid expiry.")
-        })?),
-    };
+    let id = named_id(extra)?;
+    let expires_at = named_expiry(extra)?;
     // The seller's bound on the time from the payment to its settlement: the payment's blockhash
     // expires within it (see the module documentation).
     let settle_within = settle_within(accepted)?;
@@ -397,13 +397,7 @@ fn requirement(resource: &str, document: &Value, accepted: &Value) -> Result<Opt
     if document["resource"].is_object() {
         terms["resource"] = document["resource"].clone();
     }
-    if serde_json::to_vec(&terms).map_or(true, |encoded| encoded.len() > MAX_TERMS_BYTES)
-        || depth(&terms) > MAX_TERMS_DEPTH
-    {
-        return Err(Error::usage(
-            "The seller's payment terms are too large to present as a proof.",
-        ));
-    }
+    presentable(&terms)?;
     Ok(Some(Challenge {
         id,
         resource: resource.to_owned(),
@@ -419,8 +413,104 @@ fn requirement(resource: &str, document: &Value, accepted: &Value) -> Result<Opt
     }))
 }
 
-/// The seller's challenge for `resource` on `network`: the first `exact` requirement of Solana
-/// Devnet that this rail can pay.
+/// The challenge id that `extra` names: its `challengeId`, else its `nonce`. A null id is an
+/// absent one.
+fn named_id(extra: &Value) -> Result<Option<String>> {
+    let named = |key: &str| extra.get(key).filter(|value| !value.is_null());
+    match named("challengeId").or_else(|| named("nonce")) {
+        None => Ok(None),
+        Some(value) => {
+            let id = value.as_str().unwrap_or_default();
+            challenge_id(id)
+                .map_err(|_| Error::usage("The seller's payment challenge has an invalid id."))?;
+            Ok(Some(id.to_owned()))
+        }
+    }
+}
+
+/// The Unix time after which the seller no longer accepts the payment, when `extra` names one.
+fn named_expiry(extra: &Value) -> Result<Option<u64>> {
+    match extra.get("expiresAt") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| Error::usage("The seller's payment challenge has an invalid expiry.")),
+    }
+}
+
+/// Refuse terms that a record or a proof does not carry: larger than [`MAX_TERMS_BYTES`] or
+/// nested deeper than [`MAX_TERMS_DEPTH`].
+fn presentable(terms: &Value) -> Result<()> {
+    if serde_json::to_vec(terms).map_or(true, |encoded| encoded.len() > MAX_TERMS_BYTES)
+        || depth(terms) > MAX_TERMS_DEPTH
+    {
+        return Err(Error::usage(
+            "The seller's payment terms are too large to present as a proof.",
+        ));
+    }
+    Ok(())
+}
+
+/// Read one requirement that takes the proof of a settled transfer on Solana Devnet: the
+/// payer sends `maxAmountRequired` of the asset to the recipient itself. `Ok(None)` means that
+/// it is for another network.
+fn settled_requirement(resource: &str, accepted: &Value) -> Result<Option<Challenge>> {
+    if accepted["network"].as_str() != Some(DEVNET) {
+        return Ok(None);
+    }
+    let extra = &accepted["extra"];
+    if accepted["scheme"] != SCHEME || extra["proof"] != SETTLED_PROOF {
+        return Err(unsupported(
+            "The seller's requirement does not take the proof of a settled transfer.",
+        ));
+    }
+    // An omitted resource is the requested one; a stated one must be it.
+    match accepted.get("resource") {
+        None | Some(Value::Null) => {}
+        Some(named) if named.as_str() == Some(resource) => {}
+        Some(_) => {
+            return Err(Error::usage(
+                "The seller's payment challenge names another resource.",
+            ));
+        }
+    }
+    let pay_to = accepted["payTo"].as_str().unwrap_or_default();
+    if parse_address(pay_to).is_none() {
+        return Err(Error::usage(
+            "The seller's payment challenge names an invalid recipient.",
+        ));
+    }
+    let asset = accepted["asset"].as_str().unwrap_or_default();
+    let Some(display) = token(DEVNET, asset) else {
+        return Err(unsupported(
+            "The seller's payment challenge names an asset that this network does not list.",
+        ));
+    };
+    let units = token_units(&accepted["maxAmountRequired"])
+        .ok_or_else(|| Error::usage("The seller's payment challenge names an invalid amount."))?;
+    let id = named_id(extra)?;
+    let expires_at = named_expiry(extra)?;
+    let terms = json!({"x402Version": 1, "accepted": accepted});
+    presentable(&terms)?;
+    Ok(Some(Challenge {
+        id,
+        resource: resource.to_owned(),
+        network: DEVNET.to_owned(),
+        scheme: SCHEME.to_owned(),
+        pay_to: pay_to.to_owned(),
+        amount: Quantity::new(i128::from(units), display),
+        asset: asset.to_owned(),
+        expires_at,
+        settled_by: SettledBy::Payer,
+        settle_within: None,
+        terms,
+    }))
+}
+
+/// The seller's challenge for `resource` on `network`. An offer that takes the proof of a
+/// settled transfer on Solana Devnet comes first: a wallet of every kind pays it. Without one,
+/// the first `exact` requirement of Solana Devnet that this rail can pay.
 pub fn challenge(network: &str, resource: &str, reply: &SellerReply<'_>) -> Result<Challenge> {
     challenge_at(network, resource, reply, unix_now()?)
 }
@@ -452,11 +542,48 @@ fn challenge_at(
 ) -> Result<Challenge> {
     networks::network(network)?;
     resource_url(resource)?;
-    let document = requirements(reply)?;
-    if document["x402Version"].as_u64() != Some(2) {
-        return Err(unsupported(
-            "The seller's payment challenge is not x402 version 2.",
+    if reply.status != 402 {
+        return Err(Error::usage(
+            "The seller's reply is not a payment challenge (HTTP 402).",
         ));
+    }
+    // The offer that every wallet kind pays is read first. A settled-transfer header that
+    // states no such offer leaves the version 2 offer to decide.
+    let settled = match offer(reply, SETTLED_CHALLENGE_HEADER, 1, now, &|_, accepted| {
+        settled_requirement(resource, accepted)
+    }) {
+        Ok(Some(challenge)) => return Ok(challenge),
+        other => other,
+    };
+    let exact = offer(reply, CHALLENGE_HEADER, 2, now, &|document, accepted| {
+        requirement(resource, document, accepted)
+    })?;
+    match (exact, settled) {
+        (Some(challenge), _) => Ok(challenge),
+        (None, Err(refusal)) => Err(refusal),
+        (None, Ok(_)) => Err(unsupported(
+            "The seller's payment challenge is not x402 version 2.",
+        )),
+    }
+}
+
+/// The first requirement that `read` accepts and that is still live at `now`, from the x402
+/// document of `version` in the header `name` of `reply`. `Ok(None)` means that the reply has
+/// no such header; a header without a usable requirement is an error that says why.
+fn offer(
+    reply: &SellerReply<'_>,
+    name: &str,
+    version: u64,
+    now: u64,
+    read: &dyn Fn(&Value, &Value) -> Result<Option<Challenge>>,
+) -> Result<Option<Challenge>> {
+    let Some(document) = requirements(reply, name)? else {
+        return Ok(None);
+    };
+    if document["x402Version"].as_u64() != Some(version) {
+        return Err(unsupported(format!(
+            "The seller's payment challenge is not x402 version {version}."
+        )));
     }
     let accepts = document["accepts"]
         .as_array()
@@ -464,9 +591,9 @@ fn challenge_at(
         .ok_or_else(|| Error::usage("The seller's payment challenge lists no requirement."))?;
     let mut refusal = None;
     for accepted in accepts {
-        match requirement(resource, &document, accepted) {
+        match read(&document, accepted) {
             Ok(Some(challenge)) => match live(&challenge, now) {
-                Ok(()) => return Ok(challenge),
+                Ok(()) => return Ok(Some(challenge)),
                 Err(expired) => refusal = refusal.or(Some(expired)),
             },
             Ok(None) => {}
@@ -486,9 +613,9 @@ struct Terms {
     settle_within: u64,
 }
 
-fn terms(challenge: &Challenge) -> Result<Terms> {
-    // A restored challenge is read again from its own terms, as from the seller's reply, and must
-    // be exactly what that reading gives.
+/// A restored challenge is read again from its own terms, as from the seller's reply, and must
+/// be exactly what that reading gives.
+fn reread(challenge: &Challenge) -> Result<()> {
     resource_url(&challenge.resource)?;
     if encoded_within(&challenge.terms, MAX_TERMS_BYTES).is_none() {
         return Err(Error::usage(
@@ -496,15 +623,27 @@ fn terms(challenge: &Challenge) -> Result<Terms> {
         ));
     }
     let accepted = &challenge.terms["accepted"];
-    let read = (challenge.terms["x402Version"] == 2)
-        .then(|| requirement(&challenge.resource, &challenge.terms, accepted))
-        .transpose()?
-        .flatten();
+    let read = match challenge.terms["x402Version"].as_u64() {
+        Some(2) => requirement(&challenge.resource, &challenge.terms, accepted)?,
+        Some(1) => settled_requirement(&challenge.resource, accepted)?,
+        _ => None,
+    };
     if read.as_ref() != Some(challenge) {
         return Err(Error::usage(
             "The payment challenge is not what its terms say.",
         ));
     }
+    Ok(())
+}
+
+fn terms(challenge: &Challenge) -> Result<Terms> {
+    reread(challenge)?;
+    if challenge.settled_by != SettledBy::Seller {
+        return Err(Error::usage(
+            "The payment challenge is no `exact` offer that the seller's facilitator settles.",
+        ));
+    }
+    let accepted = &challenge.terms["accepted"];
     let display = token(DEVNET, &challenge.asset)
         .ok_or_else(|| unsupported("The payment challenge names an unlisted asset."))?;
     Ok(Terms {
@@ -659,7 +798,61 @@ fn payment_at(
             "The payment challenge asks for another asset than the wallet holds.",
         ));
     }
+    let memo = purchase_memo(challenge, request_id)?;
+    let prepared = transfer(
+        wallet,
+        &t.pay_to,
+        t.units,
+        t.decimals,
+        &Facilitated {
+            fee_payer: t.fee_payer,
+            memo: &memo,
+            budget,
+        },
+        recent.blockhash,
+    )?;
+    let expires_height = check_expiry(t.settle_within, &recent)?;
+    Ok(Payment {
+        prepared,
+        expires_height,
+    })
+}
+
+/// What the seller's facilitator adds to a Native wallet's transfer: its key as the fee payer,
+/// the memo of the purchase, and the compute budget, whose fee the facilitator pays.
+#[derive(Clone, Copy, Debug)]
+pub struct Facilitated<'a> {
+    pub fee_payer: Address,
+    pub memo: &'a str,
+    pub budget: Budget,
+}
+
+/// The message of a Native wallet's `exact` payment: `units` of the wallet's mint to the
+/// associated token account of `pay_to`, as `settlement` states it. The fee payer is a key that
+/// can sign, none of the wallet's own keys and no account of the payment; the budget is one
+/// that a proof can present. [`payment`] builds this message for a challenge; a server that
+/// holds only the request of such a payment builds the same bytes from it.
+pub fn transfer(
+    wallet: &Wallet,
+    pay_to: &Address,
+    units: u64,
+    decimals: u8,
+    settlement: &Facilitated<'_>,
+    blockhash: Hash,
+) -> Result<Prepared> {
+    let fee_payer = settlement.fee_payer;
+    if signer_identity(&fee_payer.to_bytes()).is_err() || is_reserved(&fee_payer) {
+        return Err(Error::usage(
+            "The payment names no facilitator that can sign and pay its fee.",
+        ));
+    }
+    if [wallet.owner, wallet.agent, wallet.server].contains(&fee_payer) {
+        return Err(Error::usage(
+            "The payment challenge names one of the wallet's keys as the facilitator.",
+        ));
+    }
     // A payment that a proof could not present is never signed.
+    let budget = settlement.budget;
     if budget.units < MIN_COMPUTE_UNITS {
         return Err(Error::usage(format!(
             "The payment's compute-unit limit is below {MIN_COMPUTE_UNITS}."
@@ -671,16 +864,14 @@ fn payment_at(
             "The payment's network fee of {fee} lamports is above the bound of {MAX_FEE}."
         )));
     }
-    let expires_height = check_expiry(t.settle_within, &recent)?;
-    let memo = purchase_memo(challenge, request_id)?;
     let prepared = wallet.payment(
-        &associated_token_account(&t.pay_to, &t.mint),
-        t.units,
-        t.decimals,
+        &associated_token_account(pay_to, &wallet.mint),
+        units,
+        decimals,
         budget,
-        Some(&memo),
-        &t.fee_payer,
-        recent.blockhash,
+        Some(settlement.memo),
+        &fee_payer,
+        blockhash,
     )?;
     // The fee payer signs first and appears in no instruction: not as the mint, a program or
     // an account of the transfer.
@@ -694,10 +885,64 @@ fn payment_at(
             "The payment challenge names an account of the payment as the facilitator.",
         ));
     }
-    Ok(Payment {
-        prepared,
-        expires_height,
-    })
+    Ok(prepared)
+}
+
+/// Whether `memo` has the form of a purchase memo ([`purchase_memo`]): the prefix and two
+/// digests of 32 lowercase hex digits.
+pub fn is_purchase_memo(memo: &str) -> bool {
+    let digest = |part: &str| {
+        part.len() == 32
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    memo.strip_prefix(MEMO_PREFIX)
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(challenge, request)| digest(challenge) && digest(request))
+}
+
+/// What the request of an `exact` payment of `challenge` names beside its transfer, for the
+/// operation of `request_id`: the facilitator's key, the purchase memo and the seller's
+/// settlement time in seconds. An offer that the seller no longer accepts gives none.
+pub fn facilitated(challenge: &Challenge, request_id: &str) -> Result<(Address, String, u64)> {
+    let t = terms(challenge)?;
+    live(challenge, unix_now()?)?;
+    Ok((
+        t.fee_payer,
+        purchase_memo(challenge, request_id)?,
+        t.settle_within,
+    ))
+}
+
+/// The most challenges that the hook keeps.
+const MAX_REMEMBERED: usize = 64;
+/// The challenges that the hook read in this process, the newest last.
+static REMEMBERED: std::sync::Mutex<Vec<Challenge>> = std::sync::Mutex::new(Vec::new());
+
+fn remember(challenge: &Challenge) {
+    let mut kept = REMEMBERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    kept.retain(|known| known != challenge);
+    if kept.len() >= MAX_REMEMBERED {
+        kept.remove(0);
+    }
+    kept.push(challenge.clone());
+}
+
+/// The newest challenge that the hook read in this process whose operation context is
+/// `context`. An operation gets only that context, and the payment of an `exact` offer needs
+/// the challenge's facilitator and terms (see the module documentation). `None` in a process
+/// that did not read the challenge: the request that retains such a payment keeps what it needs.
+pub fn remembered(context: &allowit_core::vendor::paid_service::PaidService) -> Option<Challenge> {
+    REMEMBERED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .rev()
+        .find(|challenge| challenge.context() == *context)
+        .cloned()
 }
 
 /// A signed `exact` payment, parsed and checked against its requirement.
@@ -1117,30 +1362,16 @@ pub fn check_payment(wire: &[u8], accepted: &Value, max_fee: u64) -> Result<Paym
 /// signatures and a blockhash whose recorded block heights expire within the seller's settlement
 /// time.
 pub fn proof(challenge: &Challenge, receipt: &Value) -> Result<Proof> {
+    if challenge.settled_by == SettledBy::Payer {
+        return settled_proof(challenge, receipt);
+    }
     let t = terms(challenge)?;
     if !matches!(receipt["status"].as_str(), Some("submitted" | "confirmed")) {
         return Err(Error::uncertain(
             "The payment is not signed. Read its status with the same request ID.",
         ));
     }
-    if receipt["network"] != challenge.network.as_str() {
-        return Err(Error::config(
-            "The payment receipt is of another network than the challenge.",
-        ));
-    }
-    // The server records what the operation paid for; the record must be this challenge.
-    let expected = serde_json::to_value(challenge.context())
-        .map_err(|_| Error::config("The payment challenge cannot be encoded."))?;
-    if receipt["paidService"].is_null() {
-        return Err(Error::config(
-            "The payment receipt does not record what the payment bought.",
-        ));
-    }
-    if receipt["paidService"] != expected {
-        return Err(Error::config(
-            "The payment receipt records another purchase.",
-        ));
-    }
+    recorded(challenge, receipt)?;
     let request_id = receipt["requestId"]
         .as_str()
         .filter(|id| request_id_valid(id))
@@ -1197,17 +1428,93 @@ pub fn proof(challenge: &Challenge, receipt: &Value) -> Result<Proof> {
     })
 }
 
+/// Refuse a receipt of another network or of another purchase than `challenge`: the server
+/// records what the operation paid for, and the record must be this challenge.
+fn recorded(challenge: &Challenge, receipt: &Value) -> Result<()> {
+    if receipt["network"] != challenge.network.as_str() {
+        return Err(Error::config(
+            "The payment receipt is of another network than the challenge.",
+        ));
+    }
+    let expected = serde_json::to_value(challenge.context())
+        .map_err(|_| Error::config("The payment challenge cannot be encoded."))?;
+    if receipt["paidService"].is_null() {
+        return Err(Error::config(
+            "The payment receipt does not record what the payment bought.",
+        ));
+    }
+    if receipt["paidService"] != expected {
+        return Err(Error::config(
+            "The payment receipt records another purchase.",
+        ));
+    }
+    Ok(())
+}
+
+/// The proof of a challenge that takes a settled transfer: the signature of the transaction
+/// that the operation settled, with the seller's challenge id. The receipt must be confirmed,
+/// of this challenge, and state a settlement of exactly the challenge's amount: the client
+/// verified that settlement against the ledger's receipt before it stated it.
+fn settled_proof(challenge: &Challenge, receipt: &Value) -> Result<Proof> {
+    reread(challenge)?;
+    if challenge.terms["x402Version"] != 1 {
+        return Err(Error::usage(
+            "The payment challenge takes no proof of a settled transfer.",
+        ));
+    }
+    if receipt["status"] != "confirmed" {
+        return Err(Error::uncertain(
+            "The payment is not settled. Read its status with the same request ID.",
+        ));
+    }
+    recorded(challenge, receipt)?;
+    let signature = receipt["signature"]
+        .as_str()
+        .filter(|text| {
+            text.len() <= 88
+                && bs58::decode(text)
+                    .into_vec()
+                    .is_ok_and(|bytes| bytes.len() == 64)
+        })
+        .ok_or_else(|| Error::config("The payment receipt names no settled transaction."))?;
+    if receipt["settlement"]["amount"]["units"] != challenge.amount.units.as_str() {
+        return Err(Error::config(
+            "The payment receipt states another settled amount than the challenge asks.",
+        ));
+    }
+    let mut payload = json!({"transaction": signature, "settled": true});
+    if let Some(id) = &challenge.id {
+        payload["challengeId"] = json!(id);
+    }
+    let document = json!({
+        "x402Version": 1,
+        "scheme": SCHEME,
+        "network": challenge.network,
+        "payload": payload,
+    });
+    let encoded = serde_json::to_vec(&document)
+        .map_err(|_| Error::config("The payment proof cannot be encoded."))?;
+    Ok(Proof {
+        header: SETTLED_PROOF_HEADER.to_owned(),
+        value: STANDARD.encode(encoded),
+    })
+}
+
 /// The rail's paid-service hook.
 pub struct PaidService;
 
 impl PaidServiceProvider for PaidService {
+    /// The challenge of the reply. The hook keeps it for the operation that pays it
+    /// ([`remembered`]).
     fn challenge(
         &self,
         network: &str,
         resource: &str,
         reply: &SellerReply<'_>,
     ) -> Result<Challenge> {
-        challenge(network, resource, reply)
+        let challenge = challenge(network, resource, reply)?;
+        remember(&challenge);
+        Ok(challenge)
     }
     fn proof(&self, challenge: &Challenge, receipt: &Value) -> Result<Proof> {
         proof(challenge, receipt)
@@ -2011,5 +2318,308 @@ mod tests {
         let mut restored = c.clone();
         restored.terms["resource"]["url"] = json!("https://seller.example/other");
         assert!(proof(&restored, &receipt(&c, &wire)).is_err());
+    }
+
+    const SETTLED_ID: &str = "northwind.0.1800000000.a1b2c3";
+    /// A requirement that takes the proof of a settled transfer, as a seller states it.
+    fn settled_accepted() -> Value {
+        json!({
+            "scheme": "exact",
+            "network": DEVNET,
+            "maxAmountRequired": "20000",
+            "resource": RESOURCE,
+            "description": "report",
+            "mimeType": "text/plain",
+            "payTo": key(20),
+            "asset": USDC_DEVNET,
+            "maxTimeoutSeconds": 600,
+            "extra": {"proof": SETTLED_PROOF, "challengeId": SETTLED_ID, "expiresAt": 4_000_000_000u64},
+        })
+    }
+    /// The challenge of a 402 with the settled-transfer requirements `settled` in their header
+    /// and, when given, a version 2 document in its own.
+    fn parse_offers(settled: Vec<Value>, exact: Option<Value>) -> Result<Challenge> {
+        let encode = |document: &Value| STANDARD.encode(serde_json::to_vec(document).unwrap());
+        let mut headers = vec![(
+            "X-Payment-Required".to_owned(),
+            encode(&json!({"x402Version": 1, "error": "", "accepts": settled})),
+        )];
+        if let Some(document) = &exact {
+            headers.push(("payment-required".to_owned(), encode(document)));
+        }
+        challenge(
+            DEVNET,
+            RESOURCE,
+            &SellerReply {
+                status: 402,
+                headers: &headers,
+                body: b"",
+            },
+        )
+    }
+
+    #[test]
+    fn a_settled_transfer_requirement_becomes_a_challenge_that_the_payer_settles() {
+        let c = parse_offers(vec![settled_accepted()], None).unwrap();
+        assert_eq!(c.settled_by, SettledBy::Payer);
+        assert_eq!(c.settle_within, None);
+        assert_eq!(
+            (c.network.as_str(), c.scheme.as_str(), c.asset.as_str()),
+            (DEVNET, "exact", USDC_DEVNET)
+        );
+        assert_eq!(c.amount.units, "20000");
+        assert_eq!(c.pay_to, key(20));
+        assert_eq!(c.id.as_deref(), Some(SETTLED_ID));
+        assert_eq!(c.expires_at, Some(4_000_000_000));
+        assert_eq!(
+            c.terms,
+            json!({"x402Version": 1, "accepted": settled_accepted()})
+        );
+        c.context().validate().unwrap();
+        reread(&c).unwrap();
+        // Core's record of the challenge reads back as the same challenge.
+        let restored: Challenge =
+            serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+        assert_eq!(restored, c);
+        reread(&restored).unwrap();
+        // Beside a version 2 offer it comes first: a wallet of every kind pays it.
+        let both = parse_offers(vec![settled_accepted()], Some(document(vec![accepted()])));
+        assert_eq!(both.unwrap(), c);
+        // A settled-transfer header without a usable offer leaves the version 2 offer.
+        let mut expired = settled_accepted();
+        expired["extra"]["expiresAt"] = json!(1);
+        let mut plain = settled_accepted();
+        plain["extra"]["proof"] = json!(null);
+        let mut elsewhere = settled_accepted();
+        elsewhere["network"] = json!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp");
+        let mut other_resource = settled_accepted();
+        other_resource["resource"] = json!("https://seller.example/other");
+        let mut unlisted = settled_accepted();
+        unlisted["asset"] = json!(key(22));
+        let mut free = settled_accepted();
+        free["maxAmountRequired"] = json!("0");
+        let mut padded = settled_accepted();
+        padded["maxAmountRequired"] = json!("020000");
+        let mut nowhere = settled_accepted();
+        nowhere["payTo"] = json!("seller");
+        for unusable in [
+            expired,
+            plain,
+            elsewhere,
+            other_resource,
+            unlisted,
+            free,
+            padded,
+            nowhere,
+        ] {
+            let exact = parse_offers(vec![unusable.clone()], Some(document(vec![accepted()])));
+            assert_eq!(exact.unwrap().settled_by, SettledBy::Seller, "{unusable}");
+            // Alone it is no challenge.
+            assert!(parse_offers(vec![unusable], None).is_err());
+        }
+        // The second requirement is read when the first is for another network.
+        let mut mainnet = settled_accepted();
+        mainnet["network"] = json!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp");
+        assert_eq!(
+            parse_offers(vec![mainnet, settled_accepted()], None).unwrap(),
+            c
+        );
+        // An omitted resource is the requested one, and an absent id stays absent.
+        let mut bare = settled_accepted();
+        bare.as_object_mut().unwrap().remove("resource");
+        bare["extra"].as_object_mut().unwrap().remove("challengeId");
+        let bare = parse_offers(vec![bare], None).unwrap();
+        assert_eq!(
+            (bare.id.as_deref(), bare.resource.as_str()),
+            (None, RESOURCE)
+        );
+        // A version 2 document in the settled-transfer header is not such an offer.
+        let headers = vec![(
+            "x-payment-required".to_owned(),
+            STANDARD.encode(serde_json::to_vec(&document(vec![accepted()])).unwrap()),
+        )];
+        let reply = SellerReply {
+            status: 402,
+            headers: &headers,
+            body: b"",
+        };
+        assert!(challenge(DEVNET, RESOURCE, &reply).is_err());
+        // A reply that is no 402 is no challenge, whatever its headers say.
+        let delivered = SellerReply {
+            status: 200,
+            ..reply
+        };
+        assert!(challenge(DEVNET, RESOURCE, &delivered).is_err());
+    }
+
+    /// The outcome of the operation that settled the transfer of `c`, as the client states it.
+    fn settled_receipt(c: &Challenge) -> Value {
+        json!({
+            "requestId": REQUEST,
+            "status": "confirmed",
+            "network": DEVNET,
+            "transactionHash": "00",
+            "signature": bs58::encode([7u8; 64]).into_string(),
+            "paidService": serde_json::to_value(c.context()).unwrap(),
+            "settlement": {
+                "height": 42,
+                "fee": {"units": "10001", "text": "0.000010001 SOL"},
+                "amount": {"units": c.amount.units, "text": c.amount.text},
+            },
+        })
+    }
+
+    #[test]
+    fn the_proof_of_a_settled_transfer_names_its_transaction_and_its_challenge() {
+        let c = parse_offers(vec![settled_accepted()], None).unwrap();
+        let receipt = settled_receipt(&c);
+        let presented = proof(&c, &receipt).unwrap();
+        assert_eq!(presented.header, "X-PAYMENT");
+        let document: Value =
+            serde_json::from_slice(&STANDARD.decode(&presented.value).unwrap()).unwrap();
+        assert_eq!(
+            document,
+            json!({"x402Version": 1, "scheme": "exact", "network": DEVNET, "payload": {
+                "transaction": bs58::encode([7u8; 64]).into_string(),
+                "settled": true,
+                "challengeId": SETTLED_ID,
+            }})
+        );
+        // A challenge without an id presents none.
+        let mut bare = settled_accepted();
+        bare["extra"].as_object_mut().unwrap().remove("challengeId");
+        let bare = parse_offers(vec![bare], None).unwrap();
+        let document: Value = serde_json::from_slice(
+            &STANDARD
+                .decode(proof(&bare, &settled_receipt(&bare)).unwrap().value)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(document["payload"].get("challengeId").is_none());
+        // A payment that is not settled yet has no proof: its status is read again.
+        for status in ["submitted", "prepared", "failed", "submission_unknown"] {
+            let mut open = receipt.clone();
+            open["status"] = json!(status);
+            let refused = proof(&c, &open).unwrap_err();
+            assert_eq!(refused.code, 5, "{status}");
+        }
+        // The receipt is of this network, of this purchase and of this amount, and names its
+        // transaction by a 64-byte signature.
+        let changed = |key: &str, value: Value| {
+            let mut receipt = receipt.clone();
+            receipt[key] = value;
+            receipt
+        };
+        let mut other = c.context();
+        other.challenge_id = Some("northwind.0.1800000000.ffffff".into());
+        let mut less = receipt.clone();
+        less["settlement"]["amount"]["units"] = json!("19999");
+        for refused in [
+            changed("network", json!("solana:other")),
+            changed("paidService", Value::Null),
+            changed("paidService", serde_json::to_value(&other).unwrap()),
+            changed("signature", Value::Null),
+            changed("signature", json!(bs58::encode([7u8; 63]).into_string())),
+            changed("signature", json!("0OIl")),
+            changed("settlement", Value::Null),
+            less,
+        ] {
+            assert!(proof(&c, &refused).unwrap_err().config, "{refused}");
+        }
+        // A restored challenge that is not what its terms say presents nothing.
+        let restores: [Restore; 4] = [
+            |c| c.pay_to = key(22),
+            |c| c.amount.units = "1".into(),
+            |c| c.terms["accepted"]["maxAmountRequired"] = json!("1"),
+            |c| c.settled_by = SettledBy::Seller,
+        ];
+        for restore in restores {
+            let mut restored = c.clone();
+            restore(&mut restored);
+            assert!(proof(&restored, &settled_receipt(&restored)).is_err());
+        }
+        // It is no `exact` offer: no payment authorization is built for it.
+        assert!(payment(&wallet(), &c, REQUEST, Budget::PAYMENT, recent()).is_err());
+        assert!(facilitated(&c, REQUEST).is_err());
+    }
+
+    #[test]
+    fn the_hook_keeps_what_it_read_for_the_operation_that_pays_it() {
+        let (headers, body) = reply_of(&document(vec![accepted()]));
+        let reply = SellerReply {
+            status: 402,
+            headers: &headers,
+            body: &body,
+        };
+        let c = PaidService.challenge(DEVNET, RESOURCE, &reply).unwrap();
+        assert_eq!(remembered(&c.context()), Some(c.clone()));
+        let mut unread = c.context();
+        unread.resource = "https://seller.example/never-read".into();
+        assert_eq!(remembered(&unread), None);
+        // What the request of the payment names beside its transfer, and the message that a
+        // server builds from the request alone: the bytes of the challenge's own payment.
+        let (fee_payer, memo, within) = facilitated(&c, REQUEST).unwrap();
+        assert_eq!(fee_payer.to_string(), key(21));
+        assert_eq!(memo, purchase_memo(&c, REQUEST).unwrap());
+        assert_eq!(within, 60);
+        let from_challenge = payment(&wallet(), &c, REQUEST, Budget::PAYMENT, recent())
+            .unwrap()
+            .prepared;
+        let from_request = transfer(
+            &wallet(),
+            &key(20).parse().unwrap(),
+            2_500_000,
+            6,
+            &Facilitated {
+                fee_payer,
+                memo: &memo,
+                budget: Budget::PAYMENT,
+            },
+            recent().blockhash,
+        )
+        .unwrap();
+        assert_eq!(from_request.message_bytes(), from_challenge.message_bytes());
+        // The newest of two challenges with one context is the one that is paid.
+        let mut renewed = accepted();
+        renewed["extra"]["note"] = json!("second reply");
+        let (headers, body) = reply_of(&document(vec![renewed]));
+        let again = PaidService
+            .challenge(
+                DEVNET,
+                RESOURCE,
+                &SellerReply {
+                    status: 402,
+                    headers: &headers,
+                    body: &body,
+                },
+            )
+            .unwrap();
+        assert_eq!(again.context(), c.context());
+        assert_eq!(remembered(&c.context()), Some(again));
+    }
+
+    #[test]
+    fn a_purchase_memo_is_told_by_its_form_and_fits_a_payments_budget() {
+        let c = parse_challenge(&document(vec![accepted()])).unwrap();
+        let memo = purchase_memo(&c, REQUEST).unwrap();
+        assert!(is_purchase_memo(&memo), "{memo}");
+        // The budget of a payment that the server builds covers the transfer and this memo at
+        // the cost of the deployed Memo program.
+        assert_eq!(memo.len(), 78);
+        assert!(crate::payment::min_units(memo.len()) <= crate::packets::PAYMENT_BUDGET.units);
+        const { assert!(crate::packets::PAYMENT_BUDGET.units >= MIN_COMPUTE_UNITS) };
+        let digest = "0123456789abcdef0123456789abcdef";
+        assert!(is_purchase_memo(&format!("allowit:x402:{digest}:{digest}")));
+        for other in [
+            format!("allowit:{digest}{digest}"),
+            format!("allowit:x402:{digest}"),
+            format!("allowit:x402:{digest}:{digest}:{digest}"),
+            format!("allowit:x402:{digest}:{}", &digest[1..]),
+            format!("allowit:x402:{digest}:{}", digest.to_uppercase()),
+            format!("allowit:x402:{digest}:{digest} "),
+            String::new(),
+        ] {
+            assert!(!is_purchase_memo(&other), "{other}");
+        }
     }
 }

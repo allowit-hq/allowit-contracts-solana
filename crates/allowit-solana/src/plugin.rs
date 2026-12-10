@@ -9,7 +9,7 @@ use crate::client::{Client, HttpBackend, Record};
 use crate::config::{Route, WalletConfig, source_hash};
 use crate::networks::{self, DEVNET, USDC_DEVNET};
 use crate::owner_runtime::OWNER_RUNTIME;
-use crate::packets::{self, OpKind, PACKETS, VaultOp};
+use crate::packets::{self, Facilitator, OpKind, PACKETS, VaultOp};
 use crate::rpc::Rpc;
 use crate::runtime::{Bundle, Consent, Runtime, consent_message, consent_payload};
 use crate::server::HOOKS;
@@ -27,7 +27,7 @@ use allowit_core::{
         },
         kinds::WalletKind,
         owner,
-        paid_service::PaidServiceProvider,
+        paid_service::{PaidService, PaidServiceProvider, SettledBy},
         plugin::{
             Deadlines, ExecutionProvider, Feature, Fixtures, GenerateContext, LinkKind,
             OwnerRuntime, RailPlugin, ServerHooks, StoreOpener, TestSupport,
@@ -70,12 +70,6 @@ pub const MESSAGE_SIGNATURE_METHOD: &str = "solana-sign-message";
 
 const NOT_YET_CLIENT: &str =
     "the Solana rail's client workflow is not in this revision; the server's runtime is";
-
-fn not_yet(what: &str) -> Error {
-    Error::unsupported(format!(
-        "The Solana rail does not {what} yet: its client workflow is not in this revision"
-    ))
-}
 
 /// The verbs of the rail, in the order of the hosts' list.
 const VERBS: &[&str] = &[
@@ -652,15 +646,12 @@ fn transfer(bundle: &Bundle, request: &Request) -> Result<(String, u64)> {
             "A transfer of the Solana rail takes no --token-out and no --args",
         ));
     }
-    if request.paid_service.is_some() {
-        // A vault pays a seller that takes a settled payment as proof; an x402 `exact` offer
-        // is settled by the seller's facilitator from the payer's own token account.
-        if bundle.config.route == crate::config::Route::Vault {
-            return Err(Error::unsupported(
-                "A Simple or Standard wallet pays only sellers that accept a settled payment as proof; this seller's x402 `exact` offer needs a Native wallet",
-            ));
-        }
-        return Err(not_yet("pay a seller's challenge from the client"));
+    // A vault pays a seller that takes a settled payment as proof; an x402 `exact` offer is
+    // settled by the seller's facilitator from the payer's own token account.
+    if request.paid_service.as_ref().is_some_and(|context| {
+        context.settled_by == SettledBy::Seller && bundle.config.route == Route::Vault
+    }) {
+        return Err(Error::unsupported(packets::EXACT_NEEDS_NATIVE));
     }
     if request
         .wallet
@@ -695,7 +686,62 @@ fn transfer(bundle: &Bundle, request: &Request) -> Result<(String, u64)> {
         .ok()
         .filter(|units| *units > 0)
         .ok_or_else(|| Error::usage("The amount is out of range"))?;
+    // The payment of a challenge is exactly the challenge's transfer.
+    if request
+        .paid_service
+        .as_ref()
+        .is_some_and(|context| context.pay_to != request.to || context.amount != units.to_string())
+    {
+        return Err(Error::usage(
+            "The payment names another recipient or amount than the seller's challenge",
+        ));
+    }
     Ok((request.to.clone(), units))
+}
+
+/// The seller's facilitator that the payment of `context` under `request_id` names: none when
+/// the payer settles, and none for a contract wallet, which the request's own check refuses on
+/// such an offer. An operation gets only the context of its challenge, so the facilitator comes
+/// from the challenge that this process read ([`crate::x402::remembered`]), else from the
+/// request that `retained` holds for the same purchase.
+fn facilitator(
+    bundle: &Bundle,
+    request_id: &str,
+    context: &PaidService,
+    retained: &dyn Fn(&PaidService) -> Result<Option<Facilitator>>,
+) -> Result<Option<Facilitator>> {
+    if context.settled_by != SettledBy::Seller || bundle.config.route == Route::Vault {
+        return Ok(None);
+    }
+    if let Some(challenge) = crate::x402::remembered(context) {
+        let (fee_payer, memo, settle_within) = crate::x402::facilitated(&challenge, request_id)?;
+        return Ok(Some(Facilitator {
+            fee_payer: fee_payer.to_string(),
+            memo,
+            settle_within,
+        }));
+    }
+    retained(context)?.map(Some).ok_or_else(|| {
+        Error::usage(
+            "The seller's challenge of this payment is not at hand: the rail reads the seller's facilitator from the challenge, in the process that reads it. Request the resource again with a new request ID.",
+        )
+    })
+}
+
+/// The rail's request of the host request `request` under `request_id`: a transfer, a deposit
+/// or a redeem, or the payment of a seller's challenge. `retained` is as for [`facilitator`].
+fn rail_request(
+    bundle: &Bundle,
+    request_id: &str,
+    request: &Request,
+    retained: &dyn Fn(&PaidService) -> Result<Option<Facilitator>>,
+) -> Result<packets::Request> {
+    let (recipient, units, op) = operation(bundle, request)?;
+    let Some(context) = &request.paid_service else {
+        return crate::agent::operation(bundle, request_id, &recipient, units, op);
+    };
+    let facilitator = facilitator(bundle, request_id, context, retained)?;
+    crate::agent::purchase(bundle, request_id, context, facilitator)
 }
 
 /// Run `work` with the agent's client for `profile`: the backend of the configured authority,
@@ -829,8 +875,7 @@ impl ExecutionProvider for Execution {
         request: &Request,
     ) -> Result<Value> {
         let bundle = bundle(profile)?;
-        let (recipient, units, op) = operation(bundle, request)?;
-        let input = crate::agent::operation(bundle, &request.request_id, &recipient, units, op)?;
+        let input = rail_request(bundle, &request.request_id, request, &|_| Ok(None))?;
         Ok(json!({"requestId": request.request_id, "input": input}))
     }
     fn execute(
@@ -843,7 +888,16 @@ impl ExecutionProvider for Execution {
     ) -> Result<Outcome> {
         with_client(&profile, signer, store, rpc.as_deref(), |client, bundle| {
             let (recipient, units, op) = operation(bundle, request)?;
-            client.execute_operation(&request.request_id, &recipient, units, op, request.wait)
+            let id = &request.request_id;
+            let Some(context) = &request.paid_service else {
+                return client.execute_operation(id, &recipient, units, op, request.wait);
+            };
+            // A run in a process that did not read the challenge goes on with the request that
+            // the journal retains for this purchase.
+            let facilitator = facilitator(bundle, id, context, &|context| {
+                client.retained_facilitator(id, context)
+            })?;
+            client.pay_seller(id, context, facilitator, request.wait)
         })
     }
     fn status(
@@ -916,10 +970,14 @@ impl ExecutionProvider for Execution {
             ));
         }
         if let Some(request) = request {
-            let (recipient, units, op) = operation(&record.profile, request)?;
-            if crate::agent::operation(&record.profile, id, &recipient, units, op)?
-                != record.request
-            {
+            let asked = rail_request(&record.profile, id, request, &|context| {
+                Ok(record
+                    .request
+                    .facilitator()
+                    .filter(|_| record.paid_service.as_ref() == Some(context))
+                    .cloned())
+            })?;
+            if asked != record.request || request.paid_service != record.paid_service {
                 return Err(Error::usage(
                     "Original request ID already binds different input",
                 ));
@@ -1230,6 +1288,113 @@ mod tests {
             "{}",
             refused.message
         );
+        // A seller that takes a settled payment as proof is paid by a transfer to its address.
+        request.paid_service.as_mut().unwrap().settled_by = SettledBy::Payer;
+        assert_eq!(
+            transfer(&bundle, &request).unwrap(),
+            (request.to.clone(), 1_000)
+        );
+    }
+
+    #[test]
+    fn the_request_of_a_paid_call_names_the_seller_and_who_settles_the_payment() {
+        use allowit_core::vendor::{input::asset::Asset, paid_service::SellerReply};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        const RESOURCE: &str = "https://seller.example/report";
+        let profile = fixture_profile();
+        let opener = || -> Result<allowit_core::client::store::Store> {
+            Err(Error::config("building a request opens no store"))
+        };
+        let build = |request: Request| PLUGIN.execution().build(&profile, &opener, None, &request);
+        let seller = solana_address::Address::new_from_array([8; 32]).to_string();
+        let paid = |context: PaidService| Request {
+            paid_service: Some(context),
+            request_id: "call-0001".into(),
+            ..ask(units(Asset::Installed, 1_000))
+        };
+        let settled: PaidService = serde_json::from_value(json!({
+            "resource": RESOURCE, "challengeId": "c-1", "payTo": seller, "amount": "1000",
+            "asset": USDC_DEVNET,
+        }))
+        .unwrap();
+        // The payer settles: the Native wallet's request names the seller's wallet address and
+        // marks the purchase, so that the payment credits its associated token account.
+        let built = build(paid(settled.clone())).unwrap();
+        assert_eq!(built["input"]["recipient"], seller);
+        assert_eq!(built["input"]["units"], "1000");
+        assert_eq!(built["input"]["purchase"], json!({}));
+        // The payment is exactly the challenge's transfer of the wallet's own token.
+        let mut dearer = paid(settled.clone());
+        dearer.amount = units(Asset::Installed, 1_001);
+        let mut elsewhere = paid(settled.clone());
+        elsewhere.to = solana_address::Address::new_from_array([9; 32]).to_string();
+        let mut foreign = settled.clone();
+        foreign.asset = WRAPPED_SOL_MINT.into();
+        for refused in [dearer, elsewhere, paid(foreign)] {
+            assert!(build(refused).is_err());
+        }
+
+        // The seller settles: the request names the facilitator, which only the challenge
+        // states. A process that did not read the challenge builds no such request.
+        let facilitator = KeySigner(KEYS.derive(&[21; 32]).unwrap());
+        let accepted = json!({
+            "scheme": "exact", "network": DEVNET, "amount": "1000", "asset": USDC_DEVNET,
+            "payTo": seller, "maxTimeoutSeconds": 600,
+            "extra": {"feePayer": facilitator.identity(), "challengeId": "c-2"},
+        });
+        let document =
+            json!({"x402Version": 2, "resource": {"url": RESOURCE}, "accepts": [accepted]});
+        let exact: PaidService = serde_json::from_value(json!({
+            "resource": RESOURCE, "challengeId": "c-2", "payTo": seller, "amount": "1000",
+            "asset": USDC_DEVNET, "settledBy": "seller", "settleWithin": 600,
+        }))
+        .unwrap();
+        let unread = build(paid(exact.clone())).unwrap_err();
+        assert!(unread.message.contains("challenge"), "{}", unread.message);
+        let headers = vec![(
+            "PAYMENT-REQUIRED".to_owned(),
+            STANDARD.encode(serde_json::to_vec(&document).unwrap()),
+        )];
+        let challenge = PLUGIN
+            .paid_service()
+            .unwrap()
+            .challenge(
+                DEVNET,
+                RESOURCE,
+                &SellerReply {
+                    status: 402,
+                    headers: &headers,
+                    body: b"",
+                },
+            )
+            .unwrap();
+        assert_eq!(challenge.context(), exact);
+        let built = build(paid(exact.clone())).unwrap();
+        assert_eq!(built["input"]["recipient"], seller);
+        assert_eq!(
+            built["input"]["purchase"],
+            json!({"settledBy": {
+                "feePayer": facilitator.identity(),
+                "memo": crate::x402::purchase_memo(&challenge, "call-0001").unwrap(),
+                "settleWithin": 600,
+            }})
+        );
+        // A run in another process goes on with the facilitator of the request that the
+        // journal retains for the same purchase, and with no other.
+        let bundle = fixture_bundle();
+        let kept = Facilitator {
+            fee_payer: facilitator.identity().to_owned(),
+            memo: crate::x402::purchase_memo(&challenge, "call-0002").unwrap(),
+            settle_within: 600,
+        };
+        let mut never_read = exact.clone();
+        never_read.challenge_id = Some("c-3".into());
+        let retained = |context: &PaidService| Ok((*context == never_read).then(|| kept.clone()));
+        let resumed = rail_request(&bundle, "call-0002", &paid(never_read.clone()), &retained);
+        assert_eq!(resumed.unwrap().facilitator(), Some(&kept));
+        let mut another = never_read.clone();
+        another.challenge_id = Some("c-4".into());
+        assert!(rail_request(&bundle, "call-0002", &paid(another), &retained).is_err());
     }
 
     #[test]
