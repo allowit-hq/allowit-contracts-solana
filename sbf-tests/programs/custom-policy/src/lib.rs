@@ -25,7 +25,13 @@ const ABI: u8 = 3;
 const USDC: i128 = 1_000_000;
 const VAULT_SEED: &[u8] = b"allowit-vault-v3";
 const TEST_VAULT: Pubkey = Pubkey::new_from_array([10; 32]);
-const DEVNET_VAULT: Pubkey = Pubkey::from_str_const("4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc");
+/// The vault programs whose states a check takes, as `programs/check` lists them: the id of
+/// the program tests, the vault program of new wallets on Solana Devnet and the earlier one.
+const VAULT_PROGRAMS: [Pubkey; 3] = [
+    TEST_VAULT,
+    Pubkey::from_str_const("49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC"),
+    Pubkey::from_str_const("4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc"),
+];
 #[cfg(any(feature = "paper-transfer", feature = "destination-list"))]
 const DESTINATION: Pubkey = Pubkey::new_from_array([16; 32]);
 #[cfg(feature = "paper-transfer")]
@@ -57,7 +63,7 @@ fn process_instruction(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) 
     if !vault.is_signer {
         return Err(ProgramError::MissingRequiredSignature);
     }
-    if vault.is_writable || ![TEST_VAULT, DEVNET_VAULT].contains(vault.owner) {
+    if vault.is_writable || !VAULT_PROGRAMS.contains(vault.owner) {
         return Err(ProgramError::InvalidAccountOwner);
     }
     let state = vault.try_borrow_data()?;

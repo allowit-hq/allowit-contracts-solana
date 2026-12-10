@@ -103,8 +103,18 @@ const DAY: u64 = 86_400;
 const CUSTOM: u8 = 3;
 const SYSTEM_PROGRAM: Pubkey = Pubkey::new_from_array([0; 32]);
 const VAULT_SEED: &[u8] = b"allowit-vault-v3";
+/// The id of the vault program in the program tests.
 const TEST_VAULT: Pubkey = Pubkey::new_from_array([10; 32]);
-const DEVNET_VAULT: Pubkey = Pubkey::from_str_const("4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc");
+/// The vault programs whose Custom states this program takes: the id of the program tests,
+/// the vault program of new wallets on Solana Devnet, and the earlier vault program of that
+/// network, whose wallets keep working. Both keep the same state layout (ABI 3). A state's
+/// address is derived under the program that owns it, so a state of each program is the
+/// wallet of the owner and the instance that it names.
+const VAULT_PROGRAMS: [Pubkey; 3] = [
+    TEST_VAULT,
+    Pubkey::from_str_const("49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC"),
+    Pubkey::from_str_const("4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc"),
+];
 const POLICY_DENIED: u32 = 3001;
 /// The most bytes of a check state: what the rail reads of an account.
 const MAX_CHECK_STATE: usize = 2_048;
@@ -152,7 +162,7 @@ fn process_instruction(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) 
 /// The ABI 3 header of the state account `vault`: the state of a Custom vault of a known vault
 /// program, at the address of its owner and instance, that pins this program as its check.
 fn vault_header(program: &Pubkey, vault: &AccountInfo) -> Result<[u8; 240], ProgramError> {
-    if ![TEST_VAULT, DEVNET_VAULT].contains(vault.owner) {
+    if !VAULT_PROGRAMS.contains(vault.owner) {
         return Err(ProgramError::InvalidAccountOwner);
     }
     let state = vault.try_borrow_data()?;
