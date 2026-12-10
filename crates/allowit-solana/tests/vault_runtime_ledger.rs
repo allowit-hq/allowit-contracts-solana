@@ -486,6 +486,9 @@ fn a_vault_payment_passes_every_step_and_settles_what_the_vault_moved() {
         .settle_receipt(&prepared, &signed, &receipt, Some(&accounting), 0)
         .unwrap();
     assert_eq!(settlement.outcome, OperationOutcome::Executed);
+    // The server's key paid the fee: the request is charged for it, and the wallet nothing.
+    assert_eq!(settlement.fee_units, 0);
+    assert_eq!(settlement.host_fee_units, Some(10_001));
     f.chain.0.lock().unwrap().height = 9_000;
     assert!(!f.runtime.lapsed(&prepared).unwrap());
 }
