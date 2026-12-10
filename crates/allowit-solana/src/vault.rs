@@ -107,21 +107,28 @@ pub fn program_digest(network: &str) -> Result<[u8; 32]> {
 /// The shared rules program of custom-policy wallets on Solana Devnet (`programs/check` built
 /// with the feature `rules`, `scripts/build-sbf.sh`): one immutable program for every
 /// custom-policy wallet whose policy has a rules plan.
+///
+/// PLACEHOLDER UNTIL THE DEPLOYMENT OF THIS REVISION. The address is the one of the build of an
+/// earlier revision of `programs/check`, which takes a vault state of the earlier vault program
+/// only and holds no write to this revision's bounds. This revision's code is not deployed
+/// yet. The deployment puts it at an address of its own: that address replaces this one, here
+/// and in `RULES_PROGRAMS` of the browser package (`npm/solana/src/vault.ts`), and the test
+/// vectors are written again (`ALLOWIT_WRITE_VECTORS=1`, `tests/npm_vectors.rs`). Until then the
+/// rail prepares no creation, no write of the values and no payment of a rules wallet on
+/// Devnet: the code at this address is not the code of [`RULES_DEVNET_SHA256`], which an
+/// installation names, and the rail compares the two before each of them.
 pub const RULES_DEVNET: Address = address!("35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx");
 
-/// The SHA-256 of the shared rules program's code on Solana Devnet (`4d2301e9…20b4`, 120,440
-/// bytes, built by `scripts/build-sbf.sh`): an installation that names it as its module digest
-/// is a wallet of the shared rules program ([`Vault::rules`]).
+/// The SHA-256 of the shared rules program's code on Solana Devnet: an installation that names
+/// it as its module digest is a wallet of the shared rules program ([`Vault::rules`]).
 ///
-/// That deployment is the build of an earlier revision of `programs/check`. It does not yet
-/// hold a write to the bounds of this revision (a plan of at most 768 bytes whose keys the
-/// values hold, kept for the wallet's life; a check state of at most 2,048 bytes; a close only
-/// of a paused wallet): the rail and the browser package hold their own steps to them. A build
-/// of this revision is another code, which the next deployment puts at an address of its own;
-/// this address and this hash change with it.
+/// It is the hash of `target/deploy/allowit_rules.so` as `scripts/build-sbf.sh` builds this
+/// revision (`6537723e…e6b5`, 122,512 bytes), the code that the deployment puts on the ledger
+/// (`.github/workflows/vault.yml` keeps the build equal to it). A change to `programs/check` or
+/// `crates/policy` before the deployment is another code: this hash changes with it.
 pub const RULES_DEVNET_SHA256: [u8; 32] = [
-    0x4d, 0x23, 0x01, 0xe9, 0x16, 0x88, 0xf2, 0x61, 0x6e, 0xd1, 0x9c, 0xdc, 0x94, 0x69, 0xaf, 0x75,
-    0x03, 0x85, 0x46, 0x50, 0xa6, 0xd8, 0x5e, 0x8a, 0x95, 0xc6, 0xec, 0x59, 0x91, 0x6e, 0x20, 0xb4,
+    0x65, 0x37, 0x72, 0x3e, 0x74, 0x10, 0x6a, 0x88, 0xfa, 0x74, 0x67, 0xfe, 0xc1, 0x2f, 0x44, 0x71,
+    0x1f, 0x2a, 0x62, 0xa3, 0xf8, 0xb0, 0xb0, 0xc8, 0x0a, 0x5d, 0xe5, 0x4d, 0x92, 0xc1, 0xe6, 0xb5,
 ];
 
 /// The vault programs whose Custom states the shared rules program of Solana Devnet takes: the
@@ -1712,6 +1719,29 @@ mod tests {
             .collect();
         let listed: Vec<String> = served.iter().map(Address::to_string).collect();
         assert_eq!(named, listed);
+    }
+
+    /// The code that the rail names for a program of a network is the code that the `Vault
+    /// program` workflow holds the pinned build to, and that the ABI document states: the three
+    /// change together.
+    #[test]
+    fn the_workflow_and_the_document_name_the_code_that_the_rail_names() {
+        let workflow = include_str!("../../../.github/workflows/vault.yml");
+        let document = include_str!("../../../docs/vault-abi3.md");
+        let hex = |digest: &[u8; 32]| -> String {
+            digest.iter().map(|byte| format!("{byte:02x}")).collect()
+        };
+        for (digest, file) in [
+            (DEVNET_PROGRAM_SHA256, "allowit_vault.so"),
+            (RULES_DEVNET_SHA256, "allowit_rules.so"),
+        ] {
+            let line = format!("{}  target/deploy/{file}\"", hex(&digest));
+            assert!(workflow.contains(&line), "{file}");
+            assert!(document.contains(&hex(&digest)), "{file}");
+        }
+        for program in [DEVNET_PROGRAM, DEVNET_EARLIER_PROGRAM, RULES_DEVNET] {
+            assert!(document.contains(&program.to_string()), "{program}");
+        }
     }
 
     #[test]

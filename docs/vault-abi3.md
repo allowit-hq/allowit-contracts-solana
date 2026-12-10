@@ -251,6 +251,17 @@ package hold the same list (`vault::rules_vault_programs`, `rulesServe`) and mak
 another vault program: such a vault would be created and never get its values. Ledger tests run a rules wallet under
 each vault program: the write of the plan and the values, payments, refusals by the plan, and the close.
 
+Deployment state: the code of this revision is not deployed yet. `scripts/build-sbf.sh` gives
+`target/deploy/allowit_rules.so` of 122,512 bytes, SHA-256
+`6537723e74106a88fa7467fec12f44711f2a62a3f8b0b0c80a5de54d92c1e6b5`, which is `vault::RULES_DEVNET_SHA256` and the
+line of the `Vault program` workflow. `vault::RULES_DEVNET` and `RULES_PROGRAMS` of the browser package still name
+`35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx`, the immutable build of an earlier revision (SHA-256
+`4d2301e9…20b4`), as a placeholder: that program takes a state of the earlier vault program only and holds no write
+to the bounds below. The rail compares the code on the ledger with the installation's module digest before it
+prepares a creation, a write of the values or a payment, so it makes none of them for a rules wallet on Devnet until
+this revision is deployed, once and immutable, at an address of its own, and that address replaces the placeholder
+in both places and in the test vectors.
+
 The rules plan (`custom_plan` of the rail crate, `allowit::plan` of the on-chain binding) is a pure function of the
 source: Core derives the on-chain part, and the rail reads it. A plan expresses canonical rules on the owner's params,
 typed reads of params (`i128`, `u64`, `u32`), assertions of comparisons joined by `&&` and `||` over such reads, integer
@@ -369,7 +380,7 @@ The image fixes the operating system, the tools and the paths inside the program
 bytes. A build outside the image (another OS, another `cargo-build-sbf`, another path to the Cargo registry)
 gives other bytes. The Mollusk tests read the programs from `SBF_OUT_DIR`, else from the `deploy` folder of
 `CARGO_TARGET_DIR`, else from `target/deploy`. The `Vault program` workflow runs both commands on every pull
-request.
+request, and compares the SHA-256 of `allowit_vault.so` and of `allowit_rules.so` with the code that the rail names.
 
 ## Devnet deployment
 Deployed immutable (upgrade authority none) on 2026-12-08 from commit `305a5e3`, with VaultOp and RecoverShares:
