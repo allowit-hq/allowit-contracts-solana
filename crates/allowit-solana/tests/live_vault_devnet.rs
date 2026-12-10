@@ -608,12 +608,24 @@ fn a_custom_vault_is_deployed_from_the_servers_buffer_and_pays_on_devnet() {
     assert_eq!(tokens(ledger, &v.token_account()), 4 * USDC);
 
     // The owner closes it: the balance returns to the owner. The program stays, immutable.
+    let check_state = retry(|| ledger.account(&v.check_state())).map_or(0, |a| a.lamports);
+    println!(
+        "check program {}; check state {} holds {check_state} lamports",
+        v.check_program(),
+        v.check_state()
+    );
     let close = retry(|| runtime.prepare_close(imported, 10_000, now()));
     assert_eq!(
         owner_step(runtime, owner, &close, "close"),
         Status::Confirmed
     );
     assert_eq!(tokens(ledger, &owner_ata), before + 7 * USDC);
+    // The close of a wallet of the shared rules program closes its check state too: the deposit
+    // returns to the owner.
+    if v.rules.is_some() {
+        assert!(retry(|| ledger.account(&v.check_state())).is_none());
+        assert!(retry(|| ledger.account(&v.check_staging())).is_none());
+    }
 }
 
 /// A Custom wallet that a live run deployed and the server imported, with 7 USDC in it.
@@ -642,7 +654,12 @@ impl Live {
 /// the test above says it, and imports it on the server's side.
 fn deployed_custom(code: Vec<u8>, sample: &Sample) -> Live {
     let endpoint = std::env::var("ALLOWIT_LIVE_RPC").expect("ALLOWIT_LIVE_RPC");
-    let code_hash: String = Sha256::digest(&code)
+    // A source with a rules plan has the plan as its code and calls the shared rules program,
+    // which is on the ledger: the server uploads nothing, and the module digest is the
+    // program's.
+    let shared = code.starts_with(allowit_solana::custom_build::PLAN_CODE);
+    let code_hash: String = allowit_solana::custom_build::wallet_code_hash(DEVNET, &code)
+        .unwrap()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
@@ -691,7 +708,7 @@ fn deployed_custom(code: Vec<u8>, sample: &Sample) -> Live {
         retry(|| ledger.deposit((allowit_solana::loader::BUFFER_HEAD + code.len()) as u64));
     let need = deposit + 5_000_000;
     let server_before = lamports(&key(&server));
-    if lamports(&buffer_at) == 0 && server_before < need {
+    if !shared && lamports(&buffer_at) == 0 && server_before < need {
         let ix =
             allowit_solana::loader::transfer(&key(&owner), &key(&server), need - server_before);
         let recent = retry(|| ledger.recent());
@@ -706,7 +723,11 @@ fn deployed_custom(code: Vec<u8>, sample: &Sample) -> Live {
     // the next answer.
     let mut sent = 0;
     loop {
-        let steps = retry(|| runtime.check_buffer_upload(&config, &code));
+        let steps = if shared {
+            Vec::new()
+        } else {
+            retry(|| runtime.check_buffer_upload(&config, &code))
+        };
         if steps.is_empty() {
             break;
         }
@@ -733,13 +754,17 @@ fn deployed_custom(code: Vec<u8>, sample: &Sample) -> Live {
         use allowit_solana::runtime::Chain as _;
         retry(|| ledger.program(&v.check_program())).is_some()
     };
-    if !resumed {
+    if !resumed && !shared {
         let held = retry(|| runtime_buffer(&ledger, &buffer_at));
         assert_eq!(held.authority, Some(key(&owner)));
         assert_eq!(held.digest.to_vec(), Sha256::digest(&code).to_vec());
     }
     let server_uploaded = lamports(&key(&server));
-    let buffer_lamports = lamports_of_buffer(&ledger, &buffer_at);
+    let buffer_lamports = if shared {
+        0
+    } else {
+        lamports_of_buffer(&ledger, &buffer_at)
+    };
     println!(
         "the upload cost the server {} lamports: {buffer_lamports} of deposit in the buffer, the rest fees",
         server_start - server_uploaded
@@ -905,7 +930,7 @@ fn deployed_custom(code: Vec<u8>, sample: &Sample) -> Live {
     assert_eq!(done["installed"], true);
     assert_eq!(done["wallet"], config.wallet.as_str());
     assert!(retry(|| ledger.account(&v.check_staging())).is_none());
-    if !resumed {
+    if !resumed && !shared {
         assert_eq!(
             kept.0.borrow().len(),
             4,
@@ -919,7 +944,9 @@ fn deployed_custom(code: Vec<u8>, sample: &Sample) -> Live {
         lamports(&v.check_state())
     );
     assert_eq!(tokens(&ledger, &v.token_account()), 7 * USDC);
-    assert!(retry(|| runtime.check_buffer_upload(&config, &code)).is_empty());
+    if !shared {
+        assert!(retry(|| runtime.check_buffer_upload(&config, &code)).is_empty());
+    }
     let resources = retry(|| runtime.resources(&installed));
     assert!(resources.code_present && resources.wallet_present);
 
@@ -1134,12 +1161,24 @@ fn a_wallet_of_the_papers_sample_pays_and_refuses_on_devnet() {
     assert_eq!(tokens(ledger, &v.token_account()), 3 * USDC);
 
     // The owner closes it: the balance returns to the owner. The program stays, immutable.
+    let check_state = retry(|| ledger.account(&v.check_state())).map_or(0, |a| a.lamports);
+    println!(
+        "check program {}; check state {} holds {check_state} lamports",
+        v.check_program(),
+        v.check_state()
+    );
     let close = retry(|| runtime.prepare_close(imported, 10_000, now()));
     assert_eq!(
         owner_step(runtime, owner, &close, "close"),
         Status::Confirmed
     );
     assert_eq!(tokens(ledger, &owner_ata), before + 7 * USDC);
+    // The close of a wallet of the shared rules program closes its check state too: the deposit
+    // returns to the owner.
+    if v.rules.is_some() {
+        assert!(retry(|| ledger.account(&v.check_state())).is_none());
+        assert!(retry(|| ledger.account(&v.check_staging())).is_none());
+    }
 }
 
 /// The code buffer at `at`, which the finalized bank must hold.

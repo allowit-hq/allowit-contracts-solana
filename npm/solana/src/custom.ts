@@ -16,7 +16,8 @@ import {address, compile, instructionsOf, messageBytes, withSeed, type AccountMe
 import {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} from './native-wallet.js';
 import {assets} from './networks.js';
 import {call, deposit as rentOf, type Account, type Send} from './rpc.js';
-import {ASSOCIATED_TOKEN_PROGRAM, VAULT_DECIMALS, associatedTokenAccount, programAddress, vaultProgram, vaultState} from './vault.js';
+import {ASSOCIATED_TOKEN_PROGRAM, VAULT_DECIMALS, associatedTokenAccount, isRulesProgram, programAddress, vaultProgram, vaultState} from './vault.js';
+export {RULES_PROGRAMS, isRulesProgram} from './vault.js';
 import {unbase64} from './bytes.js';
 
 /** The upgradeable loader, which owns a check program, its data account and the buffer of its code. */
@@ -169,9 +170,13 @@ function stepInstructions(ids: CustomIds, step: CustomStep): Instruction[] {
   switch (step.kind) {
     case 'create_wallet': {
       const instance = hash32(step.instance);
-      if (vaultState(ids.program, ids.owner, instance) !== ids.wallet || checkProgramOf(ids.owner, instance) !== ids.checkProgram) {
+      // The wallet's check program: its own, of the owner and the instance, or the shared rules program, which nobody
+      // deploys for it.
+      const shared = isRulesProgram(ids.checkProgram);
+      if (vaultState(ids.program, ids.owner, instance) !== ids.wallet || (!shared && checkProgramOf(ids.owner, instance) !== ids.checkProgram)) {
         throw new Error('The wallet is not the one of its owner and instance.');
       }
+      if (shared && step.deployment) throw new Error('The shared rules program is deployed already.');
       const tokenAccount = associatedTokenAccount(ids.wallet, ids.mint);
       const ixs: Instruction[] = [];
       if (step.deployment) {
@@ -312,6 +317,12 @@ export interface CustomExpected {
   codeHash?: unknown;
   /** The reviewed params, as Core states them (`storedValues`). */
   params?: unknown;
+  /**
+   * For a wallet of the shared rules program: the stored form of the rules plan of the reviewed source, as hexadecimal
+   * text (`custom_plan::encode` of the crate). The owner writes it before the values, which must hold every param that it
+   * reads; a wallet of its own program has none.
+   */
+  plan?: unknown;
   /** A creation's first deposit in base units (0 for none). */
   amount?: unknown;
   mint?: unknown;
@@ -319,10 +330,76 @@ export interface CustomExpected {
 const statedUnits = (value: unknown): bigint | null => typeof value === 'bigint' ? (value >= 0n ? value : null)
   : typeof value === 'number' ? (Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null)
   : typeof value === 'string' && /^(0|[1-9][0-9]{0,38})$/.test(value) ? BigInt(value) : null;
-/** The stored form of the reviewed params, or null when the host states none that this module reads. */
+/** The most bytes of a rules plan's stored form. */
+const MAX_PLAN = 768;
+/**
+ * The params that a rules plan reads, or null when the bytes are not a whole plan of version 1 (`custom_plan::encode` of
+ * the crate: version, step count, then each step; at most 32 steps and conditions 8 deep).
+ */
+export function planKeys(plan: Uint8Array): string[] | null {
+  let at = 2;
+  const keys: string[] = [];
+  const byte = (): number => {
+    if (at >= plan.length) throw new Error('short');
+    return plan[at++];
+  };
+  // A key is 1 to 32 ASCII letters, digits or underscores, as the rules program reads it.
+  const key = () => {
+    const length = byte();
+    if (length < 1 || length > 32 || at + length > plan.length) throw new Error('key');
+    const text = String.fromCharCode(...plan.subarray(at, at + length));
+    if (!/^[A-Za-z0-9_]+$/.test(text)) throw new Error('key');
+    keys.push(text);
+    at += length;
+  };
+  const cond = (depth: number): void => {
+    if (depth >= 8) throw new Error('deep');
+    switch (byte()) {
+      case 0: if ((at += 16) > plan.length) throw new Error('short'); return;
+      case 1: if (byte() > 2) throw new Error('type'); key(); return;
+      case 2: if (byte() > 3) throw new Error('field'); return;
+      case 3: if (byte() > 5) throw new Error('comparison'); cond(depth + 1); cond(depth + 1); return;
+      case 4: case 5: cond(depth + 1); cond(depth + 1); return;
+      default: throw new Error('condition');
+    }
+  };
+  try {
+    if (plan.length < 2 || plan[0] !== 1 || plan[1] > 32) return null;
+    for (let step = 0; step < plan[1]; step++) {
+      switch (byte()) {
+        case 0: if (byte() > 8) return null; key(); break;
+        case 1: if (byte() > 2) return null; key(); break;
+        case 2: cond(0); break;
+        default: return null;
+      }
+    }
+    return at === plan.length ? keys : null;
+  } catch {
+    return null;
+  }
+}
+/** The reviewed rules plan, or null when the host states none or its bytes are no plan. */
+function reviewedPlan(expected?: CustomExpected | null): Uint8Array | null {
+  const plan = expected?.plan;
+  if (typeof plan !== 'string' || !/^([0-9a-f]{2})+$/.test(plan) || plan.length / 2 > MAX_PLAN) return null;
+  const bytes = Uint8Array.from(plan.match(/../g)!, byte => parseInt(byte, 16));
+  return planKeys(bytes) ? bytes : null;
+}
+/**
+ * The bytes that the owner writes to the check state for the review, or null when the host states none that this module
+ * reads: the stored form of the params, and for a wallet of the shared rules program the plan's length and the plan before it.
+ */
 function reviewedValues(expected?: CustomExpected | null): Uint8Array | null {
   try {
-    return expected?.params === undefined || expected.params === null ? null : storedValues(expected.params);
+    if (expected?.params === undefined || expected.params === null) return null;
+    const values = storedValues(expected.params);
+    if (expected.plan === undefined || expected.plan === null) return values;
+    const plan = reviewedPlan(expected);
+    // Values that lack a param that the plan reads stop every payment at that step: the crate refuses to prepare them.
+    // The keys of the values are those that `storedValues` writes: the object's own enumerable ones.
+    const keys = Object.keys(expected.params as object);
+    if (!plan || !planKeys(plan)!.every(key => keys.includes(key))) return null;
+    return concat(u16(plan.length), plan, values);
   } catch {
     return null;
   }
@@ -349,6 +426,9 @@ const writes = (write: ValuesWrite, stored: Uint8Array): boolean => 'values' in 
 export function customStepHolds(facts: CustomStepFacts, action: string, installation: {wallet: string; agent: string; server: string} | null,
   expected?: CustomExpected | null): boolean {
   if (!installation || installation.wallet !== facts.wallet || expected?.kind !== 'custom') return false;
+  // A reviewed rules plan and the shared rules program go together: a wallet without a plan has a program of its own.
+  const planned = expected.plan !== undefined && expected.plan !== null;
+  if (planned !== isRulesProgram(facts.checkProgram) || (planned && !reviewedPlan(expected))) return false;
   if (expected.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint) return false;
   if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash)) return false;
   const step = facts.step, stored = reviewedValues(expected);
@@ -361,7 +441,8 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
       // The check state holds the head, the values, the kept state's length and at least its count of keys; the room
       // of the keys themselves follows from the policy source, which this element does not read, and the rail's own
       // preparation and the owner's Rust client check the whole size.
-      if (stored && CHECK_STATE_HEAD + stored.length + KEPT_MIN > MAX_CHECK_STATE) return false;
+      // Values that this module cannot read, or that lack a param of the plan, are no review: nothing is created for them.
+      if (!stored || CHECK_STATE_HEAD + stored.length + KEPT_MIN > MAX_CHECK_STATE) return false;
       // The vault refuses an owner that is also its agent or its server, and one key in both roles.
       return action === 'create_wallet' && step.agent !== facts.owner && step.server !== facts.owner && step.agent !== step.server
         && step.agent === installation.agent && step.server === installation.server

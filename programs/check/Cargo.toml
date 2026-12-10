@@ -12,6 +12,9 @@ crate-type = ["cdylib"]
 [features]
 custom-heap = []
 custom-panic = []
+# The shared rules program: it runs the rules plan in the wallet's check state, and compiles no
+# policy source of its own.
+rules = []
 
 [dependencies]
 # The rail's on-chain binding of the shared policy rules: the crate that an authored policy names.

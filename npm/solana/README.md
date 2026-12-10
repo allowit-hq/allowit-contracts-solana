@@ -208,6 +208,18 @@ values; and the lamports that a step sends to the check state are at most the de
 the most that a check state takes (the step does not say how long the wallet's check state is). The read of a buffer
 or a program is the whole account, up to 390,000 bytes of code.
 
+### Custom wallet of the shared rules program
+
+A Custom wallet whose policy has a rules plan calls the shared rules program of its network (`RULES_PROGRAMS`,
+`docs/vault-abi3.md`, "Shared rules program of custom-policy wallets"). Its creation deploys nothing, and the write of
+its values writes the plan's length and the plan before them. The host states the reviewed plan as `data.expected.plan`
+(hexadecimal text): a step holds only with it and the shared program, and a wallet of its own program has none. The
+plan must be a whole plan (`planKeys`; each key 1 to 32 ASCII letters, digits or underscores, as the program reads
+it), and the reviewed values must hold every param that it reads among their own enumerable keys, which are the ones
+written: without one, every payment would stop at that step, and neither the creation nor the write is signed. Its close closes the check state first, in the same transaction; the page signs that
+instruction only for the shared rules program and only for the vault's creation that the network holds, and it signs no
+close of a wallet that pins the shared program without it, whose check state would keep its deposit.
+
 ## Agreement with the rail crate
 
 `tests/vectors.json` is written by the crate's test `tests/npm_vectors.rs`, which fails when the crate no longer makes
@@ -223,14 +235,16 @@ pnpm run build:browser   # tsc: src -> dist
 pnpm run test:browser    # node --test tests/*.test.mjs, against dist
 ```
 
+The signing element is tested with every step of a Custom wallet: the creation that deploys the check program from
+its buffer, the creation without a deployment, the staged parts and the commit of a creation, the parts of an update
+under `stage_params`, and the update by a commit or by one write. Each is signed with exactly its message when the
+network holds what it goes on with, and refused otherwise.
+
 ## Not covered
 
 - The reviewed kind, rules, values and amount of a vault's step are what the host states in `data.expected`. The
   element holds the step to them and shows what the step stores; it does not read the reviewed policy itself.
 
-- The signing element is tested with one step of a Custom wallet, a write of values in a creation: shown, signed
-  for the code and the wallet that the network holds, refused otherwise. The other steps of a Custom wallet are
-  tested in the module that reads them (`custom.ts`), not through the element.
 - No transaction of this package has been sent to a network, and no browser wallet has signed one: the tests use a fake
   RPC node and a fake Wallet Standard wallet.
 - Wallets that add instructions to a transaction before signing (some do for single-signer transactions) cannot sign

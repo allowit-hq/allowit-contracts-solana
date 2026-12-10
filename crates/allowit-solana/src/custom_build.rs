@@ -140,6 +140,34 @@ pub fn onchain_part(source: &str) -> Result<String> {
 /// The SHA-256 of a check program's bytes: the hash that an installation names and that the
 /// rail compares with the program on the ledger. Bytes that the rail does not deploy are
 /// refused: no ELF file, or more code than [`crate::loader::MAX_CODE_LEN`].
+/// The first bytes of the wallet code of a custom-policy wallet that runs in the shared rules
+/// program: these bytes, then the stored form of its source's rules plan
+/// ([`crate::custom_plan`]). Nothing is built or uploaded for it; the network records the shared
+/// program's code for it ([`crate::vault::rules_program_sha256`]).
+pub const PLAN_CODE: &[u8] = b"allowit-rules-plan-v1\0";
+
+/// The wallet code of `source` when its policy has a rules plan: [`PLAN_CODE`] and the plan.
+pub fn plan_code(source: &str) -> Result<Option<Vec<u8>>> {
+    let Ok(steps) = crate::custom_plan::plan(source)? else {
+        return Ok(None);
+    };
+    let mut code = PLAN_CODE.to_vec();
+    code.extend(crate::custom_plan::encode(&steps)?);
+    Ok(Some(code))
+}
+
+/// The identity of wallet code on `network`, as an installation names it: the shared rules
+/// program's code for the code of a rules plan, and the SHA-256 of a check program otherwise.
+pub fn wallet_code_hash(network: &str, code: &[u8]) -> Result<[u8; 32]> {
+    match code.strip_prefix(PLAN_CODE) {
+        Some(plan) if !plan.is_empty() && plan.len() <= crate::custom_plan::MAX_PLAN_BYTES => {
+            crate::vault::rules_program_sha256(network)
+        }
+        Some(_) => Err(Error::usage("The wallet code holds no rules plan")),
+        None => check_program_hash(code),
+    }
+}
+
 pub fn check_program_hash(code: &[u8]) -> Result<[u8; 32]> {
     if !code.starts_with(b"\x7fELF") {
         return Err(Error::usage("The wallet code is no program file"));
@@ -307,8 +335,17 @@ pub(crate) fn build_with(docker: &Path, source: &str, work: &Path) -> Result<Wal
 }
 
 impl CustomWalletBuild for CustomBuild {
+    /// The build of a policy whose on-chain part a rules plan expresses is the plan itself: its
+    /// wallet runs in the shared rules program of the network, and nothing is compiled.
     fn build(&self, network: &str, source: &str, work: &Path) -> Result<WalletCode> {
         crate::networks::network(network)?;
+        if let Some(code) = plan_code(source)? {
+            return Ok(WalletCode {
+                code_hash: crate::vault::rules_program_sha256(network)?,
+                code,
+                toolchain: "the shared rules program of the network; nothing is built".into(),
+            });
+        }
         let docker = std::env::var_os(DOCKER_BIN)
             .filter(|value| !value.is_empty())
             .map_or_else(|| PathBuf::from("docker"), PathBuf::from);
@@ -318,7 +355,7 @@ impl CustomWalletBuild for CustomBuild {
     /// the ledger.
     fn code_hash(&self, network: &str, code: &[u8]) -> Result<[u8; 32]> {
         crate::networks::network(network)?;
-        check_program_hash(code)
+        wallet_code_hash(network, code)
     }
     /// The build's own checks of `source`, without the build ([`onchain_part`]).
     fn check(&self, network: &str, source: &str) -> Result<()> {
@@ -337,6 +374,26 @@ mod tests {
 
     fn refused(error: Error) -> String {
         error.api_code.unwrap_or_default()
+    }
+
+    /// A source with a rules plan builds nothing: its code is the plan, whose identity on the
+    /// network is the shared rules program's code. A source without one is compiled.
+    #[test]
+    fn a_source_with_a_rules_plan_is_built_as_its_plan() {
+        const PAPER: &str = include_str!("../tests/fixtures/sample-mandate.rs");
+        let work = std::env::temp_dir();
+        let built = CUSTOM_BUILD.build(NETWORK, PAPER, &work).unwrap();
+        assert!(built.code.starts_with(PLAN_CODE));
+        assert_eq!(built.code_hash, crate::vault::RULES_DEVNET_SHA256);
+        assert_eq!(
+            CUSTOM_BUILD.code_hash(NETWORK, &built.code).unwrap(),
+            built.code_hash
+        );
+        check_code_hash(&built.code_hash, &built.code_hash).unwrap();
+        // The sample of `programs/check` keeps state of its own: it has no plan.
+        assert_eq!(plan_code(SOURCE).unwrap(), None);
+        assert!(CUSTOM_BUILD.code_hash(NETWORK, PLAN_CODE).is_err());
+        assert!(CUSTOM_BUILD.code_hash(NETWORK, b"not a program").is_err());
     }
 
     #[test]

@@ -52,6 +52,16 @@ function onCurve(bytes) {
  * The program address of `seeds` under `program`, with its bump: the first bump from 255 down to 1 that is off the
  * curve, as Solana's `find_program_address` searches. The bump is one of the 16 seeds that an address may have.
  */
+/**
+ * The shared rules program of custom-policy wallets on each network (`programs/check` built with the feature
+ * `rules`, `vault::RULES_DEVNET` of the crate): one immutable program for every wallet whose policy has a rules plan.
+ * The owner writes the plan before the values; the program runs it on every payment (`custom.ts`).
+ */
+export const RULES_PROGRAMS = Object.freeze({
+    [DEVNET]: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx',
+});
+/** Whether `program` is the shared rules program of a network. */
+export const isRulesProgram = (program) => Object.values(RULES_PROGRAMS).includes(program);
 export function programAddress(seeds, program) {
     const owner = address(program);
     if (!owner || seeds.length > 15 || seeds.some(seed => seed.length > 32))
@@ -212,12 +222,22 @@ function stepInstructions(ids, step) {
                 throw new Error("A withdrawal goes to another account than the wallet's own.");
             key(step.to);
             return [vault(concat([4], u64(step.amount)), ownerTransfer(step.to))];
-        case 'close': return [
+        case 'close': {
             // Open the owner's associated token account when it is not open: the idempotent creation.
-            { program: ASSOCIATED_TOKEN_PROGRAM, data: Uint8Array.of(1),
-                accounts: [ws(ids.owner), w(ownerTokenAccount), r(ids.owner), r(ids.mint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)] },
-            vault(concat([6], version(step.version)), ownerTransfer(ownerTokenAccount)),
-        ];
+            const open = { program: ASSOCIATED_TOKEN_PROGRAM, data: Uint8Array.of(1),
+                accounts: [ws(ids.owner), w(ownerTokenAccount), r(ids.owner), r(ids.mint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)] };
+            const close = vault(concat([6], version(step.version)), ownerTransfer(ownerTokenAccount));
+            if (!step.check)
+                return [open, close];
+            // The shared rules program closes the wallet's check state and its staging account, named by the slot of the
+            // vault's creation; no other program takes the owner's signature here.
+            if (!isRulesProgram(step.check.program))
+                throw new Error('A close names no other program than the shared rules program.');
+            const stateAt = programAddress([key(ids.wallet)], step.check.program).address;
+            const stagingAt = programAddress([key(ids.wallet), utf8('staging')], step.check.program).address;
+            return [open, { program: step.check.program, data: concat([4], u64(step.check.created)),
+                    accounts: [r(ids.wallet), ws(ids.owner), w(stateAt), w(stagingAt)] }, close];
+        }
         case 'update_params': return [vault(concat([5], version(step.version), key(step.agent), key(step.server), writePolicy(step.policy)), [w(ids.wallet), ws(ids.owner), r(SYSTEM_PROGRAM)])];
     }
 }
@@ -238,12 +258,20 @@ function readStep(body, program) {
     if (body.length === 2 && first.program === program && first.data.length === 9 && first.data[0] === 4 && first.data.subarray(1).every(byte => byte === 0)
         && first.accounts.length === 6 && isDeposit(second))
         return { step: { kind: 'fund', amount: amountOf(second) }, mint: second.accounts[1].address };
-    if (body.length === 2 && first.program === ASSOCIATED_TOKEN_PROGRAM && second.program === program) {
-        const reader = new Reader(second.data);
+    if ((body.length === 2 || body.length === 3) && first.program === ASSOCIATED_TOKEN_PROGRAM && body.at(-1).program === program) {
+        const reader = new Reader(body.at(-1).data);
         if (reader.byte() !== 6 || first.accounts.length !== 6)
             return null;
         const at = readSigned(reader.take(4));
-        return reader.done ? { step: { kind: 'close', version: Number(BigInt.asUintN(32, at)) }, mint: first.accounts[3].address } : null;
+        if (!reader.done)
+            return null;
+        let check;
+        if (body.length === 3) {
+            if (second.data.length !== 9 || second.data[0] !== 4)
+                return null;
+            check = { program: second.program, created: BigInt.asUintN(64, readSigned(second.data.subarray(1, 9))) };
+        }
+        return { step: { kind: 'close', version: Number(BigInt.asUintN(32, at)), ...(check ? { check } : {}) }, mint: first.accounts[3].address };
     }
     if (first.program !== program || body.length > 2)
         return null;
@@ -297,7 +325,7 @@ export function vaultStepOf(messageBytesIn, parsed, network, wallet, mint) {
         const ixs = instructionsOf(parsed);
         const memo = ixs.at(-1), body = ixs.slice(0, -1);
         if (!program || !address(wallet) || parsed.signers !== 1 || !memo || memo.program !== MEMO_PROGRAM || memo.accounts.length !== 0
-            || body.length === 0 || body.length > 2)
+            || body.length === 0 || body.length > 3)
             return null;
         const tag = new TextDecoder('utf-8', { fatal: true }).decode(memo.data);
         const read = readStep(body, program);
@@ -425,6 +453,16 @@ export async function vaultStepRefusal(network, facts, installation, send, kind)
         if (step.version !== stored + 1)
             return 'This step was prepared for another state of the wallet than the network holds now.';
     }
+    // A wallet that pins the shared rules program closes its check state in the same transaction: the shared program
+    // reads the vault's owner, so after the vault's close the deposits of the check state and its staging stay behind.
+    if (step.kind === 'close' && !step.check && state.data.length >= 240 && state.data[2] === KIND_BYTES.custom && isRulesProgram(at(208))) {
+        return 'This close leaves the deposit of the rules state of the wallet behind: it must close that state too.';
+    }
+    // A close that closes a check state closes the one of the program that the wallet pins, of the vault's creation.
+    if (step.kind === 'close' && step.check && (state.data.length < 240 || state.data[2] !== KIND_BYTES.custom || at(208) !== step.check.program
+        || new DataView(state.data.buffer, state.data.byteOffset, state.data.byteLength).getBigUint64(168, true) !== step.check.created)) {
+        return 'This close names another check program or another creation of the wallet than the network holds.';
+    }
     const paused = state.data[3] === 1;
     if (step.kind === 'pause' && paused)
         return 'This wallet is paused already.';
@@ -482,7 +520,7 @@ export function describeVaultStep(facts, network) {
             'A payment that was prepared before this step is refused by the wallet.'];
         // The vault moves tokens only to a token account that its owner owns; this page cannot read whose account it is.
         case 'withdraw': return [`Move ${tokens(step.amount)} ${symbol} from the wallet ${facts.wallet} to the token account ${step.to}. The wallet refuses an account that you do not own.`];
-        case 'close': return [`Close the wallet ${facts.wallet}: its whole balance moves to your token account ${facts.ownerTokenAccount}, and the deposits of its accounts return to you.`,
+        case 'close': return [`Close the wallet ${facts.wallet}: its whole balance moves to your token account ${facts.ownerTokenAccount}, and the deposits of its accounts${step.check ? ', its check state among them,' : ''} return to you.`,
             'If your token account is not open, this step opens it first and you pay its deposit.'];
         case 'update_params': return [
             `Replace the rules of the wallet ${facts.wallet}. After this step its agent is ${step.agent} and its server is ${step.server}; what it recorded of earlier payments stays.`,

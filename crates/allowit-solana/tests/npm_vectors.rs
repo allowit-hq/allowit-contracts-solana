@@ -137,6 +137,7 @@ fn vectors() -> Value {
         owner: address(&owner),
         instance: [9; 32],
         mint: USDC_DEVNET.parse().unwrap(),
+        rules: None,
     };
     let owner_tag = format!("allowit:owner:{}", "5a".repeat(32));
     let step = |action: &str, mut ixs: Vec<Instruction>| {
@@ -315,6 +316,79 @@ fn vectors() -> Value {
             vec![held.stage_check_values(CREATED, &id, total, half as u16, &stored[half..])],
         ),
     ];
+    // The owner's steps of a custom-policy wallet of the shared rules program: the creation, which
+    // deploys nothing, the write of the plan with the values, and the close, which closes the check
+    // state first.
+    let shared = Vault {
+        rules: Some(vault::RULES_DEVNET),
+        ..held
+    };
+    let shared_policy = StoredPolicy {
+        check_program: vault::RULES_DEVNET.to_bytes(),
+        ..custom.clone()
+    };
+    // A short source of a rule, a typed read and an assertion: its plan and values take the one
+    // write (the paper's sample takes the staged writes of `custom`).
+    const PLAN_SOURCE: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[\"report_limit\"].ok())?;
+    let floor: i128 = ctx.params[\"floor\"].ok();
+    assert!(ctx.request.amount >= floor || floor == 0);
+    Ok(())
+}
+";
+    let plan = allowit_solana::custom_plan::plan(PLAN_SOURCE)
+        .unwrap()
+        .unwrap();
+    let plan_bytes = allowit_solana::custom_plan::encode(&plan).unwrap();
+    // The owner's values: every param that the plan reads, as the crate requires.
+    let rules_values: std::collections::BTreeMap<String, allowit_core::policy::PolicyValue> = [
+        (
+            "report_limit",
+            value(allowit_core::AllowitValue::Int(3_000_000)),
+        ),
+        ("floor", value(allowit_core::AllowitValue::Int(1_000))),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value))
+    .collect();
+    let keys: Vec<&str> = rules_values.keys().map(String::as_str).collect();
+    assert_eq!(
+        allowit_solana::custom_plan::missing_keys(&plan, &keys),
+        Vec::<&str>::new()
+    );
+    let rules_stored = vault::check_values(&rules_values).unwrap();
+    let blob = allowit_solana::custom_plan::values_blob(&plan, &rules_stored).unwrap();
+    let rules_steps = vec![
+        step(
+            "create_wallet",
+            vec![
+                shared
+                    .initialize(
+                        WalletKind::Custom,
+                        &address(&agent),
+                        &address(&server),
+                        &shared_policy,
+                    )
+                    .unwrap(),
+            ],
+        ),
+        step(
+            "create_wallet",
+            vec![
+                lamports(&shared.owner, &shared.check_state(), 1_500_000),
+                shared.set_check_values(CREATED, &blob),
+            ],
+        ),
+        step(
+            "close",
+            vec![
+                shared.open_owner_token_account(),
+                shared.close_check_values(CREATED),
+                shared.close(4),
+            ],
+        ),
+    ];
     json!({
         "network": DEVNET,
         "owner": owner.identity(),
@@ -360,6 +434,15 @@ fn vectors() -> Value {
             "stagingId": hex(&id),
             "half": half,
             "steps": custom_steps,
+        },
+        "rules": {
+            "program": vault::RULES_DEVNET.to_string(),
+            "checkState": shared.check_state().to_string(),
+            "plan": hex(&plan_bytes),
+            "params": rules_values,
+            "stored": hex(&blob),
+            "created": CREATED.to_string(),
+            "steps": rules_steps,
         },
     })
 }

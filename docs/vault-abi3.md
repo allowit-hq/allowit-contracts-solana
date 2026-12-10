@@ -203,6 +203,44 @@ prepares the update again after each `stage_params` step and records the update 
 a commit closes a staging account. Where the owner stages parts and then installs values that fit the one
 instruction, the staging account stays with its deposit until the owner stages and commits again.
 
+## Shared rules program of custom-policy wallets
+A custom-policy wallet (the Custom kind) whose policy source has a rules plan does not deploy a check program of its
+own. Its check program is the shared rules program of the network: `programs/check` built with the feature `rules`
+(`scripts/build-sbf.sh` writes `target/deploy/allowit_rules.so`), deployed once and immutable
+(`vault::RULES_DEVNET`, code SHA-256 `vault::RULES_DEVNET_SHA256`). The installation decides: a wallet whose module
+digest is the shared program's code calls it; a wallet created with a program of its own keeps that program.
+
+The rules plan (`custom_plan` of the rail crate, `allowit::plan` of the on-chain binding) is a pure function of the
+source: Core derives the on-chain part, and the rail reads it. A plan expresses canonical rules on the owner's params,
+typed reads of params (`i128`, `u64`, `u32`), assertions of comparisons joined by `&&` and `||` over such reads, integer
+literals and the request's `amount`, `amount_in`, `min_out` and `spent_units` (each an `i128`; both sides of a
+comparison have one type, as Rust requires), and a `match` on the operation, whose
+arm for a transfer is the arm that Rust takes (the vault executes transfers only). Any other statement, a guard, an
+attribute, a suffixed literal or a plan over 768 bytes has no plan: the wallet then takes a program of its own.
+
+The translator is part of every wallet that it made a plan for: the rail derives the plan again from the source before
+each payment and compares the bytes with the check state (`check_values_ready`). Once a wallet of the shared program
+exists on a network, a change of the translator must give the same plan for every source that had one, and must not take
+the plan away from such a source; a change that cannot keep this needs a new plan version, under which the rail reads the
+plan of an existing wallet from its check state.
+
+Stored form of a plan, little-endian: `version u8 = 1`, `count u8`, then the steps. A step is `0` a rule (its index in
+`payment_limit, lifetime_spending_limit, daily_spending_limit, daily_volume_limit, call_limit, destinations, tokens,
+expires_at, operations`, a key), `1` a read (a type `0` i128, `1` u64, `2` u32, a key), `2` an assertion (a condition).
+A key is `length u8` and its bytes. A condition is `0` an `i128`, `1` a param (a type, a key), `2` a request field (its
+index), `3` a comparison (`<`, `<=`, `>`, `>=`, `==`, `!=` by index, then two conditions), `4` `&&` or `5` `||` (two
+conditions). The owner writes `plan length u16`, the plan and the stored values where a wallet of its own program
+writes the values alone, by the same instructions: the shared program checks the plan as it checks the values. A
+read of a key that the values lack and a false assertion stop the program, as the compiled source stops.
+
+The build hook builds nothing for such a source: the wallet code is `allowit-rules-plan-v1\0` and the plan
+(`custom_build::PLAN_CODE`), and its identity is the shared program's code hash. The creation deploys nothing.
+
+Owner instruction `4` of a check program (`Vault::close_check_values`): the slot of the vault's creation (`u64`);
+accounts: the vault's state, the owner (signer, writable), the check state and the staging account (writable). It
+closes both accounts of that creation and returns their lamports to the owner. The rail puts it before the vault's
+`Close` in the close of a wallet of the shared program: the program reads the owner from the vault's state.
+
 ## Build of a check program
 The check program of a Custom wallet is the crate `programs/check` with the on-chain part of the owner's policy
 source in `programs/check/policy/policy.rs` and the state keys that the program keeps in `state.rs` beside it, a

@@ -845,3 +845,142 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
   await refused({...whole(), [checkStateOf(held, checkProgram)]: account(checkProgram, written)}, /has its values already/);
   await refused({}, /not on the network/);
 });
+
+test('every step of a Custom wallet is signed through the element, only for the network that holds what it goes on with', async () => {
+  const {UPGRADEABLE_LOADER, checkBufferOf, checkProgramOf, checkStagingOf, checkStateOf, customStepMessage, storedValues} = await import('../dist/custom.js');
+  const {programAddress, vaultState} = await import('../dist/vault.js');
+  const {concat, hex, sha256, u32, u64} = await import('../dist/bytes.js');
+  // The Custom wallet of the page's own account, with values that take more than one transaction.
+  const instance = Uint8Array.from(v.vault.instance.match(/../g), byte => parseInt(byte, 16));
+  const program = v.vault.program, held = vaultState(program, owner, instance), checkProgram = checkProgramOf(owner, instance);
+  const params = {daily_spending_limit: {Int: '5000000'}, note: {Str: 'n'.repeat(900)}};
+  const stored = storedValues(params), id = hex(sha256(stored)), half = 760;
+  assert.ok(stored.length > half && stored.length < 2 * half);
+  const code = Uint8Array.from({length: 300}, (_, i) => i % 251);
+  const ids = {program, wallet: held, owner, mint: v.mint, checkProgram};
+  const stated = {wallet: held, agent: v.agent, server: v.server, kind: 'custom', sourceHash: v.vault.sourceHash, codeHash: hex(sha256(code)), params, amount: '1000000'};
+  const later = Math.floor(Date.now() / 1000) + 60;
+  const RENT = 20_000_000;
+
+  // The accounts of the network, by what the wallet has reached.
+  const account = (of, data, lamports = 2_000_000) => ({value: {lamports, owner: of, data: [base64(data), 'base64']}});
+  const dataAt = programAddress([address(checkProgram)], UPGRADEABLE_LOADER).address;
+  const buffer = checkBufferOf(owner, v.server, instance);
+  const deployed = (with_ = code) => ({
+    [checkProgram]: account(UPGRADEABLE_LOADER, concat(u32(2), address(dataAt))),
+    [dataAt]: account(UPGRADEABLE_LOADER, concat(u32(3), new Uint8Array(8), [0], new Uint8Array(32), with_)),
+  });
+  const vaultAt = (version = 1) => {
+    const state = new Uint8Array(240);
+    state.set([3, 255, 3, 0, ...u32(version)]);
+    [owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
+    state.set(address(checkProgram), 208);
+    // The slot of the vault's creation, which every later step names.
+    state[168] = 7;
+    return {[held]: account(program, state)};
+  };
+  const valuesWritten = () => {
+    const values = new Uint8Array(43 + stored.length + 4);
+    values[0] = 3;
+    values.set(address(held), 1);
+    values[33] = 7;
+    return {[checkStateOf(held, checkProgram)]: account(checkProgram, values)};
+  };
+  const staged = (written, of = id) => {
+    const staging = new Uint8Array(44 + stored.length);
+    staging.set(u64(7n), 0);
+    staging.set(Uint8Array.from(of.match(/../g), byte => parseInt(byte, 16)), 8);
+    staging.set([stored.length & 0xff, stored.length >> 8, written & 0xff, written >> 8], 40);
+    staging.set(stored.subarray(0, written), 44);
+    return {[checkStagingOf(held, checkProgram)]: account(checkProgram, staging)};
+  };
+
+  const run = async (step, action, accounts, expected = stated) => {
+    const payload = base64(messageBytes(customStepMessage(ids, step, v.vault.tag, v.blockhash)));
+    const page = wallet();
+    const before = globalThis.fetch;
+    globalThis.fetch = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}, getMinimumBalanceForRentExemption: RENT});
+    try {
+      const made = element('owner-sign', {network, step: {action, payload, hash: messageHash(unbase64(payload)), expiresAt: later}, summary: [], owner, expected});
+      const text = made.textContent;
+      const seen = events(made, 'allowit-signed', 'allowit-error');
+      if (text === 'This owner step is invalid.') return {text, seen, signed: []};
+      await click(made, 'Sign in wallet');
+      return {text, seen, signed: page.asked.filter(([kind]) => kind === 'transaction'), payload};
+    } finally {globalThis.fetch = before; page.remove();}
+  };
+  const signs = async (step, action, accounts) => {
+    const {text, seen, signed, payload} = await run(step, action, accounts);
+    assert.notEqual(text, 'This owner step is invalid.', step.kind);
+    assert.equal(seen[0]?.[0], 'allowit-signed', `${step.kind} ${action}: ${JSON.stringify(seen)}`);
+    assert.equal(signed.length, 1);
+    assert.deepEqual(readWire(signed[0][1].transaction).message, unbase64(payload));
+    return text;
+  };
+  const refused = async (step, action, accounts, words) => {
+    const {seen, signed} = await run(step, action, accounts);
+    assert.equal(seen[0]?.[0], 'allowit-error', `${step.kind} ${action}: ${JSON.stringify(seen)}`);
+    assert.equal(seen[0][1].code, 'wallet_mismatch');
+    assert.match(seen[0][1].message, words);
+    assert.equal(signed.length, 0);
+  };
+  const invalid = async (step, action, expected) => assert.equal((await run(step, action, {}, expected)).text, 'This owner step is invalid.');
+
+  // 1. The creation that deploys the check program from the buffer that the server wrote.
+  const bufferHeld = (with_ = code, lamports = 9_000_000, holder = owner, hasAuthority = 1) =>
+    ({[buffer]: account(UPGRADEABLE_LOADER, concat(u32(1), [hasAuthority], address(holder), with_), lamports)});
+  const deployment = {codeLength: BigInt(code.length), bufferDeposit: 9_000_000n, programDeposit: BigInt(RENT)};
+  const create = {kind: 'create_wallet', instance: v.vault.instance, agent: v.agent, server: v.server, sourceHash: v.vault.sourceHash, deposit: 1_000_000n, deployment};
+  const shown = await signs(create, 'create_wallet', bufferHeld());
+  assert.ok(shown.includes(held) && shown.includes(v.agent) && shown.includes(v.server), shown);
+  await refused(create, 'create_wallet', {}, /has not written the check program/);
+  await refused(create, 'create_wallet', bufferHeld(code.subarray(1)), /not the code that was reviewed/);
+  await refused(create, 'create_wallet', bufferHeld(code, 9_000_000, v.server), /buffer is not yours/);
+  // A buffer without an authority: anyone's code could be in it.
+  await refused(create, 'create_wallet', bufferHeld(code, 9_000_000, owner, 0), /buffer is not yours/);
+  await refused(create, 'create_wallet', bufferHeld(code, 8_000_000), /does not deploy the code as the network holds it/);
+  await refused({...create, deployment: {...deployment, programDeposit: BigInt(RENT + 1)}}, 'create_wallet', bufferHeld(), /another deposit/);
+  // Without a deployment, once the program is on the network.
+  await signs({...create, deployment: null}, 'create_wallet', deployed());
+  await invalid(create, 'create_wallet', {...stated, amount: '0'});
+  await invalid(create, 'update_params');
+
+  // 2. The values in parts while the creation completes: the first part, the next one, the commit.
+  const part = (offset, end, funding = offset === 0 ? 3_000_000n : 0n) =>
+    ({kind: 'stage_values', funding, created: 7n, id, total: stored.length, offset, part: stored.subarray(offset, end)});
+  const created = {...deployed(), ...vaultAt()};
+  await signs(part(0, half), 'create_wallet', created);
+  await signs(part(half, stored.length), 'create_wallet', {...created, ...staged(half)});
+  await refused(part(half, stored.length), 'create_wallet', created, /not the ones that this step goes on with/);
+  await refused(part(half, stored.length), 'create_wallet', {...created, ...staged(half - 1)}, /not the ones that this step goes on with/);
+  await refused(part(half, stored.length), 'create_wallet', {...created, ...staged(half, 'cd'.repeat(32))}, /not the ones that this step goes on with/);
+  await refused(part(0, half, BigInt(RENT + 1)), 'create_wallet', created, /more lamports/);
+  const commit = {kind: 'commit_values', funding: 1_000_000n, created: 7n, id};
+  await signs(commit, 'create_wallet', {...created, ...staged(stored.length)});
+  await refused(commit, 'create_wallet', {...created, ...staged(half)}, /not the ones that this step goes on with/);
+  // Values there already: the creation's own write is over.
+  await refused(commit, 'create_wallet', {...created, ...staged(stored.length), ...valuesWritten()}, /has its values already/);
+  // A step of another creation of the wallet at this address.
+  await refused({...commit, created: 8n}, 'create_wallet', {...created, ...staged(stored.length)}, /another creation/);
+
+  // 3. An update of values that take parts: `stage_params` steps, then `update_params` that commits.
+  const live = {...created, ...valuesWritten()};
+  await signs(part(0, half), 'stage_params', live);
+  await signs(part(half, stored.length), 'stage_params', {...live, ...staged(half)});
+  await refused(part(0, half), 'stage_params', created, /no values to update yet/);
+  const update = {kind: 'update_params', version: 2, agent: v.agent, server: v.server, sourceHash: v.vault.sourceHash, funding: 0n, created: 7n, write: {commit: id}};
+  await signs(update, 'update_params', {...live, ...staged(stored.length)});
+  await refused(update, 'update_params', {...live, ...vaultAt(2), ...staged(stored.length)}, /another state of the wallet/);
+  await refused(update, 'update_params', {...live, ...staged(half)}, /not the ones that this step goes on with/);
+  await refused(update, 'update_params', {...created, ...staged(stored.length)}, /no values to update yet/);
+  await invalid(update, 'stage_params');
+  await invalid(update, 'update_params', {...stated, agent: v.recipient});
+  // An update of values that fit one instruction writes them directly.
+  const small = {daily_spending_limit: {Int: '6000000'}};
+  const direct = {...update, write: {values: storedValues(small)}};
+  const smallReview = {...stated, params: small};
+  const {seen, signed} = await run(direct, 'update_params', live, smallReview);
+  assert.equal(seen[0]?.[0], 'allowit-signed', JSON.stringify(seen));
+  assert.equal(signed.length, 1);
+  await invalid(direct, 'update_params');
+});

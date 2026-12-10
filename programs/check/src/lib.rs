@@ -1,4 +1,15 @@
-//! The check program of a Custom wallet, built from the owner's policy source.
+//! The check program of a custom-policy wallet (the Custom kind).
+//!
+//! It builds in two forms from this one source:
+//!
+//! - **The shared rules program** (feature `rules`): one program for every custom-policy wallet
+//!   of a network, which Allowit deploys once. The wallet's check state holds, before the
+//!   owner's values, the rules plan of the policy (`allowit::plan`): the on-chain part of the
+//!   owner's source as an ordered list of canonical rules, each on the owner's param of its key.
+//!   A check runs that plan with Core's rules. The plan's stored form opens the values blob:
+//!   `plan length: u16`, the plan, then the stored values.
+//! - **A wallet's own check program** (no feature): the on-chain part of a source that no plan
+//!   expresses, compiled from `policy/policy.rs`. The rest of this text describes both forms.
 //!
 //! The policy in `policy/policy.rs` is written as an owner writes it: against the crate
 //! `allowit`, with the canonical rules, a param read by key and a typed read through `ok`. Here
@@ -53,6 +64,9 @@ const SET_VALUES: u8 = 0;
 const STAGE_VALUES: u8 = 1;
 /// The first byte of the owner's instruction that commits the staged values.
 const COMMIT_VALUES: u8 = 2;
+/// The first byte of the owner's instruction that closes the check state and the staging
+/// account. Not 3: a check starts with the vault's ABI byte, 3.
+const CLOSE_VALUES: u8 = 4;
 /// The seed of the wallet's staging account, after the vault state's address.
 const STAGING_SEED: &[u8] = b"staging";
 /// The bytes that every part of one staging and its commit name first: the slot of the
@@ -89,10 +103,12 @@ const POLICY_DENIED: u32 = 3001;
 
 /// The on-chain part of the owner's policy source, as Core derives it. The build of a wallet
 /// writes it to this file; the repository holds a sample.
+#[cfg(not(feature = "rules"))]
 #[path = "../policy/policy.rs"]
 mod policy;
 /// The state keys that the policy keeps on chain, in key order, each with whether it is daily.
 /// The build of a wallet writes the file from Core's derivation of the source.
+#[cfg(not(feature = "rules"))]
 #[path = "../policy/state.rs"]
 mod state;
 
@@ -117,6 +133,7 @@ fn process_instruction(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) 
         Some((&SET_VALUES, values)) => set_values(program, accounts, values),
         Some((&STAGE_VALUES, part)) => stage_values(program, accounts, part),
         Some((&COMMIT_VALUES, id)) => commit_values(program, accounts, id),
+        Some((&CLOSE_VALUES, rest)) => close_values(program, accounts, rest),
         _ => check(program, accounts, data),
     }
 }
@@ -148,9 +165,47 @@ fn vault_header(program: &Pubkey, vault: &AccountInfo) -> Result<[u8; 240], Prog
     Ok(header)
 }
 
-/// The state keys that the policy keeps, each with whether it is daily.
+/// The state keys that the policy keeps, each with whether it is daily. The shared rules
+/// program keeps none: a plan runs canonical rules only, which read the vault's figures.
 fn state_keys() -> impl Iterator<Item = (&'static str, bool)> {
-    state::STATE_KEYS.iter().copied()
+    #[cfg(not(feature = "rules"))]
+    let keys: &[(&str, bool)] = state::STATE_KEYS;
+    #[cfg(feature = "rules")]
+    let keys: &[(&str, bool)] = &[];
+    keys.iter().copied()
+}
+
+/// The rules plan and the stored values of the values blob `blob` that the owner wrote, each
+/// decoded, or `None` when the blob is not exactly them. A wallet's own program has no plan.
+fn blob_parts(blob: &[u8]) -> Option<(Plan, allowit::AllowitMap)> {
+    #[cfg(feature = "rules")]
+    {
+        let (len, rest) = blob.split_first_chunk::<2>()?;
+        let len = usize::from(u16::from_le_bytes(*len));
+        let (plan, values) = (rest.get(..len)?, rest.get(len..)?);
+        Some((allowit::plan::decode(plan)?, allowit::values::decode(values)?))
+    }
+    #[cfg(not(feature = "rules"))]
+    {
+        Some(((), allowit::values::decode(blob)?))
+    }
+}
+
+/// The policy that a check runs: the decoded rules plan, or the compiled source.
+#[cfg(feature = "rules")]
+type Plan = Vec<allowit::plan::Step>;
+#[cfg(not(feature = "rules"))]
+type Plan = ();
+
+/// Run the policy of this program on `ctx`.
+fn run(ctx: &AllowitContext, plan: &Plan) -> allowit::Result {
+    #[cfg(feature = "rules")]
+    return allowit::plan::run(ctx, plan);
+    #[cfg(not(feature = "rules"))]
+    {
+        let () = plan;
+        policy::execute(ctx)
+    }
 }
 
 /// The bytes of the check state after the stored values: the length of the kept state and the
@@ -254,6 +309,47 @@ fn allocate<'a>(
             &[account.clone(), system.clone()],
             &[seeds],
         )?;
+    }
+    Ok(())
+}
+
+/// The owner closes the check state and the staging account of the wallet `vault`: their
+/// lamports return to the owner, and the ledger removes accounts without lamports. A check of
+/// the wallet is refused after, until the owner writes values again. The owner closes them
+/// before the vault's own close, in the same transaction: the program reads the vault's owner
+/// from the vault's state.
+///
+/// Accounts: the vault's state, the owner (signer, writable), the check state and the staging
+/// account (both writable). The data after the first byte is the slot of the vault's creation:
+/// a close that the owner signed for a wallet never closes the accounts of one created again at
+/// its address. An account that this program does not hold is left as it is.
+fn close_values(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
+    let [vault, owner, check_state, staging] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let header = owner_of(program, vault, owner)?;
+    if !of_creation(&header, data)?.is_empty() {
+        return Err(ProgramError::InvalidInstructionData);
+    }
+    if !owner.is_writable {
+        return Err(ProgramError::InvalidArgument);
+    }
+    for (account, seeds) in [
+        (check_state, &[vault.key.as_ref()][..]),
+        (staging, &[vault.key.as_ref(), STAGING_SEED][..]),
+    ] {
+        let (expected, _) = Pubkey::find_program_address(seeds, program);
+        if *account.key != expected || !account.is_writable {
+            return Err(ProgramError::InvalidSeeds);
+        }
+        if account.owner != program {
+            continue;
+        }
+        let lamports = account.lamports();
+        **owner.try_borrow_mut_lamports()? += lamports;
+        **account.try_borrow_mut_lamports()? = 0;
+        account.resize(0)?;
+        account.assign(&SYSTEM_PROGRAM);
     }
     Ok(())
 }
@@ -399,7 +495,7 @@ fn write_values<'a>(
     if *check_state.key != expected || !check_state.is_writable {
         return Err(ProgramError::InvalidSeeds);
     }
-    if allowit::values::decode(values).is_none() {
+    if blob_parts(values).is_none() {
         return Err(ProgramError::InvalidInstructionData);
     }
     let values_len =
@@ -472,12 +568,14 @@ fn check(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResu
         return Err(ProgramError::UninitializedAccount);
     }
     let bad = ProgramError::InvalidAccountData;
-    let (params, kept, kept_at) = {
+    let (plan, params, kept, kept_at) = {
         let stored = check_state.try_borrow_data()?;
         // The check state of a wallet that its owner closed is not this wallet's.
         let (values, kept) = parts(&stored, vault.key, &header[CREATED_SLOT])?;
+        let (plan, params) = blob_parts(values).ok_or(bad.clone())?;
         (
-            allowit::values::decode(values).ok_or(bad.clone())?,
+            plan,
+            params,
             allowit::values::decode_kept(kept).ok_or(bad.clone())?,
             VALUES_HEAD + values.len(),
         )
@@ -535,7 +633,7 @@ fn check(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResu
     };
     // The evaluation of a Custom wallet: the request's args and the policy run. A denial that
     // the policy returns is the wallet's refusal; a failed read or an overflow stops the program.
-    let next = allowit::evaluate(&ctx, policy::execute, AllowitTier::Custom)
+    let next = allowit::evaluate(&ctx, |ctx| run(ctx, &plan), AllowitTier::Custom)
         .map_err(|_| ProgramError::Custom(POLICY_DENIED))?;
     // The wallet keeps the values of its state keys as the evaluation leaves them. The window
     // of a daily value is Core's rule: an unchanged value keeps its end, a changed value keeps
