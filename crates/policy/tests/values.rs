@@ -91,6 +91,62 @@ fn values_beyond_the_bounds_have_no_stored_form() {
     assert!(values::decode(&stored).is_none());
 }
 
+/// The stored form holds a value to Core's bounds without Core's `check_value`, which copies
+/// every item of a list: both give one answer at each bound.
+#[test]
+fn the_bounds_of_a_value_are_cores() {
+    let flags = |count: usize| AllowitValue::List(Vec::from(vec![AllowitValue::Bool(true); count]));
+    let list = |items: std::vec::Vec<AllowitValue>| AllowitValue::List(Vec::from(items));
+    let text = |len: usize| AllowitValue::Str(String::from("x".repeat(len).as_str()));
+    let most = allowit::MAX_ITEMS as usize;
+    let cases = [
+        (flags(most), true),
+        (flags(most + 1), false),
+        // Every value nested in the value counts, at any depth: the lists and their items.
+        (list(vec![flags(most - 1)]), true),
+        (list(vec![flags(most)]), false),
+        (list(vec![flags(31), flags(31)]), true),
+        (list(vec![flags(31), flags(32)]), false),
+        (list(vec![list(vec![list(vec![flags(most - 3)])])]), true),
+        (list(vec![list(vec![list(vec![flags(most - 2)])])]), false),
+        (text(allowit::MAX_TEXT as usize), true),
+        (text(allowit::MAX_TEXT as usize + 1), false),
+        (list(vec![text(allowit::MAX_TEXT as usize)]), true),
+        (list(vec![text(allowit::MAX_TEXT as usize + 1)]), false),
+    ];
+    // The stored form of one value, by hand: the encoder writes none beyond the bounds.
+    fn put(out: &mut std::vec::Vec<u8>, value: &AllowitValue) {
+        match value {
+            AllowitValue::Bool(flag) => out.extend_from_slice(&[1, u8::from(*flag)]),
+            AllowitValue::Str(text) => {
+                out.push(2);
+                out.extend_from_slice(&(text.as_str().len() as u16).to_le_bytes());
+                out.extend_from_slice(text.as_str().as_bytes());
+            }
+            AllowitValue::List(items) => {
+                out.push(4);
+                out.extend_from_slice(&(items.as_slice().len() as u16).to_le_bytes());
+                for item in items.as_slice() {
+                    put(out, item);
+                }
+            }
+            _ => unreachable!("the cases hold flags, texts and lists"),
+        }
+    }
+    for (value, within) in cases {
+        assert_eq!(allowit::check_value(&value).is_ok(), within, "{value:?}");
+        let mut map = AllowitMap::new();
+        map.insert("v".into(), value.clone());
+        assert_eq!(values::encode(&map).is_some(), within, "{value:?}");
+        let mut stored = vec![1, 0, 1, b'v'];
+        put(&mut stored, &value);
+        assert_eq!(values::decode(&stored).is_some(), within, "{value:?}");
+        // A kept value is short: the same count of items is beyond its 64 bytes anyway.
+        let kept: values::Kept = vec![("v".into(), 0, value)];
+        assert!(values::encode_kept(&kept).is_none() || within);
+    }
+}
+
 #[test]
 fn kept_state_values_come_back_and_only_from_their_canonical_form() {
     let kept: values::Kept = vec![

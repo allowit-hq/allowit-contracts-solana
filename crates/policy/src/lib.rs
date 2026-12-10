@@ -330,11 +330,11 @@ pub mod solana {
     /// `1` a flag byte (0 or 1), `2` a text (`length: u16` and UTF-8 bytes), `3` an address
     /// (`length: u8` and its text as the rail writes it), `4` a list (`count: u16` and its
     /// values). The bounds are Core's: at most `MAX_PARAMS` keys, each a valid key, and each
-    /// value within `check_value`.
+    /// value within the bounds of `check_value`.
     pub mod values {
         use super::{
             Address, AllowitMap, AllowitValue, MAX_ITEMS, MAX_PARAMS, MAX_TEXT, String, Symbol,
-            Vec, check_value, key_ok,
+            Vec, key_ok,
         };
         use alloc::vec::Vec as Bytes;
 
@@ -384,7 +384,9 @@ pub mod solana {
                     return None;
                 }
                 last = Some(key);
-                check_value(value).ok()?;
+                if !bounded(value, &mut 0) {
+                    return None;
+                }
                 out.push(u8::try_from(key.len()).ok()?);
                 out.extend_from_slice(key.as_bytes());
                 out.extend_from_slice(&end.to_le_bytes());
@@ -416,10 +418,9 @@ pub mod solana {
                 let end = u64::from_le_bytes(take(&mut rest, 8)?.try_into().ok()?);
                 let before = rest.len();
                 let value = get(&mut rest, 0)?;
-                if before - rest.len() > MAX_STATE_VALUE {
+                if before - rest.len() > MAX_STATE_VALUE || !bounded(&value, &mut 0) {
                     return None;
                 }
-                check_value(&value).ok()?;
                 kept.push((Symbol::from(key), end, value));
                 last = Some(key);
             }
@@ -449,10 +450,9 @@ pub mod solana {
             let mut out = Bytes::new();
             out.extend_from_slice(&u16::try_from(values.len()).ok()?.to_le_bytes());
             for (key, value) in values {
-                if !key_ok(key) {
+                if !key_ok(key) || !bounded(value, &mut 0) {
                     return None;
                 }
-                check_value(value).ok()?;
                 out.push(u8::try_from(key.len()).ok()?);
                 out.extend_from_slice(key.as_bytes());
                 put(&mut out, value, 0)?;
@@ -501,7 +501,8 @@ pub mod solana {
         }
 
         /// The values of the stored form `bytes`, or `None` when the bytes are not the canonical
-        /// form of values within the bounds: nothing is read from a form that is not exact.
+        /// form of values within the bounds: nothing is read from a form that is not exact. The
+        /// bounds of a value are Core's, checked in place.
         pub fn decode(bytes: &[u8]) -> Option<AllowitMap> {
             let mut rest = bytes;
             let count = u16::from_le_bytes(take(&mut rest, 2)?.try_into().ok()?);
@@ -517,7 +518,9 @@ pub mod solana {
                     return None;
                 }
                 let value = get(&mut rest, 0)?;
-                check_value(&value).ok()?;
+                if !bounded(&value, &mut 0) {
+                    return None;
+                }
                 values.insert(Symbol::from(key), value);
                 last = Some(key);
             }
@@ -532,6 +535,22 @@ pub mod solana {
             let (head, tail) = rest.split_at(len);
             *rest = tail;
             Some(head)
+        }
+
+        /// Whether `value` is within Core's bounds of one value, as `check_value` holds them:
+        /// at most `MAX_ITEMS` values nested in it, counted into `total`, and at most
+        /// `MAX_TEXT` bytes a text. Core's own check takes every item of a list by value, a
+        /// copy of all that the item holds; this one reads the items where they are. A check
+        /// program frees no memory, so its heap then holds a decoded value once.
+        fn bounded(value: &AllowitValue, total: &mut u32) -> bool {
+            match value {
+                AllowitValue::Str(text) => text.as_str().len() <= MAX_TEXT as usize,
+                AllowitValue::List(items) => items.as_slice().iter().all(|item| {
+                    *total += 1;
+                    *total <= MAX_ITEMS && bounded(item, total)
+                }),
+                _ => true,
+            }
         }
 
         fn get(rest: &mut &[u8], depth: u8) -> Option<AllowitValue> {
@@ -590,7 +609,7 @@ pub mod solana {
     /// integer (`i128`), `1` a param (a type, a key), `2` a field of the request (its index in
     /// [`FIELDS`]), `3` a comparison (its index in [`COMPARISONS`] and two conditions), `4`
     /// `&&` and `5` `||` (two conditions each). At most [`MAX_STEPS`] steps, conditions at most
-    /// [`MAX_DEPTH`] deep, each key a valid param key.
+    /// [`MAX_DEPTH`] deep and [`MAX_CONDS`] in all, each key a valid param key.
     pub mod plan {
         use super::{
             AllowitContext, AllowitError, AllowitValue, Result, call_limit, daily_spending_limit,
@@ -607,6 +626,9 @@ pub mod solana {
         pub const MAX_STEPS: usize = 32;
         /// The most nested conditions of one assertion.
         pub const MAX_DEPTH: u8 = 8;
+        /// The most conditions of one plan, all assertions together: a plan's decoded form
+        /// takes heap beside the owner's values, and the program's heap is 32 KiB.
+        pub const MAX_CONDS: u16 = 64;
         /// The canonical rules that a plan runs, by their index in the stored form.
         pub const RULES: [&str; 9] = [
             "payment_limit",
@@ -668,6 +690,7 @@ pub mod solana {
                 return None;
             }
             let mut out = Bytes::from([VERSION, steps.len() as u8]);
+            let mut conds = MAX_CONDS;
             for step in steps {
                 match step {
                     Step::Rule { rule, key } => {
@@ -683,7 +706,7 @@ pub mod solana {
                     }
                     Step::Assert(cond) => {
                         out.push(2);
-                        put_cond(&mut out, cond, 0)?;
+                        put_cond(&mut out, cond, 0, &mut conds)?;
                     }
                 }
             }
@@ -707,10 +730,11 @@ pub mod solana {
             Some(())
         }
 
-        fn put_cond(out: &mut Bytes<u8>, cond: &Cond, depth: u8) -> Option<()> {
+        fn put_cond(out: &mut Bytes<u8>, cond: &Cond, depth: u8, conds: &mut u16) -> Option<()> {
             if depth >= MAX_DEPTH {
                 return None;
             }
+            *conds = conds.checked_sub(1)?;
             match cond {
                 Cond::Int(value) => {
                     out.push(0);
@@ -731,13 +755,13 @@ pub mod solana {
                         return None;
                     }
                     out.extend_from_slice(&[3, *op]);
-                    put_cond(out, left, depth + 1)?;
-                    put_cond(out, right, depth + 1)?;
+                    put_cond(out, left, depth + 1, conds)?;
+                    put_cond(out, right, depth + 1, conds)?;
                 }
                 Cond::And(left, right) | Cond::Or(left, right) => {
                     out.push(if matches!(cond, Cond::And(..)) { 4 } else { 5 });
-                    put_cond(out, left, depth + 1)?;
-                    put_cond(out, right, depth + 1)?;
+                    put_cond(out, left, depth + 1, conds)?;
+                    put_cond(out, right, depth + 1, conds)?;
                 }
             }
             Some(())
@@ -751,6 +775,7 @@ pub mod solana {
                 return None;
             }
             let mut steps = Bytes::with_capacity(usize::from(count));
+            let mut conds = MAX_CONDS;
             for _ in 0..count {
                 let step = match take(&mut rest, 1)?[0] {
                     0 => {
@@ -767,7 +792,7 @@ pub mod solana {
                         ty: get_type(&mut rest)?,
                         key: get_key(&mut rest)?,
                     },
-                    2 => Step::Assert(get_cond(&mut rest, 0)?),
+                    2 => Step::Assert(get_cond(&mut rest, 0, &mut conds)?),
                     _ => return None,
                 };
                 steps.push(step);
@@ -799,10 +824,13 @@ pub mod solana {
             })
         }
 
-        fn get_cond(rest: &mut &[u8], depth: u8) -> Option<Cond> {
+        fn get_cond(rest: &mut &[u8], depth: u8, conds: &mut u16) -> Option<Cond> {
             if depth >= MAX_DEPTH {
                 return None;
             }
+            // The budget is spent before the condition is built: a plan over it allocates no
+            // more than the budget's conditions.
+            *conds = conds.checked_sub(1)?;
             Some(match take(rest, 1)?[0] {
                 0 => Cond::Int(i128::from_le_bytes(take(rest, 16)?.try_into().ok()?)),
                 1 => Cond::Param(get_type(rest)?, get_key(rest)?),
@@ -820,13 +848,13 @@ pub mod solana {
                     }
                     Cond::Compare(
                         op,
-                        Box::new(get_cond(rest, depth + 1)?),
-                        Box::new(get_cond(rest, depth + 1)?),
+                        Box::new(get_cond(rest, depth + 1, conds)?),
+                        Box::new(get_cond(rest, depth + 1, conds)?),
                     )
                 }
                 tag @ (4 | 5) => {
-                    let left = Box::new(get_cond(rest, depth + 1)?);
-                    let right = Box::new(get_cond(rest, depth + 1)?);
+                    let left = Box::new(get_cond(rest, depth + 1, conds)?);
+                    let right = Box::new(get_cond(rest, depth + 1, conds)?);
                     if tag == 4 {
                         Cond::And(left, right)
                     } else {
@@ -902,10 +930,29 @@ pub mod solana {
             })
         }
 
+        /// Whether `params` holds every key that `steps` reads: a rule's, a read's and an
+        /// assertion's.
+        pub fn reads_held(steps: &[Step], params: &super::AllowitMap) -> bool {
+            fn held(cond: &Cond, params: &super::AllowitMap) -> bool {
+                match cond {
+                    Cond::Int(_) | Cond::Field(_) => true,
+                    Cond::Param(_, key) => params.contains_key(key.as_str()),
+                    Cond::Compare(_, left, right)
+                    | Cond::And(left, right)
+                    | Cond::Or(left, right) => held(left, params) && held(right, params),
+                }
+            }
+            steps.iter().all(|step| match step {
+                Step::Rule { key, .. } | Step::Read { key, .. } => {
+                    params.contains_key(key.as_str())
+                }
+                Step::Assert(cond) => held(cond, params),
+            })
+        }
+
         /// Run `steps` in order on `ctx`. A rule that refuses is the result. A failed read and a
-        /// false assertion refuse too, where the compiled source stops: a read of a key that
-        /// the values lack stops here as it does there, and a false assertion is `Panicked`,
-        /// the evaluator's word for a stop.
+        /// false assertion stop the program, as the compiled source stops: `ok` of the binding
+        /// stops on a read of another type or range, and `assert!` panics.
         pub fn run(ctx: &AllowitContext, steps: &[Step]) -> Result {
             for step in steps {
                 match step {
@@ -925,13 +972,15 @@ pub mod solana {
                         }
                     }
                     Step::Read { ty, key } => {
-                        read(ctx, *ty, key)?;
-                    }
-                    Step::Assert(cond) => {
-                        if !matches!(eval(ctx, cond)?, Seen::Truth(true)) {
-                            return Err(AllowitError::Panicked);
+                        if let Err(error) = read(ctx, *ty, key) {
+                            super::stop(error, key);
                         }
                     }
+                    Step::Assert(cond) => match eval(ctx, cond) {
+                        Ok(Seen::Truth(true)) => {}
+                        Ok(_) => super::stop(AllowitError::Panicked, "assert"),
+                        Err(error) => super::stop(error, "assert"),
+                    },
                 }
             }
             Ok(())
