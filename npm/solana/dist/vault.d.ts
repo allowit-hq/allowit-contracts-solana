@@ -12,8 +12,18 @@ import { type CanonicalFunctionName } from '@allowit/core';
 import { type Message } from './message.js';
 import { type Send } from './rpc.js';
 export declare const ASSOCIATED_TOKEN_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
-/** The vault program of a network, or null when the rail serves none there. */
+/** The vault program of new wallets on a network, or null when the rail serves none there. */
 export declare const vaultProgram: (network: string) => string | null;
+/** Every vault program that the rail serves on a network, the program of new wallets first. */
+export declare const vaultPrograms: (network: string) => readonly string[];
+/** The tokenized vault program that the vault program calls for a deposit and a redeem: the Devnet test vault. */
+export declare const TEST_VAULT_PROGRAM = "EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H";
+/** Whether a wallet of `program` deposits, redeems and recovers shares. */
+export declare const runsVaultOps: (program: string) => boolean;
+/** The tokenized vaults whose shares the close of a wallet of `program` recovers. */
+export declare const closeRecovers: (program: string) => readonly string[];
+/** The share mint of the tokenized vault at `state`: `["shares", state]` under the test vault program. */
+export declare function shareMint(state: string): string;
 /** The decimals of every mint that a vault holds. */
 export declare const VAULT_DECIMALS = 6;
 /**
@@ -22,7 +32,7 @@ export declare const VAULT_DECIMALS = 6;
  */
 export declare const STANDARD_PARAMS: readonly CanonicalFunctionName[];
 /** The actions of a vault's owner steps, as the rail's runtime names them. Only a Custom wallet has `stage_params`. */
-export declare const VAULT_ACTIONS: readonly ["create_wallet", "fund", "pause", "resume", "withdraw", "close", "update_params", "stage_params"];
+export declare const VAULT_ACTIONS: readonly ["create_wallet", "fund", "pause", "resume", "withdraw", "close", "update_params", "stage_params", "recover_shares"];
 export type VaultAction = typeof VAULT_ACTIONS[number];
 /**
  * The program address of `seeds` under `program`, with its bump: the first bump from 255 down to 1 that is off the
@@ -90,7 +100,11 @@ export type VaultStep =
     amount: bigint;
     to: string;
 }
-/** Open the owner's token account when it is not open, move the balance there and close the vault. */
+/**
+ * Open the owner's token account when it is not open, move the balance there and close the vault. A wallet of a
+ * program with vault operations first moves every share of each vault of `closeRecovers` to the owner's share
+ * account, opening both share accounts at the owner's cost; the wallet's emptied share account returns its deposit.
+ */
  | {
     kind: 'close';
     version: number;
@@ -102,6 +116,16 @@ export type VaultStep =
     agent: string;
     server: string;
     policy: StoredPolicy;
+}
+/**
+ * Move every share of the wallet's share account of `shareMint` to the owner's share account of that mint, and close
+ * the wallet's emptied share account; its deposit returns to the owner. `opens`: the owner's share account is opened
+ * first when it is not, at the owner's cost (the rail opens it when the wallet holds shares).
+ */
+ | {
+    kind: 'recover_shares';
+    shareMint: string;
+    opens: boolean;
 };
 /** The vault that a step acts on: its program, its state address, its owner and its mint. */
 export interface VaultIds {
@@ -139,6 +163,8 @@ export interface VaultExpected {
     amount?: unknown;
     recipient?: unknown;
     mint?: unknown;
+    /** The state of the tokenized vault whose shares a share recovery moves. */
+    vault?: unknown;
 }
 /**
  * Whether the step is the one that the request asked for: its action, and what the host states of the request in

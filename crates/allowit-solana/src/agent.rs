@@ -5,7 +5,7 @@
 //! prepared payment is signed only when it is that request from that installation: the message is
 //! built again from both and compared byte for byte, so a server cannot put another recipient,
 //! amount, wallet or instruction under the agent's signature.
-use crate::packets::{PreparedDoc, Request};
+use crate::packets::{PreparedDoc, Request, VaultOp};
 use crate::runtime::Bundle;
 use allowit_core::vendor::{
     error::{Error, Result},
@@ -17,6 +17,19 @@ use allowit_core::vendor::{
 /// `recipient` from the wallet of `profile`. The operation id is the one that the server derives
 /// from the same policy and request ids.
 pub fn request(profile: &Bundle, request_id: &str, recipient: &str, units: u64) -> Result<Request> {
+    operation(profile, request_id, recipient, units, None)
+}
+
+/// The agent's request under `request_id` for the operation `op`: a transfer when `op` is
+/// `None`, else a contract wallet's deposit of `units` assets into, or redeem of `units` shares
+/// from, the tokenized vault whose state is `recipient`.
+pub fn operation(
+    profile: &Bundle,
+    request_id: &str,
+    recipient: &str,
+    units: u64,
+    op: Option<VaultOp>,
+) -> Result<Request> {
     profile.validate()?;
     if request_id.is_empty() || request_id.len() > 128 {
         return Err(Error::usage("A request id has 1 to 128 characters"));
@@ -30,6 +43,7 @@ pub fn request(profile: &Bundle, request_id: &str, recipient: &str, units: u64) 
         nonce: operation_nonce(&profile.policy_id, request_id),
         recipient: recipient.into(),
         units,
+        operation: op,
     };
     // A request that cannot become a payment of this wallet is refused before it leaves.
     crate::packets::check_request(&wallet, &profile.config, &request)?;

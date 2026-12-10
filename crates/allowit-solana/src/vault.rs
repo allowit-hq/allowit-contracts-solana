@@ -38,14 +38,63 @@ pub const ASSOCIATED_TOKEN_PROGRAM: Address =
 /// The upgradeable BPF loader: the program that owns every deployed check program.
 pub const UPGRADEABLE_LOADER: Address = address!("BPFLoaderUpgradeab1e11111111111111111111111");
 /// The immutable vault program on Solana Devnet (`docs/vault-abi3.md`, "Devnet deployment").
-pub const DEVNET_PROGRAM: Address = address!("4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc");
+pub const DEVNET_PROGRAM: Address = address!("49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC");
 /// The SHA-256 of the Devnet program's ELF: the code that a vault installation names.
 pub const DEVNET_PROGRAM_SHA256: [u8; 32] = [
+    0x23, 0xe5, 0x38, 0xce, 0x9c, 0xb1, 0x3d, 0xa0, 0xaa, 0xda, 0xdc, 0x3c, 0xfe, 0x92, 0x01, 0x96,
+    0xbd, 0x8f, 0x74, 0x2a, 0x03, 0x49, 0xd0, 0xd5, 0x66, 0xa8, 0x41, 0x86, 0x79, 0x1b, 0x57, 0xe1,
+];
+
+/// The earlier immutable vault program on Solana Devnet: ABI 3 with transfers only, without
+/// VaultOp and RecoverShares. The rail creates no wallet of it, and serves the wallets that exist:
+/// their payments and their owner steps.
+pub const DEVNET_EARLIER_PROGRAM: Address =
+    address!("4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc");
+/// The SHA-256 of the earlier Devnet program's ELF.
+pub const DEVNET_EARLIER_PROGRAM_SHA256: [u8; 32] = [
     0x4d, 0x3d, 0xd6, 0x1d, 0xad, 0x87, 0x51, 0x31, 0xf3, 0x93, 0x29, 0xc9, 0x4e, 0x7e, 0x31, 0x65,
     0xac, 0x48, 0x7b, 0xe5, 0xc2, 0x32, 0x2a, 0x40, 0xe8, 0x2a, 0x4f, 0x14, 0x61, 0xee, 0xea, 0x7b,
 ];
+static DEVNET_PROGRAMS: [(Address, [u8; 32]); 2] = [
+    (DEVNET_PROGRAM, DEVNET_PROGRAM_SHA256),
+    (DEVNET_EARLIER_PROGRAM, DEVNET_EARLIER_PROGRAM_SHA256),
+];
 
-/// The SHA-256 of the vault program's ELF on a network of the rail.
+/// The vault programs that the rail serves on a network, each with the SHA-256 of its ELF: the
+/// program of new wallets first, then the earlier ones, whose wallets keep working.
+pub fn programs(network: &str) -> Result<&'static [(Address, [u8; 32])]> {
+    match crate::networks::network(network)?.id {
+        crate::networks::DEVNET => Ok(&DEVNET_PROGRAMS),
+        _ => Err(Error::unsupported(
+            "The Solana rail serves no vault program on this network",
+        )),
+    }
+}
+
+/// The SHA-256 of the ELF of the vault program `program` of `network`.
+pub fn digest_of(network: &str, program: &Address) -> Result<[u8; 32]> {
+    programs(network)?
+        .iter()
+        .find(|(known, _)| known == program)
+        .map(|(_, digest)| *digest)
+        .ok_or_else(|| Error::config("The vault program is not one that the rail serves"))
+}
+
+/// Whether the vault program `program` runs a deposit, a redeem and a share recovery
+/// (`VaultOp`, `RecoverShares`): the program of new wallets does; an earlier one makes transfers
+/// only.
+pub fn runs_vault_ops(program: &Address) -> bool {
+    *program == DEVNET_PROGRAM
+}
+
+/// The refusal of a vault operation or a share recovery on a wallet of an earlier program.
+pub fn vault_ops_refused() -> Error {
+    Error::unsupported(
+        "This wallet is of the earlier vault program, which makes transfers only: a deposit, a redeem or a share recovery needs a wallet of the current program",
+    )
+}
+
+/// The SHA-256 of the ELF of the vault program of new wallets on a network of the rail.
 pub fn program_digest(network: &str) -> Result<[u8; 32]> {
     match crate::networks::network(network)?.id {
         crate::networks::DEVNET => Ok(DEVNET_PROGRAM_SHA256),
@@ -55,7 +104,7 @@ pub fn program_digest(network: &str) -> Result<[u8; 32]> {
     }
 }
 
-/// The vault program that a network of the rail serves.
+/// The vault program of new wallets on a network of the rail.
 pub fn program(network: &str) -> Result<Address> {
     match crate::networks::network(network)?.id {
         crate::networks::DEVNET => Ok(DEVNET_PROGRAM),
@@ -187,6 +236,54 @@ pub enum VaultInstruction {
     Close {
         version: u32,
     },
+    VaultOp {
+        op: u8,
+        amount: u64,
+        min_out: u64,
+        conversion: u64,
+        nonce: u64,
+        version: u32,
+        created_slot: u64,
+        expires_at: i64,
+    },
+    RecoverShares {
+        shares: u64,
+    },
+}
+
+/// The operation byte of a vault operation: a deposit of the wallet's asset.
+pub const DEPOSIT: u8 = 1;
+/// The operation byte of a vault operation: a redeem of the wallet's shares.
+pub const REDEEM: u8 = 2;
+/// The tokenized vault program that the vault program calls for a deposit or a redeem: the
+/// Devnet test vault (`programs/test-vault`). The program pins it; another one is another
+/// deployment of the vault program.
+pub const TOKENIZED_VAULT_PROGRAM: Address =
+    address!("EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H");
+
+/// A tokenized vault that a wallet deposits into and redeems from: its state, its share mint
+/// and its account of the wallet's asset, under [`TOKENIZED_VAULT_PROGRAM`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Tokenized {
+    pub state: Address,
+    pub share_mint: Address,
+    pub assets: Address,
+}
+
+impl Tokenized {
+    /// The tokenized vault at `state` for the asset `mint`: the share mint and the asset account
+    /// that its program derives.
+    pub fn of(state: &Address, mint: &Address) -> Self {
+        Self {
+            state: *state,
+            share_mint: Address::find_program_address(
+                &[crate::price::SHARES_SEED, state.as_ref()],
+                &TOKENIZED_VAULT_PROGRAM,
+            )
+            .0,
+            assets: associated_token_account(state, mint),
+        }
+    }
 }
 
 /// The policy that a vault stores: its source hash, its standard rules and their values, and,
@@ -559,6 +656,112 @@ impl Vault {
         )
     }
 
+    /// The vault's share account of `share_mint`: the associated token account of the state.
+    pub fn share_account(&self, share_mint: &Address) -> Address {
+        associated_token_account(&self.state(), share_mint)
+    }
+
+    /// The agent's and the server's deposit into, or redeem from, the tokenized vault
+    /// `tokenized`: `op` is [`DEPOSIT`] or [`REDEEM`], `amount` the assets or the shares,
+    /// `min_out` the fewest shares or assets back, `conversion` the most that the conversion
+    /// may lose in asset units. Bound to the state's nonce, version and creation slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vault_op(
+        &self,
+        agent: &Address,
+        server: &Address,
+        tokenized: &Tokenized,
+        op: u8,
+        amount: u64,
+        min_out: u64,
+        conversion: u64,
+        bound: Bound,
+        expires_at: i64,
+    ) -> Instruction {
+        self.instruction(
+            &VaultInstruction::VaultOp {
+                op,
+                amount,
+                min_out,
+                conversion,
+                nonce: bound.nonce,
+                version: bound.version,
+                created_slot: bound.created_slot,
+                expires_at,
+            },
+            vec![
+                w(self.state()),
+                rs(*agent),
+                rs(*server),
+                r(self.mint),
+                w(self.token_account()),
+                w(tokenized.share_mint),
+                w(self.share_account(&tokenized.share_mint)),
+                r(TOKENIZED_VAULT_PROGRAM),
+                r(tokenized.state),
+                w(tokenized.assets),
+                r(TOKEN_PROGRAM),
+            ],
+        )
+    }
+
+    /// Open the vault's share account of `share_mint` if it is not open; `funder` pays its
+    /// deposit. The Associated Token Account program's idempotent creation.
+    pub fn open_share_account(&self, funder: &Address, share_mint: &Address) -> Instruction {
+        Instruction::new_with_bytes(
+            ASSOCIATED_TOKEN_PROGRAM,
+            &[1],
+            vec![
+                ws(*funder),
+                w(self.share_account(share_mint)),
+                r(self.state()),
+                r(*share_mint),
+                r(SYSTEM_PROGRAM),
+                r(TOKEN_PROGRAM),
+            ],
+        )
+    }
+
+    /// The owner's associated token account of `share_mint`: where the owner's share recovery
+    /// moves shares.
+    pub fn owner_share_account(&self, share_mint: &Address) -> Address {
+        associated_token_account(&self.owner, share_mint)
+    }
+
+    /// Open the owner's associated token account of `share_mint` if it is not open. The owner
+    /// pays its deposit.
+    pub fn open_owner_share_account(&self, share_mint: &Address) -> Instruction {
+        Instruction::new_with_bytes(
+            ASSOCIATED_TOKEN_PROGRAM,
+            &[1],
+            vec![
+                ws(self.owner),
+                w(self.owner_share_account(share_mint)),
+                r(self.owner),
+                r(*share_mint),
+                r(SYSTEM_PROGRAM),
+                r(TOKEN_PROGRAM),
+            ],
+        )
+    }
+
+    /// The owner moves `shares` of the vault's share account of `share_mint` to the owner's
+    /// associated token account of that mint. The program closes an emptied share account and
+    /// gives its lamports to the owner; it reads the owner's account only when shares move.
+    pub fn recover_shares(&self, share_mint: &Address, shares: u64) -> Instruction {
+        self.instruction(
+            &VaultInstruction::RecoverShares { shares },
+            vec![
+                w(self.state()),
+                ws(self.owner),
+                r(*share_mint),
+                w(self.share_account(share_mint)),
+                w(self.owner_share_account(share_mint)),
+                r(TOKEN_PROGRAM),
+            ],
+        )
+    }
+
     /// Replace the roles and the policy at the next version. The owner pays a larger state or
     /// is refunded a smaller one.
     pub fn update_policy(
@@ -580,6 +783,42 @@ impl Vault {
             },
             vec![w(self.state()), ws(self.owner), r(SYSTEM_PROGRAM)],
         )
+    }
+
+    /// The owner's recovery of every share of the vault's share account of `share_mint`, as one
+    /// transaction carries it before its memo: the owner's share account opened, at the owner's
+    /// cost, when `opens` (the wallet holds shares), then `RecoverShares` of the whole balance at
+    /// execution, which closes the emptied share account.
+    pub fn recover_shares_step(&self, share_mint: &Address, opens: bool) -> Vec<Instruction> {
+        let mut ixs = Vec::new();
+        if opens {
+            ixs.push(self.open_owner_share_account(share_mint));
+        }
+        ixs.push(self.recover_shares(share_mint, u64::MAX));
+        ixs
+    }
+
+    /// The owner's close at `version`, as one transaction carries it before its memo. A vault of a
+    /// program that runs vault operations first recovers every share of each tokenized vault of
+    /// `known`, in order, whatever the ledger holds when the step is prepared: the idempotent
+    /// creation of the wallet's share account and of the owner's, both at the owner's cost, then
+    /// `RecoverShares` of the whole balance at execution. An empty share account closes and its
+    /// deposit returns to the owner; the owner's share account stays, as the owner's own. Then the
+    /// owner's token account is opened if it is not, and the vault closes. A vault of an earlier
+    /// program has no shares, and its close has no recovery.
+    pub fn close_step(&self, version: u32, known: &[Address]) -> Vec<Instruction> {
+        let mut ixs = Vec::new();
+        if runs_vault_ops(&self.program) {
+            for state in known {
+                let share_mint = Tokenized::of(state, &self.mint).share_mint;
+                ixs.push(self.open_share_account(&self.owner, &share_mint));
+                ixs.push(self.open_owner_share_account(&share_mint));
+                ixs.push(self.recover_shares(&share_mint, u64::MAX));
+            }
+        }
+        ixs.push(self.open_owner_token_account());
+        ixs.push(self.close(version));
+        ixs
     }
 
     /// Move the balance to the owner, close the token account and the state at the next
@@ -1177,6 +1416,112 @@ mod tests {
                 version: 1
             }
         );
+    }
+
+    #[test]
+    fn a_vault_operation_and_a_share_recovery_name_their_accounts_in_the_documented_order() {
+        let v = vault();
+        let tokenized = Tokenized::of(&key(20), &v.mint);
+        assert_eq!(
+            tokenized.assets,
+            associated_token_account(&key(20), &v.mint)
+        );
+        let op = v.vault_op(
+            &key(12),
+            &key(13),
+            &tokenized,
+            DEPOSIT,
+            5,
+            4,
+            1,
+            Bound {
+                nonce: 1,
+                version: 2,
+                created_slot: 3,
+            },
+            100,
+        );
+        let order: Vec<_> = op
+            .accounts
+            .iter()
+            .map(|m| (m.pubkey, m.is_writable, m.is_signer))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (v.state(), true, false),
+                (key(12), false, true),
+                (key(13), false, true),
+                (v.mint, false, false),
+                (v.token_account(), true, false),
+                (tokenized.share_mint, true, false),
+                (v.share_account(&tokenized.share_mint), true, false),
+                (TOKENIZED_VAULT_PROGRAM, false, false),
+                (key(20), false, false),
+                (tokenized.assets, true, false),
+                (TOKEN_PROGRAM, false, false),
+            ]
+        );
+        assert_eq!(
+            VaultInstruction::try_from_slice(&op.data).unwrap(),
+            VaultInstruction::VaultOp {
+                op: DEPOSIT,
+                amount: 5,
+                min_out: 4,
+                conversion: 1,
+                nonce: 1,
+                version: 2,
+                created_slot: 3,
+                expires_at: 100,
+            }
+        );
+        let recover = v.recover_shares(&tokenized.share_mint, 7);
+        let order: Vec<_> = recover
+            .accounts
+            .iter()
+            .map(|m| (m.pubkey, m.is_writable, m.is_signer))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (v.state(), true, false),
+                (v.owner, true, true),
+                (tokenized.share_mint, false, false),
+                (v.share_account(&tokenized.share_mint), true, false),
+                (v.owner_share_account(&tokenized.share_mint), true, false),
+                (TOKEN_PROGRAM, false, false),
+            ]
+        );
+        assert_eq!(
+            TOKENIZED_VAULT_PROGRAM.to_string(),
+            crate::networks::TEST_VAULT_DEVNET
+        );
+        // The close recovers the shares of each known vault first; a wallet of the earlier
+        // program has none to recover.
+        let known = [key(20), key(21)];
+        let close = v.close_step(4, &known);
+        assert_eq!(close.len(), 3 * known.len() + 2);
+        for (i, state) in known.iter().enumerate() {
+            let shares = Tokenized::of(state, &v.mint).share_mint;
+            assert_eq!(close[3 * i], v.open_share_account(&v.owner, &shares));
+            assert_eq!(close[3 * i + 1], v.open_owner_share_account(&shares));
+            assert_eq!(close[3 * i + 2], v.recover_shares(&shares, u64::MAX));
+        }
+        assert_eq!(close[close.len() - 1], v.close(4));
+        let earlier = Vault {
+            program: DEVNET_EARLIER_PROGRAM,
+            ..v
+        };
+        assert_eq!(
+            earlier.close_step(4, &known),
+            [earlier.open_owner_token_account(), earlier.close(4)]
+        );
+        assert!(runs_vault_ops(&DEVNET_PROGRAM) && !runs_vault_ops(&DEVNET_EARLIER_PROGRAM));
+        assert_eq!(
+            digest_of(crate::networks::DEVNET, &DEVNET_EARLIER_PROGRAM).unwrap(),
+            DEVNET_EARLIER_PROGRAM_SHA256
+        );
+        assert!(digest_of(crate::networks::DEVNET, &TOKENIZED_VAULT_PROGRAM).is_err());
     }
 
     #[test]

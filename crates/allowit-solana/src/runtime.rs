@@ -12,9 +12,9 @@ use crate::config::{self, Route, WalletConfig, hex32};
 use crate::native::{Address, OwnerStep, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, Wallet, fee};
 use crate::owner::{Account, Ledger, Status as Seen};
 use crate::packets::{
-    self, CodeDoc, CodeStep, OwnerDoc, OwnerSignedDoc, PACKETS, PreparedDoc, ReceiptDoc, Request,
-    SignedDoc, SignedPacket, SnapshotDoc, Transfer, check_request, decode, message_hash, packet,
-    payment_message, request_hash,
+    self, CodeDoc, CodeStep, OpKind, OwnerDoc, OwnerSignedDoc, PACKETS, PreparedDoc, ReceiptDoc,
+    Received, Request, SignedDoc, SignedPacket, SnapshotDoc, Transfer, VaultOp, check_request,
+    decode, message_hash, packet, payment_message, request_hash,
 };
 use crate::payment::{self, Finalized, Receipts};
 use allowit_core::vendor::{
@@ -26,8 +26,8 @@ use allowit_core::vendor::{
         Accounting, Action, Evaluator, ExpenseBound, FeeCeiling, Installation,
         OWNER_TRANSACTION_EXPIRED, ObservedAuthorization, OperationOutcome, OwnerAction,
         OwnerPacket, OwnerSigned, PacketProvider as _, Prepared, Receipt, RequestPacket, Resources,
-        SendingAccounts, Settlement, Signature, Signed, Signer, Snapshot, Status, Terms, Validity,
-        owner::Configuration,
+        SendingAccounts, Settlement, Signature, Signed, Signer, Snapshot, Status, Terms, Usage,
+        Validity, owner::Configuration,
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -39,6 +39,8 @@ use std::sync::Arc;
 mod owner_pass;
 
 type Retain<'a, T> = Box<dyn FnOnce(&T) -> Result<()> + 'a>;
+/// An account's balance of a mint before and after a transaction, as its receipt states it.
+type BalanceChange<'a> = &'a dyn Fn(&Address, &Address) -> Option<(u64, u64)>;
 
 /// The longest life of a prepared payment or owner step, in seconds: one blockhash.
 pub const MAX_VALIDITY_SECS: u64 = 60;
@@ -447,44 +449,54 @@ impl Runtime {
         }
         let signatures = usize::from(wire[0]);
         let message = &wire[1 + 64 * signatures..];
+        let mut received = None;
         let moved = match transfer {
             Some((wallet, config, request)) if !finalized.failed => {
                 let keys = payment::account_keys(message)?;
-                // A vault payment credits the associated token account of the payee it names.
-                let recipient: Address = match config.route {
-                    Route::Native => request
-                        .recipient
-                        .parse()
-                        .map_err(|_| differs("the recipient"))?,
-                    Route::Vault => Self::vault_destination(config, &request.recipient)
-                        .map_err(|_| differs("the recipient"))?,
-                };
-                let change = |account: &Address| {
+                let change_of = |account: &Address, mint: &Address| {
                     let index = keys.iter().position(|key| key == account)?;
                     finalized
                         .balances
                         .iter()
-                        .find(|balance| balance.index == index && balance.mint == wallet.mint)
+                        .find(|balance| balance.index == index && balance.mint == *mint)
                         .map(|balance| (balance.before, balance.after))
                 };
-                let (before, after) = change(&config.token_account()?)
-                    .ok_or_else(|| differs("the wallet's balance"))?;
-                let debit = before
-                    .checked_sub(after)
-                    .ok_or_else(|| differs("the wallet's balance"))?;
-                let (before, after) =
-                    change(&recipient).ok_or_else(|| differs("the recipient's balance"))?;
-                let credit = after
-                    .checked_sub(before)
-                    .ok_or_else(|| differs("the recipient's balance"))?;
-                if debit != request.units || credit != request.units {
-                    return Err(differs("the amount that moved"));
+                if let Some(operation) = &request.operation {
+                    let (moved, back) =
+                        Self::vault_op_effects(config, request, operation, &change_of)
+                            .map_err(differs)?;
+                    received = Some(back);
+                    Some(moved)
+                } else {
+                    // A vault payment credits the associated token account of the payee it names.
+                    let recipient: Address = match config.route {
+                        Route::Native => request
+                            .recipient
+                            .parse()
+                            .map_err(|_| differs("the recipient"))?,
+                        Route::Vault => Self::vault_destination(config, &request.recipient)
+                            .map_err(|_| differs("the recipient"))?,
+                    };
+                    let change = |account: &Address| change_of(account, &wallet.mint);
+                    let (before, after) = change(&config.token_account()?)
+                        .ok_or_else(|| differs("the wallet's balance"))?;
+                    let debit = before
+                        .checked_sub(after)
+                        .ok_or_else(|| differs("the wallet's balance"))?;
+                    let (before, after) =
+                        change(&recipient).ok_or_else(|| differs("the recipient's balance"))?;
+                    let credit = after
+                        .checked_sub(before)
+                        .ok_or_else(|| differs("the recipient's balance"))?;
+                    if debit != request.units || credit != request.units {
+                        return Err(differs("the amount that moved"));
+                    }
+                    Some(Transfer {
+                        mint: config.mint.clone(),
+                        recipient: request.recipient.clone(),
+                        units: debit,
+                    })
                 }
-                Some(Transfer {
-                    mint: config.mint.clone(),
-                    recipient: request.recipient.clone(),
-                    units: debit,
-                })
             }
             _ => None,
         };
@@ -499,6 +511,112 @@ impl Runtime {
             fee_lamports: finalized.fee,
             transfer: moved,
             wire: STANDARD.encode(wire),
+            received,
+        })
+    }
+
+    /// What a vault operation that succeeded moved, from the change of each token account of
+    /// the wallet (`change` gives an account's balance before and after for a mint): exactly
+    /// `units` out of the wallet, the assets of a deposit or the shares of a redeem, and at
+    /// least the minimum back. Anything else is a ledger that differs from the operation.
+    fn vault_op_effects(
+        config: &WalletConfig,
+        request: &Request,
+        operation: &VaultOp,
+        change: BalanceChange<'_>,
+    ) -> std::result::Result<(Transfer, Received), &'static str> {
+        let vault = config
+            .vault()
+            .ok()
+            .flatten()
+            .ok_or("a Native wallet makes no vault operation")?;
+        let (out, back) = packets::op_tokens(config, request).map_err(|_| "the vault")?;
+        let back = back.ok_or("the vault")?;
+        let account = |mint: &Address| {
+            if *mint == vault.mint {
+                vault.token_account()
+            } else {
+                vault.share_account(mint)
+            }
+        };
+        let (before, after) = change(&account(&out), &out).ok_or("the wallet's balance")?;
+        let debit = before.checked_sub(after).ok_or("the wallet's balance")?;
+        // A redeem's or a deposit's credit account may be opened by the transaction itself: no
+        // balance before it is none.
+        let (before, after) = change(&account(&back), &back).ok_or("what the vault gave back")?;
+        let credit = after
+            .checked_sub(before)
+            .ok_or("what the vault gave back")?;
+        if debit != request.units || credit < operation.min_out {
+            return Err("the amount that moved");
+        }
+        Ok((
+            Transfer {
+                mint: out.to_string(),
+                recipient: request.recipient.clone(),
+                units: debit,
+            },
+            Received {
+                operation: operation.kind,
+                mint: back.to_string(),
+                units: credit,
+            },
+        ))
+    }
+
+    /// The vault operation of `action` on a vault of `config`, as a request carries it: the
+    /// tokenized vault, the amount and the operation. `None` for a transfer.
+    fn vault_op_of(action: &Action) -> Result<Option<(String, u64, VaultOp)>> {
+        let positive = |value: i128, what: &str| -> Result<u64> {
+            u64::try_from(value)
+                .ok()
+                .filter(|units| *units > 0)
+                .ok_or_else(|| Error::usage(format!("{what} is a positive count of base units")))
+        };
+        Ok(match action {
+            Action::Transfer { .. } => None,
+            Action::Deposit {
+                vault,
+                assets,
+                min_shares,
+            } => Some((
+                vault.clone(),
+                positive(*assets, "A deposit's assets")?,
+                VaultOp {
+                    kind: OpKind::Deposit,
+                    min_out: positive(*min_shares, "A deposit's least shares")?,
+                },
+            )),
+            Action::Redeem {
+                vault,
+                shares,
+                min_assets,
+            } => Some((
+                vault.clone(),
+                positive(*shares, "A redeem's shares")?,
+                VaultOp {
+                    kind: OpKind::Redeem,
+                    min_out: positive(*min_assets, "A redeem's least assets")?,
+                },
+            )),
+        })
+    }
+
+    /// What a vault operation of `request` adds to its wallet's figures, as the vault counts
+    /// it: Core's amount of the operation (a deposit's assets, a redeem's least assets), no gas,
+    /// since the server's key pays the fee, and the conversion that the payment binds as spent.
+    /// `None` for a transfer, whose debit the server counts.
+    pub(crate) fn vault_op_usage(doc: &PreparedDoc) -> Option<Usage> {
+        let operation = doc.request.operation.as_ref()?;
+        let conversion = doc.vault.as_ref().map_or(0, |binding| binding.conversion);
+        Some(Usage {
+            amount_units: i128::from(match operation.kind {
+                OpKind::Deposit => doc.request.units,
+                OpKind::Redeem => operation.min_out,
+            }),
+            gas_units: 0,
+            spent_units: i128::from(conversion),
+            unpriced: false,
         })
     }
 
@@ -702,24 +820,39 @@ impl RuntimeProvider for Runtime {
         accounting: Option<&Accounting>,
     ) -> Result<RequestPacket> {
         let (config, wallet) = self.config(i)?;
-        let Action::Transfer {
-            recipient,
-            units: amount,
-        } = a
-        else {
-            return Err(unsupported("makes transfers only"));
+        let request = match Self::vault_op_of(&a)? {
+            Some(_) if config.route == Route::Native => {
+                return Err(unsupported("makes transfers only"));
+            }
+            Some((vault, amount, operation)) => Request {
+                policy_instance: config.policy_instance,
+                nonce: id,
+                recipient: vault,
+                units: amount,
+                operation: Some(operation),
+            },
+            None => {
+                let Action::Transfer {
+                    recipient,
+                    units: amount,
+                } = a
+                else {
+                    unreachable!("a vault operation is above");
+                };
+                Request {
+                    policy_instance: config.policy_instance,
+                    nonce: id,
+                    recipient,
+                    units: units(amount)?,
+                    operation: None,
+                }
+            }
         };
         if self.observed(&config, &wallet, accounting)?.paused {
             return Err(Error::usage(
                 "The owner stopped this wallet: its delegate is not approved",
             ));
         }
-        let request = Request {
-            policy_instance: config.policy_instance,
-            nonce: id,
-            recipient,
-            units: units(amount)?,
-        };
         // The message is built once here, so a request that cannot become a payment is refused.
         check_request(&wallet, &config, &request)?;
         Ok(RequestPacket(packet(self.network, &request)?))
@@ -755,10 +888,29 @@ impl RuntimeProvider for Runtime {
         }
         // The policy evaluates the recipient that the request names, with no ledger read: a
         // Native wallet's is the token account that it credits, a vault's the payee's wallet
-        // address, the owner of the destination that the vault's rules read.
-        Ok(Action::Transfer {
-            recipient: request.recipient,
-            units: i128::from(request.units),
+        // address, the owner of the destination that the vault's rules read. A deposit's or a
+        // redeem's is the tokenized vault's state.
+        Ok(match request.operation {
+            None => Action::Transfer {
+                recipient: request.recipient,
+                units: i128::from(request.units),
+            },
+            Some(VaultOp {
+                kind: OpKind::Deposit,
+                min_out,
+            }) => Action::Deposit {
+                vault: request.recipient,
+                assets: i128::from(request.units),
+                min_shares: i128::from(min_out),
+            },
+            Some(VaultOp {
+                kind: OpKind::Redeem,
+                min_out,
+            }) => Action::Redeem {
+                vault: request.recipient,
+                shares: i128::from(request.units),
+                min_assets: i128::from(min_out),
+            },
         })
     }
 
@@ -775,8 +927,21 @@ impl RuntimeProvider for Runtime {
         })
     }
 
-    fn redeemable(&self, _: &Installation, _: &str, _: i128) -> Result<i128> {
-        Err(unsupported("holds no vault shares"))
+    /// What `shares` of the tokenized vault `vault` redeem for now, in units of the wallet's
+    /// asset, as the vault's own preview computes them: rounded down. Only a contract wallet
+    /// holds shares, of a vault of the program that the vault program pins and of its asset.
+    fn redeemable(&self, i: &Installation, vault: &str, shares: i128) -> Result<i128> {
+        let (config, _) = self.config(i)?;
+        if config.route == Route::Native {
+            return Err(unsupported("holds no vault shares"));
+        }
+        let shares = u64::try_from(shares)
+            .map_err(|_| Error::usage("Shares are a count of base units that fits 64 bits"))?;
+        let tokenized = self.tokenized_vault(&config, vault)?;
+        tokenized
+            .preview_redeem(shares)
+            .map(i128::from)
+            .ok_or_else(|| Error::usage("The redeem's value is out of range"))
     }
 
     fn finish<'a>(
@@ -813,7 +978,10 @@ impl RuntimeProvider for Runtime {
         }
         day_end(v.now)?;
         if config.route == Route::Vault {
-            return self.vault_prepare(&config, request, a, v);
+            return self.vault_prepare(&config, request, t, a, v);
+        }
+        if request.operation.is_some() {
+            return Err(unsupported("makes transfers only"));
         }
         let snapshot = self.observed(&config, &wallet, a)?;
         if snapshot.paused {
@@ -1092,11 +1260,37 @@ impl RuntimeProvider for Runtime {
                 "The signed packet carries another operation than the prepared one",
             ));
         }
-        let accounting = accounting.ok_or_else(|| {
-            Error::config("A Native wallet requires the server's own account of its usage")
-        })?;
+        // A vault refuses a replay by itself (its own nonce in its state): the server keeps no
+        // nonce of it, and Core asks for no next nonce. A Native wallet's server keeps one.
+        let next_nonce = if doc.prepared.vault.is_some() {
+            None
+        } else {
+            let accounting = accounting.ok_or_else(|| {
+                Error::config("A Native wallet requires the server's own account of its usage")
+            })?;
+            Some(accounting.nonce)
+        };
         let receipt: ReceiptDoc = decode(&r.0)?;
         let executed = !receipt.failed;
+        let next_nonce = next_nonce.map(|nonce| nonce + u64::from(executed));
+        // A vault operation counts its conversion as spent, not its debit, and no gas: the
+        // server's key pays its fee, which the rail states as the host's own.
+        if let Some(usage) = Self::vault_op_usage(&doc.prepared) {
+            return Ok(Settlement {
+                transaction: doc.validate()?.to_vec(),
+                outcome: if executed {
+                    OperationOutcome::Executed
+                } else {
+                    OperationOutcome::Failed
+                },
+                usage: executed.then_some(usage),
+                fee_units: 0,
+                counted_gas: None,
+                next_nonce,
+                gas_carry: carry,
+                host_fee_units: Some(u128::from(receipt.fee_lamports)),
+            });
+        }
         Ok(Settlement {
             transaction: doc.validate()?.to_vec(),
             outcome: if executed {
@@ -1109,12 +1303,23 @@ impl RuntimeProvider for Runtime {
             usage: None,
             fee_units: 0,
             counted_gas: None,
-            next_nonce: Some(accounting.nonce + u64::from(executed)),
+            next_nonce,
             gas_carry: carry,
             // The fee that the ledger debited from the server's key, also for a failed payment:
             // the caller charges it to the request, apart from the wallet's limits.
             host_fee_units: Some(u128::from(receipt.fee_lamports)),
         })
+    }
+
+    /// A vault operation's usage: its conversion as spent and no gas. A transfer's is the
+    /// server's own count of its debit.
+    fn usage(&self, p: &Prepared) -> Result<Option<Usage>> {
+        let doc: PreparedDoc = decode(&p.0)?;
+        doc.validate()?;
+        if doc.config.network != self.network {
+            return Err(Error::config("The payment belongs to another network"));
+        }
+        Ok(Self::vault_op_usage(&doc))
     }
 
     fn expense(
@@ -1124,6 +1329,34 @@ impl RuntimeProvider for Runtime {
         ceiling: &FeeCeiling,
     ) -> Result<ExpenseBound> {
         let (config, _) = self.config(i)?;
+        if let Some((vault, amount, operation)) = Self::vault_op_of(action)? {
+            if config.route == Route::Native {
+                return Err(unsupported("makes transfers only"));
+            }
+            if !config
+                .vault()?
+                .is_some_and(|vault| crate::vault::runs_vault_ops(&vault.program))
+            {
+                return Err(crate::vault::vault_ops_refused());
+            }
+            if ceiling.max_fee_units < u128::from(fee(2, packets::VAULT_OP_BUDGET))
+                || ceiling.max_fee_units > u128::from(config.max_fee_lamports)
+            {
+                return Err(Error::usage(
+                    "The fee ceiling is outside what this wallet's payments can be signed with",
+                ));
+            }
+            let conversion = self.vault_op_conversion(&config, &vault, amount, &operation)?;
+            // The server's key pays the fee of a vault operation: the wallet counts no gas.
+            return Ok(ExpenseBound {
+                gas_units: 0,
+                conversion_units: i128::from(conversion),
+                spent_units: i128::from(conversion),
+                max_fee_units: ceiling.max_fee_units,
+                observed_height: ceiling.observed_height,
+                day: ceiling.day,
+            });
+        }
         let Action::Transfer { units: amount, .. } = action else {
             return Err(unsupported("makes transfers only"));
         };

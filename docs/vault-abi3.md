@@ -36,6 +36,30 @@ params: the values of those rules, encoded as in section "Params".
 6 Close { version }                   Signer: owner. Moves the balance to an owner's token account, closes the token
                                       account and the state; every lamport returns to the owner. Refused in the
                                       slot of the state's creation (below).
+7 VaultOp { op u8, amount u64, min_out u64, conversion u64, nonce u64, version u32, created_slot u64, expires_at i64 }
+  Signers: agent and server. Operation: `op` 1 deposits `amount` of the wallet's asset into the tokenized vault
+  and takes at least `min_out` shares; `op` 2 redeems `amount` shares and takes at least `min_out` of the asset.
+  `conversion` is the most that the conversion may lose, in asset units, and the wallet counts it as spent.
+  The wallet holds the shares in the associated token account of the state for the share mint.
+  Refuses: paused; version, nonce or created_slot not equal to the state; now >= expires_at;
+  expires_at > now + 600; amount or min_out 0; a deposit's conversion above its amount; a tokenized vault
+  program other than the one that the program pins; a tokenized vault state of another program, layout,
+  asset or share mint; amount above the asset or share balance; another `op`; a Custom wallet
+  (UnsupportedOperation: a check program reads a transfer's facts only).
+  Simple: one call, `conversion` to the spent figures, the deposit's amount or the redeem's `min_out` to the
+  day's total. Standard: Core's preflight for each stored rule with the facts of Core's operation: recipient
+  the tokenized vault state, amount the deposit's assets or the redeem's `min_out`, token_in and amount_in
+  what leaves the wallet, token_out the share mint (deposit) or the asset (redeem), min_out, spent_units
+  `conversion`, gas 0. Then the figures and the nonce move, and the program calls the tokenized vault's
+  Deposit or Redeem, signed by the PDA. After the call it checks the balances: exactly `amount` out of the
+  wallet, at least `min_out` in, and a loss against the tokenized vault's own PreviewRedeem (of the minted
+  shares for a deposit, of the redeemed shares before the redeem) of at most `conversion`. Any of these
+  refuses with PolicyDenied.
+8 RecoverShares { shares u64 }        Signer: owner. Moves `shares` of the wallet's share account of a share mint
+                                      to a token account of that mint that the owner owns, and closes the share
+                                      account when it is empty; its lamports go to the owner. Reads the
+                                      destination only when `shares` is not zero. Refuses the wallet's own mint.
+                                      `shares` = u64::MAX moves the whole balance at execution.
 Owner instructions never call the check program. Agent and server never act alone.
 
 ## What the program does not bind, and how the rail's transactions bind it
@@ -65,12 +89,19 @@ Owner instructions never call the check program. Agent and server never act alon
 | SetPause | state (w), owner (s) |
 | Stop, Recover, Close | state (w), owner (w, s), mint, vault token account (w), the owner's token account (w), SPL Token |
 | UpdatePolicy | state (w), owner (w, s), System |
+| VaultOp | state (w), agent (s), server (s), mint, vault token account (w), share mint (w), the vault's share account (w), tokenized vault program, tokenized vault state, its asset account (w), SPL Token |
+| RecoverShares | state (w), owner (w, s), share mint, the vault's share account (w), the owner's share account (w), SPL Token |
 
 ## Programs that the vault calls
 Each call goes to the program that the vault pins, and to no account that the caller names:
 - SPL Token (`TokenkegQ…`) on every transfer and close: Execute, Stop, Recover and Close check it before they read
   a token account. A mint or token account owned by another program is refused.
 - System and Associated Token at Initialize; System at UpdatePolicy.
+- The tokenized vault program that the program pins (`TOKENIZED_VAULT_PROGRAM`: the Devnet test vault
+  `EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H`, `programs/test-vault`) at VaultOp: its Deposit (tag 2), its
+  Redeem (tag 3) and its PreviewRedeem (tag 6). The vault reads the state's layout (`alwtvlt` and version 1,
+  148 bytes, the asset mint at byte 44, the share mint at byte 76) before the call. Another tokenized vault
+  program is another deployment of this program.
 - The check program of a Custom wallet: the key in the state, which must be executable. The vault passes it the
   state PDA (read-only, signed) and the wallet's check state, and no token account or program, so the check
   program cannot move the wallet's tokens.
@@ -246,12 +277,12 @@ overflow or an unsupported operation keeps its own code. A Custom check program 
 | 6 | Paused | The wallet is paused |
 | 7 | Expired | `expires_at` has passed, or is more than 600 seconds ahead |
 | 8 | InvalidAmount | An amount of zero |
-| 9 | InvalidRecipient | A destination of another mint, the vault's own token account, or an owner step to another owner |
+| 9 | InvalidRecipient | A destination of another mint, the vault's own token account, an owner step to another owner, or a tokenized vault state of another program, layout or asset |
 | 11 | Overflow | An arithmetic overflow (Core `Overflow`) |
 | 14 | InsufficientFunds | The amount is above the token account's balance |
 | 16 | UnsupportedOperation | An operation that the wallet does not run (Core `Unsupported`) |
 | 17 | InvalidInvocation | The accounts do not fit the instruction |
-| 18 | PolicyDenied | A standard rule denied the request (every other Core error) |
+| 18 | PolicyDenied | A standard rule denied the request (every other Core error), or a vault operation moved another amount, gave less than its minimum or lost more than its conversion bound |
 
 The runtime's own errors stay as they are: `MissingRequiredSignature`, `IncorrectProgramId` (another System,
 Associated Token or check program) and `InvalidInstructionData`.
@@ -276,21 +307,67 @@ gives other bytes. The Mollusk tests read the programs from `SBF_OUT_DIR`, else 
 request.
 
 ## Devnet deployment
-Deployed immutable (upgrade authority none) on 2026-11-25 from commit `a58bf18`:
+Deployed immutable (upgrade authority none) on 2026-12-08 from commit `305a5e3`, with VaultOp and RecoverShares:
 
 | Item | Value |
 | --- | --- |
 | Network | `solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1` (Devnet) |
-| Program ID | `4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc` |
-| ProgramData | `BrYLVC3kz3Yr2wG9LAQwQnCT8iJqP9WvwekLDWgtkoVC` |
-| Deployed in slot | 526234170, transaction `34r37DMSY66bdUQpMw6YoUe2nkthsuqnyp73NYmjAqZUAV5o4vD1MyZFTiaHEEgGdjPEbvL98RHx8kES5ujvHjvC` |
-| ELF | 190,032 bytes, SHA-256 `4d3dd61dad875131f39329c94e7e3165ac487be5c2322a40e82a4f1461eeea7b` |
-| Build | `scripts/build-sbf.sh` (section "Build") gives these bytes. The deployed file came from the same command outside the image, on Ubuntu 24.04 with cargo-build-sbf 4.5.0 and platform tools v1.57, and has the same SHA-256 |
+| Program ID | [`49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC`](https://explorer.solana.com/address/49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC?cluster=devnet) |
+| ProgramData | `7Rogp7R8YcYZMsxpj1g5z3FRhXEhs7FaPY3gpCNuhhm` |
+| Deployed in slot | 530604792, transaction [`3GbiaeLG…sexHV`](https://explorer.solana.com/tx/3GbiaeLGzh2cd9JkcS8mqdcbQyx3PFZQa3UAtQ6Mk7Z4cgDgq9GjqWBVQJnw18WQ1hyaXWwRwQM4rF7VRexsexHV?cluster=devnet) |
+| ELF | 210,800 bytes, SHA-256 `23e538ce9cb13da0aadadc3cfe920196bd8f742a0349d0d566a84186791b57e1` |
+| Build | `scripts/build-sbf.sh` (section "Build") in the pinned image gives these bytes; the deployed file is that build |
 
 `solana program dump` of the program ID gives the same SHA-256. To check the deployment, run
 `scripts/build-sbf.sh` on the commit and compare the printed SHA-256 with the one above. A change to the program
 is a new deployment under a new program ID.
 
+The earlier program `4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc` (2026-11-25, commit `a58bf18`, SHA-256
+`4d3dd61d…ea7b`) runs transfers only; the rail no longer creates wallets of it. Its wallets keep working: a wallet
+document names its program by its address, which is the state that one of the two programs derives for the owner
+and the instance (the new program is tried first), and its code hash is that program's. Their payments and owner
+steps are those of ABI 3 without instructions 7 and 8: the rail refuses a deposit, a redeem and a share recovery on
+them before anything is signed, and their close recovers no shares. The check program of a Custom wallet accepts a
+vault state of the new program.
+
 ## Operations
-ABI 3 runs transfers. Deposit and redeem in a tokenized vault, which scenarios 4 to 6 need, come with the Devnet
-test vault (plan task T13), as typed operations with their own checked effects, not as a general call.
+ABI 3 runs transfers (Execute) and, for a Simple or Standard wallet, a deposit into and a redeem from the Devnet
+test vault (VaultOp), as typed operations with their own checked effects, not as a general call. A Custom wallet
+and a Native wallet make transfers only.
+
+The rail's deposit or redeem is one transaction that the server pays and that the agent and the server sign: the
+compute budget, for a deposit the Associated Token Account program's idempotent creation of the wallet's share
+account (the server funds it), VaultOp, and the memo of the operation id. The request names the tokenized vault's
+state as its recipient, the assets of a deposit or the shares of a redeem as its units, and the operation with its
+minimum. The server's expense bound gives the conversion bound: a deposit's assets less what its least shares
+redeem for now, down to zero; a redeem's value now less its least assets, down to zero. The rail refuses a redeem
+of shares that the vault cannot value. The wallet counts the conversion bound as spent and no gas, since the
+server's key pays the fee.
+
+The owner's close of a wallet of the new program is the same transaction whatever the ledger holds when it is
+prepared. For each vault that the rail knows on the network (`networks::test_vault_states`), in order: the Associated
+Token Account program's idempotent creation of the wallet's share account and of the owner's share account, both
+paid by the owner, then RecoverShares of the whole balance at execution (`shares` = u64::MAX). Then the idempotent
+creation of the owner's token account, Close and the memo. A first deposit that lands after the close was prepared
+is recovered too. An empty share account of the wallet is closed by RecoverShares and its deposit returns to the
+owner; the owner's share account stays, as the owner's own. On Devnet the rail lists the three test vaults of the
+admin `FEEfPYaQ31HwrcAdoDtXg9SUVpMTbT7JotQDSkYivwuA`, in this order: `devnet-usdc`
+`523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM`, `devnet-usdc-b` `6F2a6aqKjhDdDCwxqHdvsxz3gm1DDBF7EnGGRZqt7RJS` and
+`devnet-usdc-c` `FffGEDRw6kdT4WZbWR2nDcmr7yiZPFUCK52868UwfMPD`. The close with all three is 929 bytes signed, within
+the 1,232 bytes of a packet; a ledger test builds, signs and runs it. The owner recovers the shares of another vault of the same program
+with a step of its own (`recover_shares`) before the close. A share account that a close leaves behind stays the
+associated account of the state's address, which the owner's key and instance id fix: the owner who creates the
+wallet again with the same instance id holds that account again and recovers its shares.
+
+Limits, before Mainnet:
+- The loss bound reads the tokenized vault's own preview. The Devnet test vault prices a share at what its admin
+  sets and does not hold reserves for every share, so a share that it values can still fail to redeem. A product
+  vault needs a program whose preview a redeem honors, and a new deployment of this program that pins it.
+- An agent that reads no ledger itself takes the server's receipt after it checks it against the signed
+  transaction, as for a transfer: the receipt's credit is the server's word until the agent reads the ledger.
+- A deposit is admitted into any vault state of the pinned test vault program, while a close recovers the shares
+  of the vaults that the rail lists (`networks::test_vault_states`). The owner recovers the shares of another
+  vault with its standalone step (`recover_shares`) before the close; shares of that vault that land after that
+  step stay in the wallet's share account, which the owner holds again by creating the wallet again with the same
+  instance id, and then recovers. A complete close reads every token account of the state
+  (`getTokenAccountsByOwner`) and stops deposits while a close is pending.

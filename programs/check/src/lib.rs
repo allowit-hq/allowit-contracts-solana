@@ -84,7 +84,7 @@ const CUSTOM: u8 = 3;
 const SYSTEM_PROGRAM: Pubkey = Pubkey::new_from_array([0; 32]);
 const VAULT_SEED: &[u8] = b"allowit-vault-v3";
 const TEST_VAULT: Pubkey = Pubkey::new_from_array([10; 32]);
-const DEVNET_VAULT: Pubkey = Pubkey::from_str_const("4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc");
+const DEVNET_VAULT: Pubkey = Pubkey::from_str_const("49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC");
 const POLICY_DENIED: u32 = 3001;
 
 /// The on-chain part of the owner's policy source, as Core derives it. The build of a wallet

@@ -9,7 +9,7 @@ use crate::client::{Client, HttpBackend, Record};
 use crate::config::{Route, WalletConfig, source_hash};
 use crate::networks::{self, DEVNET, USDC_DEVNET};
 use crate::owner_runtime::OWNER_RUNTIME;
-use crate::packets::{self, PACKETS};
+use crate::packets::{self, OpKind, PACKETS, VaultOp};
 use crate::rpc::Rpc;
 use crate::runtime::{Bundle, Consent, Runtime, consent_message, consent_payload};
 use crate::server::HOOKS;
@@ -104,9 +104,15 @@ static TEST_SUPPORT: TestSupport = TestSupport {
             Feature::KeysFund,
             "the Devnet faucet is closed to RPC requests",
         ),
-        (Feature::Swap, "a Native wallet makes transfers only"),
-        (Feature::Deposit, "a Native wallet makes transfers only"),
-        (Feature::Redeem, "a Native wallet makes transfers only"),
+        (Feature::Swap, "the rail prices and makes no swap"),
+        (
+            Feature::Deposit,
+            "the shared tests' wallet is a Native wallet, which makes transfers only; a Simple or Standard wallet deposits (ledger tests)",
+        ),
+        (
+            Feature::Redeem,
+            "the shared tests' wallet is a Native wallet, which makes transfers only; a Simple or Standard wallet redeems (ledger tests)",
+        ),
         (Feature::Deploy, "a Native wallet has no code to deploy"),
         (
             Feature::Fund,
@@ -297,12 +303,13 @@ impl RailPlugin for Plugin {
     }
     /// What a host may ask of this rail: every verb that its client workflow serves. A Native
     /// wallet has no code, so `policy deploy` is not one; the Devnet faucet takes no RPC
-    /// request, so `keys fund` is not one either.
+    /// request, so `keys fund` is not one either. A transfer is every wallet's; a deposit and a
+    /// redeem are a Simple or Standard wallet's, and a Native or Custom wallet refuses them.
     fn capabilities(&self, _: &str) -> Capabilities {
         Capabilities {
             curve: keys::KEY_TYPE,
             address_is_key: true,
-            operations: &["transfer"],
+            operations: &["transfer", "deposit", "redeem"],
             build_only: false,
             verbs: VERBS,
         }
@@ -523,13 +530,126 @@ fn bundle(profile: &Profile) -> Result<&Bundle> {
         .ok_or_else(|| Error::config("Public profile belongs to another selected rail"))
 }
 
+/// What a host request asks for: its recipient, its amount in base units and, for a deposit or
+/// a redeem, the vault operation. A transfer and a deposit spend the wallet's own token; a
+/// redeem spends vault shares, INTEGER base units. A deposit's minimum is shares, INTEGER base
+/// units; a redeem's is the wallet's token. Only a Simple or Standard wallet deposits or redeems.
+fn operation(bundle: &Bundle, request: &Request) -> Result<(String, u64, Option<VaultOp>)> {
+    use allowit_core::vendor::input::asset::Asset;
+    use allowit_core::vendor::kinds::WalletKind;
+    let kind = match request.op.as_str() {
+        "transfer" => return transfer(bundle, request).map(|(to, units)| (to, units, None)),
+        "deposit" => OpKind::Deposit,
+        "redeem" => OpKind::Redeem,
+        op => {
+            return Err(Error::unsupported(format!(
+                "exec --op {op} is not available on Solana"
+            )));
+        }
+    };
+    let config = &bundle.config;
+    match config.kind() {
+        WalletKind::Simple | WalletKind::Standard => {}
+        WalletKind::Custom => {
+            return Err(Error::unsupported(format!(
+                "A Custom wallet's check program reads transfers only: a {} needs a Simple or Standard wallet",
+                kind.name()
+            )));
+        }
+        _ => {
+            return Err(Error::unsupported(format!(
+                "A Native wallet of the Solana rail makes transfers only: a {} needs a Simple or Standard wallet",
+                kind.name()
+            )));
+        }
+    }
+    if request.args.is_some() {
+        return Err(Error::usage("--args applies to custom operations"));
+    }
+    if request.paid_service.is_some() {
+        return Err(Error::usage("Only a transfer pays a seller's challenge"));
+    }
+    if request
+        .wallet
+        .as_deref()
+        .is_some_and(|wallet| wallet != config.wallet)
+    {
+        return Err(Error::usage(
+            "The request names another wallet than the profile's",
+        ));
+    }
+    let minimum = request.token_out.as_ref().ok_or_else(|| {
+        Error::usage(match kind {
+            OpKind::Deposit => {
+                "A deposit needs --token-out MIN_SHARES, the fewest vault shares to receive"
+            }
+            OpKind::Redeem => {
+                "A redeem needs --token-out ASSET:MIN, the least of the wallet's token to receive"
+            }
+        })
+    })?;
+    let shares = |amount: &Amount| -> Result<u64> {
+        if amount.asset != Asset::Installed || amount.decimals.is_some() {
+            return Err(Error::usage(format!(
+                "{} is not a share amount; vault shares are INTEGER base units",
+                amount.text
+            )));
+        }
+        positive_units(amount)
+    };
+    let (units, min_out) = match kind {
+        OpKind::Deposit => (own_units(config, &request.amount)?, shares(minimum)?),
+        OpKind::Redeem => (shares(&request.amount)?, own_units(config, minimum)?),
+    };
+    if min_out == 0 {
+        return Err(Error::usage(format!(
+            "A {} needs a positive --token-out minimum",
+            kind.name()
+        )));
+    }
+    Ok((request.to.clone(), units, Some(VaultOp { kind, min_out })))
+}
+
+/// The base units of `amount` when it names the wallet's own token: an INTEGER of base units,
+/// or the token by its code or mint with its decimals.
+fn own_units(config: &WalletConfig, amount: &Amount) -> Result<u64> {
+    use allowit_core::vendor::input::asset::Asset;
+    let own = match &amount.asset {
+        Asset::Installed => true,
+        Asset::Token { code, issuer } => {
+            *code == config.asset_symbol && issuer.as_deref().is_none_or(|mint| mint == config.mint)
+        }
+        Asset::Contract(mint) => *mint == config.mint,
+        Asset::Native { .. } => false,
+    };
+    if !own
+        || amount
+            .decimals
+            .is_some_and(|decimals| decimals != config.decimals)
+    {
+        return Err(Error::usage(format!(
+            "This wallet holds {} only; {} names another asset",
+            config.asset_symbol, amount.text
+        )));
+    }
+    u64::try_from(amount.units()).map_err(|_| Error::usage("The amount is out of range"))
+}
+
+/// The base units of `amount`, positive and within 64 bits.
+fn positive_units(amount: &Amount) -> Result<u64> {
+    u64::try_from(amount.units())
+        .ok()
+        .filter(|units| *units > 0)
+        .ok_or_else(|| Error::usage("The amount is out of range"))
+}
+
 /// The transfer that a host request asks for: its recipient and its amount in base units of
 /// the wallet's own token.
 fn transfer(bundle: &Bundle, request: &Request) -> Result<(String, u64)> {
     use allowit_core::vendor::input::asset::Asset;
     if request.op != "transfer" || request.token_out.is_some() || request.args.is_some() {
         return Err(Error::unsupported(
-            "A wallet of the Solana rail makes plain transfers only",
+            "A transfer of the Solana rail takes no --token-out and no --args",
         ));
     }
     if request.paid_service.is_some() {
@@ -647,7 +767,9 @@ impl RecoveryBinding for Retained {
 }
 
 impl ExecutionProvider for Execution {
-    /// What the rail can execute at all: a transfer to a token account, without extra args.
+    /// What the rail can execute at all, from the operation's flags alone: a transfer to an
+    /// address without extra args or minimum; a deposit or a redeem with a tokenized vault's
+    /// state, a positive minimum and no args. Which wallet may run it is the profile's to say.
     fn check(
         &self,
         network: &str,
@@ -657,20 +779,44 @@ impl ExecutionProvider for Execution {
         args: bool,
     ) -> Result<()> {
         networks::network(network)?;
-        if op != "transfer" {
-            return Err(Error::unsupported(
-                "A Native wallet of the Solana rail makes transfers only",
-            ));
+        if args {
+            return Err(Error::usage("--args applies to custom operations"));
         }
-        if args || minimum.is_some() {
-            return Err(Error::usage(
-                "A transfer takes no arguments and no minimum output",
-            ));
+        match (op, minimum) {
+            ("transfer", None) => {}
+            ("transfer", Some(_)) => {
+                return Err(Error::usage(
+                    "--token-out applies to deposit and redeem, not transfer",
+                ));
+            }
+            ("deposit", None) => {
+                return Err(Error::usage(
+                    "A deposit needs --token-out MIN_SHARES, the fewest vault shares to receive",
+                ));
+            }
+            ("redeem", None) => {
+                return Err(Error::usage(
+                    "A redeem needs --token-out ASSET:MIN, the least of the wallet's token to receive",
+                ));
+            }
+            ("deposit" | "redeem", Some(min)) if min.units() == 0 => {
+                return Err(Error::usage(format!(
+                    "A {op} needs a positive --token-out minimum"
+                )));
+            }
+            ("deposit" | "redeem", Some(_)) => {}
+            (op, _) => {
+                return Err(Error::unsupported(format!(
+                    "exec --op {op} is not available on Solana"
+                )));
+            }
         }
         if !any_address(to) {
-            return Err(Error::usage(
-                "The recipient is not a Solana token account address",
-            ));
+            return Err(Error::usage(if op == "transfer" {
+                "The recipient is not a Solana address"
+            } else {
+                "The vault is not a Solana address: name the state of a tokenized vault"
+            }));
         }
         Ok(())
     }
@@ -683,8 +829,8 @@ impl ExecutionProvider for Execution {
         request: &Request,
     ) -> Result<Value> {
         let bundle = bundle(profile)?;
-        let (recipient, units) = transfer(bundle, request)?;
-        let input = crate::agent::request(bundle, &request.request_id, &recipient, units)?;
+        let (recipient, units, op) = operation(bundle, request)?;
+        let input = crate::agent::operation(bundle, &request.request_id, &recipient, units, op)?;
         Ok(json!({"requestId": request.request_id, "input": input}))
     }
     fn execute(
@@ -696,8 +842,8 @@ impl ExecutionProvider for Execution {
         request: &Request,
     ) -> Result<Outcome> {
         with_client(&profile, signer, store, rpc.as_deref(), |client, bundle| {
-            let (recipient, units) = transfer(bundle, request)?;
-            client.execute(&request.request_id, &recipient, units, request.wait)
+            let (recipient, units, op) = operation(bundle, request)?;
+            client.execute_operation(&request.request_id, &recipient, units, op, request.wait)
         })
     }
     fn status(
@@ -770,8 +916,10 @@ impl ExecutionProvider for Execution {
             ));
         }
         if let Some(request) = request {
-            let (recipient, units) = transfer(&record.profile, request)?;
-            if crate::agent::request(&record.profile, id, &recipient, units)? != record.request {
+            let (recipient, units, op) = operation(&record.profile, request)?;
+            if crate::agent::operation(&record.profile, id, &recipient, units, op)?
+                != record.request
+            {
                 return Err(Error::usage(
                     "Original request ID already binds different input",
                 ));
@@ -1008,7 +1156,10 @@ mod tests {
             "USDC"
         );
         assert!(PLUGIN.native_asset("solana:devnet").is_err());
-        assert_eq!(PLUGIN.capabilities(DEVNET).operations, ["transfer"]);
+        assert_eq!(
+            PLUGIN.capabilities(DEVNET).operations,
+            ["transfer", "deposit", "redeem"]
+        );
         // Every verb of the owner's and the agent's workflow but the two that a Native wallet on
         // Devnet cannot serve.
         let verbs = PLUGIN.capabilities(DEVNET).verbs;
@@ -1276,6 +1427,127 @@ mod tests {
             &ask(units(Asset::Installed, 1)),
         );
         assert!(refused.err().unwrap().message.contains("authority"));
+    }
+
+    /// `exec --op deposit --to VAULT --amount ASSET:N --token-out MIN` and `--op redeem --amount
+    /// SHARES --token-out ASSET:MIN`: the flags alone, then what a wallet's profile takes.
+    #[test]
+    fn a_deposit_and_a_redeem_take_their_amounts_in_the_wallets_token_and_in_shares() {
+        use allowit_core::vendor::{input::asset::Asset, runtime::Tier};
+        let vault = solana_address::Address::new_from_array([20; 32]).to_string();
+        let usdc = |quantity: u128| Amount {
+            asset: Asset::Token {
+                code: "USDC".into(),
+                issuer: None,
+            },
+            quantity,
+            decimals: Some(6),
+            text: format!("USDC:{quantity}"),
+        };
+        let shares = |quantity: u128| units(Asset::Installed, quantity);
+        let check = |op: &str, to: &str, minimum: Option<&Amount>, args: bool| {
+            PLUGIN.execution().check(DEVNET, op, to, minimum, args)
+        };
+        check("deposit", &vault, Some(&shares(5)), false).unwrap();
+        check("redeem", &vault, Some(&usdc(5)), false).unwrap();
+        for (op, minimum, args) in [
+            ("deposit", None, false),
+            ("redeem", None, false),
+            ("deposit", Some(shares(0)), false),
+            ("redeem", Some(usdc(0)), false),
+            ("deposit", Some(shares(5)), true),
+            ("transfer", Some(usdc(5)), false),
+            ("swap", Some(usdc(5)), false),
+        ] {
+            assert!(check(op, &vault, minimum.as_ref(), args).is_err(), "{op}");
+        }
+        assert!(check("deposit", "not an address", Some(&shares(5)), false).is_err());
+
+        let ask_op = |op: &str, amount: Amount, minimum: Option<Amount>| Request {
+            op: op.into(),
+            to: vault.clone(),
+            token_out: minimum,
+            ..ask(amount)
+        };
+        let mut bundle = fixture_bundle();
+        for tier in [Tier::Simple, Tier::Standard] {
+            bundle.config = crate::config::tests::vault_sample(tier);
+            let (to, amount, op) = operation(
+                &bundle,
+                &ask_op("deposit", usdc(2_000_000), Some(shares(1_900_000))),
+            )
+            .unwrap();
+            assert_eq!((to.as_str(), amount), (vault.as_str(), 2_000_000));
+            assert_eq!(
+                op,
+                Some(VaultOp {
+                    kind: OpKind::Deposit,
+                    min_out: 1_900_000
+                })
+            );
+            let (_, amount, op) = operation(
+                &bundle,
+                &ask_op("redeem", shares(1_000_000), Some(usdc(900_000))),
+            )
+            .unwrap();
+            assert_eq!(amount, 1_000_000);
+            assert_eq!(
+                op,
+                Some(VaultOp {
+                    kind: OpKind::Redeem,
+                    min_out: 900_000
+                })
+            );
+            // A redeem's minimum without an asset is base units of the wallet's token.
+            assert_eq!(
+                operation(&bundle, &ask_op("redeem", shares(1), Some(shares(9))))
+                    .unwrap()
+                    .2,
+                Some(VaultOp {
+                    kind: OpKind::Redeem,
+                    min_out: 9
+                })
+            );
+            // Shares are INTEGER base units, the minimum of a redeem is the wallet's token, and
+            // a minimum is positive.
+            for refused in [
+                ask_op("deposit", usdc(1), Some(usdc(1))),
+                ask_op("deposit", usdc(1), None),
+                ask_op("deposit", usdc(1), Some(shares(0))),
+                ask_op(
+                    "deposit",
+                    units(Asset::Native { code: "SOL".into() }, 1),
+                    Some(shares(1)),
+                ),
+                ask_op("redeem", usdc(1), Some(usdc(1))),
+                ask_op("redeem", shares(0), Some(usdc(1))),
+                ask_op("redeem", shares(1), Some(usdc(0))),
+                ask_op("redeem", shares(u128::from(u64::MAX) + 1), Some(usdc(1))),
+            ] {
+                assert!(
+                    operation(&bundle, &refused).is_err(),
+                    "{tier:?} {}",
+                    refused.op
+                );
+            }
+            let mut with_args = ask_op("deposit", usdc(1), Some(shares(1)));
+            with_args.args = Some(json!({}));
+            assert!(operation(&bundle, &with_args).is_err());
+        }
+        // A Native or a Custom wallet makes transfers only.
+        for tier in [None, Some(Tier::Custom)] {
+            let mut bundle = fixture_bundle();
+            if let Some(tier) = tier {
+                bundle.config = crate::config::tests::vault_sample(tier);
+            }
+            let refused =
+                operation(&bundle, &ask_op("deposit", usdc(1), Some(shares(1)))).unwrap_err();
+            assert!(
+                refused.message.contains("transfers only"),
+                "{}",
+                refused.message
+            );
+        }
     }
 
     /// A key as a host's wallet signer.

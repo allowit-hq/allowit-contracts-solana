@@ -6,6 +6,20 @@ pub const SIMPLE: u8 = 1;
 pub const STANDARD: u8 = 2;
 pub const CUSTOM: u8 = 3;
 pub const DECIMALS: u8 = 6;
+/// The operation byte of a [`VaultInstruction::VaultOp`]: a deposit of the wallet's asset.
+pub const DEPOSIT: u8 = 1;
+/// The operation byte of a [`VaultInstruction::VaultOp`]: a redeem of the wallet's shares.
+pub const REDEEM: u8 = 2;
+/// The tokenized vault program that a vault operation may call: the Devnet test vault of the
+/// rail (`programs/test-vault`, plan task T13). A product vault is another program, and so
+/// another deployment of this program.
+pub const TOKENIZED_VAULT_PROGRAM: &str = "EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H";
+/// The layout of a tokenized vault's state that this program reads: its first bytes, its size,
+/// and where the asset mint and the share mint are.
+pub const TOKENIZED_VAULT_TAG: [u8; 8] = *b"alwtvlt\x01";
+pub const TOKENIZED_VAULT_LEN: usize = 148;
+pub const TOKENIZED_VAULT_ASSET_MINT: usize = 44;
+pub const TOKENIZED_VAULT_SHARE_MINT: usize = 76;
 
 #[derive(BorshDeserialize, BorshSerialize, Clone, Debug, Eq, PartialEq)]
 pub enum Operations {
@@ -108,6 +122,30 @@ pub enum VaultInstruction {
     },
     /// State, owner, mint, vault ATA, owner's destination, Token.
     Close { version: u32 },
+    /// The agent's deposit into, or redeem from, a tokenized vault ([`DEPOSIT`], [`REDEEM`]).
+    /// `amount` is the assets of a deposit or the shares of a redeem; `min_out` the fewest
+    /// shares or assets that the operation must give; `conversion` the most that the
+    /// conversion may lose, in asset units, which the wallet counts as spent.
+    /// State, agent, server, mint, vault ATA, share mint, the vault's share account (the
+    /// associated token account of the state for the share mint), tokenized vault program,
+    /// tokenized vault state, its asset account, Token.
+    VaultOp {
+        op: u8,
+        amount: u64,
+        min_out: u64,
+        conversion: u64,
+        nonce: u64,
+        version: u32,
+        created_slot: u64,
+        expires_at: i64,
+    },
+    /// The owner moves `shares` of the vault's share account to a share account that the owner
+    /// owns; an emptied share account is closed and its lamports go to the owner. The program
+    /// reads the destination only when `shares` is not zero. `u64::MAX` moves the whole
+    /// balance at execution.
+    /// State, owner (w, s), share mint, the vault's share account (w), owner's destination (w),
+    /// Token.
+    RecoverShares { shares: u64 },
 }
 
 /// Vault error codes, all below 100: Allowit's wallet error codes, the same on every rail. A

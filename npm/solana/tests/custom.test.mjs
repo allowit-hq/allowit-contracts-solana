@@ -272,3 +272,48 @@ test('a step is signed only for the code and the wallet that the network holds',
   // A node that cannot be read.
   await assert.rejects(refusal(2, new Proxy({}, {get: () => new Error('away')})));
 });
+
+test('a Custom wallet of the earlier program keeps its steps with that program, and the two programs do not mix', async () => {
+  const earlier = custom.earlier, program = vault.earlier.program;
+  assert.equal(checkStateOf(earlier.wallet, custom.checkProgram), earlier.checkState);
+  assert.equal(checkStagingOf(earlier.wallet, custom.checkProgram), earlier.staging);
+  const readEarlier = message => read(message, earlier.wallet);
+  const [update, stage] = earlier.steps.map(made => readEarlier(made.message));
+  assert.equal(update.step.kind, 'update_params');
+  assert.equal(update.program, program);
+  assert.equal(stage.step.kind, 'stage_values');
+  earlier.steps.forEach((made, at) => {
+    const facts = readEarlier(made.message);
+    assert.equal(base64(messageBytes(customStepMessage(facts, facts.step, vault.tag, v.blockhash))), made.message, made.action);
+  });
+  // The earlier wallet's update is no step of the current wallet, and the current wallet's update is none of the
+  // earlier one: each names its own state.
+  assert.equal(read(earlier.steps[0].message), null);
+  assert.equal(readEarlier(custom.steps[6].message), null);
+  // The current program's update for the earlier wallet's state reads, but the network's state of that wallet is the
+  // earlier program's: it is refused before signing, as the current program would refuse it after the fee.
+  const swapped = customStepMessage({...update, program: vault.program}, update.step, vault.tag, v.blockhash);
+  const forged = readEarlier(base64(messageBytes(swapped)));
+  assert.equal(forged.program, vault.program);
+  const stateOf = owner => {
+    const data = new Uint8Array(240);
+    data.set([3, 255, 3, 0, 4, 0, 0, 0]);
+    [v.owner, v.agent, v.server, v.mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
+    data.set(Uint8Array.from({length: 8}, (_, i) => Number(0x0102_0304_0506n >> BigInt(8 * i) & 0xffn)), 168);
+    data.set(address(custom.checkProgram), 208);
+    return {value: {lamports: 2_000_000, owner, data: [base64(data), 'base64']}};
+  };
+  // The check program on the network, immutable, with the reviewed code.
+  const loaderAccount = data => ({value: {lamports: 2_000_000, owner: UPGRADEABLE_LOADER, data: [base64(data), 'base64']}});
+  const dataAt = programAddress([address(custom.checkProgram)], UPGRADEABLE_LOADER).address;
+  const held = {[custom.checkProgram]: loaderAccount(concat(u32(2), address(dataAt))),
+    [dataAt]: loaderAccount(concat(u32(3), new Uint8Array(8), [0], new Uint8Array(32), code))};
+  const ledger = owner => node({getAccountInfo: ([at]) => at === earlier.wallet ? stateOf(owner) : held[at] ?? {value: null}});
+  assert.match(await customStepRefusal(v.network, forged, installation, reviewed, 'update_params', ledger(program)), /does not exist/);
+  // The earlier wallet's own update gets past the vault's state to the check program's own checks.
+  assert.doesNotMatch(await customStepRefusal(v.network, update, installation, reviewed, 'update_params', ledger(program)) ?? '', /does not exist/);
+  // Only the program of new wallets creates one.
+  const creation = facts(1);
+  const old = customStepMessage({...creation, program, wallet: earlier.wallet}, creation.step, vault.tag, v.blockhash);
+  assert.equal(readEarlier(base64(messageBytes(old))), null);
+});
