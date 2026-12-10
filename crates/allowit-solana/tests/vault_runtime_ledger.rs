@@ -1541,16 +1541,17 @@ fn the_stored_values_of_a_custom_wallet_are_checked_before_an_owner_signs() {
     assert_eq!(payee[9..12], [4, 1, 0]);
     assert_eq!(payee[12..14], [3, USDC_DEVNET.len() as u8]);
     assert_eq!(&payee[14..], USDC_DEVNET.as_bytes());
-    // An address that is no Solana address, and a key that no map of Core holds.
-    assert!(
-        stored(
-            "payees",
-            list(vec![address(
-                "GA2C5RFPE6GCKMY3US5PAB6UZLKIGSPIUKSLRB6Q723BM2OARMDUYEJ5"
-            )])
-        )
-        .is_err()
-    );
+    // A text that is no Solana address: the mint's text with one more character, with a
+    // character that base58 does not have, and the empty text. And a key that no map of Core
+    // holds.
+    let longer = format!("{USDC_DEVNET}1");
+    let outside = format!("0{}", &USDC_DEVNET[1..]);
+    for text in [longer.as_str(), outside.as_str(), ""] {
+        assert!(
+            stored("payees", list(vec![address(text)])).is_err(),
+            "{text:?}"
+        );
+    }
     assert!(stored("no key", AllowitValue::Int(1)).is_err());
 }
 
