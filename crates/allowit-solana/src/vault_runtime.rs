@@ -784,6 +784,17 @@ impl Runtime {
                     "The reviewed code is not the vault program that the installation names",
                 ));
             }
+            // The code of a rules plan is the plan itself: it must be the plan of the
+            // installation's source, which the owner then writes with the values. Every plan maps
+            // to the same program, so the program's identity alone does not name it.
+            if wasm.starts_with(crate::custom_build::PLAN_CODE)
+                && crate::custom_build::plan_code(&config.policy_source)?.as_deref()
+                    != Some(wasm.as_slice())
+            {
+                return Err(Error::usage(
+                    "The reviewed code is the rules plan of another policy than the installation's",
+                ));
+            }
             if *fee_asset_units != 0 {
                 return Err(Error::usage(
                     "A vault repays no network fee: the server pays its payments' fees",
@@ -872,20 +883,26 @@ impl Runtime {
             OwnerAction::Recover {
                 units: None,
                 recipient: None,
-            } => (
-                "close",
-                // A wallet of the shared rules program closes its check state first: its deposit
-                // returns to the owner with the vault's own. The program reads the owner from the
-                // vault's state, which the vault's close removes.
-                match vault.rules {
-                    Some(_) => vec![
-                        vault.open_owner_token_account(),
-                        vault.close_check_values(held.state.created_slot),
-                        vault.close(next),
-                    ],
-                    None => vec![vault.open_owner_token_account(), vault.close(next)],
-                },
-            ),
+            } => {
+                // A wallet of the shared rules program closes its check state first: its
+                // deposit returns to the owner with the vault's own. The program reads the owner
+                // from the vault's state, which the vault's close removes, and closes the check
+                // state only of a paused wallet: the same transaction pauses the wallet first
+                // when it is not paused, and the vault's close is then one version later.
+                let mut ixs = vec![vault.open_owner_token_account()];
+                let mut version = next;
+                if vault.rules.is_some() {
+                    if !held.state.paused {
+                        ixs.push(vault.set_pause(true, version));
+                        version = version
+                            .checked_add(1)
+                            .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
+                    }
+                    ixs.push(vault.close_check_values(held.state.created_slot));
+                }
+                ixs.push(vault.close(version));
+                ("close", ixs)
+            }
             OwnerAction::Recover { .. } => {
                 return Err(Error::usage("A withdrawal names its recipient"));
             }

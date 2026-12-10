@@ -318,7 +318,7 @@ fn vectors() -> Value {
     ];
     // The owner's steps of a custom-policy wallet of the shared rules program: the creation, which
     // deploys nothing, the write of the plan with the values, and the close, which closes the check
-    // state first.
+    // state first: of a paused wallet, and of one that the close pauses first.
     let shared = Vault {
         rules: Some(vault::RULES_DEVNET),
         ..held
@@ -386,6 +386,15 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                 shared.open_owner_token_account(),
                 shared.close_check_values(CREATED),
                 shared.close(4),
+            ],
+        ),
+        step(
+            "close",
+            vec![
+                shared.open_owner_token_account(),
+                shared.set_pause(true, 4),
+                shared.close_check_values(CREATED),
+                shared.close(5),
             ],
         ),
     ];

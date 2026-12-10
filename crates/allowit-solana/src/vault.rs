@@ -64,6 +64,13 @@ pub const RULES_DEVNET: Address = address!("35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXH
 /// The SHA-256 of the shared rules program's code on Solana Devnet (`4d2301e9…20b4`, 120,440
 /// bytes, built by `scripts/build-sbf.sh`): an installation that names it as its module digest
 /// is a wallet of the shared rules program ([`Vault::rules`]).
+///
+/// That deployment is the build of an earlier revision of `programs/check`. It does not yet
+/// hold a write to the bounds of this revision (a plan of at most 768 bytes whose keys the
+/// values hold, kept for the wallet's life; a check state of at most 2,048 bytes; a close only
+/// of a paused wallet): the rail and the browser package hold their own steps to them. A build
+/// of this revision is another code, which the next deployment puts at an address of its own;
+/// this address and this hash change with it.
 pub const RULES_DEVNET_SHA256: [u8; 32] = [
     0x4d, 0x23, 0x01, 0xe9, 0x16, 0x88, 0xf2, 0x61, 0x6e, 0xd1, 0x9c, 0xdc, 0x94, 0x69, 0xaf, 0x75,
     0x03, 0x85, 0x46, 0x50, 0xa6, 0xd8, 0x5e, 0x8a, 0x95, 0xc6, 0xec, 0x59, 0x91, 0x6e, 0x20, 0xb4,
@@ -405,6 +412,9 @@ impl Vault {
     /// close comes before the vault's own close, in the same transaction. A wallet's check is
     /// refused after it, until the owner writes values again. `created` is the slot of the
     /// vault's creation: the close never reaches a wallet created again at the address.
+    /// The program takes the close only while the vault is paused: a write after it starts the
+    /// check state again, and the vault's resume moves its version, so no payment that was
+    /// signed before the close runs with what is written after it.
     pub fn close_check_values(&self, created: u64) -> Instruction {
         let mut data = vec![CLOSE_CHECK_VALUES];
         data.extend_from_slice(&created.to_le_bytes());

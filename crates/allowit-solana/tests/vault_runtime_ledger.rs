@@ -243,7 +243,13 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
     // A Custom vault's code is its check program: the shared rules program when the
     // installation names its code, and otherwise one at the address of its owner and instance.
     let file = deployed(CHECK.get());
-    let digest: [u8; 32] = Sha256::digest(std::fs::read(&file).unwrap()).into();
+    // The shared rules program is the one whose code the rail names for the network. The ledger
+    // of a test runs this tree's build at the network's address, and states that code for it,
+    // as the network does from a deployment on: the tests then hold for any build of the tree.
+    let digest: [u8; 32] = match CHECK.get() {
+        "allowit_rules.so" => vault::RULES_DEVNET_SHA256,
+        _ => Sha256::digest(std::fs::read(&file).unwrap()).into(),
+    };
     if tier == Tier::Custom {
         config.module_digest = digest;
     }
@@ -3776,6 +3782,30 @@ fn a_custom_policy_wallet_of_a_rules_plan_pays_through_the_shared_rules_program(
         error.message
     );
 
+    // The code of the creation is the plan of the installation's source: the plan of another
+    // source maps to the same program, and is refused.
+    let other = PLAN_SOURCE.replace("<= 10_000", "<= 9_000");
+    let refused = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Create {
+                wasm: allowit_solana::custom_build::plan_code(&other)
+                    .unwrap()
+                    .unwrap(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap_err();
+    assert!(
+        refused.message.contains("another policy"),
+        "{}",
+        refused.message
+    );
+
     // The creation's next transaction writes the plan and the values: the owner's client takes
     // exactly the write that it builds from its own installation.
     let step = f
@@ -3817,6 +3847,28 @@ fn a_custom_policy_wallet_of_a_rules_plan_pays_through_the_shared_rules_program(
     assert_eq!(&stored[2..2 + encoded.len()], &encoded[..]);
     assert!(f.runtime.resources(&i).unwrap().wallet_present);
 
+    // The program keeps the plan for the wallet's life: the owner writes the same plan with its
+    // values again, and no other plan; and no values that lack a key that the plan reads.
+    let created = f.state().created_slot;
+    let values = vault::check_values(&f.config.params).unwrap();
+    let write = |blob: &[u8]| {
+        try_send(
+            &f.chain,
+            &[f.vault.set_check_values(created, blob)],
+            &f.owner,
+        )
+    };
+    let shorter =
+        allowit_solana::custom_plan::values_blob(&plan[..plan.len() - 1], &values).unwrap();
+    assert!(!write(&shorter));
+    let mut fewer = f.config.params.clone();
+    fewer.remove("deny_below");
+    let lacking =
+        allowit_solana::custom_plan::values_blob(&plan, &vault::check_values(&fewer).unwrap())
+            .unwrap();
+    assert!(!write(&lacking));
+    assert!(write(&f.config.check_values().unwrap()));
+
     let pay = |i: &Installation, nonce, units: u64| {
         let (_, signed) = f.signed(i, nonce, units * TOKEN);
         f.runtime.broadcast(&signed, NOW).unwrap();
@@ -3849,8 +3901,14 @@ fn a_custom_policy_wallet_of_a_rules_plan_pays_through_the_shared_rules_program(
     assert!(!try_send(&f.chain, &[by_server], &f.server));
     // The vault takes no close in the slot of its creation.
     f.chain.0.lock().unwrap().svm.warp_to_slot(510);
-    let before = lamports(&address(&f.owner));
-    send(
+    // The program closes the check state only of a paused wallet: not alone, and not before the
+    // vault's own close.
+    assert!(!try_send(
+        &f.chain,
+        &[f.vault.close_check_values(created)],
+        &f.owner
+    ));
+    assert!(!try_send(
         &f.chain,
         &[
             f.vault.open_owner_token_account(),
@@ -3858,10 +3916,470 @@ fn a_custom_policy_wallet_of_a_rules_plan_pays_through_the_shared_rules_program(
             f.vault.close(f.state().version + 1),
         ],
         &f.owner,
-    );
+    ));
+    assert!(lamports(&f.vault.check_state()) == held && !f.state().paused);
+    // The rail's close pauses the wallet first, in the same transaction.
+    let before = lamports(&address(&f.owner));
+    let close = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Recover {
+                units: None,
+                recipient: None,
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(owner_step(&f, &close), Status::Confirmed);
     assert_eq!(lamports(&f.vault.check_state()), 0);
     assert_eq!(lamports(&f.vault.state()), 0);
     assert!(lamports(&address(&f.owner)) > before + held - 10_000);
+}
+
+/// The values of the wallet of [`PLAN_SOURCE`]: a payee that the sellers hold, three tokens a
+/// report, five a day, and the thresholds `deny_below` and 7,000.
+fn plan_params(
+    deny_below: AllowitValue,
+    payee: &Address,
+) -> BTreeMap<String, allowit_core::policy::PolicyValue> {
+    let int = |value: i128| AllowitValue::Int(value);
+    let list = |items: Vec<AllowitValue>| AllowitValue::List(items.into_iter().collect());
+    [
+        ("payment_limit", int(i128::from(5 * TOKEN))),
+        (
+            "operations",
+            list(vec![AllowitValue::Str(allowit_core::String::from(
+                "transfer",
+            ))]),
+        ),
+        ("daily_spending_limit", int(i128::from(5 * TOKEN))),
+        (
+            "sellers",
+            list(vec![AllowitValue::Addr(allowit_core::Address::new(
+                payee.to_string(),
+            ))]),
+        ),
+        ("report_limit", int(i128::from(3 * TOKEN))),
+        ("deny_below", deny_below),
+        ("allow_above", int(7_000)),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), allowit_core::policy::PolicyValue(value)))
+    .collect()
+}
+
+/// Send the signed payment `signed` and give the ledger's error of it, or `None` when it ran.
+fn ledger_error(f: &VaultFixture, signed: &Signed) -> Option<String> {
+    let ran = |f: &VaultFixture| -> Vec<[u8; 64]> {
+        f.chain
+            .0
+            .lock()
+            .unwrap()
+            .finalized
+            .keys()
+            .copied()
+            .collect()
+    };
+    let before = ran(f);
+    f.runtime.broadcast(signed, NOW).unwrap();
+    let id = ran(f)
+        .into_iter()
+        .find(|id| !before.contains(id))
+        .expect("the ledger took the payment");
+    let state = f.chain.0.lock().unwrap();
+    match state.svm.get_transaction(&Signature::from(id)).unwrap() {
+        Ok(_) => None,
+        Err(failed) => Some(format!("{:?}", failed.err)),
+    }
+}
+
+/// A plan is the wallet's code. Within one life of the wallet it changes only when the owner
+/// closes the check state and writes it again, and the program closes the check state only of a
+/// paused wallet. So a payment that the agent and the server signed under one plan never runs
+/// under another: the wallet pays again only after a resume, which moves its version.
+#[test]
+fn a_payment_that_was_signed_under_one_plan_never_runs_under_another() {
+    CHECK.set("allowit_rules.so");
+    VALUES.set(false);
+    SOURCE.set(PLAN_SOURCE);
+    let mut f = custom_fixture(40 * TOKEN);
+    f.config.params = plan_params(AllowitValue::Int(3_000), &f.payee_owner);
+    f.config.validate().unwrap();
+    hold_values(&f.chain, &f.vault, &f.config);
+    let i = f.installed();
+    // Four tokens are over the plan's three a report: the wallet refuses this payment.
+    let (_, signed) = f.signed(&i, 1, 4 * TOKEN);
+    // The plan of the same policy without its limit of a report would let the payment through.
+    let looser = PLAN_SOURCE.replace(
+        "            allowit::payment_limit(ctx, &ctx.params[REPORT_LIMIT].ok())?;\n",
+        "",
+    );
+    let plan = allowit_solana::custom_plan::plan(&looser).unwrap().unwrap();
+    assert_ne!(
+        plan,
+        allowit_solana::custom_plan::plan(PLAN_SOURCE)
+            .unwrap()
+            .unwrap()
+    );
+    let other = allowit_solana::custom_plan::values_blob(
+        &plan,
+        &vault::check_values(&f.config.params).unwrap(),
+    )
+    .unwrap();
+    let created = f.state().created_slot;
+    let version = f.state().version;
+    // The owner's transactions of this test name the blockhash that the signed payment names:
+    // whether the ledger took `ixs`.
+    let sent = |ixs: &[Instruction]| {
+        let mut state = f.chain.0.lock().unwrap();
+        let message = Message::new_with_blockhash(
+            ixs,
+            Some(&address(&f.owner)),
+            &state.svm.latest_blockhash(),
+        );
+        let signature: [u8; 64] = f
+            .owner
+            .sign_bytes(&message.serialize())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        state
+            .svm
+            .send_transaction(Transaction {
+                signatures: vec![Signature::from(signature)],
+                message,
+            })
+            .is_ok()
+    };
+    // The owner cannot write it over the wallet's plan, nor close the check state of the wallet
+    // while it pays: a pause after the close, in the same transaction, is too late.
+    assert!(!sent(&[f.vault.set_check_values(created, &other)]));
+    assert!(!sent(&[
+        f.vault.close_check_values(created),
+        f.vault.set_pause(true, version + 1),
+    ]));
+    // Paused, the check state closes, and the next write starts it again with the other plan.
+    // A close for another creation of the wallet closes nothing.
+    assert!(sent(&[f.vault.set_pause(true, version + 1)]));
+    assert!(!sent(&[f.vault.close_check_values(created + 1)]));
+    assert!(sent(&[f.vault.close_check_values(created)]));
+    assert!(values_on_the_ledger(&f).is_none());
+    let deposit = f
+        .chain
+        .deposit((vault::CHECK_STATE_HEAD + other.len() + 4) as u64)
+        .unwrap();
+    assert!(sent(&[
+        allowit_solana::loader::transfer(&address(&f.owner), &f.vault.check_state(), deposit),
+        f.vault.set_check_values(created, &other),
+    ]));
+    assert_eq!(values_on_the_ledger(&f).unwrap(), other);
+    // The wallet pays nothing while it is paused, and its resume moves its version: the payment
+    // that was signed under the first plan is refused, where the other plan would have paid it.
+    assert!(sent(&[f.vault.set_pause(false, version + 2)]));
+    let state = f.state();
+    assert_eq!((state.version, state.paused), (version + 2, false));
+    assert!(ledger_error(&f, &signed).is_some());
+    assert_eq!(f.runtime.status(&signed).unwrap(), Status::Failed);
+    assert_eq!(f.balance(&f.payee), 0);
+}
+
+/// A stop of the plan is the stop of a compiled policy. The ledger gives one error for a false
+/// assertion and for a read of another type in the shared rules program, and the same one for a
+/// read of another type in a program that was compiled from a source: the program did not
+/// complete. A rule that refuses is another error in both: the program's denial.
+#[test]
+fn the_shared_rules_program_stops_as_a_compiled_policy_stops() {
+    let int = |value: i128| allowit_core::policy::PolicyValue(AllowitValue::Int(value));
+    let text = |text: &str| AllowitValue::Str(allowit_core::String::from(text));
+    // The ledger's error of a payment of `units` tokens from a wallet with these values.
+    let paid = |f: &mut VaultFixture,
+                params: BTreeMap<String, allowit_core::policy::PolicyValue>,
+                units: u64| {
+        f.config.params = params;
+        f.config.validate().unwrap();
+        hold_values(&f.chain, &f.vault, &f.config);
+        let i = f.installed();
+        ledger_error(f, &f.signed(&i, 1, units * TOKEN).1)
+    };
+
+    // A program of the wallet's own, compiled from the sample policy, which reads `payment_cap`
+    // as a number and refuses a payment over it.
+    let compiled = |cap: AllowitValue, units: u64| {
+        CHECK.set("authored_policy.so");
+        VALUES.set(false);
+        SOURCE.set(include_str!("../../../programs/check/policy/policy.rs"));
+        let mut f = custom_fixture(40 * TOKEN);
+        let params = BTreeMap::from([
+            ("payment_limit".to_string(), int(i128::from(5 * TOKEN))),
+            (
+                "daily_spending_limit".to_string(),
+                int(i128::from(5 * TOKEN)),
+            ),
+            ("daily_volume_limit".to_string(), int(i128::from(6 * TOKEN))),
+            (
+                "payment_cap".to_string(),
+                allowit_core::policy::PolicyValue(cap),
+            ),
+            ("day_payments".to_string(), int(3)),
+        ]);
+        paid(&mut f, params, units)
+    };
+    let cap = AllowitValue::Int(i128::from(3 * TOKEN));
+    assert_eq!(compiled(cap.clone(), 1), None);
+    let compiled_denial = compiled(cap, 4).expect("a payment over the cap");
+    let compiled_stop = compiled(text("three"), 1).expect("a cap that is no number");
+
+    // The shared rules program with the plan of a source.
+    let planned = |deny_below: AllowitValue, units: u64| {
+        CHECK.set("allowit_rules.so");
+        VALUES.set(false);
+        SOURCE.set(PLAN_SOURCE);
+        let mut f = custom_fixture(40 * TOKEN);
+        let params = plan_params(deny_below, &f.payee_owner);
+        paid(&mut f, params, units)
+    };
+    assert_eq!(planned(AllowitValue::Int(3_000), 1), None);
+    let denial = planned(AllowitValue::Int(3_000), 4).expect("a payment over the report limit");
+    let false_assertion = planned(AllowitValue::Int(8_000), 1).expect("thresholds out of order");
+    let mistyped = planned(text("low"), 1).expect("a threshold that is no number");
+    let out_of_range = planned(AllowitValue::Int(-1), 1).expect("a threshold below zero");
+
+    assert!(denial.contains("Custom(3001)"), "{denial}");
+    assert_eq!(denial, compiled_denial);
+    assert!(
+        compiled_stop.contains("ProgramFailedToComplete"),
+        "{compiled_stop}"
+    );
+    for stop in [false_assertion, mistyped, out_of_range] {
+        assert_eq!(stop, compiled_stop);
+    }
+}
+
+/// The shared rules program takes no write that the rail could not serve: a plan of at most
+/// 768 bytes, and values that make a check state of at most 2,048 bytes, which are staged only
+/// within that bound.
+#[test]
+fn the_shared_rules_program_holds_a_write_to_the_rails_bounds() {
+    use allowit_solana::custom_plan::{Step, encode, values_blob};
+    CHECK.set("allowit_rules.so");
+    VALUES.set(false);
+    SOURCE.set(PLAN_SOURCE);
+    let f = custom_fixture(TOKEN);
+    let created = f.state().created_slot;
+    let value = |value: AllowitValue| allowit_core::policy::PolicyValue(value);
+    let key = "k".repeat(32);
+    let rules = |count: usize| -> Vec<Step> {
+        (0..count)
+            .map(|_| Step::Rule {
+                rule: "payment_limit",
+                key: key.clone(),
+            })
+            .collect()
+    };
+    // The values: the param that the plan reads, and texts of `notes` bytes in all.
+    let values = |notes: usize| {
+        let mut params = BTreeMap::from([(key.clone(), value(AllowitValue::Int(5)))]);
+        for (at, len) in (0..notes).step_by(256).enumerate() {
+            let text = "n".repeat((notes - len).min(256));
+            params.insert(
+                format!("note_{at}"),
+                value(AllowitValue::Str(allowit_core::String::from(text.as_str()))),
+            );
+        }
+        vault::check_values(&params).unwrap()
+    };
+    // A transaction that funds the account at `at` for `len` bytes and then runs `write`.
+    let funded = |at: Address, len: usize, write: Instruction| {
+        let deposit = f.chain.deposit(len as u64).unwrap();
+        let held = account_on_the_ledger(&f, &at).map_or(0, |account| account.lamports);
+        let fund = allowit_solana::loader::transfer(
+            &address(&f.owner),
+            &at,
+            deposit.saturating_sub(held).max(1),
+        );
+        try_send(&f.chain, &[fund, write], &f.owner)
+    };
+    let written = |blob: &[u8]| {
+        funded(
+            f.vault.check_state(),
+            vault::CHECK_STATE_HEAD + blob.len() + 4,
+            f.vault.set_check_values(created, blob),
+        )
+    };
+    // A rule on a key of 32 bytes is 35 bytes: 21 of them and the plan's two first bytes are
+    // 737 bytes, and 22 are 772.
+    let (most, over) = (rules(21), rules(22));
+    assert_eq!(encode(&most).unwrap().len(), 737);
+    assert_eq!(encode(&over).unwrap().len(), 772);
+    assert!(!written(&values_blob(&over, &values(0)).unwrap()));
+    assert!(values_on_the_ledger(&f).is_none());
+    let short = values_blob(&most, &values(0)).unwrap();
+    assert!(written(&short));
+    assert_eq!(values_on_the_ledger(&f).unwrap(), short);
+
+    // A check state of 2,048 bytes: the head, the values, and the kept state's four bytes.
+    let room = vault::MAX_CHECK_STATE - vault::CHECK_STATE_HEAD - 4;
+    let sized = |len: usize| {
+        // The notes that make the blob `len` bytes: each is ten bytes beside its text.
+        let notes = len - short.len();
+        let texts = notes - 10 * notes.div_ceil(266);
+        let blob = values_blob(&most, &values(texts)).unwrap();
+        assert_eq!(blob.len(), len);
+        blob
+    };
+    let staged = |blob: &[u8], from: usize| {
+        let end = blob.len().min(from + vault::STAGED_PART);
+        funded(
+            f.vault.check_staging(),
+            vault::CHECK_STAGING_HEAD + blob.len(),
+            f.vault.stage_check_values(
+                created,
+                &vault::staging_id(blob),
+                blob.len() as u16,
+                from as u16,
+                &blob[from..end],
+            ),
+        )
+    };
+    // One byte more than the room is not staged.
+    assert!(!staged(&sized(room + 1), 0));
+    assert!(account_on_the_ledger(&f, &f.vault.check_staging()).is_none());
+    // Exactly the room is staged in three parts and committed: the check state is 2,048 bytes.
+    let full = sized(room);
+    for from in (0..full.len()).step_by(vault::STAGED_PART) {
+        assert!(staged(&full, from), "{from}");
+    }
+    assert!(funded(
+        f.vault.check_state(),
+        vault::MAX_CHECK_STATE,
+        f.vault
+            .commit_check_values(created, &vault::staging_id(&full)),
+    ));
+    assert_eq!(values_on_the_ledger(&f).unwrap(), full);
+    assert_eq!(
+        account_on_the_ledger(&f, &f.vault.check_state())
+            .unwrap()
+            .data
+            .len(),
+        vault::MAX_CHECK_STATE
+    );
+}
+
+/// A source whose plan is at the bounds of a plan: 32 steps and 63 of its 64 conditions, 36 of
+/// them reads of a param, in 760 of its 768 bytes.
+fn largest_plan_source() -> String {
+    let mut body = String::new();
+    for at in 0..4 {
+        body += &format!("    let limit_{at}: i128 = ctx.params[\"limit_{at}\"].ok();\n");
+    }
+    for at in 0..9 {
+        let (a, b, c) = (at % 4, (at + 1) % 4, (at + 2) % 4);
+        body += &format!("    assert!(limit_{a} <= limit_{b} && limit_{b} <= limit_{c});\n");
+    }
+    for _ in 0..19 {
+        body += "    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])?;\n";
+    }
+    format!(
+        "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {{\n{body}    Ok(())\n}}\n"
+    )
+}
+
+/// The heap of a program is 32 KiB, and a program frees nothing. The commit of the largest plan
+/// with values at Core's bounds (three lists four deep of 61 flags are 64 values each, and the
+/// params' size is at Core's limit) runs within it, and so does every payment after: the program
+/// decodes the plan and the values once, and checks the values where they are.
+#[test]
+fn the_largest_plan_and_values_run_within_the_heap_of_the_program() {
+    let source: &'static str = Box::leak(largest_plan_source().into_boxed_str());
+    CHECK.set("allowit_rules.so");
+    VALUES.set(false);
+    SOURCE.set(source);
+    let plan = allowit_solana::custom_plan::plan(source).unwrap().unwrap();
+    let stored = allowit_solana::custom_plan::encode(&plan).unwrap();
+    assert_eq!((plan.len(), stored.len()), (32, 760));
+
+    let mut f = custom_fixture(40 * TOKEN);
+    let value = |value: AllowitValue| allowit_core::policy::PolicyValue(value);
+    let mut params = BTreeMap::from([(
+        "payment_limit".to_string(),
+        value(AllowitValue::Int(i128::from(5 * TOKEN))),
+    )]);
+    for at in 0..4 {
+        params.insert(format!("limit_{at}"), value(AllowitValue::Int(7)));
+    }
+    for at in 0..3 {
+        let mut list = AllowitValue::List(vec![AllowitValue::Bool(true); 61].into_iter().collect());
+        for _ in 0..3 {
+            list = AllowitValue::List(vec![list].into_iter().collect());
+        }
+        params.insert(format!("flags_{at}"), value(list));
+    }
+    f.config.params = params.clone();
+    f.config.validate().unwrap();
+    // One number more is over Core's limit of the params' size.
+    params.insert("more".into(), value(AllowitValue::Int(1)));
+    assert!(vault::check_values(&params).is_err());
+
+    // The owner stages the plan and the values and commits them.
+    let blob = f.config.check_values().unwrap();
+    assert!(blob.len() > vault::STAGED_PART && blob.len() <= 2 * vault::STAGED_PART);
+    let created = f.state().created_slot;
+    let id = vault::staging_id(&blob);
+    let fund = |at: Address, len: usize| {
+        allowit_solana::loader::transfer(
+            &address(&f.owner),
+            &at,
+            f.chain.deposit(len as u64).unwrap(),
+        )
+    };
+    send(
+        &f.chain,
+        &[
+            fund(
+                f.vault.check_staging(),
+                vault::CHECK_STAGING_HEAD + blob.len(),
+            ),
+            f.vault.stage_check_values(
+                created,
+                &id,
+                blob.len() as u16,
+                0,
+                &blob[..vault::STAGED_PART],
+            ),
+        ],
+        &f.owner,
+    );
+    send(
+        &f.chain,
+        &[f.vault.stage_check_values(
+            created,
+            &id,
+            blob.len() as u16,
+            vault::STAGED_PART as u16,
+            &blob[vault::STAGED_PART..],
+        )],
+        &f.owner,
+    );
+    send(
+        &f.chain,
+        &[
+            fund(
+                f.vault.check_state(),
+                vault::CHECK_STATE_HEAD + blob.len() + 4,
+            ),
+            f.vault.commit_check_values(created, &id),
+        ],
+        &f.owner,
+    );
+    assert_eq!(values_on_the_ledger(&f).unwrap(), blob);
+
+    // Payments run the whole plan on those values.
+    let i = f.installed();
+    assert_eq!(ledger_error(&f, &f.signed(&i, 1, TOKEN).1), None);
+    assert_eq!(ledger_error(&f, &f.signed(&i, 2, 2 * TOKEN).1), None);
+    assert_eq!(f.balance(&f.payee), 3 * TOKEN);
 }
 
 /// The plan's assertion runs on chain: values whose thresholds the policy asserts against stop

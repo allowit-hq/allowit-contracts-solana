@@ -7,7 +7,11 @@
 //!   owner's values, the rules plan of the policy (`allowit::plan`): the on-chain part of the
 //!   owner's source as an ordered list of canonical rules, each on the owner's param of its key.
 //!   A check runs that plan with Core's rules. The plan's stored form opens the values blob:
-//!   `plan length: u16`, the plan, then the stored values.
+//!   `plan length: u16`, the plan, then the stored values. A write takes a plan of at most
+//!   768 bytes whose keys the values hold, and within one life of the wallet only the plan that
+//!   its check state holds: a plan is the wallet's code, and only the values change. The owner
+//!   closes the check state only while the wallet is paused, so a payment that was signed
+//!   under one plan never runs under another: a resume moves the vault's version.
 //! - **A wallet's own check program** (no feature): the on-chain part of a source that no plan
 //!   expresses, compiled from `policy/policy.rs`. The rest of this text describes both forms.
 //!
@@ -92,6 +96,8 @@ const VALUES_LAYOUT: u8 = 3;
 const VALUES_HEAD: usize = 43;
 /// The bytes of a vault's state that hold the slot of its creation.
 const CREATED_SLOT: core::ops::Range<usize> = 168..176;
+/// The byte of a vault's state that is 1 while the owner has paused the vault.
+const PAUSED: usize = 3;
 /// The seconds of the window of a daily state key.
 const DAY: u64 = 86_400;
 const CUSTOM: u8 = 3;
@@ -100,6 +106,11 @@ const VAULT_SEED: &[u8] = b"allowit-vault-v3";
 const TEST_VAULT: Pubkey = Pubkey::new_from_array([10; 32]);
 const DEVNET_VAULT: Pubkey = Pubkey::from_str_const("4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc");
 const POLICY_DENIED: u32 = 3001;
+/// The most bytes of a check state: what the rail reads of an account.
+const MAX_CHECK_STATE: usize = 2_048;
+/// The most bytes of a rules plan's stored form, as the rail makes it.
+#[cfg(feature = "rules")]
+const MAX_PLAN: usize = 768;
 
 /// The on-chain part of the owner's policy source, as Core derives it. The build of a wallet
 /// writes it to this file; the repository holds a sample.
@@ -177,18 +188,34 @@ fn state_keys() -> impl Iterator<Item = (&'static str, bool)> {
 
 /// The rules plan and the stored values of the values blob `blob` that the owner wrote, each
 /// decoded, or `None` when the blob is not exactly them. A wallet's own program has no plan.
+/// A plan is at most [`MAX_PLAN`] bytes, and the values hold every key that it reads.
 fn blob_parts(blob: &[u8]) -> Option<(Plan, allowit::AllowitMap)> {
     #[cfg(feature = "rules")]
     {
-        let (len, rest) = blob.split_first_chunk::<2>()?;
-        let len = usize::from(u16::from_le_bytes(*len));
-        let (plan, values) = (rest.get(..len)?, rest.get(len..)?);
-        Some((allowit::plan::decode(plan)?, allowit::values::decode(values)?))
+        let plan = plan_bytes(blob)?;
+        let values = blob.get(2 + plan.len()..)?;
+        let (plan, values) = (
+            allowit::plan::decode(plan)?,
+            allowit::values::decode(values)?,
+        );
+        allowit::plan::reads_held(&plan, &values).then_some((plan, values))
     }
     #[cfg(not(feature = "rules"))]
     {
         Some(((), allowit::values::decode(blob)?))
     }
+}
+
+/// The stored form of the rules plan that opens the values blob `blob`, at most [`MAX_PLAN`]
+/// bytes.
+#[cfg(feature = "rules")]
+fn plan_bytes(blob: &[u8]) -> Option<&[u8]> {
+    let (len, rest) = blob.split_first_chunk::<2>()?;
+    let len = usize::from(u16::from_le_bytes(*len));
+    if len > MAX_PLAN {
+        return None;
+    }
+    rest.get(..len)
 }
 
 /// The policy that a check runs: the decoded rules plan, or the compiled source.
@@ -319,6 +346,11 @@ fn allocate<'a>(
 /// before the vault's own close, in the same transaction: the program reads the vault's owner
 /// from the vault's state.
 ///
+/// The wallet must be paused. A write after the close starts the check state again, with
+/// any plan and without the kept state: the vault pays nothing while it is paused, and its
+/// resume moves its version, so no payment that the agent and the server signed before the
+/// close runs with what the owner writes after it.
+///
 /// Accounts: the vault's state, the owner (signer, writable), the check state and the staging
 /// account (both writable). The data after the first byte is the slot of the vault's creation:
 /// a close that the owner signed for a wallet never closes the accounts of one created again at
@@ -330,6 +362,9 @@ fn close_values(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Prog
     let header = owner_of(program, vault, owner)?;
     if !of_creation(&header, data)?.is_empty() {
         return Err(ProgramError::InvalidInstructionData);
+    }
+    if header[PAUSED] != 1 {
+        return Err(ProgramError::InvalidAccountData);
     }
     if !owner.is_writable {
         return Err(ProgramError::InvalidArgument);
@@ -363,7 +398,8 @@ fn close_values(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Prog
 /// the account held; another part continues exactly where the last one of the same slot and
 /// id ended. A staging of a vault that its owner closed names another slot, so no part
 /// continues it. The owner funds the staging account for
-/// the whole values before the first part, in the same transaction. Nothing here is read by
+/// the whole values before the first part, in the same transaction. Values that would make a
+/// check state of more than [`MAX_CHECK_STATE`] bytes are refused. Nothing here is read by
 /// a check.
 fn stage_values(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
     let [vault, owner, staging, system] = accounts else {
@@ -382,7 +418,8 @@ fn stage_values(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Prog
     let total = usize::from(u16::from_le_bytes([kept[STAGING_ID], kept[STAGING_ID + 1]]));
     let offset = usize::from(u16::from_le_bytes([at[0], at[1]]));
     let end = offset + part.len();
-    if part.is_empty() || end > total {
+    // Values that no check state holds are never committed: nothing of them is staged.
+    if part.is_empty() || end > total || VALUES_HEAD + total + kept_room() > MAX_CHECK_STATE {
         return Err(bad);
     }
     let (expected, bump) =
@@ -501,12 +538,27 @@ fn write_values<'a>(
     let values_len =
         u16::try_from(values.len()).map_err(|_| ProgramError::InvalidInstructionData)?;
     let len = VALUES_HEAD + values.len() + kept_room();
+    // The rail reads a check state of at most this size: a larger one is a wallet that it could
+    // not serve.
+    if len > MAX_CHECK_STATE {
+        return Err(ProgramError::InvalidInstructionData);
+    }
     // No value of the policy's own at the first write, and what the wallet kept at a later one.
     // A check state of another life of the wallet, which its owner closed, is not this
     // wallet's: the write starts it again, as the first write does.
     let kept = if check_state.owner == program {
-        let kept = parts(&check_state.try_borrow_data()?, vault.key, created)
-            .map_or_else(|_| vec![0, 0], |(_, kept)| kept.to_vec());
+        let kept = {
+            let stored = check_state.try_borrow_data()?;
+            let held = parts(&stored, vault.key, created).ok();
+            // The plan is the wallet's code: within one life of the wallet a write keeps it, and
+            // only the values change. A payment that the agent and the server signed runs the
+            // rules that they signed it under.
+            #[cfg(feature = "rules")]
+            if held.is_some_and(|(held, _)| plan_bytes(held) != plan_bytes(values)) {
+                return Err(ProgramError::InvalidInstructionData);
+            }
+            held.map_or_else(|| vec![0, 0], |(_, kept)| kept.to_vec())
+        };
         if check_state.data_len() != len {
             check_state.resize(len)?;
         }

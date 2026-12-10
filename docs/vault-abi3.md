@@ -183,7 +183,8 @@ or continues a staging of another id, which the commit of the approved values re
   offset of the part, each as `u16`, then the part. Accounts: state PDA (read-only), owner (signer), staging account (writable), System. A
   part at offset 0 starts the staging again under its slot and id, whatever the account held. Another part must
   name the slot and the id of the staging and start where its last part ended. The owner funds the staging account for the whole
-  values before the first part, in the same transaction. The rail stages at most 760 bytes a transaction.
+  values before the first part, in the same transaction. The rail stages at most 760 bytes a transaction. The program
+  stages no values that would make a check state of more than 2,048 bytes: no commit would take them.
 - Commit, first data byte 2, then the slot of the vault's creation and the id. Accounts: state PDA (read-only),
   owner (signer, writable), check state (writable), System, staging account (writable). The staging account must
   be of that slot and id and hold the whole values. The program writes them to the check state as the one instruction above writes its data, closes
@@ -215,8 +216,10 @@ source: Core derives the on-chain part, and the rail reads it. A plan expresses 
 typed reads of params (`i128`, `u64`, `u32`), assertions of comparisons joined by `&&` and `||` over such reads, integer
 literals and the request's `amount`, `amount_in`, `min_out` and `spent_units` (each an `i128`; both sides of a
 comparison have one type, as Rust requires), and a `match` on the operation, whose
-arm for a transfer is the arm that Rust takes (the vault executes transfers only). Any other statement, a guard, an
-attribute, a suffixed literal or a plan over 768 bytes has no plan: the wallet then takes a program of its own.
+arm for a transfer is the arm that Rust takes (the vault executes transfers only). `execute` ends with `Ok(())`. Any
+other statement, a guard, an attribute, an item inside `execute`, a suffixed literal, more than 64 conditions in all or
+a plan over 768 bytes has no plan: the wallet then takes a program of its own. A read of a param by a text key that no
+values can hold (not 1 to 32 ASCII letters, digits or underscores) makes no wallet at all.
 
 The translator is part of every wallet that it made a plan for: the rail derives the plan again from the source before
 each payment and compares the bytes with the check state (`check_values_ready`). Once a wallet of the shared program
@@ -229,17 +232,31 @@ Stored form of a plan, little-endian: `version u8 = 1`, `count u8`, then the ste
 expires_at, operations`, a key), `1` a read (a type `0` i128, `1` u64, `2` u32, a key), `2` an assertion (a condition).
 A key is `length u8` and its bytes. A condition is `0` an `i128`, `1` a param (a type, a key), `2` a request field (its
 index), `3` a comparison (`<`, `<=`, `>`, `>=`, `==`, `!=` by index, then two conditions), `4` `&&` or `5` `||` (two
-conditions). The owner writes `plan length u16`, the plan and the stored values where a wallet of its own program
-writes the values alone, by the same instructions: the shared program checks the plan as it checks the values. A
-read of a key that the values lack and a false assertion stop the program, as the compiled source stops.
+conditions); at most 64 conditions in all, so that the decoded plan and the values fit the program's 32 KiB heap. The
+owner writes `plan length u16`, the plan and the stored values where a wallet of its own program writes the values
+alone, by the same instructions. The shared program takes a write only when the plan is at most 768 bytes, the values
+hold every key that the plan reads, and the check state is at most 2,048 bytes (a wallet's own program takes the last
+bound too). Within one life of the wallet (one creation slot) a write does not change the plan: a later write with
+another plan is refused, and only the values change, as they do in a wallet of its own program. The plan changes only
+when the owner closes the check state (instruction `4`) and writes it again, and the program closes the check state
+only of a paused wallet. A paused wallet pays nothing, and its resume moves its version, so a payment that the agent
+and the server signed runs under the plan that they signed it under, or not at all. A typed read of another type or
+range and a false assertion stop the program, as `ok` and `assert!` of the compiled source stop it: the ledger gives
+the same error for both forms, and a rule's refusal is error 3001 in both.
+
+The program frees no memory, and its heap is 32 KiB. It decodes the plan and the values once for an instruction and
+checks Core's bounds of a value where the value is (`allowit::values` of `crates/policy`): Core's own `check_value`
+takes every item of a list by value, which copies all that the item holds.
 
 The build hook builds nothing for such a source: the wallet code is `allowit-rules-plan-v1\0` and the plan
 (`custom_build::PLAN_CODE`), and its identity is the shared program's code hash. The creation deploys nothing.
 
 Owner instruction `4` of a check program (`Vault::close_check_values`): the slot of the vault's creation (`u64`);
 accounts: the vault's state, the owner (signer, writable), the check state and the staging account (writable). It
-closes both accounts of that creation and returns their lamports to the owner. The rail puts it before the vault's
-`Close` in the close of a wallet of the shared program: the program reads the owner from the vault's state.
+closes both accounts of that creation and returns their lamports to the owner. The program takes it only while the
+vault is paused. The rail puts it before the vault's `Close` in the close of a wallet of the shared program: the
+program reads the owner from the vault's state. Where the wallet is not paused, the same transaction pauses it first
+(`SetPause` at the next version), and `Close` is then one version later.
 
 ## Build of a check program
 The check program of a Custom wallet is the crate `programs/check` with the on-chain part of the owner's policy
