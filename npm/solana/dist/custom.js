@@ -16,8 +16,8 @@ import { address, compile, instructionsOf, messageBytes, withSeed } from './mess
 import { MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM } from './native-wallet.js';
 import { assets } from './networks.js';
 import { call, deposit as rentOf } from './rpc.js';
-import { ASSOCIATED_TOKEN_PROGRAM, VAULT_DECIMALS, associatedTokenAccount, isRulesProgram, programAddress, vaultProgram, vaultState } from './vault.js';
-export { RULES_PROGRAMS, isRulesProgram } from './vault.js';
+import { ASSOCIATED_TOKEN_PROGRAM, VAULT_DECIMALS, associatedTokenAccount, isRulesProgram, programAddress, rulesServe, vaultProgram, vaultPrograms, vaultState } from './vault.js';
+export { RULES_PROGRAMS, isRulesProgram, rulesServe } from './vault.js';
 import { unbase64 } from './bytes.js';
 /** The upgradeable loader, which owns a check program, its data account and the buffer of its code. */
 export const UPGRADEABLE_LOADER = 'BPFLoaderUpgradeab1e11111111111111111111111';
@@ -167,6 +167,10 @@ const transfer = (from, to, lamports) => ({ program: SYSTEM_PROGRAM, data: conca
 const customPolicy = (sourceHash, checkProgram) => concat(hash32(sourceHash), key(checkProgram), u32(0), u32(0));
 /** The instructions of `step` on the wallet of `ids`, as the crate's `Vault`, `loader` and runtime make them. */
 function stepInstructions(ids, step) {
+    // The shared rules program takes a wallet of the vault programs that its code names only: a wallet of another
+    // program would be created and never get its values.
+    if (isRulesProgram(ids.checkProgram) && !rulesServe(ids.checkProgram, ids.program))
+        throw new Error('The shared rules program takes no wallet of this vault program.');
     const checkState = checkStateOf(ids.wallet, ids.checkProgram), staging = checkStagingOf(ids.wallet, ids.checkProgram);
     const check = (data, accounts) => ({ program: ids.checkProgram, accounts, data });
     const funded = (to, lamports, ixs) => lamports === 0n ? ixs : [transfer(ids.owner, to, lamports), ...ixs];
@@ -302,11 +306,21 @@ function readStep(body, program) {
  * program that the wallet pins on the network.
  */
 export function customStepOf(messageBytesIn, parsed, network, wallet, mint) {
+    // The step is of one of the network's vault programs, the one whose step its bytes are exactly: a wallet of the
+    // earlier program keeps its steps with that program. Only the program of new wallets creates one.
+    for (const program of vaultPrograms(network)) {
+        const facts = stepOfProgram(messageBytesIn, parsed, network, program, wallet, mint);
+        if (facts && (facts.step.kind !== 'create_wallet' || program === vaultProgram(network)))
+            return facts;
+    }
+    return null;
+}
+/** `customStepOf` for a wallet of the vault program `program`. */
+function stepOfProgram(messageBytesIn, parsed, network, program, wallet, mint) {
     try {
-        const program = vaultProgram(network);
         const ixs = instructionsOf(parsed);
         const memo = ixs.at(-1), body = ixs.slice(0, -1);
-        if (!program || !address(wallet) || parsed.signers !== 1 || !memo || memo.program !== MEMO_PROGRAM || memo.accounts.length !== 0
+        if (!address(wallet) || parsed.signers !== 1 || !memo || memo.program !== MEMO_PROGRAM || memo.accounts.length !== 0
             || body.length === 0 || body.length > 6)
             return null;
         const tag = new TextDecoder('utf-8', { fatal: true }).decode(memo.data);
@@ -579,7 +593,10 @@ export async function customStepRefusal(network, facts, installation, expected, 
     }
     // The vault's state: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
     const state = await wholeAccount(network, facts.wallet, send);
-    if (!state || state.owner !== facts.program || state.data.length < 240 || state.data[0] !== 3)
+    // An update names the vault's program, which must own the state. A write, a part and a commit name only the check
+    // program and the wallet: the same bytes serve a wallet of either program of the network.
+    const owners = step.kind === 'update_params' ? [facts.program] : vaultPrograms(network);
+    if (!state || !owners.includes(state.owner) || state.data.length < 240 || state.data[0] !== 3)
         return 'This wallet does not exist on the network.';
     const at = (offset) => base58(state.data.subarray(offset, offset + 32));
     if (state.data[2] !== CUSTOM_KIND || at(208) !== facts.checkProgram)

@@ -148,6 +148,14 @@ impl TestVault {
         u64::try_from(paid).ok()
     }
 
+    /// The shares that depositing `assets` mints now, as the program's `PreviewDeposit` computes
+    /// them: rounded down. `None` when they do not fit 64 bits.
+    pub fn preview_deposit(&self, assets: u64) -> Option<u64> {
+        let minted =
+            u128::from(assets) * u128::from(self.one_share()) / u128::from(self.share_price);
+        u64::try_from(minted).ok()
+    }
+
     /// What `paid` asset base units for `shares` share units are per share, in display units,
     /// scaled by [`SCALE`]; rounded down.
     pub fn display_price(&self, paid: u64, shares: u64) -> Option<u128> {

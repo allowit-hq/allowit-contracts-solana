@@ -140,13 +140,28 @@ impl WalletConfig {
             }
             _ => None,
         };
-        Ok(Some(Vault {
-            program: vault::program(&self.network)?,
+        let of = |program: Address| Vault {
+            program,
             owner: roles.owner,
             instance: self.policy_instance,
             mint: roles.mint,
             rules,
-        }))
+        };
+        // The program whose state of the owner and the instance is the document's wallet: the
+        // program of new wallets first, then an earlier one, whose wallets keep working. A
+        // document that names neither, as one before its wallet is set, is of the first.
+        let programs = vault::programs(&self.network)?;
+        let vault = programs
+            .iter()
+            .map(|(program, _)| of(*program))
+            .find(|vault| vault.state().to_string() == self.wallet)
+            .unwrap_or_else(|| of(programs[0].0));
+        // The shared rules program takes the states of the vault programs that its code names,
+        // and of no other: a rules wallet of another vault program would never get its values.
+        if rules.is_some() {
+            vault::rules_serve(&self.network, &vault.program)?;
+        }
+        Ok(Some(vault))
     }
 
     /// The bytes that the owner writes to a Custom wallet's check state: the stored form of the
@@ -265,10 +280,10 @@ impl WalletConfig {
                 if self.decimals != vault::DECIMALS {
                     return Err(invalid("a vault holds a mint of 6 decimals"));
                 }
-                // The code of a Simple or Standard vault is the network's vault program. The code
-                // of a Custom vault is its check program, built from its source: the document
+                // The code of a Simple or Standard vault is the vault program of its wallet. The
+                // code of a Custom vault is its check program, built from its source: the document
                 // names that code's hash, and the runtime compares it with the ledger's.
-                let program = vault::program_digest(&self.network)?;
+                let program = vault::digest_of(&self.network, &vault.program)?;
                 if self.tier == Some(Tier::Custom) {
                     if self.module_digest == [0; 32] || self.module_digest == program {
                         return Err(invalid(
@@ -700,6 +715,70 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         }
         config.wallet = config.vault().unwrap().unwrap().state().to_string();
         config
+    }
+
+    /// A document of a wallet of the earlier Devnet program names that program by its wallet and
+    /// its code hash; a new document names the program of new wallets.
+    #[test]
+    fn a_vault_document_names_the_program_whose_state_is_its_wallet() {
+        let current = vault_sample(Tier::Simple);
+        assert_eq!(
+            current.vault().unwrap().unwrap().program,
+            vault::DEVNET_PROGRAM
+        );
+        let mut earlier = current.clone();
+        let mut held = current.vault().unwrap().unwrap();
+        held.program = vault::DEVNET_EARLIER_PROGRAM;
+        earlier.wallet = held.state().to_string();
+        // The current program's code hash is not the earlier wallet's code.
+        assert!(earlier.validate().is_err());
+        earlier.module_digest = vault::DEVNET_EARLIER_PROGRAM_SHA256;
+        earlier.validate().unwrap();
+        assert_eq!(earlier.vault().unwrap().unwrap(), held);
+        assert_ne!(
+            earlier.token_account().unwrap(),
+            current.token_account().unwrap()
+        );
+        // A wallet that neither program derives is refused.
+        let mut neither = earlier.clone();
+        neither.wallet = current.owner.clone();
+        assert!(neither.validate().is_err());
+    }
+
+    /// A Custom document that names the shared rules program's code is a wallet of that program
+    /// under the vault program whose state is its wallet: the program of new wallets, or the
+    /// earlier one, whose wallets keep working. A Custom document of another code has a check
+    /// program of its own under either.
+    #[test]
+    fn a_rules_document_names_the_rules_program_under_each_vault_program() {
+        let mut current = vault_sample(Tier::Simple);
+        current.tier = Some(Tier::Custom);
+        current.module_digest = vault::RULES_DEVNET_SHA256;
+        let mut earlier = current.clone();
+        let mut held = current.vault().unwrap().unwrap();
+        held.program = vault::DEVNET_EARLIER_PROGRAM;
+        earlier.wallet = held.state().to_string();
+        for (config, program) in [
+            (&current, vault::DEVNET_PROGRAM),
+            (&earlier, vault::DEVNET_EARLIER_PROGRAM),
+        ] {
+            config.validate().unwrap();
+            let vault = config.vault().unwrap().unwrap();
+            assert_eq!(vault.program, program);
+            assert_eq!(vault.rules, Some(vault::RULES_DEVNET));
+            assert_eq!(vault.check_program(), vault::RULES_DEVNET);
+            assert_eq!(
+                config.stored_policy().unwrap().check_program,
+                vault::RULES_DEVNET.to_bytes()
+            );
+            // The rules program takes this vault program's states.
+            vault::rules_serve(&config.network, &vault.program).unwrap();
+            let mut own = config.clone();
+            own.module_digest = [7; 32];
+            let own = own.vault().unwrap().unwrap();
+            assert_eq!((own.program, own.rules), (program, None));
+            assert_eq!(own.check_program(), own.own_check_program());
+        }
     }
 
     #[test]

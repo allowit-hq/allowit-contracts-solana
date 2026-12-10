@@ -374,10 +374,17 @@ impl Client<'_> {
             let settlement = Settlement {
                 height: receipt.slot,
                 fee: Quantity::new(i128::from(receipt.fee_lamports), networks::native_display()),
-                amount: receipt
-                    .transfer
-                    .as_ref()
-                    .map(|transfer| Quantity::new(i128::from(transfer.units), asset)),
+                // What the operation moved in the wallet's token: a transfer's or a deposit's
+                // amount, the assets that a redeem gave back.
+                amount: match (&receipt.received, prepared.request.operation) {
+                    (Some(received), Some(op)) if op.kind == crate::packets::OpKind::Redeem => {
+                        Some(Quantity::new(i128::from(received.units), asset))
+                    }
+                    _ => receipt
+                        .transfer
+                        .as_ref()
+                        .map(|transfer| Quantity::new(i128::from(transfer.units), asset)),
+                },
             };
             document[Settlement::KEY] = serde_json::to_value(settlement)
                 .map_err(|_| Error::config("Cannot encode the settlement"))?;
@@ -423,7 +430,21 @@ impl Client<'_> {
         units: u64,
         wait: Duration,
     ) -> Result<Outcome> {
-        let request = self.request(request_id, recipient, units)?;
+        self.execute_operation(request_id, recipient, units, None, wait)
+    }
+
+    /// [`Self::execute`] for the operation `op`: a transfer when it is `None`, else a contract
+    /// wallet's deposit into, or redeem from, the tokenized vault whose state is `recipient`.
+    pub fn execute_operation(
+        &self,
+        request_id: &str,
+        recipient: &str,
+        units: u64,
+        op: Option<crate::packets::VaultOp>,
+        wait: Duration,
+    ) -> Result<Outcome> {
+        self.check()?;
+        let request = agent::operation(self.profile, request_id, recipient, units, op)?;
         let mut record = match self.retained(Some(&request), request_id)? {
             // The agent signed already: this call reads, and signs nothing more.
             Some(record) if record.agent_signature.is_some() => {

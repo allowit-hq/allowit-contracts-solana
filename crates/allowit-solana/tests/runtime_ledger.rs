@@ -312,7 +312,10 @@ fn a_payment_passes_every_step_and_settles_what_the_ledger_moved() {
         .unwrap();
     assert_eq!(settlement.outcome, OperationOutcome::Executed);
     assert_eq!(settlement.next_nonce, Some(1));
-    assert_eq!(settlement.fee_units, 10_001);
+    // The server's key paid the fee: the request is charged for it, and the wallet nothing.
+    assert_eq!(settlement.fee_units, 0);
+    assert_eq!(settlement.host_fee_units, Some(10_001));
+    assert_eq!(settlement.counted_gas, None);
     assert!(
         f.runtime
             .settle_receipt(&prepared, &signed, &receipt, None, 0)
@@ -612,4 +615,37 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
     }
     assert!(f.runtime.owner_step_lapsed(&unsent, NOW + 3).unwrap());
     assert!(!f.runtime.owner_step_lapsed(&signed, NOW + 3).unwrap());
+}
+
+#[test]
+fn the_fee_that_the_server_pays_counts_against_no_limit_of_the_wallet() {
+    use allowit_core::vendor::runtime::FeeCeiling;
+    let f = fixture(5 * TOKEN, 10 * TOKEN);
+    let i = f.installed();
+    let ceiling = FeeCeiling {
+        max_fee_units: 20_000,
+        gas_units: 1_400,
+        observed_height: 7,
+        day: 3,
+    };
+    let bound = f
+        .runtime
+        .expense(&i, &f.transfer(2 * TOKEN), &ceiling)
+        .unwrap();
+    // The fee ceiling bounds what the payment may cost the server; the wallet spends its amount.
+    assert_eq!(bound.gas_units, 0);
+    assert_eq!(bound.spent_units, i128::from(2 * TOKEN));
+    assert_eq!(bound.conversion_units, 0);
+    assert_eq!(bound.max_fee_units, 20_000);
+    assert_eq!((bound.observed_height, bound.day), (7, 3));
+    // A ceiling over what the wallet's payments are signed with is still refused.
+    let over = FeeCeiling {
+        max_fee_units: 20_001,
+        ..ceiling
+    };
+    assert!(
+        f.runtime
+            .expense(&i, &f.transfer(2 * TOKEN), &over)
+            .is_err()
+    );
 }

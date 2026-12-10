@@ -46,10 +46,50 @@ pub(crate) fn params(rules: &[u8], values: &[Param]) -> Result<AllowitMap, Progr
     Ok(params)
 }
 
+/// The facts of one agent operation that Core's rules read (Core `AllowitRequest`).
+pub(crate) struct Facts {
+    pub operation: AllowitOperation,
+    /// The payee of a transfer; the vault of a deposit or a redeem.
+    pub recipient: Pubkey,
+    /// A transfer's or a deposit's amount; a redeem's least assets.
+    pub amount: i128,
+    pub token_in: Pubkey,
+    pub amount_in: i128,
+    pub token_out: Option<Pubkey>,
+    pub min_out: i128,
+    /// What the operation counts as spent: a transfer's amount, a vault operation's conversion.
+    pub spent_units: i128,
+}
+
 pub(crate) fn evaluate(
     state: &VaultState,
     recipient: &Pubkey,
     amount: u64,
+    now: u64,
+    expires_at: u64,
+) -> Result<Figures, ProgramError> {
+    let mint = Pubkey::new_from_array(state.mint);
+    let amount = i128::from(amount);
+    evaluate_facts(
+        state,
+        &Facts {
+            operation: AllowitOperation::transfer,
+            recipient: *recipient,
+            amount,
+            token_in: mint,
+            amount_in: amount,
+            token_out: None,
+            min_out: 0,
+            spent_units: amount,
+        },
+        now,
+        expires_at,
+    )
+}
+
+pub(crate) fn evaluate_facts(
+    state: &VaultState,
+    facts: &Facts,
     now: u64,
     expires_at: u64,
 ) -> Result<Figures, ProgramError> {
@@ -66,24 +106,22 @@ pub(crate) fn evaluate(
     }
     .write(&mut policy_state)
     .map_err(core_error)?;
-    let mint = address(&Pubkey::new_from_array(state.mint));
-    let amount = i128::from(amount);
     let ctx = AllowitContext {
         env: AllowitEnv::new(),
         params: AllowitParams::from(params(&state.rules, &state.params)?),
         state: policy_state,
         request: AllowitRequest {
-            operation: AllowitOperation::transfer,
-            asset: mint.clone(),
-            recipient: address(recipient),
-            amount,
-            token_in: mint,
-            amount_in: amount,
-            token_out: None,
-            min_out: 0,
+            operation: facts.operation.clone(),
+            asset: address(&Pubkey::new_from_array(state.mint)),
+            recipient: address(&facts.recipient),
+            amount: facts.amount,
+            token_in: address(&facts.token_in),
+            amount_in: facts.amount_in,
+            token_out: facts.token_out.as_ref().map(address),
+            min_out: facts.min_out,
             now,
             expires_at,
-            spent_units: amount,
+            spent_units: facts.spent_units,
             gas_units: 0,
             unpriced: false,
             args: AllowitArgs::from(AllowitMap::new()),

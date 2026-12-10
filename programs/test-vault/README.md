@@ -66,10 +66,12 @@ Addresses:
 | 108 | 32 | name |
 | 140 | 8 | share price (u64, little-endian) |
 
-The rail reads this layout for `allowit price VAULT` (`crates/allowit-solana/src/price.rs`). It
-accepts the state only at the address that its owning program derives from the stored seeds, with
-the share mint that the same program derives. A change of layout changes the version byte, the
-rail's reader and the recorded fixture `crates/allowit-solana/tests/fixtures/test_vault_state.json`
+The rail reads this layout for `allowit price VAULT` (`crates/allowit-solana/src/price.rs`) and
+for a wallet's deposit and redeem. It accepts the state only at the address that its owning program
+derives from the stored seeds, with the share mint that the same program derives. The vault program
+reads the tag, the size, the asset mint and the share mint before its `VaultOp` calls this program
+(`docs/vault-abi3.md`). A change of layout changes the version byte, the rail's reader, the vault
+program and the recorded fixture `crates/allowit-solana/tests/fixtures/test_vault_state.json`
 together.
 
 ## Errors
@@ -150,6 +152,8 @@ commit since `1206d74`:
 | ELF | 99,024 bytes, SHA-256 `8b2e4cde74cdd188c5873fb011ed0458f5619d828da026a39eb1ef693c836864` |
 | Build | The command of step 1 in `solanafoundation/solana-verifiable-build:4.3.0` gives these bytes. `solana program dump` of the program ID gives the same SHA-256 |
 | Vault `devnet-usdc` | state `523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM`, share mint `92GMPXzzKP87niMArjnQMSecPickDEYSDFJpnoBvqBsG`, asset account `BRCfCf544WLEjz5aJg3ePCFzx6WGBuszwkdJYMhKHPS8`, admin `FEEfPYaQ31HwrcAdoDtXg9SUVpMTbT7JotQDSkYivwuA`, price 1_000_000 |
+| Vault `devnet-usdc-b` | state `6F2a6aqKjhDdDCwxqHdvsxz3gm1DDBF7EnGGRZqt7RJS`, share mint `2EV6sXusaq3RoQ24SRAhCZaA3Fy6Y6ZLcVLhXFqdXQLX`, admin `FEEfPYaQ31HwrcAdoDtXg9SUVpMTbT7JotQDSkYivwuA` |
+| Vault `devnet-usdc-c` | state `FffGEDRw6kdT4WZbWR2nDcmr7yiZPFUCK52868UwfMPD`, share mint `EHdd6io8PR6ckqY3Y5dtWMH6mpCFT2cJhS52iVcaCMNj`, admin `FEEfPYaQ31HwrcAdoDtXg9SUVpMTbT7JotQDSkYivwuA` |
 
 On the day of the deployment the admin deposited 2 USDC for 2 shares (transaction
 `5Rua6swk9GBk3qkKuD4ii9UpiFTdbCEuhRQ4ZDJJvDkkevqixAtAef6JACQvaUiHubpnz9q54a43mkQtT2fXdpqJ`) and

@@ -31,6 +31,31 @@ fn deployed(name: &str) -> PathBuf {
     .unwrap_or_else(|| panic!("{name}: run scripts/build-sbf.sh, or set SBF_OUT_DIR to its folder"))
 }
 
+/// The earlier vault program's file, whose bytes are the earlier Devnet vault program
+/// ([`vault::DEVNET_EARLIER_PROGRAM`]; `solana program dump` gives them). A folder that lacks it
+/// runs no test of a wallet of the earlier program.
+fn earlier_program() -> Option<PathBuf> {
+    let name = "allowit_vault_earlier.so";
+    let found = [
+        std::env::var_os("EARLIER_VAULT_SO").map(PathBuf::from),
+        std::env::var_os("SBF_OUT_DIR").map(|dir| PathBuf::from(dir).join(name)),
+        Some(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/deploy")
+                .join(name),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|file| file.exists());
+    if found.is_none() {
+        eprintln!(
+            "{name} is not in SBF_OUT_DIR or target/deploy (or EARLIER_VAULT_SO): the earlier program is not tested"
+        );
+    }
+    found
+}
+
 fn token_account(svm: &LiteSVM, mint: &Address, holder: &Address) -> Account {
     let mut data = vec![0u8; 165];
     data[0..32].copy_from_slice(mint.as_ref());
@@ -164,6 +189,10 @@ thread_local! {
     static VALUES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// The policy source of this test's installation.
     static SOURCE: std::cell::Cell<&'static str> = const { std::cell::Cell::new(STANDARD_SOURCE) };
+    /// The file of the earlier vault program, when this test's wallet is a wallet of it. The
+    /// ledger then holds both vault programs, and the installation names the earlier one by its
+    /// wallet.
+    static EARLIER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A Devnet USDC Custom vault that holds `balance`. Its check program is the `daily-limits`
@@ -183,6 +212,11 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
     let mut svm = LiteSVM::new();
     svm.add_program_from_file(vault::DEVNET_PROGRAM, program_file())
         .unwrap();
+    let earlier = EARLIER.with_borrow(Clone::clone);
+    if let Some(file) = &earlier {
+        svm.add_program_from_file(vault::DEVNET_EARLIER_PROGRAM, file)
+            .unwrap();
+    }
     let mut clock = svm.get_sysvar::<solana_clock::Clock>();
     clock.unix_timestamp = NOW as i64;
     clock.slot = 500;
@@ -209,6 +243,25 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
         },
     )
     .unwrap();
+    // The share mint of each tokenized vault that the rail knows on Devnet, as the ledger holds
+    // it: a close of the wallet opens and empties its share account of each.
+    for state in allowit_solana::networks::test_vault_states(DEVNET) {
+        let state: Address = state.parse().unwrap();
+        let mut data = vec![0u8; 82];
+        data[0..4].copy_from_slice(&1u32.to_le_bytes());
+        data[4..36].copy_from_slice(state.as_ref());
+        data[44] = DECIMALS;
+        data[45] = 1;
+        let account = Account {
+            lamports: svm.minimum_balance_for_rent_exemption(82),
+            data,
+            owner: TOKEN_PROGRAM,
+            executable: false,
+            rent_epoch: 0,
+        };
+        svm.set_account(vault::Tokenized::of(&state, &mint).share_mint, account)
+            .unwrap();
+    }
     let payee_owner = Address::new_from_array([7; 32]);
     // The payee's token account is its associated one: a payment names the payee's address.
     let payee = vault::associated_token_account(&payee_owner, &mint);
@@ -252,9 +305,16 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
     };
     if tier == Tier::Custom {
         config.module_digest = digest;
+    } else if earlier.is_some() {
+        config.module_digest = vault::DEVNET_EARLIER_PROGRAM_SHA256;
     }
-    let vault = config.vault().unwrap().unwrap();
+    let mut vault = config.vault().unwrap().unwrap();
+    if earlier.is_some() {
+        vault.program = vault::DEVNET_EARLIER_PROGRAM;
+    }
     config.wallet = vault.state().to_string();
+    // The document names its vault program by its wallet.
+    assert_eq!(config.vault().unwrap().unwrap(), vault);
     let mut programs = BTreeMap::new();
     if tier == Tier::Custom && created {
         svm.add_program_from_file(vault.check_program(), file)
@@ -493,6 +553,11 @@ fn a_vault_payment_passes_every_step_and_settles_what_the_vault_moved() {
         .settle_receipt(&prepared, &signed, &receipt, Some(&accounting), 0)
         .unwrap();
     assert_eq!(settlement.outcome, OperationOutcome::Executed);
+    // The vault refuses a replay by itself: the server keeps no nonce of it.
+    assert_eq!(settlement.next_nonce, None);
+    // The server's key paid the fee: the request is charged for it, and the wallet nothing.
+    assert_eq!(settlement.fee_units, 0);
+    assert_eq!(settlement.host_fee_units, Some(10_001));
     f.chain.0.lock().unwrap().height = 9_000;
     assert!(!f.runtime.lapsed(&prepared).unwrap());
 }
@@ -3716,9 +3781,116 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
 /// A custom-policy wallet whose policy has a rules plan calls the shared rules program of the
 /// network, which nobody deploys for it: the wallet's check program is that program, the
 /// creation uploads nothing, and the owner writes the plan with the values. The program runs
-/// the plan on chain and refuses what the policy refuses.
+/// the plan on chain and refuses what the policy refuses. The wallet is of the vault program of
+/// new wallets.
 #[test]
 fn a_custom_policy_wallet_of_a_rules_plan_pays_through_the_shared_rules_program() {
+    let f = a_rules_wallet_is_created_pays_refuses_and_closes();
+    assert_eq!(f.vault.program, vault::DEVNET_PROGRAM);
+}
+
+/// The shared rules program takes a wallet of the earlier vault program too: the same creation,
+/// values, payments, refusals and close, with that program's vault. Its close has no recovery
+/// of shares: the earlier program holds none.
+#[test]
+fn a_rules_wallet_of_the_earlier_vault_program_pays_refuses_and_closes() {
+    let Some(file) = earlier_program() else {
+        return;
+    };
+    EARLIER.set(Some(file));
+    let f = a_rules_wallet_is_created_pays_refuses_and_closes();
+    assert_eq!(f.vault.program, vault::DEVNET_EARLIER_PROGRAM);
+}
+
+/// The shared rules program takes no vault state of a program that its code does not name: a
+/// Custom vault of the vault program's code at another address, which pins the rules program,
+/// gets no values, and the rail names no such wallet.
+#[test]
+fn the_shared_rules_program_refuses_a_vault_of_another_program() {
+    CHECK.set("allowit_rules.so");
+    VALUES.set(false);
+    SOURCE.set(PLAN_SOURCE);
+    let mut f = custom_fixture(TOKEN);
+    f.config.params = plan_params(AllowitValue::Int(3_000), &f.payee_owner);
+    let other = Vault {
+        program: Address::new_from_array([42; 32]),
+        ..f.vault
+    };
+    assert!(vault::rules_serve(DEVNET, &other.program).is_err());
+    vault::rules_serve(DEVNET, &f.vault.program).unwrap();
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .add_program_from_file(other.program, program_file())
+        .unwrap();
+    let policy = StoredPolicy {
+        check_program: vault::RULES_DEVNET.to_bytes(),
+        ..f.config.stored_policy().unwrap()
+    };
+    let create = other
+        .initialize(
+            WalletKind::Custom,
+            &address(&f.agent),
+            &address(&f.server),
+            &policy,
+        )
+        .unwrap();
+    send(&f.chain, &[create], &f.owner);
+    // The ledger's error of the owner's transaction of `ixs`, or `None` when it ran.
+    let error = |ixs: &[Instruction]| {
+        let mut state = f.chain.0.lock().unwrap();
+        state.svm.expire_blockhash();
+        let message = Message::new_with_blockhash(
+            ixs,
+            Some(&address(&f.owner)),
+            &state.svm.latest_blockhash(),
+        );
+        let signature: [u8; 64] = f
+            .owner
+            .sign_bytes(&message.serialize())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        state
+            .svm
+            .send_transaction(Transaction {
+                signatures: vec![Signature::from(signature)],
+                message,
+            })
+            .err()
+            .map(|failed| format!("{:?}", failed.err))
+    };
+    let blob = f.config.check_values().unwrap();
+    let deposit = f
+        .chain
+        .deposit((vault::CHECK_STATE_HEAD + blob.len() + 4) as u64)
+        .unwrap();
+    let created = |vault: &Vault| {
+        let state = f.chain.0.lock().unwrap();
+        let data = state.svm.get_account(&vault.state()).unwrap().data;
+        u64::from_le_bytes(data[168..176].try_into().unwrap())
+    };
+    let write = |vault: &Vault| {
+        error(&[
+            allowit_solana::loader::transfer(&address(&f.owner), &vault.check_state(), deposit),
+            vault.set_check_values(created(vault), &blob),
+        ])
+    };
+    let refused = write(&other).expect("a vault of another program gets no values");
+    assert!(refused.contains("InvalidAccountOwner"), "{refused}");
+    let refused = error(&[other.close_check_values(created(&other))]).unwrap();
+    assert!(refused.contains("InvalidAccountOwner"), "{refused}");
+    // The same write for the wallet of the network's vault program runs.
+    assert_eq!(write(&f.vault), None);
+    assert_eq!(values_on_the_ledger(&f).unwrap(), blob);
+}
+
+/// The journey of a wallet of the shared rules program under the vault program of this test
+/// ([`EARLIER`]): the owner writes the plan with the values, the wallet pays and refuses by
+/// the plan, and the owner's one close returns every deposit within one packet.
+fn a_rules_wallet_is_created_pays_refuses_and_closes() -> VaultFixture {
     CHECK.set("allowit_rules.so");
     VALUES.set(false);
     SOURCE.set(PLAN_SOURCE);
@@ -3918,24 +4090,77 @@ fn a_custom_policy_wallet_of_a_rules_plan_pays_through_the_shared_rules_program(
         &f.owner,
     ));
     assert!(lamports(&f.vault.check_state()) == held && !f.state().paused);
-    // The rail's close pauses the wallet first, in the same transaction.
+    // Someone sent the wallet shares of the first vault that the rail lists, and the owner
+    // staged a part of other values: the close leaves neither behind.
+    let listed: Vec<vault::Tokenized> = allowit_solana::networks::test_vault_states(DEVNET)
+        .iter()
+        .map(|state| vault::Tokenized::of(&state.parse().unwrap(), &f.vault.mint))
+        .collect();
+    assert_eq!(listed.len(), 3);
+    let recovers = vault::runs_vault_ops(&f.vault.program);
+    if recovers {
+        let mut state = f.chain.0.lock().unwrap();
+        let mut shares = token_account(&state.svm, &listed[0].share_mint, &f.vault.state());
+        shares.data[64..72].copy_from_slice(&(7 * TOKEN).to_le_bytes());
+        state
+            .svm
+            .set_account(f.vault.share_account(&listed[0].share_mint), shares)
+            .unwrap();
+    }
+    let staging = f.vault.check_staging();
+    let part = [9u8; 64];
+    let staged = f.chain.deposit(1_024).unwrap();
+    assert!(try_send(
+        &f.chain,
+        &[
+            allowit_solana::loader::transfer(&address(&f.owner), &staging, staged),
+            f.vault.stage_check_values(created, &[8; 32], 512, 0, &part),
+        ],
+        &f.owner,
+    ));
+    assert!(lamports(&staging) > 0);
+    // The rail's close recovers the shares of every listed vault, opens the owner's token
+    // account, pauses the wallet, closes its check state and closes the vault, in one
+    // transaction of one packet.
     let before = lamports(&address(&f.owner));
-    let close = f
-        .runtime
-        .prepare_owner(
-            &i,
-            OwnerAction::Recover {
-                units: None,
-                recipient: None,
-            },
-            10_000,
-            NOW,
-        )
+    let close = f.runtime.prepare_close(&i, 10_000, NOW).unwrap();
+    let info = close.0.provider().owner_info(&close.0).unwrap();
+    let message = STANDARD
+        .decode(String::from_utf8(info.signing_payload).unwrap())
         .unwrap();
+    // The signed transaction: one signature, then the message.
+    let size = 1 + 64 + message.len();
+    eprintln!(
+        "The close of a rules wallet of the vault program {}: {size} bytes",
+        f.vault.program
+    );
+    assert!(size <= 1_232, "{size} bytes");
+    let decoded: Message = wincode::deserialize(&message).unwrap();
+    let instructions = decoded.instructions.len();
+    // The recovery of three vaults, the owner's token account, the pause, the check state's
+    // close, the vault's close and the memo.
+    assert_eq!(instructions, if recovers { 3 * 3 + 5 } else { 5 });
     assert_eq!(owner_step(&f, &close), Status::Confirmed);
     assert_eq!(lamports(&f.vault.check_state()), 0);
+    assert_eq!(lamports(&staging), 0);
     assert_eq!(lamports(&f.vault.state()), 0);
-    assert!(lamports(&address(&f.owner)) > before + held - 10_000);
+    assert_eq!(lamports(&f.vault.token_account()), 0);
+    for tv in &listed {
+        assert_eq!(lamports(&f.vault.share_account(&tv.share_mint)), 0);
+    }
+    if recovers {
+        assert_eq!(
+            f.balance(&f.vault.owner_share_account(&listed[0].share_mint)),
+            7 * TOKEN
+        );
+    }
+    // What the wallet held returns to the owner; the deposits of the accounts that the close
+    // opens for the owner (a token account and, for a program with vault operations, a share
+    // account of each listed vault) are the owner's own.
+    let opened = if recovers { 4 } else { 1 } * f.chain.deposit(165).unwrap();
+    assert!(lamports(&address(&f.owner)) + opened > before + held + staged - 10_000);
+    assert!(f.runtime.wallet_closed(&i, 0).unwrap().is_some());
+    f
 }
 
 /// The values of the wallet of [`PLAN_SOURCE`]: a payee that the sellers hold, three tokens a

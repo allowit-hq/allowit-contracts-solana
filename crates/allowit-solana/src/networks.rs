@@ -21,6 +21,29 @@ pub const USDC_DEVNET: &str = "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
 /// price read accepts the vaults of this program on Devnet unless the host approves another.
 pub const TEST_VAULT_DEVNET: &str = "EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H";
 
+/// The state of the test vault `devnet-usdc` of [`TEST_VAULT_DEVNET`]: Devnet USDC, one USDC a
+/// share at its deployment (`programs/test-vault/README.md`).
+pub const TEST_VAULT_STATE_DEVNET: &str = "523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM";
+/// The state of the test vault `devnet-usdc-b` of [`TEST_VAULT_DEVNET`], of the same admin.
+pub const TEST_VAULT_STATE_DEVNET_B: &str = "6F2a6aqKjhDdDCwxqHdvsxz3gm1DDBF7EnGGRZqt7RJS";
+/// The state of the test vault `devnet-usdc-c` of [`TEST_VAULT_DEVNET`], of the same admin.
+pub const TEST_VAULT_STATE_DEVNET_C: &str = "FffGEDRw6kdT4WZbWR2nDcmr7yiZPFUCK52868UwfMPD";
+
+/// The tokenized vaults that the rail knows on `network`: the vaults whose shares an owner's
+/// close of a wallet recovers first. A wallet's shares of another vault are recovered with a
+/// step of their own before the close.
+pub fn test_vault_states(network: &str) -> &'static [&'static str] {
+    if network == DEVNET {
+        &[
+            TEST_VAULT_STATE_DEVNET,
+            TEST_VAULT_STATE_DEVNET_B,
+            TEST_VAULT_STATE_DEVNET_C,
+        ]
+    } else {
+        &[]
+    }
+}
+
 /// The networks that this rail serves. Mainnet joins after the Devnet acceptance.
 pub static NETWORKS: &[RailInfo] = &[RailInfo {
     id: DEVNET,
@@ -78,11 +101,23 @@ pub fn native_display() -> AssetDisplay {
 }
 
 /// The Solana Explorer link of an address, a program or a transaction signature on `network`.
-/// `None` for an unknown network, or an id that is not base58 of the kind's length.
+/// A signature can also be given as 128 hexadecimal characters, the form in which a host keeps
+/// a settlement's transaction (`Settlement::transaction`); the link names it in base58. `None`
+/// for an unknown network, or an id that is not base58 (or, for a signature, hexadecimal) of the
+/// kind's length.
 pub fn explorer(network: &str, kind: LinkKind, id: &str) -> Option<String> {
     let cluster = match self::network(network).ok()?.id {
         DEVNET => "devnet",
         _ => return None,
+    };
+    let signature_hex = matches!(kind, LinkKind::Transaction) && id.len() == 128;
+    let id = if signature_hex {
+        let bytes = (0..64)
+            .map(|i| u8::from_str_radix(id.get(2 * i..2 * i + 2)?, 16).ok())
+            .collect::<Option<Vec<u8>>>()?;
+        bs58::encode(bytes).into_string()
+    } else {
+        id.to_owned()
     };
     // An address or a program is 32 bytes (at most 44 base58 characters), a transaction signature
     // 64 (at most 88). Longer input is refused before it is decoded.
@@ -90,7 +125,7 @@ pub fn explorer(network: &str, kind: LinkKind, id: &str) -> Option<String> {
         LinkKind::Address | LinkKind::Contract => ("address", 32, 44),
         LinkKind::Transaction => ("tx", 64, 88),
     };
-    if id.len() > chars || bs58::decode(id).into_vec().ok()?.len() != len {
+    if id.len() > chars || bs58::decode(&id).into_vec().ok()?.len() != len {
         return None;
     }
     Some(format!(
@@ -168,6 +203,27 @@ mod tests {
         assert_eq!(explorer(DEVNET, LinkKind::Transaction, "1"), None);
         assert_eq!(explorer(DEVNET, LinkKind::Transaction, address), None);
         assert_eq!(explorer(DEVNET, LinkKind::Address, signature), None);
+        // A host keeps the signature as hexadecimal text; the link names it in base58.
+        let bytes = bs58::decode(signature).into_vec().unwrap();
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            explorer(DEVNET, LinkKind::Transaction, &hex).unwrap(),
+            format!("https://explorer.solana.com/tx/{signature}?cluster=devnet")
+        );
+        assert_eq!(
+            explorer(DEVNET, LinkKind::Transaction, &hex.to_uppercase()).unwrap(),
+            format!("https://explorer.solana.com/tx/{signature}?cluster=devnet")
+        );
+        assert_eq!(explorer(DEVNET, LinkKind::Address, &hex), None);
+        assert_eq!(explorer(DEVNET, LinkKind::Transaction, &hex[..64]), None);
+        assert_eq!(
+            explorer(DEVNET, LinkKind::Transaction, &format!("{}zz", &hex[..126])),
+            None
+        );
+        assert_eq!(
+            explorer(DEVNET, LinkKind::Transaction, &"é".repeat(64)),
+            None
+        );
         assert_eq!(
             explorer(DEVNET, LinkKind::Address, &"2".repeat(10_000)),
             None

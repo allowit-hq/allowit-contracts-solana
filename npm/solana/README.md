@@ -216,7 +216,11 @@ its values writes the plan's length and the plan before them. The host states th
 (hexadecimal text): a step holds only with it and the shared program, and a wallet of its own program has none. The
 plan must be a whole plan (`planKeys`; each key 1 to 32 ASCII letters, digits or underscores, as the program reads
 it), and the reviewed values must hold every param that it reads among their own enumerable keys, which are the ones
-written: without one, every payment would stop at that step, and neither the creation nor the write is signed. Its close closes the check state first, in the same transaction; the page signs that
+written: without one, every payment would stop at that step, and neither the creation nor the write is signed. The
+shared program takes a wallet of the vault programs of its network only (`rulesServe`): a step of a rules wallet under
+another vault program is no step. Its close is the close of every wallet of its vault program, the recovery of the
+listed vaults' shares included, with the close of the check state right before the vault's own close, in the same
+transaction; the page signs that
 instruction only for the shared rules program and only for the vault's creation that the network holds, and it signs no
 close of a wallet that pins the shared program without it, whose check state would keep its deposit. The shared program
 closes the check state only of a paused wallet: the close of a wallet that is not paused pauses it first, one version

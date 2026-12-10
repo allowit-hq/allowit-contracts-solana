@@ -179,6 +179,34 @@ fn vectors() -> Value {
         held.initialize(kind, &address(&agent), &address(&server), policy)
             .unwrap()
     };
+    let known: Vec<Address> = allowit_solana::networks::test_vault_states(DEVNET)
+        .iter()
+        .map(|state| state.parse().unwrap())
+        .collect();
+    // A wallet of the earlier program, which makes transfers only: its close has no recovery.
+    let earlier = Vault {
+        program: vault::DEVNET_EARLIER_PROGRAM,
+        ..held
+    };
+    let earlier_step = |action: &str, mut ixs: Vec<Instruction>| {
+        ixs.push(Instruction::new_with_bytes(
+            MEMO_PROGRAM,
+            owner_tag.as_bytes(),
+            vec![],
+        ));
+        let prepared = Prepared::new(&ixs, &earlier.owner, blockhash).unwrap();
+        let mut vector = message(prepared.message_bytes());
+        vector["action"] = json!(action);
+        vector
+    };
+    let earlier_steps = vec![
+        earlier_step(
+            "close",
+            earlier.close_step(4, CREATED, false, &known).unwrap(),
+        ),
+        earlier_step("pause", vec![earlier.set_pause(true, 2)]),
+        earlier_step("withdraw", vec![earlier.recover(2_500_000, &recipient)]),
+    ];
     let vault_steps = vec![
         step(
             "create_wallet",
@@ -192,10 +220,9 @@ fn vectors() -> Value {
         step("pause", vec![held.set_pause(true, 2)]),
         step("resume", vec![held.set_pause(false, 3)]),
         step("withdraw", vec![held.recover(2_500_000, &recipient)]),
-        step(
-            "close",
-            vec![held.open_owner_token_account(), held.close(4)],
-        ),
+        // The close of a wallet of the current program recovers the shares of the vaults that
+        // the rail knows first.
+        step("close", held.close_step(4, CREATED, false, &known).unwrap()),
         step(
             "update_params",
             vec![held.update_policy(5, &address(&agent), &address(&server), &updated)],
@@ -256,6 +283,32 @@ fn vectors() -> Value {
     let update_custom = || held.update_policy(5, &address(&agent), &address(&server), &custom);
     // The slot of the vault's creation, which every instruction of the check program names.
     const CREATED: u64 = 0x0102_0304_0506;
+    // The steps of a Custom wallet of the earlier program, which the rail serves with that
+    // program: its check state is the check program's address of that program's state.
+    let custom_earlier = || earlier.update_policy(5, &address(&agent), &address(&server), &custom);
+    let earlier_custom_steps = vec![
+        earlier_step(
+            "update_params",
+            vec![custom_earlier(), earlier.set_check_values(CREATED, &stored)],
+        ),
+        earlier_step(
+            "stage_params",
+            vec![earlier.stage_check_values(CREATED, &id, total, half as u16, &stored[half..])],
+        ),
+    ];
+    // The owner's recovery of the shares of the known vault: with the owner's share account
+    // opened (the wallet holds shares), and without (its share account is empty).
+    let share_mint = vault::Tokenized::of(&known[0], &held.mint).share_mint;
+    let recover_steps = vec![
+        step(
+            "recover_shares",
+            held.recover_shares_step(&share_mint, true),
+        ),
+        step(
+            "recover_shares",
+            held.recover_shares_step(&share_mint, false),
+        ),
+    ];
     let custom_steps = vec![
         step(
             "create_wallet",
@@ -317,8 +370,10 @@ fn vectors() -> Value {
         ),
     ];
     // The owner's steps of a custom-policy wallet of the shared rules program: the creation, which
-    // deploys nothing, the write of the plan with the values, and the close, which closes the check
-    // state first: of a paused wallet, and of one that the close pauses first.
+    // deploys nothing, the write of the plan with the values, and the close as the runtime makes
+    // it (`Vault::close_step`): the recovery of the shares of the vaults that the rail knows, the
+    // owner's token account, then the check state's close before the vault's own, of a paused
+    // wallet and of one that the close pauses first.
     let shared = Vault {
         rules: Some(vault::RULES_DEVNET),
         ..held
@@ -382,20 +437,40 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         ),
         step(
             "close",
-            vec![
-                shared.open_owner_token_account(),
-                shared.close_check_values(CREATED),
-                shared.close(4),
-            ],
+            shared.close_step(4, CREATED, true, &known).unwrap(),
         ),
         step(
             "close",
+            shared.close_step(4, CREATED, false, &known).unwrap(),
+        ),
+    ];
+    // A wallet of the shared rules program under the earlier vault program, which the rules
+    // program takes too: the write of its values, and its close, which has no recovery.
+    let shared_earlier = Vault {
+        rules: Some(vault::RULES_DEVNET),
+        ..earlier
+    };
+    let earlier_rules_steps = vec![
+        earlier_step(
+            "create_wallet",
             vec![
-                shared.open_owner_token_account(),
-                shared.set_pause(true, 4),
-                shared.close_check_values(CREATED),
-                shared.close(5),
+                lamports(
+                    &shared_earlier.owner,
+                    &shared_earlier.check_state(),
+                    1_500_000,
+                ),
+                shared_earlier.set_check_values(CREATED, &blob),
             ],
+        ),
+        earlier_step(
+            "close",
+            shared_earlier.close_step(4, CREATED, true, &known).unwrap(),
+        ),
+        earlier_step(
+            "close",
+            shared_earlier
+                .close_step(4, CREATED, false, &known)
+                .unwrap(),
         ),
     ];
     json!({
@@ -432,6 +507,18 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             "tag": owner_tag,
             "sourceHash": hex(&[6; 32]),
             "steps": vault_steps,
+            "knownVaults": known.iter().map(|state| state.to_string()).collect::<Vec<_>>(),
+            "shareMints": known
+                .iter()
+                .map(|state| vault::Tokenized::of(state, &held.mint).share_mint.to_string())
+                .collect::<Vec<_>>(),
+            "recoverShares": recover_steps,
+            "earlier": {
+                "program": earlier.program.to_string(),
+                "wallet": earlier.state().to_string(),
+                "tokenAccount": earlier.token_account().to_string(),
+                "steps": earlier_steps,
+            },
         },
         "custom": {
             "checkProgram": check_program.to_string(),
@@ -443,6 +530,12 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             "stagingId": hex(&id),
             "half": half,
             "steps": custom_steps,
+            "earlier": {
+                "wallet": earlier.state().to_string(),
+                "checkState": earlier.check_state().to_string(),
+                "staging": earlier.check_staging().to_string(),
+                "steps": earlier_custom_steps,
+            },
         },
         "rules": {
             "program": vault::RULES_DEVNET.to_string(),
@@ -452,6 +545,11 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             "stored": hex(&blob),
             "created": CREATED.to_string(),
             "steps": rules_steps,
+            "earlier": {
+                "wallet": shared_earlier.state().to_string(),
+                "checkState": shared_earlier.check_state().to_string(),
+                "steps": earlier_rules_steps,
+            },
         },
     })
 }
