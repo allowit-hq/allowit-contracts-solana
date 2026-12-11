@@ -348,14 +348,14 @@ test('the installation of a wallet is read from its delegate on the network', as
 // network answers what the fixture states for the reads of each step, and the wallet returns the fixture's signed
 // bytes of the step that it is asked to sign, as a host's browser test does.
 /** A wallet of the fixture's owner: it returns the signed bytes of the honest step whose message it is asked to sign. */
-function fixtureWallet() {
+function fixtureWallet({onConnect = null} = {}) {
   const asked = [];
   const publicKey = address(fixture.owner);
   const account = {address: fixture.owner, publicKey, chains: ['solana:devnet'], features: []};
   const standard = {
     name: 'Fixture Wallet', chains: ['solana:devnet'], accounts: [],
     features: {
-      'standard:connect': {connect: async () => ({accounts: [account]})},
+      'standard:connect': {connect: async () => (onConnect?.(), {accounts: [account]})},
       'solana:signMessage': {signMessage: async () => {throw new Error('The fixture wallet signs no message.');}},
       'solana:signTransaction': {signTransaction: async input => {
         const payload = base64(readWire(input.transaction).message);
@@ -371,11 +371,11 @@ function fixtureWallet() {
   return {asked, remove: () => window.removeEventListener('wallet-standard:app-ready', announce)};
 }
 /** Runs `run` at the time of the fixture, with the network of `entry`. */
-async function atFixture(reads, run) {
+async function atFixture(reads, run, wallet = {}) {
   const [fetchBefore, nowBefore] = [globalThis.fetch, Date.now];
   globalThis.fetch = fixtureLedger(reads);
   Date.now = () => fixture.now * 1000;
-  const page = fixtureWallet();
+  const page = fixtureWallet(wallet);
   try {
     return await run(page);
   } finally {
@@ -464,6 +464,60 @@ test('owner-sign signs no transaction step without an intent, past its time or f
     page.remove();
     globalThis.fetch = fetchBefore;
     Date.now = nowBefore;
+  }
+});
+
+test('owner-sign signs for the intent that it showed, and only while it shows it', async () => {
+  const fund = honest('standard fund'), pause = honest('standard pause');
+  // A host that adds an intent to its object after the step was shown without one: the step is not signed.
+  await atFixture(fund.reads, async page => {
+    const data = {network, step: fund.step, summary: [], owner: fixture.owner};
+    const made = element('owner-sign', data);
+    assert.ok(!made.textContent.includes('What you sign'), made.textContent);
+    data.intent = fund.intent;
+    const seen = events(made, 'allowit-signed', 'allowit-error');
+    await click(made, 'Sign in wallet');
+    assert.deepEqual(seen.map(([type, detail]) => [type, detail.code]), [['allowit-error', 'owner_step_differs']]);
+    assert.match(seen[0][1].message, /did not say what you asked for with this step/);
+    assert.deepEqual(page.asked, []);
+  });
+  // A host that changes the intent in place after the step was shown: the step is compared with the intent shown.
+  await atFixture(fund.reads, async page => {
+    const data = {network, step: fund.step, summary: [], owner: fixture.owner, intent: structuredClone(fund.intent)};
+    const made = element('owner-sign', data);
+    data.intent.amount = '99';
+    const seen = events(made, 'allowit-signed', 'allowit-error');
+    await click(made, 'Sign in wallet');
+    assert.deepEqual(seen, [['allowit-signed', {signedPayload: fund.signed, hash: fund.step.hash}]], JSON.stringify(seen));
+    assert.deepEqual(page.asked, [fund.step.payload]);
+  });
+  // A host that replaces the data while the network is read, or while the wallet connects: the old step opens no
+  // wallet and reports nothing, and the element shows the new step.
+  for (const when of ['read', 'connect']) {
+    let made = null, replaced = false;
+    const replace = () => {
+      if (replaced) return;
+      replaced = true;
+      made.data = {network, step: pause.step, summary: [], owner: fixture.owner, intent: pause.intent};
+    };
+    await atFixture([...fund.reads, ...pause.reads], async page => {
+      if (when === 'read') {
+        const send = globalThis.fetch;
+        globalThis.fetch = async (url, init) => {
+          if (made && JSON.parse(init.body).method === 'getAccountInfo') replace();
+          return send(url, init);
+        };
+      }
+      made = ownerSign(fund);
+      const first = made.all('button').find(b => b.textContent === 'Sign in wallet');
+      const seen = events(made, 'allowit-signed', 'allowit-error');
+      await click(made, 'Sign in wallet').catch(() => {});
+      for (let i = 0; i < 2_000 && first.disabled; i++) await new Promise(done => setImmediate(done));
+      assert.ok(replaced, when);
+      assert.deepEqual(seen, [], `${when}: ${JSON.stringify(seen)}`);
+      assert.deepEqual(page.asked, [], when);
+      assert.ok(made.textContent.includes('Pause the wallet') && !made.textContent.includes('Move 1.5 USDC'), `${when}: ${made.textContent}`);
+    }, when === 'connect' ? {onConnect: () => replace()} : {});
   }
 });
 

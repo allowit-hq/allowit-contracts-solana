@@ -72,18 +72,26 @@ async function accountOf(address, network) {
         throw Object.assign(new Error('The wallet account changed. Select the owner account in the wallet.'), { code: 'wallet_wrong_account' });
     return wallet;
 }
+const ended = () => Object.assign(new Error('The page replaced this step before the wallet opened. Nothing was signed.'), { code: 'review_replaced' });
 /** The account of the wallet on `network`. */
 export const connectWallet = async (network) => (await connect(network)).address;
 /** The signature of `address` over the text `message`, as base64 text. */
-export const signWalletMessage = async (message, address, network) => (await accountOf(address, network)).signMessage(message);
+export async function signWalletMessage(message, address, network, shown = () => true) {
+    const wallet = await accountOf(address, network);
+    if (!shown())
+        throw ended();
+    return wallet.signMessage(message);
+}
 /**
  * The owner's signature of one transaction. `message` is the exact message that the owner reviewed. The wallet gets
  * the transaction without a signature and must return that message with a valid signature of `owner`: a wallet that
  * changed the transaction, such as by adding an instruction, is refused, and nothing is sent. Returns the signed
  * transaction as base64 text.
  */
-export async function signWalletTransaction(message, owner, network) {
+export async function signWalletTransaction(message, owner, network, shown = () => true) {
     const wallet = await accountOf(owner, network);
+    if (!shown())
+        throw ended();
     const { wire } = await import('./message.js');
     const signed = readWire(await wallet.signTransaction(wire([new Uint8Array(64)], message)));
     if (!signed || signed.signatures.length !== 1 || !equal(signed.message, message))

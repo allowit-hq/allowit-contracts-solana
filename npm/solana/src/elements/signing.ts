@@ -79,10 +79,21 @@ export function walletSignInElement() {
   };
 }
 
+/**
+ * The review that each owner-sign element shows now. Every render is a new review: a host that replaces `.data`, or
+ * removes and adds the element again, ends the review that was shown before, and a signature that it started opens no
+ * wallet and reports nothing.
+ */
+const reviews = new WeakMap<HTMLElement, object>();
+
 export function ownerSignElement() {
   return class extends base() {
     render(): void {
       const data = (this.data ?? {}) as Data;
+      const review = {};
+      reviews.set(this, review);
+      /** Whether the review that this render shows is still the element's own, on the page. */
+      const live = () => this.isConnected && reviews.get(this) === review;
       const id = canonicalNetwork(data.network), step = ownerStep(data.step);
       const summary = Array.isArray(data.summary) ? data.summary as {label?: unknown; value?: unknown}[] : [];
       const invalid = () => this.replaceChildren(h('p', {class: 'invalid'}, 'This owner step is invalid.'));
@@ -109,6 +120,8 @@ export function ownerSignElement() {
             status.textContent = 'Signed.';
             emit(this, 'allowit-signed', {signedPayload, hash: step.hash});
           } catch (error) {
+            // A review that the host replaced reports nothing: its failure is not one of the step that is shown now.
+            if (!live()) return;
             const shown = refused(error);
             status.textContent = shown instanceof Error ? shown.message : String(shown);
             emit(this, 'allowit-error', failure(shown, 'sign'));
@@ -143,9 +156,9 @@ export function ownerSignElement() {
           const account = named ?? await connectWallet(id);
           await approvalCheck(id, read, account);
           if (step.expiresAt <= Date.now() / 1000) throw expired();
-          if (!this.isConnected) return null;
+          if (!live()) return null;
           status.textContent = 'Waiting for the wallet…';
-          return signWalletMessage(read.message, account, id);
+          return signWalletMessage(read.message, account, id, live);
         });
         this.replaceChildren(h('dl', {class: 'owner-step'}, ...rows), h('div', {class: 'actions'}, sign, cancel), status);
         return;
@@ -156,7 +169,10 @@ export function ownerSignElement() {
       // The owner reads what the step does before the wallet opens, where its bytes are a step of the wallet of the
       // owner's request. The comparison with that request is made when the owner asks to sign, with the network's own
       // word on the wallet: `ownerStepCheck`. A step that differs is refused there, and the wallet is not asked.
+      // The intent is copied once, here: the step is shown, compared and signed for this copy, and a host that changes
+      // its object later changes none of them. A step shown without an intent is signed without one: never.
       const intent = ownerIntentOf(data.intent);
+      const stated = {intent: intent ?? undefined, owner: typeof data.owner === 'string' ? data.owner : undefined};
       const reading = intent ? readStep(id, tx, intent) : null;
       if (reading) {
         const server = reading.kind === 'setup' ? reading.setup.server : reading.kind === 'native' ? reading.steps.server
@@ -182,14 +198,14 @@ export function ownerSignElement() {
       const sign = signer('Sign in wallet', async () => {
         // The step is compared with what the owner asked for before the wallet opens. The owner's account of that
         // request signs: the wallet must hold it.
-        const owner = await ownerStepCheck(id, step, data);
+        const owner = await ownerStepCheck(id, step, stated);
         // The read of the network took time: the step is not signed past its expiry, and an element that its host
-        // removed in between opens no wallet.
+        // removed or gave other data in between opens no wallet.
         if (step.expiresAt <= Date.now() / 1000) throw expired();
-        if (!this.isConnected) return null;
+        if (!live()) return null;
         status.textContent = 'Waiting for the wallet…';
         const {signWalletTransaction} = await import('../wallet.js');
-        const signedPayload = await signWalletTransaction(tx.bytes, owner, id);
+        const signedPayload = await signWalletTransaction(tx.bytes, owner, id, live);
         const signed = readWire(unbase64(signedPayload) ?? new Uint8Array());
         if (signed) remember(step.hash, signed.signatures[0]);
         return signedPayload;
