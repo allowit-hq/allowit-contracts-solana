@@ -189,6 +189,11 @@ async function vaultOnChain(network, wallet, send) {
 }
 const sourceHash = (intent) => hex(sha256(utf8(intent.reviewed.source)));
 const mismatch = (message) => new OwnerStepRefused(message, 'wallet_mismatch');
+/**
+ * A change of values keeps the agent that the wallet holds on the network. A page that still shows an earlier agent of
+ * the wallet would write it back: the step differs from the network, not from a request that names no agent.
+ */
+const keepsAgent = (held, written) => mismatch(`This wallet on the network has the agent ${held}, and the step sets the agent ${written}: a change of values keeps the agent. Load the policy of the wallet again before you change its values.`);
 /** The comparison of one transaction step with the owner's intent. It resolves for the step of the owner's request. */
 async function compare(id, step, tx, intent, send, now) {
     const request = asked(intent, id);
@@ -377,8 +382,10 @@ async function compare(id, step, tx, intent, send, now) {
             throw mismatch('This wallet does not exist on the network.');
         // An installed wallet keeps its server: the network names it, and a change of values writes it again.
         const installation = { wallet: reading.wallet, agent: intent.agent ?? held.agent, server: held.server };
+        // An agent that the request names is the owner's: a step that writes another one is not the request. A request that
+        // names no agent keeps the wallet's: a step that writes another one does not fit the wallet on the network.
         if (one.kind === 'update_params' && one.agent !== installation.agent)
-            throw differs(`The step sets the agent ${one.agent}: its agent key is not the agent key of this policy.`);
+            throw intent.agent === undefined ? keepsAgent(held.agent, one.agent) : differs(`The step sets the agent ${one.agent}: its agent key is not the agent key of this policy.`);
         if (one.kind === 'update_params' && one.server !== installation.server)
             throw differs(`The step sets the server ${one.server}, which is not the server of this wallet on the network.`);
         // A change of values changes the values only: the wallet keeps the source and the agent that the network holds,
@@ -389,7 +396,7 @@ async function compare(id, step, tx, intent, send, now) {
             if (!stored || stored.sourceHash !== expected.sourceHash)
                 throw mismatch('This wallet on the network runs another policy source than the policy that you reviewed: a change of values keeps the source. Load the policy of the wallet again before you change its values.');
             if (held.agent !== one.agent)
-                throw mismatch(`This wallet on the network has the agent ${held.agent}, and the step sets the agent ${one.agent}: a change of values keeps the agent. Load the policy of the wallet again before you change its values.`);
+                throw keepsAgent(held.agent, one.agent);
         }
         if (one.kind === 'fund')
             expected.amount = amount(VAULT_DECIMALS, 'the funding');
@@ -479,7 +486,7 @@ async function compare(id, step, tx, intent, send, now) {
             throw mismatch('This wallet does not exist on the network.');
         installation = { wallet: reading.wallet, agent: intent.agent ?? held.agent, server: held.server };
         if (one.kind === 'update_params' && one.agent !== installation.agent)
-            throw differs(`The step sets the agent ${one.agent}: its agent key is not the agent key of this policy.`);
+            throw intent.agent === undefined ? keepsAgent(held.agent, one.agent) : differs(`The step sets the agent ${one.agent}: its agent key is not the agent key of this policy.`);
         if (one.kind === 'update_params' && one.server !== installation.server)
             throw differs(`The step sets the server ${one.server}, which is not the server of this wallet on the network.`);
         if (one.kind === 'update_params' && one.sourceHash !== expected.sourceHash)
@@ -619,7 +626,9 @@ function approvalDifference(approval, intent, mint) {
     if (f.server === f.agent)
         return 'The approval names the agent as its server: the agent alone could then pay.';
     const fee = f.maxFeeLamports;
-    if (!Number.isSafeInteger(fee) || fee <= 0 || fee > MAX_FEE_LAMPORTS)
+    if (!Number.isSafeInteger(fee) || fee <= 0)
+        return `The approval allows a network fee of ${canonical(fee)} lamports: the fee is a whole number of lamports above 0.`;
+    if (fee > MAX_FEE_LAMPORTS)
         return `The approval allows a network fee of ${canonical(fee)} lamports, above the rail's ceiling of ${MAX_FEE_LAMPORTS}.`;
     return 'The approval holds a field or a value that no approval of this wallet holds: a field that the wallet does not sign, a field that it lacks, or a language or a key that is not well formed.';
 }

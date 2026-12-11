@@ -217,6 +217,23 @@ test('a change of values keeps the source and the agent that the wallet holds on
   const custom = honest('custom update_params');
   await mismatch(custom, withAccount(custom.reads, custom.intent.wallet, data => {data[176] ^= 1; return data;}), /runs another policy than the one that was reviewed/);
   await mismatch(custom, withAccount(custom.reads, custom.intent.wallet, data => {data.set(address(v.recipient), 40); return data;}), /agent or the server of this wallet on the network differs/);
+  // A request that names no agent keeps the wallet's: a step that writes another agent does not fit the wallet on the
+  // network, and the refusal says so.
+  for (const entry of [standard, custom]) {
+    const {agent, ...intent} = entry.intent, reads = withAccount(entry.reads, intent.wallet, data => {data.set(address(v.recipient), 40); return data;});
+    const error = await refusal(() => ownerStepCheck(network, entry.step, {intent}, ledger(reads), now));
+    assert.equal(error.code, 'wallet_mismatch', `${entry.name}: ${error.message}`);
+    assert.match(error.message, new RegExp(`has the agent ${v.recipient}, and the step sets the agent ${agent}: a change of values keeps the agent`), entry.name);
+  }
+  // A wallet that holds the reviewed source, and a step that writes another source: the step is not the request, and
+  // loading the wallet again would change nothing.
+  for (const entry of [standard, custom]) {
+    const text = `${entry.intent.reviewed.source}// another text\n`, intent = {...entry.intent, reviewed: {...entry.intent.reviewed, source: text}};
+    const reads = withAccount(entry.reads, intent.wallet, data => {data.set(sha256(utf8(text)), 176); return data;});
+    const error = await refusal(() => ownerStepCheck(network, entry.step, {intent}, ledger(reads), now));
+    assert.equal(error.code, 'owner_step_differs', `${entry.name}: ${error.message}`);
+    assert.match(error.message, /writes the hash of another policy source than the one that you reviewed/, entry.name);
+  }
 });
 
 test('a step is signed only for the wallet as the network holds it', async () => {
@@ -412,6 +429,12 @@ test('the approval of a Native policy is compared with the reviewed policy of th
     error => error.code === 'owner_step_differs' && error.message.startsWith(`The approval names the token ${otherMint}, which is not the token`));
   assert.throws(() => readApproval(network, approvalOf({maxFeeLamports: 10 ** 12}), intent),
     error => error.code === 'owner_step_differs' && /^The approval allows a network fee of 1000000000000 lamports, above the rail's ceiling of 20000\./.test(error.message));
+  // A fee of no lamports, or of a part of one, is no fee: the refusal says that the fee must be above 0, not that it is
+  // above the ceiling.
+  for (const fee of [0, -1, 1.5]) {
+    assert.throws(() => readApproval(network, approvalOf({maxFeeLamports: fee}), intent),
+      error => error.code === 'owner_step_differs' && error.message.startsWith(`The approval allows a network fee of ${fee} lamports: the fee is a whole number of lamports above 0.`), String(fee));
+  }
   // A tier that only the approval names, and an approval whose server is its agent, name that cause.
   assert.throws(() => readApproval(network, approvalOf({tier: 'verified'}), intent),
     error => error.code === 'owner_step_differs' && error.message.startsWith('The approval names the tier "verified". A Native wallet has no tier'));
