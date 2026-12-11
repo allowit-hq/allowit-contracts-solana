@@ -230,3 +230,91 @@ fn the_stored_form_holds_a_plan_within_its_bounds() {
     assert!(plan::encode(&[rule("a-cap")]).is_none());
     assert!(plan::decode(&[plan::VERSION, 1, 0, 0, 5, b'a', b'-', b'c', b'a', b'p']).is_none());
 }
+
+/// The rules on a list read it where the values hold it, and answer as Core's rules answer: for
+/// every operation, entries of each kind and of other types, empty and nested lists, and a
+/// value that is no list.
+#[test]
+fn the_rules_on_a_list_answer_as_cores_rules() {
+    let addr = |text: &str| AllowitValue::Addr(Address::new(text));
+    let text = |text: &str| AllowitValue::Str(text.into());
+    let list = |items: Vec<AllowitValue>| AllowitValue::List(allowit::Vec::from(items));
+    let values = [
+        list(vec![addr("payee")]),
+        list(vec![addr("other"), addr("payee")]),
+        list(vec![addr("other")]),
+        list(vec![addr("mint")]),
+        list(vec![addr("mint"), addr("out")]),
+        list(vec![addr("out"), addr("mint"), addr("in")]),
+        list(vec![addr("in"), addr("mint")]),
+        list(vec![]),
+        list(vec![addr("payee"), text("payee")]),
+        list(vec![text("payee"), addr("payee")]),
+        list(vec![list(vec![addr("payee")])]),
+        list(vec![text("transfer")]),
+        list(vec![text("swap"), text("deposit")]),
+        list(vec![text("redeem"), text("custom")]),
+        list(vec![text("custom.pay")]),
+        list(vec![text("custom.other")]),
+        list(vec![text("custom:program.pay")]),
+        list(vec![text("custom:other.pay"), text("transfer")]),
+        list(vec![text("*")]),
+        list(vec![text("transfer"), text("no op")]),
+        list(vec![text("no op"), text("transfer")]),
+        list(vec![text("transfer"), addr("payee")]),
+        list(vec![text(&"t".repeat(300))]),
+        text("*"),
+        text("transfer"),
+        AllowitValue::Int(5),
+        AllowitValue::Bool(true),
+        addr("payee"),
+    ];
+    let operations = [
+        AllowitOperation::transfer,
+        AllowitOperation::swap,
+        AllowitOperation::deposit,
+        AllowitOperation::redeem,
+        AllowitOperation::custom(Address::new("program"), "pay".into()),
+        AllowitOperation::custom(Address::new("program"), "no name".into()),
+        AllowitOperation::custom(Address::new("pro.gram"), "pay".into()),
+    ];
+    // A swap pays the asset (`token_in`) or receives it (`token_out`), and its other token is
+    // `out` or `in`.
+    let ends = [
+        (Address::new("mint"), Some(Address::new("out"))),
+        (Address::new("in"), Some(Address::new("mint"))),
+        (Address::new("in"), None),
+    ];
+    let mut compared = 0;
+    for value in &values {
+        for operation in &operations {
+            for (token_in, token_out) in &ends {
+                let mut params = AllowitMap::new();
+                params.insert("v".into(), value.clone());
+                let mut ctx = context(params, USDC);
+                ctx.request.operation = operation.clone();
+                ctx.request.token_in = token_in.clone();
+                ctx.request.token_out = token_out.clone();
+                let core: [fn(&AllowitContext, &AllowitValue) -> allowit::Result; 3] = [
+                    |ctx, value| allowit::destinations(ctx, value).map(drop),
+                    |ctx, value| allowit::tokens(ctx, value).map(drop),
+                    |ctx, value| allowit::operations(ctx, value).map(drop),
+                ];
+                for (name, by_core) in ["destinations", "tokens", "operations"].iter().zip(core) {
+                    let step = Step::Rule {
+                        rule: plan::rule_index(name).unwrap(),
+                        key: "v".into(),
+                    };
+                    let by_plan = plan::run(&ctx, &[step]);
+                    assert_eq!(
+                        by_plan,
+                        by_core(&ctx, &ctx.params["v"]),
+                        "{name} of {value:?} for {operation:?} {token_in:?} {token_out:?}"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(compared, values.len() * operations.len() * ends.len() * 3);
+}

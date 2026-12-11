@@ -729,3 +729,6 @@ fn check(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResu
 fn address(key: Pubkey) -> Address {
     Address::new(key.to_string())
 }
+
+#[cfg(all(test, feature = "rules"))]
+mod heap;

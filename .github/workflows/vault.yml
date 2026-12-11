@@ -33,7 +33,7 @@ jobs:
         # revision of programs/check and crates/policy, which the deployment puts on Devnet. A change to either
         # crate before the deployment is another code: update this hash, that constant and that section together.
         # After the deployment a change is a new deployment, as for the vault program.
-        run: echo "6537723e74106a88fa7467fec12f44711f2a62a3f8b0b0c80a5de54d92c1e6b5  target/deploy/allowit_rules.so" | sha256sum -c -
+        run: echo "bc13fa8a670a195d96c69ca57868491463de56ede5e91de25b70376a8d88a9e1  target/deploy/allowit_rules.so" | sha256sum -c -
       - name: Format and lints of the tests
         working-directory: sbf-tests
         run: |
@@ -47,6 +47,12 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/policy-target
         run: cargo test --locked -p allowit-solana-policy
+      - name: The rules program's heap at its largest plan and values
+        # programs/check/src/heap.rs: the write and a payment, counted as the program's allocator counts them.
+        working-directory: programs/check
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/check-target
+        run: cargo test --locked --features rules
       - name: Mollusk tests
         working-directory: sbf-tests
         run: cargo test --locked --test vault -- --test-threads=1

@@ -4668,3 +4668,138 @@ fn the_shared_rules_program_runs_the_plans_assertion_on_chain() {
     assert_eq!(f.runtime.status(&signed).unwrap(), Status::Failed);
     assert_eq!(f.balance(&f.payee), TOKEN);
 }
+
+/// A source of `steps` statements: the rule on the operations, then the rule on the sellers
+/// again and again. Each of its steps reads the longest list that the wallet holds.
+fn repeated_allowlist(steps: usize) -> &'static str {
+    let mut source = String::from(
+        "use allowit::prelude::*;
+const SELLERS: &str = \"sellers\";
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::operations(ctx, &ctx.params[allowit::OPERATIONS].ok())?;
+",
+    );
+    for _ in 1..steps {
+        source.push_str("    allowit::destinations(ctx, &ctx.params[SELLERS].ok())?;\n");
+    }
+    source.push_str("    Ok(())\n}\n");
+    Box::leak(source.into_boxed_str())
+}
+
+/// The heaviest plan pays within the shared rules program's heap, which the program never frees:
+/// 32 steps, 31 of them the rule on a list of sellers as long as the check state holds, the
+/// payee last. Core's own rule takes a copy of every address of the list for each step, 48 KiB
+/// for this plan; the program reads the list where it is. One step more is no plan: the rail
+/// makes none, and the program refuses its bytes at the write, so no payment ever meets it.
+#[test]
+fn the_heaviest_rules_plan_pays_and_one_step_more_is_refused_at_the_write() {
+    let source = repeated_allowlist(allowit_solana::custom_plan::MAX_STEPS);
+    let steps = allowit_solana::custom_plan::plan(source).unwrap().unwrap();
+    assert_eq!(steps.len(), allowit_solana::custom_plan::MAX_STEPS);
+    let more = repeated_allowlist(allowit_solana::custom_plan::MAX_STEPS + 1);
+    assert!(allowit_solana::custom_plan::plan(more).unwrap().is_err());
+    CHECK.set("allowit_rules.so");
+    VALUES.set(false);
+    SOURCE.set(source);
+    let mut f = custom_fixture(40 * TOKEN);
+    let list = |items: Vec<AllowitValue>| {
+        allowit_core::policy::PolicyValue(AllowitValue::List(items.into_iter().collect()))
+    };
+    let seller = |key: Address| AllowitValue::Addr(allowit_core::Address::new(key.to_string()));
+    // Other sellers of 44 characters each, as many as the check state holds, then the payee.
+    let sellers = |count: u8| {
+        let mut sellers: Vec<AllowitValue> = (0..)
+            .map(|at: u8| Address::new_from_array([at.wrapping_add(100); 32]))
+            .filter(|key| key.to_string().len() == 44)
+            .take(usize::from(count))
+            .map(seller)
+            .collect();
+        sellers.push(seller(f.payee_owner));
+        list(sellers)
+    };
+    let params = |count: u8| {
+        BTreeMap::from([
+            (
+                "operations".to_string(),
+                list(vec![AllowitValue::Str(allowit_core::String::from(
+                    "transfer",
+                ))]),
+            ),
+            ("sellers".to_string(), sellers(count)),
+        ])
+    };
+    let fits = |count: u8| {
+        let mut config = f.config.clone();
+        config.params = params(count);
+        config
+            .check_values()
+            .and_then(|blob| vault::check_state_len(source, blob.len()))
+            .is_ok()
+    };
+    let count = (1..64).take_while(|count| fits(*count)).last().unwrap();
+    f.config.params = params(count);
+    f.config.validate().unwrap();
+    let blob = f.config.check_values().unwrap();
+    let size = vault::check_state_len(source, blob.len()).unwrap();
+    assert!(size > vault::MAX_CHECK_STATE - 46, "{size}");
+    eprintln!(
+        "The heaviest plan: {} steps on {} sellers, a check state of {size} bytes",
+        steps.len(),
+        count + 1
+    );
+
+    // The owner stages the values in parts and commits them: a write is the commit's.
+    let created = f.state().created_slot;
+    let write = |blob: &[u8]| {
+        let id = vault::staging_id(blob);
+        let total = blob.len() as u16;
+        let staging = allowit_solana::loader::transfer(
+            &address(&f.owner),
+            &f.vault.check_staging(),
+            f.chain
+                .deposit((vault::CHECK_STAGING_HEAD + blob.len()) as u64)
+                .unwrap(),
+        );
+        for (at, part) in blob.chunks(760).enumerate() {
+            let stage = f
+                .vault
+                .stage_check_values(created, &id, total, (at * 760) as u16, part);
+            let ixs = if at == 0 {
+                vec![staging.clone(), stage]
+            } else {
+                vec![stage]
+            };
+            assert!(try_send(&f.chain, &ixs, &f.owner));
+        }
+        let state = allowit_solana::loader::transfer(
+            &address(&f.owner),
+            &f.vault.check_state(),
+            f.chain.deposit(size as u64).unwrap(),
+        );
+        try_send(
+            &f.chain,
+            &[state, f.vault.commit_check_values(created, &id)],
+            &f.owner,
+        )
+    };
+    // One step more, with one seller less so that the check state holds it: the program takes
+    // no plan of 33 steps.
+    let mut plan = allowit_solana::custom_plan::encode(&steps).unwrap();
+    plan[1] += 1;
+    plan.extend_from_slice(&[0, 5, 7]);
+    plan.extend_from_slice(b"sellers");
+    let mut longer = (plan.len() as u16).to_le_bytes().to_vec();
+    longer.extend_from_slice(&plan);
+    longer.extend_from_slice(&vault::check_values(&params(count - 1)).unwrap());
+    assert!(vault::check_state_len(source, longer.len()).unwrap() <= vault::MAX_CHECK_STATE);
+    assert!(!write(&longer));
+    assert_eq!(values_on_the_ledger(&f), None);
+    // The heaviest plan is taken, and the wallet pays by it.
+    assert!(write(&blob));
+    assert_eq!(values_on_the_ledger(&f), Some(blob));
+    let i = f.installed();
+    let (_, signed) = f.signed(&i, 1, TOKEN);
+    assert_eq!(ledger_error(&f, &signed), None);
+    assert_eq!(f.runtime.status(&signed).unwrap(), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), TOKEN);
+}

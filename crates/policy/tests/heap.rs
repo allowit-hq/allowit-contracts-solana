@@ -118,3 +118,117 @@ fn the_largest_plan_and_values_decode_within_the_heap_of_a_check_program() {
     assert!(by_core > HEAP / 2, "{by_core} bytes");
     println!("decoding: {decoding} bytes; Core's check of the values: {by_core} bytes");
 }
+
+/// A run of a plan takes no heap: its rules on a list read the list where the values hold it.
+/// A compiled source that calls Core's rule takes a copy of every item of the list for each
+/// call, and `ok` before it a copy of the whole list: an authored program bounds that by its own
+/// source (`docs/vault-abi3.md`).
+#[test]
+fn a_run_of_a_plan_takes_no_heap_where_a_compiled_rule_copies_the_list() {
+    use allowit::{
+        Address, AllowitArgs, AllowitContext, AllowitEnv, AllowitOperation, AllowitParams,
+        AllowitRequest, AllowitStandardState,
+    };
+    // 40 addresses of 44 characters, the payee's last.
+    let address = |at: usize| Address::new(format!("{at:0>44}"));
+    let sellers: Vec<AllowitValue> = (0..40).map(|at| AllowitValue::Addr(address(at))).collect();
+    let mut params = AllowitMap::new();
+    params.insert(
+        "sellers".into(),
+        AllowitValue::List(allowit::Vec::from(sellers)),
+    );
+    params.insert(
+        "operations".into(),
+        AllowitValue::List(allowit::Vec::from(vec![AllowitValue::Str(
+            "transfer".into(),
+        )])),
+    );
+    let mut state = AllowitMap::new();
+    AllowitStandardState::default().write(&mut state).unwrap();
+    let ctx = AllowitContext {
+        env: AllowitEnv::new(),
+        params: AllowitParams::from(params),
+        state,
+        request: AllowitRequest {
+            operation: AllowitOperation::transfer,
+            asset: address(39),
+            recipient: address(39),
+            amount: 1,
+            token_in: address(39),
+            amount_in: 1,
+            token_out: None,
+            min_out: 0,
+            now: 1,
+            expires_at: 2,
+            spent_units: 1,
+            gas_units: 0,
+            unpriced: false,
+            args: AllowitArgs::from(AllowitMap::new()),
+        },
+    };
+    let rule = |name: &str, key: &str| Step::Rule {
+        rule: plan::rule_index(name).unwrap(),
+        key: key.into(),
+    };
+    let mut steps = vec![rule("operations", "operations")];
+    while steps.len() < plan::MAX_STEPS {
+        steps.push(rule("destinations", "sellers"));
+        steps.push(rule("tokens", "sellers"));
+    }
+    steps.truncate(plan::MAX_STEPS);
+    let (ran, by_plan) = asked(|| plan::run(&ctx, &steps));
+    assert_eq!(ran, Ok(()));
+    assert_eq!(by_plan, 0);
+
+    // The compiled form: one call of Core's rule, as `allowit::destinations(ctx,
+    // &ctx.params[SELLERS])?` makes it, and as `allowit::destinations(ctx,
+    // &ctx.params[SELLERS].ok())?` makes it.
+    let (_, one_call) = asked(|| allowit::destinations(&ctx, &ctx.params["sellers"]).unwrap());
+    let (_, with_ok) = asked(|| {
+        let list: AllowitValue = ctx.params["sellers"].ok();
+        allowit::destinations(&ctx, &list).unwrap()
+    });
+    assert!(one_call >= 40 * 44, "{one_call}");
+    assert!(with_ok >= one_call + 40 * (44 + 32), "{with_ok}");
+    println!(
+        "a compiled call of `destinations` on 40 addresses: {one_call} bytes, with `ok`: {with_ok}"
+    );
+}
+
+/// Core's budget of the params bounds the heap of the decoded values. The bytes of a check state
+/// hold far more items than the budget: 14 lists of 64 flags are 1,892 bytes stored, and their
+/// decoded form, as a copy of them takes it, is most of the program's heap. Core refuses them,
+/// and so does the decoding, before the lists take any room.
+#[test]
+fn cores_budget_of_the_params_bounds_the_heap_of_the_decoded_values() {
+    const HEAP: usize = 32 * 1024;
+    let mut values = AllowitMap::new();
+    let mut stored = vec![14, 0];
+    for at in 0..14 {
+        let key = format!("f{at:02}");
+        values.insert(
+            key.clone(),
+            AllowitValue::List(allowit::Vec::from(vec![AllowitValue::Bool(true); 64])),
+        );
+        stored.push(key.len() as u8);
+        stored.extend_from_slice(key.as_bytes());
+        stored.extend_from_slice(&[4, 64, 0]);
+        stored.extend_from_slice(&[1, 1].repeat(64));
+    }
+    assert!(stored.len() < 2_048 - 43 - 4, "{}", stored.len());
+    for value in values.values() {
+        allowit::check_value(value).unwrap();
+    }
+    assert!(allowit::check_params(&values, allowit::AllowitTier::Custom).is_err());
+    assert!(values::encode(&values).is_none());
+    let (decoded, decoding) = asked(|| values::decode(&stored));
+    assert!(decoded.is_none());
+    let (_, copy) = asked(|| values.clone());
+    assert!(copy > HEAP * 7 / 8, "{copy}");
+    // What the refused decoding took: the lists that the budget held, of 2 KiB each.
+    assert!(decoding < copy / 3, "{decoding} {copy}");
+    println!(
+        "14 lists of 64 flags: {} bytes stored, {copy} decoded; the decoding stopped at {decoding}",
+        stored.len()
+    );
+}

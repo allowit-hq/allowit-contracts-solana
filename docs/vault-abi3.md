@@ -252,8 +252,8 @@ another vault program: such a vault would be created and never get its values. L
 each vault program: the write of the plan and the values, payments, refusals by the plan, and the close.
 
 Deployment state: the code of this revision is not deployed yet. `scripts/build-sbf.sh` gives
-`target/deploy/allowit_rules.so` of 122,512 bytes, SHA-256
-`6537723e74106a88fa7467fec12f44711f2a62a3f8b0b0c80a5de54d92c1e6b5`, which is `vault::RULES_DEVNET_SHA256` and the
+`target/deploy/allowit_rules.so` of 121,688 bytes, SHA-256
+`bc13fa8a670a195d96c69ca57868491463de56ede5e91de25b70376a8d88a9e1`, which is `vault::RULES_DEVNET_SHA256` and the
 line of the `Vault program` workflow. `vault::RULES_DEVNET` and `RULES_PROGRAMS` of the browser package still name
 `35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx`, the immutable build of an earlier revision (SHA-256
 `4d2301e9…20b4`), as a placeholder: that program takes a state of the earlier vault program only and holds no write
@@ -286,18 +286,32 @@ index), `3` a comparison (`<`, `<=`, `>`, `>=`, `==`, `!=` by index, then two co
 conditions); at most 64 conditions in all, so that the decoded plan and the values fit the program's 32 KiB heap. The
 owner writes `plan length u16`, the plan and the stored values where a wallet of its own program writes the values
 alone, by the same instructions. The shared program takes a write only when the plan is at most 768 bytes, the values
-hold every key that the plan reads, and the check state is at most 2,048 bytes (a wallet's own program takes the last
-bound too). Within one life of the wallet (one creation slot) a write does not change the plan: a later write with
-another plan is refused, and only the values change, as they do in a wallet of its own program. The plan changes only
-when the owner closes the check state (instruction `4`) and writes it again, and the program closes the check state
-only of a paused wallet. A paused wallet pays nothing, and its resume moves its version, so a payment that the agent
-and the server signed runs under the plan that they signed it under, or not at all. A typed read of another type or
-range and a false assertion stop the program, as `ok` and `assert!` of the compiled source stop it: the ledger gives
-the same error for both forms, and a rule's refusal is error 3001 in both.
+hold every key that the plan reads and are within Core's budget of a Custom wallet's params, and the check state is at
+most 2,048 bytes (a wallet's own program takes the last two bounds too). Within one life of the wallet (one creation
+slot) a write does not change the plan: a later write with another plan is refused, and only the values change, as they
+do in a wallet of its own program. The plan changes only when the owner closes the check state (instruction `4`) and
+writes it again, and the program closes the check state only of a paused wallet. A paused wallet pays nothing, and its
+resume moves its version, so a payment that the agent and the server signed runs under the plan that they signed it
+under, or not at all. A typed read of another type or range and a false assertion stop the program, as `ok` and
+`assert!` of the compiled source stop it: the ledger gives the same error for both forms, and a rule's refusal is error
+3001 in both.
 
 The program frees no memory, and its heap is 32 KiB. It decodes the plan and the values once for an instruction and
 checks Core's bounds of a value where the value is (`allowit::values` of `crates/policy`): Core's own `check_value`
-takes every item of a list by value, which copies all that the item holds.
+takes every item of a list by value, which copies all that the item holds. Both forms of the program take values only
+within Core's budget of a Custom wallet's params (`check_params`: at most 16,384 bytes, of 40 a key and 80 a value or
+list item beside its text), which the rail (`vault::check_values`) and the browser package (`storedValues`) hold before
+an owner signs; each value takes its part of the budget before it takes any heap. The budget bounds the decoded values:
+an item takes 32 bytes decoded however short it is stored, and without the budget the 2,048 bytes of a check state hold
+values that decode to about 30 KiB (14 lists of 64 flags, `crates/policy/tests/heap.rs`). A run of the plan takes no
+heap: the rules on a list (`destinations`, `tokens`, `operations`) read the list where it is, with Core's answers, where
+Core's own functions copy every item of the list for each call. So the heaviest wallets that the heap test of
+`programs/check/src/heap.rs` builds, a plan of 32 steps and 63 conditions with values filled by keys, flags, addresses
+and texts in each of the 24 orders to the budget, to Core's 32 params or to a check state of 2,048 bytes, take at most
+11,282 bytes of the heap at the write and 12,678 at a payment (flags first), counted on the host as the program's bump
+allocator counts them; a commit of staged values copies them once more (at most 2 KiB). A ledger test pays through a
+plan of 32 steps, 31 of them the rule on a list of 35 sellers that fills the check state (Core's rule would copy about
+48 KiB of addresses), and the program refuses a plan of 33 steps at the write.
 
 The build hook builds nothing for such a source: the wallet code is `allowit-rules-plan-v1\0` and the plan
 (`custom_build::PLAN_CODE`), and its identity is the shared program's code hash. The creation deploys nothing.
@@ -333,6 +347,15 @@ included.
 
 The file in the repository is a sample policy. `scripts/build-sbf.sh` builds the crate with it as
 `target/deploy/authored_policy.so` for the tests.
+
+The heap of a wallet's own program is the owner's to bound. The program decodes the values within Core's budget, as the
+shared program does (section "Shared rules program of custom-policy wallets"), and then runs the compiled source,
+whose allocations nothing frees within the 32 KiB. Each call of Core's `destinations`, `tokens` or `operations` takes
+a copy of every item of its list, and `ok` or `param` of a list a copy of the whole list before it: one call on a
+list of 40 addresses of 44 characters takes about 1.8 KiB, and 4.8 KiB with `ok` (`crates/policy/tests/heap.rs`).
+A source that calls such rules on long lists many times passes the heap at a payment: the program fails, and the
+payment with it. Keep such calls few, or give the source a rules plan, whose shared program reads every list in
+place.
 
 ## Params
 Each value follows the type of its rule in Core: amounts and counts as i128 or u64, `expires_at` as i64,
