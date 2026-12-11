@@ -66,7 +66,7 @@ const click = async (node, label) => {
 const secret = Uint8Array.from({length: 32}, (_, i) => 200 - i);
 const owner = base58(ed25519.getPublicKey(secret));
 /** A wallet of the page. `tamper` changes what it returns for a transaction. */
-function wallet({chains = ['solana:devnet'], key = secret, tamper = null, onConnect = null} = {}) {
+function wallet({chains = ['solana:devnet'], key = secret, tamper = null, onConnect = null, onSign = null} = {}) {
   const publicKey = ed25519.getPublicKey(key);
   const account = {address: base58(publicKey), publicKey, chains, features: []};
   const asked = [], connects = [];
@@ -74,7 +74,7 @@ function wallet({chains = ['solana:devnet'], key = secret, tamper = null, onConn
     name: 'Test Wallet', chains, accounts: [],
     features: {
       'standard:connect': {connect: async () => (connects.push(1), onConnect?.(), {accounts: [account]})},
-      'solana:signMessage': {signMessage: async input => (asked.push(['message', input]), [{signedMessage: input.message, signature: ed25519.sign(input.message, key)}])},
+      'solana:signMessage': {signMessage: async input => (asked.push(['message', input]), onSign?.(), [{signedMessage: input.message, signature: ed25519.sign(input.message, key)}])},
       'solana:signTransaction': {signTransaction: async input => {
         asked.push(['transaction', input]);
         const {message} = readWire(input.transaction);
@@ -348,7 +348,7 @@ test('the installation of a wallet is read from its delegate on the network', as
 // network answers what the fixture states for the reads of each step, and the wallet returns the fixture's signed
 // bytes of the step that it is asked to sign, as a host's browser test does.
 /** A wallet of the fixture's owner: it returns the signed bytes of the honest step whose message it is asked to sign. */
-function fixtureWallet({onConnect = null} = {}) {
+function fixtureWallet({onConnect = null, onSign = null} = {}) {
   const asked = [];
   const publicKey = address(fixture.owner);
   const account = {address: fixture.owner, publicKey, chains: ['solana:devnet'], features: []};
@@ -360,6 +360,8 @@ function fixtureWallet({onConnect = null} = {}) {
       'solana:signTransaction': {signTransaction: async input => {
         const payload = base64(readWire(input.transaction).message);
         asked.push(payload);
+        // The owner can take any time in the wallet's prompt: the page goes on meanwhile.
+        onSign?.();
         const entry = fixture.cases.find(c => c.step.payload === payload && c.signed);
         if (!entry) throw new Error('The fixture wallet signs no such transaction.');
         return [{signedTransaction: unbase64(entry.signed, 4_096)}];
@@ -492,8 +494,9 @@ test('owner-sign signs for the intent that it showed, and only while it shows it
     assert.deepEqual(page.asked, [fund.step.payload]);
   });
   // A host that replaces the data while the network is read, or while the wallet connects: the old step opens no
-  // wallet and reports nothing, and the element shows the new step.
-  for (const when of ['read', 'connect']) {
+  // wallet and reports nothing, and the element shows the new step. A host that replaces it while the wallet's prompt
+  // is open: the signature that the owner gives there is reported nowhere.
+  for (const when of ['read', 'connect', 'prompt']) {
     let made = null, replaced = false;
     const replace = () => {
       if (replaced) return;
@@ -515,9 +518,9 @@ test('owner-sign signs for the intent that it showed, and only while it shows it
       for (let i = 0; i < 2_000 && first.disabled; i++) await new Promise(done => setImmediate(done));
       assert.ok(replaced, when);
       assert.deepEqual(seen, [], `${when}: ${JSON.stringify(seen)}`);
-      assert.deepEqual(page.asked, [], when);
+      assert.deepEqual(page.asked, when === 'prompt' ? [fund.step.payload] : [], when);
       assert.ok(made.textContent.includes('Pause the wallet') && !made.textContent.includes('Move 1.5 USDC'), `${when}: ${made.textContent}`);
-    }, when === 'connect' ? {onConnect: () => replace()} : {});
+    }, when === 'connect' ? {onConnect: () => replace()} : when === 'prompt' ? {onSign: () => replace()} : {});
   }
 });
 
@@ -601,6 +604,25 @@ test('owner-sign signs the approval of a Native policy for the intent, and refus
     assert.equal(page.asked.filter(([kind]) => kind === 'message').length, 1);
   } finally {
     page.remove();
+    globalThis.fetch = fetchBefore;
+  }
+  // A host that replaces the approval while the wallet's prompt is open: the signature that the owner gives there is
+  // of a review that the element no longer shows, and it is reported nowhere.
+  const pause = honest('native pause USDC');
+  let made = null;
+  globalThis.fetch = fixtureLedger([...entry.reads, ...pause.reads]);
+  const prompt = wallet({key, onSign: () => {made.data = {network, step: pause.step, summary: [], owner: fixture.owner, intent: pause.intent};}});
+  try {
+    made = element('owner-sign', {network, step, summary: [], owner: fixture.owner, intent});
+    const first = made.all('button').find(b => b.textContent === 'Sign the approval');
+    const seen = events(made, 'allowit-signed', 'allowit-error');
+    first.dispatchEvent(new Event('click'));
+    for (let i = 0; i < 2_000 && (i < 2 || first.disabled); i++) await new Promise(done => setImmediate(done));
+    assert.equal(prompt.asked.filter(([kind]) => kind === 'message').length, 1);
+    assert.deepEqual(seen, [], JSON.stringify(seen));
+    assert.ok(made.textContent.includes('Stop the wallet'), made.textContent);
+  } finally {
+    prompt.remove();
     globalThis.fetch = fetchBefore;
   }
 });

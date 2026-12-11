@@ -3,10 +3,13 @@
 //! makes, each with the owner's intent, with what the finalized bank answers for the reads of
 //! the package's signing element and with the owner's signed bytes; and steps with a changed
 //! amount, agent, recipient, value or action, each with a part of the text that the element
-//! refuses it with. Each changed step names the honest step that it changes (`of`): it is
-//! that step with one field changed, under the same intent, or that step itself under another
-//! intent. A vault's step takes the memo of the honest step that it changes, so the memo is no
-//! second change. The package's own tests and a host's browser tests of the real element
+//! refuses it with. Each changed step names the honest step that it changes (`of`) and how
+//! (`change`): `field`, that step with one signed field changed, under the same intent;
+//! `operation`, that step with its one operation replaced by another operation of the same
+//! wallet, under the same intent; or `request`, that step's own bytes under the intent of
+//! another honest step of the same wallet. Only a `field` case shows that one signed field is
+//! compared. A vault's step takes the memo of the honest step that it changes, so the memo is
+//! no second change. The package's own tests and a host's browser tests of the real element
 //! read it. The file is committed; this test fails when the crate no longer makes it, and
 //! writes it anew with `ALLOWIT_WRITE_VECTORS=1`.
 //!
@@ -177,6 +180,20 @@ fn honest_of(kind: &str, name: &str) -> String {
     }
 }
 
+/// How the changed case `name` changes its honest step (see the head of this file).
+fn change_of(name: &str) -> &'static str {
+    if name.contains(": the step of ") {
+        "request"
+    } else if [": a resume", ": a pause", ": a revocation"]
+        .iter()
+        .any(|operation| name.ends_with(operation))
+    {
+        "operation"
+    } else {
+        "field"
+    }
+}
+
 /// The transaction of a case: the instructions of a vault's step, which take the memo of the
 /// case's tag, or the message of a Native wallet's steps as the crate makes it.
 enum Body {
@@ -280,6 +297,10 @@ fn fixture() -> Value {
             if action != "create_wallet" {
                 intent["wallet"] = json!(wallet.to_string());
             }
+            // The page states the code of the owner's build of a Custom wallet with every step.
+            if custom {
+                intent["codeHash"] = json!(code_hash);
+            }
             for (key, value) in more.as_object().cloned().unwrap_or_default() {
                 intent[key] = value;
             }
@@ -308,7 +329,9 @@ fn fixture() -> Value {
         check_state.extend_from_slice(&CREATED.to_le_bytes());
         check_state.extend_from_slice(&(blob(8_000_000).len() as u16).to_le_bytes());
         check_state.extend_from_slice(&blob(8_000_000));
-        check_state.extend_from_slice(&[0; 4]);
+        // The state that the policy keeps, as the check program writes it at the first write: its
+        // length (2), then its count of entries (0).
+        check_state.extend_from_slice(&[2, 0, 0, 0]);
         // A wallet as the network holds it after its creation: a Custom wallet with its program
         // and its written values.
         let held_by = |bank: Bank| {
@@ -342,9 +365,6 @@ fn fixture() -> Value {
         };
         let creation = |more: Value| {
             let mut stated = json!({"amount": "25"});
-            if custom {
-                stated["codeHash"] = json!(code_hash);
-            }
             for (key, value) in more.as_object().cloned().unwrap_or_default() {
                 stated[key] = value;
             }
@@ -883,6 +903,9 @@ fn fixture() -> Value {
             let mut entry = Map::new();
             entry.insert("name".into(), json!(case.name));
             entry.insert("of".into(), json!(case.of));
+            if case.refusal.is_some() {
+                entry.insert("change".into(), json!(change_of(&case.name)));
+            }
             entry.insert("step".into(), json!({"action": case.action, "payload": STANDARD.encode(prepared.message_bytes()), "hash": hash, "expiresAt": NOW + 240}));
             entry.insert("intent".into(), case.intent);
             entry.insert("reads".into(), case.bank.reads(&case.lengths));

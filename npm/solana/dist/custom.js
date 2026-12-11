@@ -548,8 +548,9 @@ async function wholeAccount(network, at, send) {
  * with the agent and the server of the installation, at the version before an update's. A transaction of the
  * creation that writes or stages values (`action` is `create_wallet`) is signed only while the check state holds no
  * values: with values there it would replace them without moving the vault's version, so a payment that was
- * prepared with the earlier values would run with the new ones. A part under `stage_params` and an update need those
- * values. Every step after the creation names the slot of the vault's creation, and is signed only for the vault that
+ * prepared with the earlier values would run with the new ones. This is the network before the wallet signs, not a
+ * lock: two such writes that the owner signs for one wallet before either lands both pass it, and only the check
+ * program can refuse the later one. A part under `stage_params` and an update need those values. Every step after the creation names the slot of the vault's creation, and is signed only for the vault that
  * the network holds now: the check state and the staging account of a vault that its owner closed are not its own. A
  * part that continues a staging, and a commit, are signed only for the staging account as the network holds it: of
  * this creation and of the step's id, written up to the part's place, or whole for a commit, with exactly the
@@ -579,19 +580,9 @@ export async function customStepRefusal(network, facts, installation, expected, 
         return null;
     }
     // The program at the wallet's own address: immutable, with exactly the reviewed code.
-    const program = await wholeAccount(network, facts.checkProgram, send);
-    if (!program || program.owner !== UPGRADEABLE_LOADER || program.data.length !== PROGRAM_LEN || readU32(program.data, 0) !== 2)
-        return 'The check program of this wallet is not on the network.';
-    const dataAt = base58(program.data.subarray(4));
-    if (dataAt !== programDataOf(facts.checkProgram))
-        return 'The check program of this wallet is not on the network.';
-    const data = await wholeAccount(network, dataAt, send);
-    if (!data || data.owner !== UPGRADEABLE_LOADER || data.data.length <= PROGRAM_DATA_HEAD || readU32(data.data, 0) !== 3)
-        return 'The check program of this wallet is not on the network.';
-    if (data.data[12] !== 0)
-        return 'The code of the check program can still change: it has an upgrade authority.';
-    if ((code || action === 'create_wallet') && hex(sha256(data.data.subarray(PROGRAM_DATA_HEAD))) !== code)
-        return otherCode;
+    const coded = await checkCodeRefusal(network, facts.checkProgram, code || action === 'create_wallet' ? code : null, send);
+    if (coded)
+        return coded;
     if (step.kind === 'create_wallet') {
         // A check state that this program left in another layout: the program is of an earlier build, which takes none
         // of the steps that write the values. The vault would be created, with its deposit, and never get its values.
@@ -691,6 +682,28 @@ export async function customStepRefusal(network, facts, installation, expected, 
     return null;
 }
 /**
+ * Why the check program `program` on the network does not run the code of the hash `code`, or null: a program of the
+ * upgradeable loader with no upgrade authority, whose code hashes to `code`. With `code` null, only that the program
+ * is there and cannot change. An unreadable node throws.
+ */
+export async function checkCodeRefusal(network, program, code, send) {
+    const absent = 'The check program of this wallet is not on the network.';
+    const held = await wholeAccount(network, program, send);
+    if (!held || held.owner !== UPGRADEABLE_LOADER || held.data.length !== PROGRAM_LEN || readU32(held.data, 0) !== 2)
+        return absent;
+    const dataAt = base58(held.data.subarray(4));
+    if (dataAt !== programDataOf(program))
+        return absent;
+    const data = await wholeAccount(network, dataAt, send);
+    if (!data || data.owner !== UPGRADEABLE_LOADER || data.data.length <= PROGRAM_DATA_HEAD || readU32(data.data, 0) !== 3)
+        return absent;
+    if (data.data[12] !== 0)
+        return 'The code of the check program can still change: it has an upgrade authority.';
+    if (code !== null && hex(sha256(data.data.subarray(PROGRAM_DATA_HEAD))) !== code)
+        return 'The check program on the network is not the code that was reviewed.';
+    return null;
+}
+/**
  * Why a Custom wallet does not hold the reviewed values, or null: its check state on the network, of the vault's
  * creation in the slot `created`, holds exactly the values that the owner writes for the review (with the plan before
  * them for a wallet of the shared rules program). A step that lets the wallet pay again or pays into it is held to
@@ -706,8 +719,14 @@ export async function customValuesRefusal(network, wallet, checkProgram, created
     if (!written)
         return 'The creation of this wallet is not complete: it has no values yet.';
     const length = values.data[CHECK_STATE_HEAD - 2] | values.data[CHECK_STATE_HEAD - 1] << 8;
-    return equal(values.data.subarray(CHECK_STATE_HEAD, CHECK_STATE_HEAD + length), reviewed) ? null
-        : 'This wallet on the network holds other values than the ones that you reviewed.';
+    if (!equal(values.data.subarray(CHECK_STATE_HEAD, CHECK_STATE_HEAD + length), reviewed))
+        return 'This wallet on the network holds other values than the ones that you reviewed.';
+    // After the values, the state that the policy keeps, as the check program writes it: its length, then its count of
+    // entries and the entries. The program refuses a payment of a check state whose kept state is not of that form.
+    const at = CHECK_STATE_HEAD + length, data = values.data;
+    const kept = data.length >= at + 2 ? data[at] | data[at + 1] << 8 : -1;
+    const count = kept >= 2 && data.length >= at + 2 + kept ? data[at + 2] | data[at + 3] << 8 : -1;
+    return count < 0 || (count === 0 ? kept !== 2 : kept <= 2) ? 'The check state of this wallet on the network is not one that serves a payment.' : null;
 }
 /** Lamports as SOL, in decimal text. */
 function sol(lamports) {

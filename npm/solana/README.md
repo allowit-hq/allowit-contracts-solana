@@ -50,7 +50,7 @@ signed transaction, which is what the server's `native/owner/submit` reads.
 
 Before the wallet opens, `owner-sign` compares every transaction step with `data.intent`, Core's `OwnerIntent`: the
 signed-in owner, the action, the wallet kind, the reviewed policy (`source`, `params`, `asset`), the policy's
-`installation`, its `agent`, the `amount` and, for a Custom creation, the `codeHash` of the owner's build
+`installation`, its `agent`, the `amount` and, for a Custom wallet, the `codeHash` of the owner's build
 (`ownerStepCheck` in `src/owner-intent.ts`). A step that differs is not signed: the element shows a text that says
 what the step does and what the owner asked for, and emits `allowit-error` with the code `owner_step_differs`. A
 wallet whose state on the network does not fit the step is refused with `wallet_mismatch`, and a network or a
@@ -84,8 +84,11 @@ as `ownerSignComparesIntent`: a host offers the owner steps of a rail only when 
   rail's stored form, after the plan. A source with a plan runs in the shared rules program of the network and no
   other source does. See "The policy translator".
 - The code of a Custom wallet is the owner's build: `intent.codeHash` is required for every transaction of a
-  creation and is compared with the program on the network (`customStepRefusal`). A later step names the program
-  that the wallet pins, whose code cannot change.
+  creation, for a write or a change of its values, and for a deposit and a resume, and is compared with the program
+  that the wallet pins on the network, whose code cannot change (`checkCodeRefusal`). A pause, a return and a close
+  take away what the wallet can pay, and need no code hash.
+- A change of values of a Simple or Standard wallet keeps the source and the agent that the wallet holds on the
+  network: a step that would write another source or another agent back is refused with `wallet_mismatch`.
 - A Native refill approves the amount of the intent, and no other allowance: SPL Token's approval states an
   absolute allowance, which replaces what the delegate may still spend. A refill that added what the network showed
   would approve again what the delegate spent while the owner signed. A Native pause approves nothing to the wallet's
@@ -141,7 +144,9 @@ finalized bank answers for the element's reads (`reads`: the URL, the JSON body 
 it answers once the signed step settled (`settled`) and, for an honest step, its bytes with the owner's signature
 (`signed`); `wallet.install` is the source of a function that registers a Wallet Standard wallet of the fixture's
 owner with the page, so a host's test stands for the wallet with this data and names no rail. A changed case holds
-`refusal`, a part of the element's text.
+`refusal`, a part of the element's text, the honest case that it changes (`of`) and how (`change`): `field`, one
+signed field of that step changed; `operation`, its one operation replaced by another; or `request`, that step's own
+bytes under the intent of another honest step.
 
 #### The policy translator
 

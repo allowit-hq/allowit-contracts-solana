@@ -1,6 +1,7 @@
 // The check of an owner step against the owner's intent (`dist/owner-intent.js`), with the steps that the rail crate
 // makes (`tests/fixtures/owner-steps.json`) and the rail's own policy translator (`dist/policy-translator.wasm`).
 import assert from 'node:assert/strict';
+import util from 'node:util';
 import test from 'node:test';
 import {base64, hex, sha256, utf8} from '../dist/bytes.js';
 import {customStepMessage} from '../dist/custom.js';
@@ -72,42 +73,75 @@ test('every changed step is refused with what it does and what the owner asked f
   }
 });
 
-/** The leaves in which two readings of a step differ: a step of another kind is one change. */
-function differences(a, b, path = '') {
+/**
+ * The leaves in which two readings of a step differ. With `whole`, an operation of another kind is one difference, at
+ * the place of the operation; without it, every leaf counts.
+ */
+function differences(a, b, whole, path = '') {
   if (a instanceof Uint8Array || b instanceof Uint8Array) return a instanceof Uint8Array && b instanceof Uint8Array && Buffer.compare(a, b) === 0 ? [] : [path];
   if (a && b && typeof a === 'object' && typeof b === 'object') {
-    if ('kind' in a && 'kind' in b && a.kind !== b.kind) return [path];
-    return [...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap(key => differences(a[key], b[key], `${path}.${key}`));
+    if (whole && 'kind' in a && 'kind' in b && a.kind !== b.kind) return [path];
+    return [...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap(key => differences(a[key], b[key], whole, `${path}.${key}`));
   }
   return a === b ? [] : [path];
 }
+/** The signed fields that the `field` cases of the fixture change, one case or more each. */
+const FIELDS = [
+  '.custom.step.agent', '.custom.step.deposit', '.custom.step.values', '.custom.step.write.values', '.steps.steps.0.allowance', '.steps.steps.0.to',
+  '.vault.step.agent', '.vault.step.amount', '.vault.step.deposit', '.vault.step.policy.params.0.value', '.vault.step.to',
+];
+/** One instruction as the network runs it: its program, its accounts with their roles, and its data. */
+const instructionText = ix => JSON.stringify([ix.program, ix.accounts, Buffer.from(ix.data).toString('hex')]);
 
-test('every changed step is its honest step with one field changed, or that step under another request', () => {
-  const memo = entry => instructionsOf(stepMessage(entry.step).parsed).at(-1).data;
-  let changes = 0, swaps = 0;
+test('every changed step changes one signed field, replaces one operation, or is an honest step under another request', () => {
+  const instructions = entry => instructionsOf(stepMessage(entry.step).parsed);
+  const fields = new Set();
+  let operations = 0, requests = 0;
   for (const entry of fixture.cases.filter(c => c.refusal)) {
     const of = honest(entry.of);
     assert.ok(of, `${entry.name}: no honest step ${entry.of}`);
-    if (entry.step.payload === of.step.payload) {
-      // The honest step itself under another request.
+    if (entry.change === 'request') {
+      // The honest step's own bytes under the request of another honest step of the same wallet: no signed field
+      // changes, and the request is one that the fixture signs a step of.
+      assert.equal(entry.step.payload, of.step.payload, entry.name);
       assert.notEqual(entry.intent.action, of.intent.action, entry.name);
-      swaps++;
+      const wallet = entry.name.split(' ')[0];
+      assert.ok(fixture.cases.some(c => !c.refusal && c.name.split(' ')[0] === wallet && util.isDeepStrictEqual(c.intent, entry.intent)), `${entry.name}: no honest request`);
+      requests++;
       continue;
     }
-    // The same request, and a step whose note is the honest step's: the step's own field is the one change.
+    assert.ok(entry.change === 'field' || entry.change === 'operation', `${entry.name}: ${entry.change}`);
+    // The same request, and the same transaction but for one instruction: the note and every other instruction are
+    // the honest step's, byte for byte.
+    assert.notEqual(entry.step.payload, of.step.payload, entry.name);
     assert.deepEqual(entry.intent, of.intent, entry.name);
-    assert.deepEqual(memo(entry), memo(of), `${entry.name}: the note of the step changed`);
+    const [mine, theirs] = [entry, of].map(c => instructions(c).map(instructionText));
+    assert.equal(mine.length, theirs.length, entry.name);
+    assert.equal(mine.filter((ix, i) => ix !== theirs[i]).length, 1, entry.name);
+    assert.equal(mine.at(-1), theirs.at(-1), `${entry.name}: the note of the step changed`);
     const [read, honestRead] = [entry, of].map(c => readStep(network, stepMessage(c.step), ownerIntentOf(c.intent)));
     if (!read) {
       // Bytes that no builder of the package makes: the step is read as nothing.
+      assert.equal(entry.change, 'field', entry.name);
       assert.match(entry.refusal, /is no step of the wallet/, entry.name);
       continue;
     }
-    const changed = differences(read, honestRead);
-    assert.equal(changed.length, 1, `${entry.name}: ${changed.join(', ')}`);
-    changes++;
+    if (entry.change === 'field') {
+      // Every leaf of the reading but one is the honest step's: the operation and all its other fields.
+      const changed = differences(read, honestRead, false);
+      assert.equal(changed.length, 1, `${entry.name}: ${changed.join(', ')}`);
+      fields.add(changed[0]);
+    } else {
+      // The one operation of the step is another operation.
+      const changed = differences(read, honestRead, true);
+      assert.equal(changed.length, 1, `${entry.name}: ${changed.join(', ')}`);
+      assert.match(changed[0], /^\.(vault\.step|steps\.steps\.0)$/, entry.name);
+      operations++;
+    }
   }
-  assert.ok(changes >= 15 && swaps >= 15, `${changes} changes, ${swaps} swaps`);
+  // The signed fields that the changed steps compare, each in a case of its own.
+  assert.deepEqual([...fields].sort(), FIELDS);
+  assert.ok(operations >= 3 && requests >= 15, `${operations} operations, ${requests} requests`);
 });
 
 test('a step without an intent, for another owner or on another wallet than the intent\'s is refused', async () => {
@@ -168,6 +202,21 @@ test('the reviewed source, values and kind bind what a creation and a change of 
     await other(update, {agent: v.recipient}, /its agent key is not/);
     await other(update, source(`${update.intent.reviewed.source}// another text\n`), /hash of another policy source/);
   }
+});
+
+test('a change of values keeps the source and the agent that the wallet holds on the network', async () => {
+  const mismatch = async (entry, reads, word) => {
+    const error = await refusal(() => ownerStepCheck(network, entry.step, {intent: entry.intent}, ledger(reads), now));
+    assert.equal(error.code, 'wallet_mismatch', `${entry.name}: ${error.message}`);
+    assert.match(error.message, word, entry.name);
+  };
+  // A page that still shows an earlier source or agent of the wallet: the step would write them back.
+  const standard = honest('standard update_params'), wallet = standard.intent.wallet;
+  await mismatch(standard, withAccount(standard.reads, wallet, data => {data[176] ^= 1; return data;}), /runs another policy source than the policy that you reviewed: a change of values keeps the source/);
+  await mismatch(standard, withAccount(standard.reads, wallet, data => {data.set(address(v.recipient), 40); return data;}), new RegExp(`has the agent ${v.recipient}, and the step sets the agent ${standard.intent.agent}: a change of values keeps the agent`));
+  const custom = honest('custom update_params');
+  await mismatch(custom, withAccount(custom.reads, custom.intent.wallet, data => {data[176] ^= 1; return data;}), /runs another policy than the one that was reviewed/);
+  await mismatch(custom, withAccount(custom.reads, custom.intent.wallet, data => {data.set(address(v.recipient), 40); return data;}), /agent or the server of this wallet on the network differs/);
 });
 
 test('a step is signed only for the wallet as the network holds it', async () => {
@@ -362,7 +411,14 @@ test('the approval of a Native policy is compared with the reviewed policy of th
   assert.throws(() => readApproval(network, approvalOf({mint: otherMint}), intent),
     error => error.code === 'owner_step_differs' && error.message.startsWith(`The approval names the token ${otherMint}, which is not the token`));
   assert.throws(() => readApproval(network, approvalOf({maxFeeLamports: 10 ** 12}), intent),
-    error => error.code === 'owner_step_differs' && /a fee above the rail's ceiling/.test(error.message));
+    error => error.code === 'owner_step_differs' && /^The approval allows a network fee of 1000000000000 lamports, above the rail's ceiling of 20000\./.test(error.message));
+  // A tier that only the approval names, and an approval whose server is its agent, name that cause.
+  assert.throws(() => readApproval(network, approvalOf({tier: 'verified'}), intent),
+    error => error.code === 'owner_step_differs' && error.message.startsWith('The approval names the tier "verified". A Native wallet has no tier'));
+  assert.throws(() => readApproval(network, approvalOf({tier: 'verified'}), {...intent, reviewed: {...intent.reviewed, tier: null}}),
+    error => error.code === 'owner_step_differs' && error.message.startsWith('The approval names the tier "verified".'));
+  assert.throws(() => readApproval(network, approvalOf({server: v.agent}), intent),
+    error => error.code === 'owner_step_differs' && error.message.startsWith('The approval names the agent as its server'));
   assert.equal(readApproval(network, step, {...intent, reviewed: {...intent.reviewed, rules: ['payment_limit'], tier: null}}).wallet, v.tokenAccount);
   assert.deepEqual(ownerIntentOf({...intent, reviewed: {...intent.reviewed, rules: ['payment_limit']}}).reviewed.rules, ['payment_limit']);
   assert.throws(() => readApproval(network, approvalStep('Send all funds'), intent), /no policy approval of this network/);
@@ -406,6 +462,21 @@ test('a deposit and a resume are for the policy that the wallet holds on the net
     assert.ok(entry.reads.some(read => read.body.params[0] === checkState), entry.name);
     await mismatch(entry, withAccount(entry.reads, checkState, data => {data[data.length - 5] ^= 1; return data;}), /holds other values than the ones that you reviewed/);
     await mismatch(entry, withAccount(entry.reads, checkState, () => null), /has no values yet/);
+    // The check state ends with the state that the policy keeps, as the program writes it: its length 2, then a count
+    // of no entries. A kept state that the program's payment would refuse serves no payment.
+    const held = Buffer.from(entry.reads.find(read => read.body.params[0] === checkState).reply.result.value.data[0], 'base64');
+    assert.deepEqual([...held.subarray(-4)], [2, 0, 0, 0], entry.name);
+    await mismatch(entry, withAccount(entry.reads, checkState, data => {data.writeUInt16LE(0, data.length - 4); return data;}), /not one that serves a payment/);
+    await mismatch(entry, withAccount(entry.reads, checkState, data => {data.writeUInt16LE(1, data.length - 2); return data;}), /not one that serves a payment/);
+    // The check program runs the policy on every payment: it runs the code of the owner's build, which cannot change.
+    const loader = 'BPFLoaderUpgradeab1e11111111111111111111111';
+    const programData = entry.reads.find(read => read.reply.result?.value?.owner === loader && Buffer.from(read.reply.result.value.data[0], 'base64')[0] === 3).body.params[0];
+    await mismatch({...entry, intent: {...entry.intent, codeHash: 'ab'.repeat(32)}}, entry.reads, /not the code that was reviewed/);
+    await mismatch(entry, withAccount(entry.reads, programData, data => {data[data.length - 1] ^= 1; return data;}), /not the code that was reviewed/);
+    await mismatch(entry, withAccount(entry.reads, programData, data => {data[12] = 1; return data;}), /it has an upgrade authority/);
+    const unnamed = await refusal(() => ownerStepCheck(network, entry.step, {intent: {...entry.intent, codeHash: undefined}}, ledger(entry.reads), now));
+    assert.equal(unnamed.code, 'owner_step_differs', unnamed.message);
+    assert.match(unnamed.message, /names no code hash of your build/);
   }
   // A pause, a return and a close take away what the wallet can pay: they are signed for the wallet whatever it runs.
   for (const action of ['pause', 'return', 'close']) {

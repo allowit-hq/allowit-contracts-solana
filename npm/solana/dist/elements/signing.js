@@ -110,7 +110,11 @@ export function ownerSignElement() {
              */
             const refused = (error) => error instanceof OwnerStepRefused && error.code !== 'network_unavailable'
                 ? Object.assign(new Error(`${error.message} This step was not signed.`), { code: error.code }) : error;
-            /** A signing button: it runs `sign`, reports the signed payload, and shows a failure as the wallet states it. */
+            /**
+             * A signing button: it runs `sign`, reports the signed payload, and shows a failure as the wallet states it. A
+             * wallet's prompt can stay open while the host replaces the review: a signature that the owner gives there after
+             * is of a review that the element no longer shows, and it is reported nowhere.
+             */
             const signer = (label, sign) => {
                 const node = button(label, async () => {
                     node.disabled = true;
@@ -119,7 +123,7 @@ export function ownerSignElement() {
                         if (step.expiresAt <= Date.now() / 1000)
                             throw expired();
                         const signedPayload = await sign();
-                        if (signedPayload === null)
+                        if (signedPayload === null || !live())
                             return;
                         status.textContent = 'Signed.';
                         emit(this, 'allowit-signed', { signedPayload, hash: step.hash });
@@ -171,7 +175,8 @@ export function ownerSignElement() {
                     if (!live())
                         return null;
                     status.textContent = 'Waiting for the wallet…';
-                    return signWalletMessage(read.message, account, id, live);
+                    const signature = await signWalletMessage(read.message, account, id, live);
+                    return live() ? signature : null;
                 });
                 this.replaceChildren(h('dl', { class: 'owner-step' }, ...rows), h('div', { class: 'actions' }, sign, cancel), status);
                 return;
@@ -228,6 +233,8 @@ export function ownerSignElement() {
                 status.textContent = 'Waiting for the wallet…';
                 const { signWalletTransaction } = await import('../wallet.js');
                 const signedPayload = await signWalletTransaction(tx.bytes, owner, id, live);
+                if (!live())
+                    return null;
                 const signed = readWire(unbase64(signedPayload) ?? new Uint8Array());
                 if (signed)
                     remember(step.hash, signed.signatures[0]);

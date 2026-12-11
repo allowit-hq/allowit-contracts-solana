@@ -164,8 +164,9 @@ export declare function customStepHolds(facts: CustomStepFacts, action: string, 
  * with the agent and the server of the installation, at the version before an update's. A transaction of the
  * creation that writes or stages values (`action` is `create_wallet`) is signed only while the check state holds no
  * values: with values there it would replace them without moving the vault's version, so a payment that was
- * prepared with the earlier values would run with the new ones. A part under `stage_params` and an update need those
- * values. Every step after the creation names the slot of the vault's creation, and is signed only for the vault that
+ * prepared with the earlier values would run with the new ones. This is the network before the wallet signs, not a
+ * lock: two such writes that the owner signs for one wallet before either lands both pass it, and only the check
+ * program can refuse the later one. A part under `stage_params` and an update need those values. Every step after the creation names the slot of the vault's creation, and is signed only for the vault that
  * the network holds now: the check state and the staging account of a vault that its owner closed are not its own. A
  * part that continues a staging, and a commit, are signed only for the staging account as the network holds it: of
  * this creation and of the step's id, written up to the part's place, or whole for a commit, with exactly the
@@ -179,6 +180,12 @@ export declare function customStepRefusal(network: string, facts: CustomStepFact
     agent: string;
     server: string;
 }, expected: CustomExpected, action: string, send?: Send): Promise<string | null>;
+/**
+ * Why the check program `program` on the network does not run the code of the hash `code`, or null: a program of the
+ * upgradeable loader with no upgrade authority, whose code hashes to `code`. With `code` null, only that the program
+ * is there and cannot change. An unreadable node throws.
+ */
+export declare function checkCodeRefusal(network: string, program: string, code: string | null, send?: Send): Promise<string | null>;
 /**
  * Why a Custom wallet does not hold the reviewed values, or null: its check state on the network, of the vault's
  * creation in the slot `created`, holds exactly the values that the owner writes for the review (with the plan before

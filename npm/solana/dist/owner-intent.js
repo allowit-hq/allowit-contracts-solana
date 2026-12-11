@@ -1,7 +1,7 @@
 import { base58, hex, readU32, readU64, sha256, unbase64, utf8 } from './bytes.js';
-import { customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram } from './custom.js';
+import { checkCodeRefusal, customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram } from './custom.js';
 import { canSign, readMessage } from './message.js';
-import { APPROVE_POLICY, SET_UP_WALLET, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, canonical, delegateIsSetUp, messageHash, ownerStepsOf, plainDecimal, policyApproval, sameFound, setupFound, setupOf, units, walletAddressOf, walletOnChain } from './native-wallet.js';
+import { APPROVE_POLICY, MAX_FEE_LAMPORTS, SET_UP_WALLET, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, canonical, delegateIsSetUp, messageHash, ownerStepsOf, plainDecimal, policyApproval, sameFound, setupFound, setupOf, units, walletAddressOf, walletOnChain } from './native-wallet.js';
 import { assets, canonicalNetwork } from './networks.js';
 import { translate } from './policy-translator.js';
 import { account } from './rpc.js';
@@ -381,6 +381,16 @@ async function compare(id, step, tx, intent, send, now) {
             throw differs(`The step sets the agent ${one.agent}: its agent key is not the agent key of this policy.`);
         if (one.kind === 'update_params' && one.server !== installation.server)
             throw differs(`The step sets the server ${one.server}, which is not the server of this wallet on the network.`);
+        // A change of values changes the values only: the wallet keeps the source and the agent that the network holds,
+        // as the rail's update writes them. A page that still shows an earlier source or agent of the wallet would write
+        // that source or that agent back.
+        if (one.kind === 'update_params') {
+            const stored = storedPolicyOf(held.data);
+            if (!stored || stored.sourceHash !== expected.sourceHash)
+                throw mismatch('This wallet on the network runs another policy source than the policy that you reviewed: a change of values keeps the source. Load the policy of the wallet again before you change its values.');
+            if (held.agent !== one.agent)
+                throw mismatch(`This wallet on the network has the agent ${held.agent}, and the step sets the agent ${one.agent}: a change of values keeps the agent. Load the policy of the wallet again before you change its values.`);
+        }
         if (one.kind === 'fund')
             expected.amount = amount(VAULT_DECIMALS, 'the funding');
         if (one.kind === 'fund' && one.amount !== expected.amount)
@@ -400,6 +410,10 @@ async function compare(id, step, tx, intent, send, now) {
             throw mismatch(refusal);
         // A deposit and a resume let the wallet pay under the policy that it holds: that policy is the one that the owner
         // reviewed. A record that the page holds of an earlier policy of the wallet funds nothing that pays under another.
+        // This compares the wallet as the network holds it when the owner signs. A values change that settles before the
+        // deposit lands is a step that the owner signed too: it governs the funds already in the wallet, and the same
+        // funds after a deposit that lands before it, so its order with the deposit changes nothing that the owner did
+        // not sign.
         if (one.kind === 'fund' || one.kind === 'resume') {
             const stored = storedPolicyOf(held.data);
             const other = (what) => mismatch(`This wallet on the network ${what} than the policy that you reviewed. Load the policy of the wallet again before you ${intent.action === 'fund' ? 'fund' : 'resume'} it.`);
@@ -414,6 +428,12 @@ async function compare(id, step, tx, intent, send, now) {
                 const custom = await customExpected(intent, send, differs);
                 if ((custom.plan !== undefined) !== isRulesProgram(stored.checkProgram) || (custom.plan !== undefined && RULES_PROGRAMS[id] !== stored.checkProgram))
                     throw other('runs another check program');
+                // The check program runs the policy on every payment: its code is the owner's build, as at the creation.
+                if (intent.codeHash === undefined || !HASH.test(intent.codeHash))
+                    throw differs('This page names no code hash of your build of the policy, so the code of the wallet cannot be compared with it.');
+                const code = await checkCodeRefusal(id, stored.checkProgram, intent.codeHash, send);
+                if (code)
+                    throw mismatch(code);
                 const values = await customValuesRefusal(id, reading.wallet, stored.checkProgram, readU64(held.data, 168), { ...custom, mint: facts.mint }, send);
                 if (values)
                     throw mismatch(values);
@@ -438,7 +458,8 @@ async function compare(id, step, tx, intent, send, now) {
     if ((plan !== null) !== isRulesProgram(facts.checkProgram) || (plan !== null && RULES_PROGRAMS[id] !== facts.checkProgram))
         throw differs(plan !== null ? `The step names the check program ${facts.checkProgram}. The policy that you reviewed runs in the shared rules program of this network.`
             : 'The step names the shared rules program. The policy that you reviewed has no rules plan, and its wallet runs a check program of its own.');
-    if (creating && (intent.codeHash === undefined || !HASH.test(intent.codeHash)))
+    // Every step of this kind writes values that the check program reads: its code is the owner's build.
+    if (intent.codeHash === undefined || !HASH.test(intent.codeHash))
         throw differs('This page names no code hash of your build of the policy, so the code of the wallet cannot be compared with it.');
     const expected = { ...reviewed, mint: facts.mint, ...(intent.codeHash === undefined ? {} : { codeHash: intent.codeHash }) };
     let installation;
@@ -583,6 +604,8 @@ function approvalDifference(approval, intent, mint) {
     const names = (rules) => Array.isArray(rules) && rules.every(rule => typeof rule === 'string') ? rules.join(', ') || 'no rules' : canonical(rules);
     if (reviewed.tier !== undefined && reviewed.tier !== null)
         return `The policy that you reviewed has the tier ${canonical(reviewed.tier)}. A Native wallet has no tier, so no approval of its policy is the policy that you reviewed.`;
+    if (Object.hasOwn(f, 'tier') && f.tier !== null)
+        return `The approval names the tier ${canonical(f.tier)}. A Native wallet has no tier, and the policy that you reviewed has none.`;
     if (reviewed.rules !== undefined && canonical(f.rules) !== canonical(reviewed.rules))
         return `The approval names the rules ${names(f.rules)}, which are not the rules of the policy that you reviewed (${names(reviewed.rules)}).`;
     if (f.source !== reviewed.source || f.sourceHash !== sourceHash(intent))
@@ -593,7 +616,12 @@ function approvalDifference(approval, intent, mint) {
         return `The approval names the token ${String(f.mint)}, which is not the token of the policy that you reviewed.`;
     if (f.agent !== intent.agent)
         return `The approval names the agent ${String(f.agent)}, which is not the agent key of this policy.`;
-    return 'The approval holds a field or a value that no approval of this wallet holds: another route, a fee above the rail\'s ceiling, the server as its agent, or a field that the wallet does not sign.';
+    if (f.server === f.agent)
+        return 'The approval names the agent as its server: the agent alone could then pay.';
+    const fee = f.maxFeeLamports;
+    if (!Number.isSafeInteger(fee) || fee <= 0 || fee > MAX_FEE_LAMPORTS)
+        return `The approval allows a network fee of ${canonical(fee)} lamports, above the rail's ceiling of ${MAX_FEE_LAMPORTS}.`;
+    return 'The approval holds a field or a value that no approval of this wallet holds: a field that the wallet does not sign, a field that it lacks, or a language or a key that is not well formed.';
 }
 /**
  * The check of the network right before the wallet signs an approval that `readApproval` read: the wallet is the

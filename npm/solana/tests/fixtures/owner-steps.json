@@ -591,6 +591,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "close",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -659,6 +660,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "create_wallet",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -691,6 +693,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "create_wallet",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -723,6 +726,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "fund",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -792,6 +796,7 @@
       }
     },
     {
+      "change": "operation",
       "intent": {
         "action": "pause",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -860,6 +865,7 @@
       }
     },
     {
+      "change": "operation",
       "intent": {
         "action": "resume",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -928,6 +934,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "return",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -996,6 +1003,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "pause",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -1064,6 +1072,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "return",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -1132,6 +1141,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "resume",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -1200,6 +1210,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "fund",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -1269,6 +1280,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "create_wallet",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -1884,6 +1896,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "close",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -1952,6 +1965,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "create_wallet",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -1984,6 +1998,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "create_wallet",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -2016,6 +2031,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "fund",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -2085,6 +2101,7 @@
       }
     },
     {
+      "change": "operation",
       "intent": {
         "action": "pause",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -2153,6 +2170,7 @@
       }
     },
     {
+      "change": "operation",
       "intent": {
         "action": "resume",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -2221,6 +2239,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "return",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -2289,6 +2308,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "pause",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -2357,6 +2377,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "return",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -2425,6 +2446,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "resume",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -2493,6 +2515,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "fund",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -2562,6 +2585,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "create_wallet",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -2594,6 +2618,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "create_wallet",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -2729,6 +2754,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "update_params",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -2965,6 +2991,7 @@
         "action": "fund",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
         "amount": "1.5",
+        "codeHash": "cc9d6fac1f314ccbd3003c6a0e788a426958609b1312422d8fed40a08ee0bb51",
         "installation": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
         "reviewed": {
@@ -3112,7 +3139,7 @@
               },
               "value": {
                 "data": [
-                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAAAAAA==",
+                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAgAAAA==",
                   "base64"
                 ],
                 "executable": false,
@@ -3173,6 +3200,7 @@
       "intent": {
         "action": "pause",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
+        "codeHash": "cc9d6fac1f314ccbd3003c6a0e788a426958609b1312422d8fed40a08ee0bb51",
         "installation": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
         "reviewed": {
@@ -3320,7 +3348,7 @@
               },
               "value": {
                 "data": [
-                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAAAAAA==",
+                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAgAAAA==",
                   "base64"
                 ],
                 "executable": false,
@@ -3381,6 +3409,7 @@
       "intent": {
         "action": "resume",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
+        "codeHash": "cc9d6fac1f314ccbd3003c6a0e788a426958609b1312422d8fed40a08ee0bb51",
         "installation": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
         "reviewed": {
@@ -3528,7 +3557,7 @@
               },
               "value": {
                 "data": [
-                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAAAAAA==",
+                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAgAAAA==",
                   "base64"
                 ],
                 "executable": false,
@@ -3589,6 +3618,7 @@
       "intent": {
         "action": "return",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
+        "codeHash": "cc9d6fac1f314ccbd3003c6a0e788a426958609b1312422d8fed40a08ee0bb51",
         "installation": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
         "reviewed": {
@@ -3736,7 +3766,7 @@
               },
               "value": {
                 "data": [
-                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAAAAAA==",
+                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAgAAAA==",
                   "base64"
                 ],
                 "executable": false,
@@ -3797,6 +3827,7 @@
       "intent": {
         "action": "close",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
+        "codeHash": "cc9d6fac1f314ccbd3003c6a0e788a426958609b1312422d8fed40a08ee0bb51",
         "installation": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
         "reviewed": {
@@ -3944,7 +3975,7 @@
               },
               "value": {
                 "data": [
-                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAAAAAA==",
+                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAgAAAA==",
                   "base64"
                 ],
                 "executable": false,
@@ -4002,9 +4033,11 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "close",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
+        "codeHash": "cc9d6fac1f314ccbd3003c6a0e788a426958609b1312422d8fed40a08ee0bb51",
         "installation": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
         "reviewed": {
@@ -4152,7 +4185,7 @@
               },
               "value": {
                 "data": [
-                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAAAAAA==",
+                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAgAAAA==",
                   "base64"
                 ],
                 "executable": false,
@@ -4175,6 +4208,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "create_wallet",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -4304,6 +4338,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "create_wallet",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -4433,10 +4468,12 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "fund",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
         "amount": "1.5",
+        "codeHash": "cc9d6fac1f314ccbd3003c6a0e788a426958609b1312422d8fed40a08ee0bb51",
         "installation": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
         "reviewed": {
@@ -4584,7 +4621,7 @@
               },
               "value": {
                 "data": [
-                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAAAAAA==",
+                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAgAAAA==",
                   "base64"
                 ],
                 "executable": false,
@@ -4607,9 +4644,11 @@
       }
     },
     {
+      "change": "operation",
       "intent": {
         "action": "pause",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
+        "codeHash": "cc9d6fac1f314ccbd3003c6a0e788a426958609b1312422d8fed40a08ee0bb51",
         "installation": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
         "reviewed": {
@@ -4757,7 +4796,7 @@
               },
               "value": {
                 "data": [
-                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAAAAAA==",
+                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAgAAAA==",
                   "base64"
                 ],
                 "executable": false,
@@ -4780,9 +4819,11 @@
       }
     },
     {
+      "change": "operation",
       "intent": {
         "action": "resume",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
+        "codeHash": "cc9d6fac1f314ccbd3003c6a0e788a426958609b1312422d8fed40a08ee0bb51",
         "installation": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
         "reviewed": {
@@ -4930,7 +4971,7 @@
               },
               "value": {
                 "data": [
-                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAAAAAA==",
+                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAgAAAA==",
                   "base64"
                 ],
                 "executable": false,
@@ -4953,9 +4994,11 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "return",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
+        "codeHash": "cc9d6fac1f314ccbd3003c6a0e788a426958609b1312422d8fed40a08ee0bb51",
         "installation": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
         "reviewed": {
@@ -5103,7 +5146,7 @@
               },
               "value": {
                 "data": [
-                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAAAAAA==",
+                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAgAAAA==",
                   "base64"
                 ],
                 "executable": false,
@@ -5126,9 +5169,11 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "pause",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
+        "codeHash": "cc9d6fac1f314ccbd3003c6a0e788a426958609b1312422d8fed40a08ee0bb51",
         "installation": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
         "reviewed": {
@@ -5276,7 +5321,7 @@
               },
               "value": {
                 "data": [
-                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAAAAAA==",
+                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAgAAAA==",
                   "base64"
                 ],
                 "executable": false,
@@ -5299,9 +5344,11 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "return",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
+        "codeHash": "cc9d6fac1f314ccbd3003c6a0e788a426958609b1312422d8fed40a08ee0bb51",
         "installation": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
         "reviewed": {
@@ -5449,7 +5496,7 @@
               },
               "value": {
                 "data": [
-                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAAAAAA==",
+                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAgAAAA==",
                   "base64"
                 ],
                 "executable": false,
@@ -5472,9 +5519,11 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "resume",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
+        "codeHash": "cc9d6fac1f314ccbd3003c6a0e788a426958609b1312422d8fed40a08ee0bb51",
         "installation": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
         "reviewed": {
@@ -5622,7 +5671,7 @@
               },
               "value": {
                 "data": [
-                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAAAAAA==",
+                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAgAAAA==",
                   "base64"
                 ],
                 "executable": false,
@@ -5645,10 +5694,12 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "fund",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
         "amount": "1.5",
+        "codeHash": "cc9d6fac1f314ccbd3003c6a0e788a426958609b1312422d8fed40a08ee0bb51",
         "installation": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
         "reviewed": {
@@ -5796,7 +5847,7 @@
               },
               "value": {
                 "data": [
-                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAAAAAA==",
+                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAgAAAA==",
                   "base64"
                 ],
                 "executable": false,
@@ -5819,6 +5870,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "create_wallet",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -6166,6 +6218,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "create_wallet",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -6352,6 +6405,7 @@
       "intent": {
         "action": "update_params",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
+        "codeHash": "cc9d6fac1f314ccbd3003c6a0e788a426958609b1312422d8fed40a08ee0bb51",
         "installation": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
         "reviewed": {
@@ -6499,7 +6553,7 @@
               },
               "value": {
                 "data": [
-                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAAAAAA==",
+                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAgAAAA==",
                   "base64"
                 ],
                 "executable": false,
@@ -6576,9 +6630,11 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "update_params",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
+        "codeHash": "cc9d6fac1f314ccbd3003c6a0e788a426958609b1312422d8fed40a08ee0bb51",
         "installation": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
         "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
         "reviewed": {
@@ -6726,7 +6782,7 @@
               },
               "value": {
                 "data": [
-                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAAAAAA==",
+                  "A2r4MwotCGe6/XLuHmlHc0eMeliEo9KwXu5OHfVxVwZbBgUEAwIBAAA1ABIAAQEAAA1wYXltZW50X2xpbWl0AQANcGF5bWVudF9saW1pdAAAEnoAAAAAAAAAAAAAAAAAAgAAAA==",
                   "base64"
                 ],
                 "executable": false,
@@ -7461,6 +7517,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "fund",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -7600,6 +7657,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "fund",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -7739,6 +7797,7 @@
       }
     },
     {
+      "change": "operation",
       "intent": {
         "action": "pause",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -7877,6 +7936,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "return",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -8015,6 +8075,7 @@
       }
     },
     {
+      "change": "field",
       "intent": {
         "action": "close",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -8153,6 +8214,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "pause",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -8291,6 +8353,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "return",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -8429,6 +8492,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "fund",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -8568,6 +8632,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "close",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
@@ -8706,6 +8771,7 @@
       }
     },
     {
+      "change": "request",
       "intent": {
         "action": "fund",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
