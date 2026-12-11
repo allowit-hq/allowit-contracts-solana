@@ -234,6 +234,15 @@ test('a change of values keeps the source and the agent that the wallet holds on
     assert.equal(error.code, 'owner_step_differs', `${entry.name}: ${error.message}`);
     assert.match(error.message, /writes the hash of another policy source than the one that you reviewed/, entry.name);
   }
+  // The same under a request that names no agent, with a wallet that holds another agent than the step writes: the
+  // source of the step is the cause, not the agent of the wallet.
+  for (const entry of [standard, custom]) {
+    const text = `${entry.intent.reviewed.source}// another text\n`, {agent: _agent, ...rest} = entry.intent, intent = {...rest, reviewed: {...rest.reviewed, source: text}};
+    const reads = withAccount(entry.reads, intent.wallet, data => {data.set(sha256(utf8(text)), 176); data.set(address(v.recipient), 40); return data;});
+    const error = await refusal(() => ownerStepCheck(network, entry.step, {intent}, ledger(reads), now));
+    assert.equal(error.code, 'owner_step_differs', `${entry.name}: ${error.message}`);
+    assert.match(error.message, /writes the hash of another policy source than the one that you reviewed/, entry.name);
+  }
 });
 
 test('a step is signed only for the wallet as the network holds it', async () => {
@@ -429,6 +438,11 @@ test('the approval of a Native policy is compared with the reviewed policy of th
     error => error.code === 'owner_step_differs' && error.message.startsWith(`The approval names the token ${otherMint}, which is not the token`));
   assert.throws(() => readApproval(network, approvalOf({maxFeeLamports: 10 ** 12}), intent),
     error => error.code === 'owner_step_differs' && /^The approval allows a network fee of 1000000000000 lamports, above the rail's ceiling of 20000\./.test(error.message));
+  // A whole number of lamports above the largest exact integer is still a fee above the ceiling.
+  for (const fee of [2 ** 53, 2 ** 60]) {
+    assert.throws(() => readApproval(network, approvalOf({maxFeeLamports: fee}), intent),
+      error => error.code === 'owner_step_differs' && error.message.startsWith(`The approval allows a network fee of ${fee} lamports, above the rail's ceiling of 20000.`), String(fee));
+  }
   // A fee of no lamports, or of a part of one, is no fee: the refusal says that the fee must be above 0, not that it is
   // above the ceiling.
   for (const fee of [0, -1, 1.5]) {

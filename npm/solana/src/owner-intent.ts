@@ -469,10 +469,12 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
     const held = await vaultOnChain(id, reading.wallet, send);
     if (!held) throw mismatch('This wallet does not exist on the network.');
     installation = {wallet: reading.wallet, agent: intent.agent ?? held.agent, server: held.server};
+    // A step that writes another source than the reviewed one is not the request, whatever agent it writes: loading the
+    // wallet again would not change it. That cause is named before the agent that the wallet keeps.
+    if (one.kind === 'update_params' && one.sourceHash !== expected.sourceHash) throw differs('The step writes the hash of another policy source than the one that you reviewed.');
     if (one.kind === 'update_params' && one.agent !== installation.agent)
       throw intent.agent === undefined ? keepsAgent(held.agent, one.agent) : differs(`The step sets the agent ${one.agent}: its agent key is not the agent key of this policy.`);
     if (one.kind === 'update_params' && one.server !== installation.server) throw differs(`The step sets the server ${one.server}, which is not the server of this wallet on the network.`);
-    if (one.kind === 'update_params' && one.sourceHash !== expected.sourceHash) throw differs('The step writes the hash of another policy source than the one that you reviewed.');
   }
   if (!customStepHolds(facts, action, installation, expected))
     throw differs(one.kind === 'create_wallet' ? 'The step creates a wallet that the values that you reviewed do not fit.' : 'The step writes values to the wallet: its set of values is not the values that you reviewed.');
@@ -592,7 +594,8 @@ function approvalDifference(approval: PolicyApproval, intent: OwnerIntent, mint:
   if (f.agent !== intent.agent) return `The approval names the agent ${String(f.agent)}, which is not the agent key of this policy.`;
   if (f.server === f.agent) return 'The approval names the agent as its server: the agent alone could then pay.';
   const fee = f.maxFeeLamports;
-  if (!Number.isSafeInteger(fee) || (fee as number) <= 0) return `The approval allows a network fee of ${canonical(fee)} lamports: the fee is a whole number of lamports above 0.`;
+  // A whole number of lamports above the ceiling names the ceiling, however large it is.
+  if (!Number.isInteger(fee) || (fee as number) <= 0) return `The approval allows a network fee of ${canonical(fee)} lamports: the fee is a whole number of lamports above 0.`;
   if ((fee as number) > MAX_FEE_LAMPORTS) return `The approval allows a network fee of ${canonical(fee)} lamports, above the rail's ceiling of ${MAX_FEE_LAMPORTS}.`;
   return 'The approval holds a field or a value that no approval of this wallet holds: a field that the wallet does not sign, a field that it lacks, or a language or a key that is not well formed.';
 }
