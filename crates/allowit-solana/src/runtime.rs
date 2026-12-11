@@ -410,6 +410,10 @@ impl Runtime {
                 );
                 refused
             })?;
+        // The token program changes an account's owner only with the signature of its current
+        // owner. The seller owns the account now, so only the seller can hand it to someone else
+        // before the payment lands: a choice of where its own income goes, as a transfer onward
+        // after the payment would be. The transfer pays the account that the seller named.
         if owner != payee {
             return Err(Error::coded(
                 OPERATION_REFUSED,
@@ -441,6 +445,44 @@ impl Runtime {
             }
         }
         Ok(None)
+    }
+
+    /// The receipt of the transaction `signature` when it carried the message of the payment
+    /// authorization `p`, read by that signature. Later activity of the wallet's token account
+    /// can make its history longer than [`Self::carried`] reads; a read by the signature does
+    /// not depend on it. `None` when the ledger holds no finalized transaction of that
+    /// signature, or one that carried another message.
+    pub fn observe_carrier(&self, p: &Signed, signature: &[u8; 64]) -> Result<Option<Receipt>> {
+        let not_carried = || Error::config("Only a payment authorization is carried");
+        let SignedPacket::Payment(doc) = SignedPacket::read(&p.0)? else {
+            return Err(not_carried());
+        };
+        if doc.validate()?.is_some() {
+            return Err(not_carried());
+        }
+        if doc.prepared.config.network != self.network {
+            return Err(Error::config("The payment belongs to another network"));
+        }
+        let Some(finalized) = self.chain.transaction(signature)? else {
+            return Ok(None);
+        };
+        let signatures = usize::from(*finalized.wire.first().unwrap_or(&0));
+        let message = finalized.wire.get(1 + 64 * signatures..).unwrap_or(&[]);
+        if finalized.wire.get(1..65) != Some(&signature[..])
+            || message_hash(message) != doc.prepared.transaction_hash
+        {
+            return Ok(None);
+        }
+        let wire = STANDARD
+            .decode(&doc.wire)
+            .map_err(|_| Error::config("Invalid signed payment"))?;
+        let wallet = doc.prepared.config.roles()?;
+        self.receipt_of(
+            &finalized,
+            Against::Message(&wire[193..]),
+            Some((&wallet, &doc.prepared.config, &doc.prepared.request)),
+        )
+        .map(Some)
     }
 
     /// Where a payment authorization stands: the seller's facilitator settles it, so the
@@ -1158,21 +1200,32 @@ impl RuntimeProvider for Runtime {
         self.payee_ready(&wallet, &request)?;
         let recent = self.chain.recent()?;
         // A payment that the seller's facilitator settles lapses within the seller's settlement
-        // time. The height that bounds it is read after the blockhash: an earlier height would
-        // count blocks that the blockhash does not have.
+        // time. The seller must allow the whole life of the blockhash: the blocks from the
+        // height of the bank that gave it to its last valid height. The time of the bank read
+        // decides nothing, so the same offer is taken or refused whenever it comes. The height
+        // that the payment records is read after the blockhash, and the blockhash must still
+        // be valid at it.
         let observed_height = match request.facilitator() {
             None => snapshot.observed_height,
             Some(facilitator) => {
-                let height = self.chain.bank()?.height;
-                crate::x402::check_expiry(
-                    facilitator.settle_within,
-                    &crate::x402::Recent {
-                        blockhash: recent.blockhash,
-                        last_valid_block_height: recent.last_valid_height,
-                        block_height: height,
-                    },
-                )
-                .map_err(|bound| {
+                let born = recent
+                    .last_valid_height
+                    .saturating_sub(crate::x402::MAX_VALID_BLOCKS);
+                let height = self.chain.bank()?.height.max(born);
+                [born, height]
+                    .into_iter()
+                    .try_for_each(|block_height| {
+                        crate::x402::check_expiry(
+                            facilitator.settle_within,
+                            &crate::x402::Recent {
+                                blockhash: recent.blockhash,
+                                last_valid_block_height: recent.last_valid_height,
+                                block_height,
+                            },
+                        )
+                        .map(drop)
+                    })
+                    .map_err(|bound| {
                     Error::coded(
                         OPERATION_REFUSED,
                         format!(

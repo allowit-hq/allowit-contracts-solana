@@ -701,9 +701,10 @@ fn transfer(bundle: &Bundle, request: &Request) -> Result<(String, u64)> {
 
 /// The seller's facilitator that the payment of `context` under `request_id` names: none when
 /// the payer settles, and none for a contract wallet, which the request's own check refuses on
-/// such an offer. An operation gets only the context of its challenge, so the facilitator comes
-/// from the challenge that this process read ([`crate::x402::remembered`]), else from the
-/// request that `retained` holds for the same purchase.
+/// such an offer. The request that `retained` holds for the same purchase decides first: a
+/// repeat of the request goes on with its own facilitator, whatever offer came since. A new
+/// request takes it from the challenge that this process read ([`crate::x402::remembered`]):
+/// an operation gets only the context of its challenge.
 fn facilitator(
     bundle: &Bundle,
     request_id: &str,
@@ -713,19 +714,20 @@ fn facilitator(
     if context.settled_by != SettledBy::Seller || bundle.config.route == Route::Vault {
         return Ok(None);
     }
-    if let Some(challenge) = crate::x402::remembered(context) {
-        let (fee_payer, memo, settle_within) = crate::x402::facilitated(&challenge, request_id)?;
-        return Ok(Some(Facilitator {
-            fee_payer: fee_payer.to_string(),
-            memo,
-            settle_within,
-        }));
+    if let Some(kept) = retained(context)? {
+        return Ok(Some(kept));
     }
-    retained(context)?.map(Some).ok_or_else(|| {
+    let challenge = crate::x402::remembered(context).ok_or_else(|| {
         Error::usage(
             "The seller's challenge of this payment is not at hand: the rail reads the seller's facilitator from the challenge, in the process that reads it. Request the resource again with a new request ID.",
         )
-    })
+    })?;
+    let (fee_payer, memo, settle_within) = crate::x402::facilitated(&challenge, request_id)?;
+    Ok(Some(Facilitator {
+        fee_payer: fee_payer.to_string(),
+        memo,
+        settle_within,
+    }))
 }
 
 /// The rail's request of the host request `request` under `request_id`: a transfer, a deposit
@@ -897,7 +899,10 @@ impl ExecutionProvider for Execution {
             let facilitator = facilitator(bundle, id, context, &|context| {
                 client.retained_facilitator(id, context)
             })?;
-            client.pay_seller(id, context, facilitator, request.wait)
+            // The end of the offer: only the challenge that this process read states it.
+            let expires_at =
+                crate::x402::remembered(context).and_then(|challenge| challenge.expires_at);
+            client.pay_seller(id, context, facilitator, expires_at, request.wait)
         })
     }
     fn status(
@@ -1395,6 +1400,62 @@ mod tests {
         let mut another = never_read.clone();
         another.challenge_id = Some("c-4".into());
         assert!(rail_request(&bundle, "call-0002", &paid(another), &retained).is_err());
+    }
+
+    #[test]
+    fn a_repeated_request_keeps_its_facilitator_when_a_later_offer_has_the_same_context() {
+        use allowit_core::vendor::paid_service::SellerReply;
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        const RESOURCE: &str = "https://seller.example/rotating";
+        let seller = solana_address::Address::new_from_array([8; 32]).to_string();
+        // Two offers without a challenge id that differ only in the facilitator: their contexts
+        // are the same, and the newest that this process read answers for it.
+        let offer = |seed: u8| {
+            let facilitator = KeySigner(KEYS.derive(&[seed; 32]).unwrap());
+            let accepted = json!({
+                "scheme": "exact", "network": DEVNET, "amount": "1000", "asset": USDC_DEVNET,
+                "payTo": seller, "maxTimeoutSeconds": 600,
+                "extra": {"feePayer": facilitator.identity()},
+            });
+            let document =
+                json!({"x402Version": 2, "resource": {"url": RESOURCE}, "accepts": [accepted]});
+            let headers = vec![(
+                "PAYMENT-REQUIRED".to_owned(),
+                STANDARD.encode(serde_json::to_vec(&document).unwrap()),
+            )];
+            let challenge = PLUGIN
+                .paid_service()
+                .unwrap()
+                .challenge(
+                    DEVNET,
+                    RESOURCE,
+                    &SellerReply {
+                        status: 402,
+                        headers: &headers,
+                        body: b"",
+                    },
+                )
+                .unwrap();
+            (facilitator.identity().to_owned(), challenge)
+        };
+        let (first, read) = offer(22);
+        let context = read.context();
+        let kept = Facilitator {
+            fee_payer: first.clone(),
+            memo: crate::x402::purchase_memo(&read, "call-0001").unwrap(),
+            settle_within: 600,
+        };
+        let (second, again) = offer(23);
+        assert_eq!(again.context(), context);
+        assert_ne!(first, second);
+        let bundle = fixture_bundle();
+        // A new request takes the newest offer's facilitator.
+        let fresh = facilitator(&bundle, "call-0002", &context, &|_| Ok(None)).unwrap();
+        assert_eq!(fresh.unwrap().fee_payer, second);
+        // The request that the journal retains goes on with its own.
+        let retained = |_: &PaidService| Ok(Some(kept.clone()));
+        let resumed = facilitator(&bundle, "call-0001", &context, &retained).unwrap();
+        assert_eq!(resumed, Some(kept.clone()));
     }
 
     #[test]

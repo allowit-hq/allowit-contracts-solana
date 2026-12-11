@@ -5,7 +5,7 @@
 use super::*;
 use allowit_core::vendor::{
     paid_service::{Challenge, PaidService, Proof, SellerReply, SettledBy},
-    runtime::{Prepared, Signature as RoleSignature, Signed},
+    runtime::{Prepared, Receipt, Signature as RoleSignature, Signed},
     typed_request::operation_nonce,
 };
 use allowit_solana::client::{Backend, EXECUTE_PATH, Records, STATUS_PATH, Sent};
@@ -160,6 +160,15 @@ impl Seller {
     /// seller's own requirement, signs it as fee payer and sends it. Returns the signature of
     /// the transaction.
     pub fn settles(&self, chain: &Svm, facilitator: &KeySigner, proof: &Proof) -> [u8; 64] {
+        self.try_settles(chain, facilitator, proof).unwrap()
+    }
+    /// [`Self::settles`], with the ledger's answer to the facilitator's submission.
+    pub fn try_settles(
+        &self,
+        chain: &Svm,
+        facilitator: &KeySigner,
+        proof: &Proof,
+    ) -> Result<[u8; 64]> {
         assert_eq!(proof.header, "PAYMENT-SIGNATURE");
         let document: Value =
             serde_json::from_slice(&STANDARD.decode(&proof.value).unwrap()).unwrap();
@@ -178,8 +187,8 @@ impl Seller {
             .try_into()
             .unwrap();
         wire[1..65].copy_from_slice(&signature);
-        chain.submit(&wire).unwrap();
-        signature
+        chain.submit(&wire)?;
+        Ok(signature)
     }
 }
 
@@ -214,6 +223,8 @@ pub struct Server<'a> {
     pub claims_lapse: std::cell::Cell<bool>,
     pub prepared: RefCell<BTreeMap<String, Prepared>>,
     pub signed: RefCell<BTreeMap<String, Signed>>,
+    /// The receipts that the server read, which it keeps as the Allowit server does.
+    receipts: RefCell<BTreeMap<String, Receipt>>,
     paid: RefCell<BTreeMap<String, Value>>,
     /// The bodies of the calls, in order.
     pub calls: RefCell<Vec<Value>>,
@@ -228,6 +239,7 @@ impl<'a> Server<'a> {
             claims_lapse: std::cell::Cell::new(false),
             prepared: RefCell::default(),
             signed: RefCell::default(),
+            receipts: RefCell::default(),
             paid: RefCell::default(),
             calls: RefCell::default(),
         }
@@ -242,10 +254,18 @@ impl<'a> Server<'a> {
     fn answer(&self, id: &str, status: Status) -> Result<Value> {
         let prepared = self.prepared.borrow().get(id).cloned().unwrap();
         let signed = self.signed.borrow().get(id).cloned();
-        let receipt = match &signed {
-            Some(signed) if !self.claims_lapse.get() => self.runtime.observe(signed)?,
-            _ => None,
+        let kept = self.receipts.borrow().get(id).cloned();
+        let receipt = match (&signed, kept) {
+            (Some(_), _) if self.claims_lapse.get() => None,
+            (Some(_), Some(kept)) => Some(kept),
+            (Some(signed), None) => self.runtime.observe(signed)?,
+            (None, _) => None,
         };
+        if let Some(receipt) = &receipt {
+            self.receipts
+                .borrow_mut()
+                .insert(id.into(), receipt.clone());
+        }
         let mut reply = json!({"prepared": prepared, "operation": {"status": status},
             "signedOperation": signed, "receipt": receipt});
         if let Some(context) = self.paid.borrow().get(id) {
@@ -258,10 +278,12 @@ impl<'a> Server<'a> {
         let id = body["requestId"].as_str().unwrap().to_owned();
         assert_eq!(body["policyId"], "policy-1");
         if path == STATUS_PATH {
-            let status = match self.signed.borrow().get(&id) {
-                Some(_) if self.claims_lapse.get() => Status::Failed,
-                Some(signed) => rt.status(signed)?,
-                None => Status::Prepared,
+            let kept = self.receipts.borrow().get(&id).cloned();
+            let status = match (self.signed.borrow().get(&id), kept) {
+                (Some(_), _) if self.claims_lapse.get() => Status::Failed,
+                (Some(_), Some(kept)) => kept.info()?.status,
+                (Some(signed), None) => rt.status(signed)?,
+                (None, _) => Status::Prepared,
             };
             return self.answer(&id, status);
         }

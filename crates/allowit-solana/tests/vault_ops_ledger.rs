@@ -274,6 +274,9 @@ fn fixture_of(
         named: BTreeMap::new(),
         programs: BTreeMap::new(),
         heights: BTreeMap::new(),
+        issued: BTreeMap::new(),
+        recent_lag: 0,
+        long_history: false,
     })));
     let create = vault
         .initialize(

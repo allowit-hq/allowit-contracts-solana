@@ -105,6 +105,14 @@ pub struct Record {
     /// What the payment buys, when it pays a seller's challenge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paid_service: Option<PaidService>,
+    /// The Unix time at which the seller's offer ends, when the challenge states one: no
+    /// payment that could settle at it or later is signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_expires_at: Option<u64>,
+    /// The signature of the transaction that settled a payment authorization, base58, once the
+    /// agent's own ledger read showed it: a later read asks the ledger for that transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<String>,
 }
 
 /// The backend's answer to an execute or status call. Fields that the client does not read are
@@ -366,11 +374,41 @@ impl Client<'_> {
             }
             let packet = packets::signed(signed)?;
             if let Some(chain) = self.chain {
-                // The agent's own ledger read decides.
-                receipt = chain
-                    .observe(&packet)?
+                // The agent's own ledger read decides. A settled authorization is read by the
+                // signature of the transaction that carried it, when the journal or the server
+                // names one: the ledger shows whether that transaction carried it, and later
+                // activity of the wallet's account does not hide it. Else the wallet's history
+                // is searched for it.
+                let named = record
+                    .settlement
+                    .as_deref()
+                    .or(reply
+                        .receipt
+                        .as_ref()
+                        .map(|claimed| claimed.signature.as_str()))
+                    .filter(|_| seller_settles)
+                    .and_then(|text| bs58::decode(text).into_vec().ok())
+                    .and_then(|bytes| <[u8; 64]>::try_from(bytes).ok());
+                let carried = match named {
+                    Some(named) => chain.observe_carrier(&packet, &named)?,
+                    None => None,
+                };
+                let observed = match carried {
+                    Some(carried) => Some(carried),
+                    None => chain.observe(&packet)?,
+                };
+                receipt = observed
                     .map(|receipt| packets::decode::<ReceiptDoc>(&receipt.0))
                     .transpose()?;
+                // The journal keeps the transaction that settled the authorization.
+                if let Some(settled) = receipt.as_ref().filter(|settled| {
+                    seller_settles && record.settlement.as_ref() != Some(&settled.signature)
+                }) {
+                    self.save(&Record {
+                        settlement: Some(settled.signature.clone()),
+                        ..record.clone()
+                    })?;
+                }
                 // The lapse: a payment that the server sends is `prepared` again, and an
                 // authorization, which nobody can settle any more, has failed.
                 lapsed = receipt.is_none()
@@ -510,7 +548,7 @@ impl Client<'_> {
     ) -> Result<Outcome> {
         self.check()?;
         let request = agent::operation(self.profile, request_id, recipient, units, op)?;
-        self.run(request_id, request, None, wait)
+        self.run(request_id, request, None, None, wait)
     }
 
     /// Pay the seller's challenge whose operation context is `context`, under `request_id`:
@@ -520,17 +558,20 @@ impl Client<'_> {
     /// a Native wallet signs a payment authorization with `facilitator`, the seller's
     /// facilitator as the challenge names it; the outcome is `submitted` with that
     /// authorization, and this call does not wait for the settlement. A contract wallet is
-    /// refused such an offer before anything is signed.
+    /// refused such an offer before anything is signed. `offer_expires_at` is the Unix time at
+    /// which the seller's offer ends, when its challenge states one: a payment that could
+    /// settle at it or later is not signed.
     pub fn pay_seller(
         &self,
         request_id: &str,
         context: &PaidService,
         facilitator: Option<Facilitator>,
+        offer_expires_at: Option<u64>,
         wait: Duration,
     ) -> Result<Outcome> {
         self.check()?;
         let request = agent::purchase(self.profile, request_id, context, facilitator)?;
-        self.run(request_id, request, Some(context), wait)
+        self.run(request_id, request, Some(context), offer_expires_at, wait)
     }
 
     /// The facilitator that the retained request of `request_id` names, when that request pays
@@ -547,12 +588,13 @@ impl Client<'_> {
     }
 
     /// Take `request` from the agent's intent to its outcome. `paid` is what it buys, when it
-    /// pays a seller's challenge.
+    /// pays a seller's challenge, and `offer_expires_at` when the seller's offer ends.
     fn run(
         &self,
         request_id: &str,
         request: Request,
         paid: Option<&PaidService>,
+        offer_expires_at: Option<u64>,
         wait: Duration,
     ) -> Result<Outcome> {
         // A payment authorization waits for the seller, not for this call: its outcome is read
@@ -567,7 +609,11 @@ impl Client<'_> {
                 }
                 return self.poll(&record, outcome, wait);
             }
-            Some(record) => record,
+            // The end of the offer that the intent was retained under stays its end.
+            Some(mut record) => {
+                record.offer_expires_at = record.offer_expires_at.or(offer_expires_at);
+                record
+            }
             None => Record {
                 version: 1,
                 origin: self.backend.origin().into(),
@@ -577,6 +623,8 @@ impl Client<'_> {
                 prepared: None,
                 agent_signature: None,
                 paid_service: paid.cloned(),
+                offer_expires_at,
+                settlement: None,
             },
         };
         // The intent is retained before the backend hears of it.
@@ -597,6 +645,9 @@ impl Client<'_> {
         let prepared = reply.prepared.get().as_bytes();
         let now = (self.clock)()?;
         let (doc, _) = agent::check_prepared(self.profile, &request, prepared, now)?;
+        if let Some(expires_at) = record.offer_expires_at {
+            within_offer(&doc, expires_at, now)?;
+        }
         let signature = agent::sign(self.profile, &request, prepared, self.agent, now)?;
         record.prepared = Some(doc);
         record.agent_signature = Some(bs58::encode(&signature.bytes).into_string());
@@ -623,6 +674,27 @@ impl Client<'_> {
         let outcome = self.read(&record)?;
         self.poll(&record, outcome, wait)
     }
+}
+
+/// The seller takes the payment of its offer until `expires_at`. A payment can land until the
+/// last valid height of its blockhash, which blocks at [`crate::x402::BLOCK_MILLIS`] reach from
+/// the height that the server read for it: a payment that could land at `expires_at` or later
+/// is not signed, since the seller could refuse its proof after the money moved.
+fn within_offer(doc: &PreparedDoc, expires_at: u64, now: u64) -> Result<()> {
+    let blocks = doc
+        .last_valid_block_height
+        .saturating_sub(doc.observed_height);
+    let lands_by = now.saturating_add(
+        blocks
+            .saturating_mul(crate::x402::BLOCK_MILLIS)
+            .div_ceil(1000),
+    );
+    if lands_by >= expires_at {
+        return Err(Error::usage(format!(
+            "The seller's offer ends at {expires_at}, and this payment could still settle until {lands_by}: the seller could refuse it after the money moved. Nothing was signed. Request the resource again for a new offer."
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

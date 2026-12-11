@@ -1102,12 +1102,37 @@ impl PacketProvider for Packets {
         if let Ok(signed) = decode::<SignedDoc>(p) {
             // A payment authorization has no signature of its own transaction: the receipt is
             // that of the transaction which carried its message, whoever paid the fee.
-            if signed.validate()?.is_some_and(|ours| ours != signature)
+            let ours = signed.validate()?;
+            if ours.is_some_and(|ours| ours != signature)
                 || signed.prepared.transaction_hash != receipt.transaction_hash
             {
                 return Err(other());
             }
             let request = &signed.prepared.request;
+            // An authorization's transaction is the one that its facilitator signed as fee
+            // payer: the receipt holds that signature over the payment's message. The
+            // authorization itself, with the fee payer's place empty, is no transaction.
+            if ours.is_none() {
+                let payer: Address = request
+                    .facilitator()
+                    .ok_or_else(other)?
+                    .fee_payer
+                    .parse()
+                    .map_err(|_| bad("the facilitator is not an address"))?;
+                let wire = STANDARD
+                    .decode(&receipt.wire)
+                    .map_err(|_| bad("the wire"))?;
+                let message = wire
+                    .get(1 + 64 * usize::from(wire[0])..)
+                    .ok_or_else(|| bad("the wire"))?;
+                if payment::account_keys(message)?.first() != Some(&payer)
+                    || payment::verify(&payer, message, &signature).is_err()
+                {
+                    return Err(bad(
+                        "the receipt holds no signature of the facilitator that settles the payment",
+                    ));
+                }
+            }
             // What left the wallet: the transfer's amount, a deposit's assets or a redeem's
             // shares, to the request's recipient; and what a vault operation gave back, at
             // least its minimum.
@@ -1959,6 +1984,35 @@ pub(crate) mod tests {
         verify(&receipt_with(Some(2_000_000))).unwrap();
         verify(&receipt_with(None)).unwrap();
         assert!(verify(&receipt_with(Some(1_999_999))).is_err());
+        // The authorization itself, with the fee payer's place still empty, settled nothing:
+        // a receipt of it is refused, whatever debit it claims. So is a receipt whose first
+        // signature is another key's than the facilitator's.
+        let unsigned = ReceiptDoc {
+            signature: bs58::encode([0u8; 64]).into_string(),
+            wire: STANDARD.encode(&wire),
+            ..receipt_with(Some(2_000_000))
+        };
+        unsigned.validate().unwrap();
+        assert!(verify(&unsigned).is_err());
+        assert!(
+            verify(&ReceiptDoc {
+                failed: true,
+                transfer: None,
+                ..unsigned
+            })
+            .is_err()
+        );
+        let by_other = key(8).sign_bytes(message.message_bytes()).unwrap();
+        let mut other = settled.clone();
+        other[1..65].copy_from_slice(&by_other);
+        assert!(
+            verify(&ReceiptDoc {
+                signature: bs58::encode(&other[1..65]).into_string(),
+                wire: STANDARD.encode(&other),
+                ..receipt_with(Some(2_000_000))
+            })
+            .is_err()
+        );
         // The receipt of another transaction, such as the server-sent payment, is not its own.
         assert!(verify(&receipt_of(&sent, Some(2_000_000))).is_err());
     }

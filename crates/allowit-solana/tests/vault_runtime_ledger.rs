@@ -339,6 +339,9 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
         named: BTreeMap::new(),
         programs,
         heights: BTreeMap::new(),
+        issued: BTreeMap::new(),
+        recent_lag: 0,
+        long_history: false,
     })));
     if created {
         let policy: StoredPolicy = config.stored_policy().unwrap();
@@ -4706,7 +4709,7 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
         assert_eq!(challenge.settled_by, SettledBy::Payer);
         let context = challenge.context();
         let outcome = client
-            .pay_seller("call-0001", &context, None, Duration::ZERO)
+            .pay_seller("call-0001", &context, None, None, Duration::ZERO)
             .unwrap();
         assert_eq!(outcome.status, Status::Confirmed, "{tier:?}");
         assert_eq!(f.balance(&f.payee), PRICE);
@@ -4728,7 +4731,7 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
         seller.takes_settled(&f.chain, &proof).unwrap();
         // The same request ID reads the payment and pays nothing more.
         let again = client
-            .pay_seller("call-0001", &context, None, Duration::ZERO)
+            .pay_seller("call-0001", &context, None, None, Duration::ZERO)
             .unwrap();
         assert_eq!(again.document["signature"], outcome.document["signature"]);
         assert_eq!(f.balance(&f.payee), PRICE);
@@ -4743,7 +4746,7 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
         assert_eq!(offer.settled_by, SettledBy::Seller);
         let asked = server.calls.borrow().len();
         let refused = client
-            .pay_seller("call-0002", &offer.context(), None, Duration::ZERO)
+            .pay_seller("call-0002", &offer.context(), None, None, Duration::ZERO)
             .err()
             .unwrap();
         assert_eq!(refused.message, allowit_solana::packets::EXACT_NEEDS_NATIVE);
@@ -4756,7 +4759,13 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
             settle_within,
         };
         let refused = client
-            .pay_seller("call-0002", &offer.context(), Some(named), Duration::ZERO)
+            .pay_seller(
+                "call-0002",
+                &offer.context(),
+                Some(named),
+                None,
+                Duration::ZERO,
+            )
             .err()
             .unwrap();
         assert_eq!(refused.message, allowit_solana::packets::EXACT_NEEDS_NATIVE);

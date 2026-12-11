@@ -84,6 +84,13 @@ pub struct State {
     pub programs: BTreeMap<Address, Option<allowit_solana::runtime::Program>>,
     /// The block height at which the ledger took each finalized transaction.
     pub heights: BTreeMap<[u8; 64], u64>,
+    /// The last valid height of each blockhash that `recent` gave: past it, the ledger takes no
+    /// transaction with that blockhash.
+    pub issued: BTreeMap<[u8; 32], u64>,
+    /// How many blocks the bank that gives a blockhash is behind the bank that `bank` reads.
+    pub recent_lag: u64,
+    /// The history of every account is longer than the rail reads: each read is refused.
+    pub long_history: bool,
 }
 impl State {
     /// The answer of a read of a transaction: the stated error of a ledger that cannot be read.
@@ -128,10 +135,14 @@ impl Ledger for Svm {
             .minimum_balance_for_rent_exemption(len as usize))
     }
     fn recent(&self) -> Result<Recent> {
-        let state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
+        let blockhash = state.svm.latest_blockhash();
+        let last_valid_height = state.height.saturating_sub(state.recent_lag) + 150;
+        let kept = state.issued.entry(blockhash.to_bytes()).or_default();
+        *kept = (*kept).max(last_valid_height);
         Ok(Recent {
-            blockhash: state.svm.latest_blockhash(),
-            last_valid_height: state.height + 150,
+            blockhash,
+            last_valid_height,
         })
     }
     fn submit(&self, wire: &[u8]) -> Result<()> {
@@ -142,6 +153,14 @@ impl Ledger for Svm {
         }
         let tx =
             wincode::deserialize::<Transaction>(wire).map_err(|_| Error::usage("undecodable"))?;
+        // A blockhash past its last valid height is unknown to the ledger.
+        if state
+            .issued
+            .get(&tx.message.recent_blockhash.to_bytes())
+            .is_some_and(|last_valid| *last_valid < state.height)
+        {
+            return Err(Error::usage("Blockhash not found"));
+        }
         let id: [u8; 64] = tx.signatures[0].into();
         let keys = tx.message.account_keys.clone();
         let before: Vec<_> = keys.iter().map(|key| amount_of(&state.svm, key)).collect();
@@ -269,6 +288,11 @@ impl Chain for Svm {
     }
     fn history(&self, address: &Address, _: u64) -> Result<Vec<[u8; 64]>> {
         let state = self.0.lock().unwrap();
+        if state.long_history {
+            return Err(Error::uncertain(
+                "The wallet's history is longer than the rail reads; the absence of a transaction is not proven",
+            ));
+        }
         Ok(state
             .named
             .get(address)
@@ -335,6 +359,9 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
         named: BTreeMap::new(),
         programs: BTreeMap::new(),
         heights: BTreeMap::new(),
+        issued: BTreeMap::new(),
+        recent_lag: 0,
+        long_history: false,
     })));
     let setup = Request::Setup {
         allowance,

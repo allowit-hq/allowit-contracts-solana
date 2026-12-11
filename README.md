@@ -53,14 +53,20 @@ where the seller states no proof offer.
 The request of a paid call names the seller's wallet address, as the challenge names it. The policy evaluates that
 address. A contract wallet's transfer pays that address's associated token account already. A Native wallet's
 request marks the purchase (`purchase`), and its payment then credits the associated token account of the address
-and not the address itself. The rail refuses, before anyone signs, a seller without that account.
+and not the address itself. The rail refuses, before anyone signs, a seller without that account or with an account
+that another owner holds.
+
+A seller's offer may end (`expiresAt`). The agent signs no payment that could still settle at that time: the
+payment can settle until the last valid height of its blockhash, which the rail counts at 500 ms a block.
 
 An `exact` request also names the facilitator's key, the purchase memo and the seller's settlement time. The
 server signs on the newest finalized blockhash and takes no older one, so it pays no seller that allows less than
-75 seconds. The outcome of the operation is `submitted` with the authorization. The server then reads the wallet's
-history for the transaction that carried the authorization: its receipt settles the operation, and the facilitator
-paid its fee. Past the blockhash's last valid height with no such transaction, the authorization failed and moved
-nothing.
+75 seconds, the whole life of a blockhash, whatever height the server reads after it. The outcome of the operation
+is `submitted` with the authorization. The server then reads the wallet's history for the transaction that carried
+the authorization: its receipt settles the operation, and the facilitator paid its fee. Past the blockhash's last
+valid height with no such transaction, the authorization failed and moved nothing. A receipt of an authorization
+holds the facilitator's signature of its message. A client with its own RPC reads the settlement by the signature
+that the server or its journal names, and its journal keeps that signature.
 
 An operation gets only the context of its challenge, which does not name the facilitator. The hook keeps the
 challenges that its process read, and a later run of a request goes on with the facilitator that the journal
