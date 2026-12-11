@@ -160,6 +160,12 @@ export interface VaultIds {
     owner: string;
     mint: string;
 }
+/**
+ * The policy that the state of a vault stores (`docs/vault-abi3.md`): its source hash and check program at bytes 176
+ * to 240, its rules and values after the nonce and the figures, at byte 312, to the end of the state. Null for bytes
+ * that are no ABI 3 state.
+ */
+export declare function storedPolicyOf(data: Uint8Array): StoredPolicy | null;
 /** The type of the value that the vault stores for the rule of each index. */
 export declare const RULE_TYPES: readonly VaultParam['type'][];
 /** The message of one owner step: its instructions, then the memo `tag`. Only the owner signs, and the owner pays the fee. */
@@ -178,6 +184,11 @@ export interface VaultStepFacts extends VaultIds {
  * makes exactly them from what was read: every account is then the vault's own, its token account or the owner's.
  */
 export declare function vaultStepOf(messageBytesIn: Uint8Array, parsed: Message, network: string, wallet: string, mint?: string | null): VaultStepFacts | null;
+/**
+ * Whether the policy that a step stores is the reviewed one: exactly the rules `rules`, by their canonical names and
+ * in their order, each with its value of `params`, and no value that names no stored rule.
+ */
+export declare function policyIsReviewed(policy: StoredPolicy, rules: unknown, params: unknown): boolean;
 /** What the host states of the request beside the installation: the review that the step is held to. */
 export interface VaultExpected {
     sourceHash?: unknown;

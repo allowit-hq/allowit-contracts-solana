@@ -147,7 +147,8 @@ export function setupOf(messageBytesIn, parsed) {
         if (!equal(messageBytes(rebuilt), messageBytesIn))
             return null;
         const lamports = (f) => f === 'ready' ? 0n : 'nothing' in f ? f.nothing : f.funded;
-        return { ...roles, wallet, delegate, allowance, decimals, deposits: lamports(tokenFound) + lamports(delegateFound), validUntil: Number(until), blockhash: parsed.blockhash };
+        return { ...roles, wallet, delegate, allowance, decimals, deposits: lamports(tokenFound) + lamports(delegateFound), opens: { token: tokenFound, delegate: delegateFound },
+            validUntil: Number(until), blockhash: parsed.blockhash };
     }
     catch {
         return null;
@@ -257,8 +258,12 @@ export function plainDecimal(value, decimals) {
     const scale = 10n ** BigInt(decimals), fraction = (value % scale).toString().padStart(decimals, '0').replace(/0+$/, '');
     return `${value / scale}${fraction ? `.${fraction}` : ''}`;
 }
-/** What the setup finds at `at`, for an account that needs `needs` lamports and is ready when `ready` says so. */
-async function find(network, at, length, ready, what, send) {
+/**
+ * What a setup finds at `at`, for an account of `length` bytes that is ready when `ready` says so: the deposit that
+ * the finalized bank asks for an account that is not there, the rest of it for a System account that someone funded,
+ * or nothing for the account itself. Null for another account. An unreadable node throws.
+ */
+async function foundAt(network, at, length, ready, send) {
     const [needs, seen] = [await deposit(network, length, send), await account(network, at, send)];
     if (!seen || (seen.lamports === 0n && seen.data.length === 0))
         return { nothing: needs };
@@ -266,7 +271,30 @@ async function find(network, at, length, ready, what, send) {
         return { funded: needs > seen.lamports ? needs - seen.lamports : 0n };
     if (seen.owner === TOKEN_PROGRAM && ready(seen.data))
         return 'ready';
-    throw new Error(`The ${what} address holds another account. Nothing was signed.`);
+    return null;
+}
+async function find(network, at, length, ready, what, send) {
+    const found = await foundAt(network, at, length, ready, send);
+    if (found === null)
+        throw new Error(`The ${what} address holds another account. Nothing was signed.`);
+    return found;
+}
+/**
+ * What a setup of `roles` must open at the wallet's address and at its delegate's, as the finalized bank holds them
+ * now (`prepareSetup` builds the setup from the same reads). Null at an address that holds another account.
+ */
+export async function setupFound(network, roles, send) {
+    const own = walletOf(roles);
+    return {
+        token: await foundAt(network, own.tokenAccount, TOKEN_ACCOUNT_LEN, data => isTokenAccount(data, roles.mint, roles.owner), send),
+        delegate: await foundAt(network, own.delegate, MULTISIG_LEN, data => isDelegate(data, roles.agent, roles.server), send),
+    };
+}
+/** Whether two findings ask the same of a setup: the same kind of opening with the same lamports. */
+export function sameFound(a, b) {
+    if (a === null || b === null || a === 'ready' || b === 'ready')
+        return a !== null && a === b;
+    return 'nothing' in a ? 'nothing' in b && a.nothing === b.nothing : 'funded' in b && a.funded === b.funded;
 }
 /** Whether `data` is the wallet's token account: the mint, the owner, initialized, not frozen, closable by the owner. */
 export function isTokenAccount(data, mint, owner) {
@@ -381,13 +409,17 @@ export async function delegateIsSetUp(network, roles, send) {
     return !!held && held.owner === TOKEN_PROGRAM && isDelegate(held.data, roles.agent, roles.server);
 }
 /**
- * The owner steps that each action of the rail's runtime makes: one step, of one kind. A transaction under one of
- * these actions that does anything else is not that action.
+ * The owner steps that each action of the rail's runtime makes: one step, of one kind. A pause approves nothing to the
+ * wallet's own delegate, so the network still names the wallet's server; a refill approves a positive allowance. A
+ * transaction under one of these actions that does anything else is not that action.
  */
-const NATIVE_ACTIONS = { fund: 'approve', pause: 'stop', withdraw: 'recover', close: 'close' };
+const NATIVE_ACTIONS = {
+    fund: step => step.kind === 'approve' && step.allowance > 0n, pause: step => step.kind === 'approve' && step.allowance === 0n,
+    withdraw: step => step.kind === 'recover', close: step => step.kind === 'close',
+};
 /** Whether `facts` are the owner steps of the action `action` of the request. */
 export function stepsAre(facts, action) {
-    return Object.hasOwn(NATIVE_ACTIONS, action) && facts.steps.length === 1 && facts.steps[0].kind === NATIVE_ACTIONS[action];
+    return Object.hasOwn(NATIVE_ACTIONS, action) && facts.steps.length === 1 && NATIVE_ACTIONS[action](facts.steps[0]);
 }
 export async function walletOnChain(network, wallet, send) {
     if (!address(wallet))
@@ -402,7 +434,7 @@ export async function walletOnChain(network, wallet, send) {
     if (!isTokenAccount(held.data, mint, owner))
         return 'foreign';
     const delegated = equal(held.data.subarray(72, 76), Uint8Array.of(1, 0, 0, 0));
-    const none = { owner, mint, delegated, installation: null, allowance: delegated ? readU64(held.data, 121) : 0n };
+    const none = { owner, mint, delegated, installation: null, allowance: delegated ? readU64(held.data, 121) : 0n, balance: readU64(held.data, 64) };
     if (!delegated)
         return none;
     const signers = await account(network, delegate, send);

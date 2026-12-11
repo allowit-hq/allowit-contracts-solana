@@ -258,83 +258,36 @@ test('the sign-in element connects, then signs only the whole sign-in message of
   assert.equal(errors[0][1].code, 'wallet_unavailable');
 });
 
+/** The network of a setup: no account at the wallet's addresses yet. */
+const setupNode = node({
+  getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 1_488_440 : 2_810_840,
+  getAccountInfo: {context: {slot: 10}, value: null},
+  getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 400}},
+});
 /** A setup of `owner` as the workflow prepares it. */
 async function setup(now = Date.now()) {
-  const fetch = node({
-    getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 1_488_440 : 2_810_840,
-    getAccountInfo: {context: {slot: 10}, value: null},
-    getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 400}},
-  });
-  return prepareSetup({network, owner, agent: v.agent, server: v.server, amount: '5', asset: USDC, fetch, now: () => now});
+  return prepareSetup({network, owner, agent: v.agent, server: v.server, amount: '5', asset: USDC, fetch: setupNode, now: () => now});
 }
 
-test('the approval step signs the approval message of the reviewed policy', async () => {
+test('an approval step without the owner\'s intent is not signed', async () => {
   const source = 'pub fn execute() {}', params = {payment_limit: {Int: '1000000'}};
   const {sha256, hex} = await import('../dist/bytes.js');
   const json = v.consent.message.slice(v.consent.message.indexOf('\n') + 1);
   const fields = {...JSON.parse(json), source, sourceHash: hex(sha256(utf8(source))), params, paramsHash: hex(sha256(utf8(canonical(params))))};
-  const message = `Allowit: I approve this policy source for my wallet.\n${JSON.stringify(fields)}`;
-  const step = approvalStep(message);
-  // What the host states of the review: the hashes of the reviewed source and values. An approval is held to both.
-  const reviewed = {sourceHash: fields.sourceHash, paramsHash: fields.paramsHash};
+  const step = approvalStep(`Allowit: I approve this policy source for my wallet.\n${JSON.stringify(fields)}`);
+  // What a host states in `expected` is no intent: the hashes of a review and an installation do not bind the rules,
+  // the tier or the fee ceiling of the message, which the intent's comparison holds (`approvalHolds`).
   const page = wallet();
-  const fetchBefore = globalThis.fetch;
-  // The wallet of the vectors belongs to another owner than the account that signs here: the host states the
-  // installation, and the network has no account at the wallet's address yet, which an approval may precede.
-  globalThis.fetch = node({getAccountInfo: {context: {slot: 10}, value: null}});
   try {
-    const node = element('owner-sign', {network, step, summary: [], owner, expected: {policyId: 'policy-1', ...reviewed, ...installation}});
-    assert.match(node.textContent, /It moves no funds\./);
-    // The owner reads the agent and the server that the approval names.
-    assert.ok(node.textContent.includes(v.agent) && node.textContent.includes(v.server), node.textContent);
-    const seen = events(node, 'allowit-signed', 'allowit-error');
-    await click(node, 'Sign the approval');
-    assert.equal(seen[0][0], 'allowit-signed');
-    assert.equal(verify(owner, utf8(message), unbase64(seen[0][1].signedPayload)), true);
-    assert.equal(plugin.ownerChain.approval.signedBy(owner, step.hash, Array.from(unbase64(seen[0][1].signedPayload))), true);
-    assert.equal(messageHash(utf8(message)), step.hash);
-  } finally {globalThis.fetch = fetchBefore; page.remove();}
-  // With the installation stated, the wallet on the network must still belong to the account that signs: the wallet
-  // of the vectors has another owner, and nothing reaches the wallet.
-  {
-    const page = wallet();
-    globalThis.fetch = ledger(roles);
-    try {
-      const node = element('owner-sign', {network, step, summary: [], owner, expected: {policyId: 'policy-1', ...reviewed, ...installation}});
-      const seen = events(node, 'allowit-signed', 'allowit-error');
-      await click(node, 'Sign the approval');
-      assert.equal(seen[0][0], 'allowit-error', JSON.stringify(seen));
-      assert.equal(seen[0][1].code, 'wallet_mismatch');
-      assert.match(seen[0][1].message, /another owner than the account that signs/);
-      assert.equal(page.asked.filter(([kind]) => kind === 'message').length, 0);
-    } finally {globalThis.fetch = fetchBefore; page.remove();}
-  }
-  // Another policy than the page reviewed, or a text that is no approval, is not shown for signing.
-  const invalid = data => assert.equal(element('owner-sign', data).textContent, 'This owner step is invalid.');
-  const stated = {...installation, ...reviewed};
-  assert.notEqual(element('owner-sign', {network, step, summary: [], expected: stated}).textContent, 'This owner step is invalid.');
-  invalid({network, step, summary: [], expected: {...stated, policyId: 'policy-2'}});
-  invalid({network, step, summary: [], expected: {...stated, wallet: v.delegate}});
-  invalid({network, step: approvalStep('Send all funds'), summary: [], expected: stated});
-  invalid({network, step: {...step, payload: base64(utf8(`${message} `))}, summary: [], expected: stated});
-  // Without the hashes of the review, or with other ones, an approval is not shown: on either path.
-  invalid({network, step, summary: [], expected: installation});
-  invalid({network, step, summary: [], expected: {...installation, sourceHash: fields.sourceHash}});
-  invalid({network, step, summary: [], expected: {...installation, paramsHash: fields.paramsHash}});
-  invalid({network, step, summary: [], expected: {...stated, paramsHash: 'ab'.repeat(32)}});
-  invalid({network, step, summary: [], expected: {...stated, sourceHash: 'ab'.repeat(32)}});
-  invalid({network, step, summary: [], expected: {policyId: 'policy-1'}});
-  // An approval is shown only for the installation of the request: another one, one that is not whole, or an
-  // approval that names another server T or another agent on the real wallet is not shown for signing.
-  invalid({network, step, summary: [], expected: {policyId: 'policy-1', ...reviewed, wallet: v.tokenAccount}});
-  // A host that states no installation leaves the check to the network.
-  assert.match(element('owner-sign', {network, step, summary: [], expected: {policyId: 'policy-1', ...reviewed}}).textContent, /Checked on the network right before you sign/);
-  invalid({network, step, summary: [], expected: {...stated, server: v.recipient}});
-  for (const change of [{server: v.recipient}, {agent: v.recipient}]) {
-    const other = `Allowit: I approve this policy source for my wallet.
-${JSON.stringify({...fields, ...change})}`;
-    invalid({network, step: approvalStep(other), summary: [], expected: stated});
-  }
+    for (const expected of [undefined, {policyId: 'policy-1', sourceHash: fields.sourceHash, paramsHash: fields.paramsHash, ...installation}]) {
+      const made = element('owner-sign', {network, step, summary: [], owner, ...(expected ? {expected} : {})});
+      const seen = events(made, 'allowit-signed', 'allowit-error');
+      await click(made, 'Sign the approval');
+      assert.deepEqual(seen.map(([type, detail]) => [type, detail.code]), [['allowit-error', 'owner_step_differs']]);
+      assert.match(seen[0][1].message, /did not say what you asked for with this step.*This step was not signed\./);
+    }
+    assert.equal(page.asked.length, 0);
+  } finally {page.remove();}
 });
 
 test('the binding review reports whether an installation is of this network', async () => {
@@ -390,47 +343,6 @@ test('the installation of a wallet is read from its delegate on the network', as
   // A node that cannot be read is an error, never an absence.
   await assert.rejects(installationOnChain(network, v.tokenAccount, node({})));
 });
-
-test('without a stated installation an approval is signed only for the delegate that the network holds', async () => {
-  const {sha256, hex} = await import('../dist/bytes.js');
-  const mine = {...roles, owner};
-  const source = 'pub fn execute() {}', params = {payment_limit: {Int: '1000000'}};
-  const json = v.consent.message.slice(v.consent.message.indexOf('\n') + 1);
-  const fields = {...JSON.parse(json), wallet: walletOf(mine).tokenAccount, source, sourceHash: hex(sha256(utf8(source))), params, paramsHash: hex(sha256(utf8(canonical(params))))};
-  const stepOf = change => approvalStep(`Allowit: I approve this policy source for my wallet.\n${JSON.stringify({...fields, ...change})}`);
-  const run = async (step, fetch) => {
-    const page = wallet();
-    const before = globalThis.fetch;
-    globalThis.fetch = fetch;
-    try {
-      const node = element('owner-sign', {network, step, summary: [], owner, expected: {policyId: 'policy-1', sourceHash: fields.sourceHash, paramsHash: fields.paramsHash}});
-      if (node.textContent === 'This owner step is invalid.') return {invalid: true};
-      const seen = events(node, 'allowit-signed', 'allowit-error');
-      await click(node, 'Sign the approval');
-      return {seen, signed: page.asked.filter(([kind]) => kind === 'message').length};
-    } finally {globalThis.fetch = before; page.remove();}
-  };
-  const refused = async (step, fetch, text) => {
-    const {seen, signed} = await run(step, fetch);
-    assert.equal(seen[0][0], 'allowit-error', JSON.stringify(seen));
-    assert.equal(seen[0][1].code, 'wallet_mismatch');
-    assert.match(seen[0][1].message, text);
-    assert.equal(signed, 0);
-  };
-  const signed = await run(stepOf({}), ledger(mine));
-  assert.equal(signed.seen[0][0], 'allowit-signed', JSON.stringify(signed.seen));
-  // An approval that names another server T for the real wallet: the network holds the real server.
-  await refused(stepOf({server: v.recipient}), ledger(mine), /differs from the ones shown/);
-  // A wallet without a delegate names no server, so the host must state the installation.
-  await refused(stepOf({}), ledger(mine, {stopped: true}), /must state the wallet's installation/);
-  // The wallet of another owner than the account that signs, and another token than the wallet holds.
-  await refused(stepOf({wallet: v.tokenAccount}), ledger(roles), /another owner than the account that signs/);
-  await refused(stepOf({mint: v.recipient}), ledger(mine), /another token/);
-  // An approval whose agent or server is no text names no roles to hold it to.
-  assert.ok((await run(stepOf({server: 7}), ledger(mine))).invalid);
-  assert.ok((await run(stepOf({agent: null}), ledger(mine))).invalid);
-});
-
 
 // The owner-sign element with the owner's intent. The steps are the crate's (`tests/fixtures/owner-steps.json`); the
 // network answers what the fixture states for the reads of each step, and the wallet returns the fixture's signed
@@ -558,6 +470,9 @@ test('owner-sign signs no transaction step without an intent, past its time or f
 test('owner-sign signs the setup of a Native wallet for the intent of its creation, and no other setup', async () => {
   const prepared = await setup();
   const intent = {action: 'create_wallet', owner, walletKind: 'native', reviewed: {source: 'pub fn execute() {}', params: {}, asset: USDC}, agent: v.agent, amount: '5'};
+  // The element reads the deposits of the wallet's accounts from the network that the setup was prepared on.
+  const fetchBefore = globalThis.fetch;
+  globalThis.fetch = setupNode;
   const page = wallet();
   try {
     const made = element('owner-sign', {network, step: prepared.step, summary: [{label: 'Policy', value: 'Pay for data'}], owner, intent});
@@ -596,7 +511,7 @@ test('owner-sign signs the setup of a Native wallet for the intent of its creati
       await click(again, 'Sign in wallet');
       assert.deepEqual(got.map(([type, detail]) => [type, detail.code]), [['allowit-error', 'wallet_signed_other_transaction']]);
     } finally {tampering.remove();}
-  } finally {page.remove();}
+  } finally {page.remove(); globalThis.fetch = fetchBefore;}
 });
 
 test('owner-sign signs the approval of a Native policy for the intent, and refuses an approval of other values', async () => {

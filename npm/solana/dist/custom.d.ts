@@ -120,6 +120,11 @@ export interface CustomExpected {
     /** A creation's first deposit in base units (0 for none). */
     amount?: unknown;
     mint?: unknown;
+    /**
+     * The bytes that the wallet's check state holds after the values: the length of the state that the reviewed policy
+     * keeps on chain and its room (`custom.kept` of the policy translator). Without it, the least that a check state keeps.
+     */
+    kept?: unknown;
 }
 /**
  * The params that a rules plan reads, or null when the bytes are not a whole plan of version 1 (`custom_plan::encode` of
@@ -174,5 +179,12 @@ export declare function customStepRefusal(network: string, facts: CustomStepFact
     agent: string;
     server: string;
 }, expected: CustomExpected, action: string, send?: Send): Promise<string | null>;
+/**
+ * Why a Custom wallet does not hold the reviewed values, or null: its check state on the network, of the vault's
+ * creation in the slot `created`, holds exactly the values that the owner writes for the review (with the plan before
+ * them for a wallet of the shared rules program). A step that lets the wallet pay again or pays into it is held to
+ * them. An unreadable node throws.
+ */
+export declare function customValuesRefusal(network: string, wallet: string, checkProgram: string, created: bigint, expected: CustomExpected, send?: Send): Promise<string | null>;
 /** What a step of a Custom wallet does, in the owner's words, for a step that `customStepOf` read. */
 export declare function describeCustomStep(facts: CustomStepFacts, network: string): string[];

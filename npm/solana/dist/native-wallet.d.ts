@@ -90,6 +90,11 @@ export interface SetupFacts extends Roles {
     decimals: number;
     /** The deposits that the owner pays for accounts that the setup opens, in lamports. */
     deposits: bigint;
+    /** What the setup opens at the wallet's address and at its delegate's: the step's own account of the ledger. */
+    opens: {
+        token: Found;
+        delegate: Found;
+    };
     /** Until when, as a Unix time, the same signed bytes are sent again. The blockhash decides whether they can still run. */
     validUntil: number;
     blockhash: string;
@@ -146,6 +151,16 @@ export declare function ownerStepsOf(messageBytesIn: Uint8Array, parsed: Message
 export declare function units(amount: unknown, decimals: number): bigint | null;
 /** Decimal text of base units as a person writes it: no trailing zeros. */
 export declare function plainDecimal(value: bigint, decimals: number): string;
+/**
+ * What a setup of `roles` must open at the wallet's address and at its delegate's, as the finalized bank holds them
+ * now (`prepareSetup` builds the setup from the same reads). Null at an address that holds another account.
+ */
+export declare function setupFound(network: string, roles: Roles, send?: Send): Promise<{
+    token: Found | null;
+    delegate: Found | null;
+}>;
+/** Whether two findings ask the same of a setup: the same kind of opening with the same lamports. */
+export declare function sameFound(a: Found | null, b: Found | null): boolean;
 /** Whether `data` is the wallet's token account: the mint, the owner, initialized, not frozen, closable by the owner. */
 export declare function isTokenAccount(data: Uint8Array, mint: string, owner: string): boolean;
 /** The roles and allowance of a wallet's setup. */
@@ -246,6 +261,8 @@ export type HeldWallet = 'absent' | 'foreign' | {
     installation: HeldInstallation | null;
     /** What the named delegate may still spend, in base units: 0 without a delegate. */
     allowance: bigint;
+    /** What the token account holds, in base units. */
+    balance: bigint;
 };
 /**
  * Whether the delegate address of `roles` is free for them: no account sits there, or the rail's two-of-two multisig

@@ -18,16 +18,16 @@
  * rail's own translator (`policy-translator.ts`).
  */
 import type {OwnerIntent, OwnerIntentAction, OwnerStep, ReviewedPolicy, WalletKindId} from '@allowit/core';
-import {base58, hex, readU32, sha256, unbase64, utf8} from './bytes.js';
-import {customStepHolds, customStepOf, customStepRefusal, describeCustomStep, isRulesProgram, type CustomExpected, type CustomStepFacts} from './custom.js';
+import {base58, hex, readU32, readU64, sha256, unbase64, utf8} from './bytes.js';
+import {customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram, type CustomExpected, type CustomStepFacts} from './custom.js';
 import {canSign, readMessage, type Message} from './message.js';
-import {APPROVE_POLICY, SET_UP_WALLET, approvalHolds, approvalMessage, delegateIsSetUp, delegateIsTheirs, messageHash, ownerStepsOf, plainDecimal, policyApproval,
-  setupOf, units, walletAddressOf, walletOnChain, type OwnerStepsFacts, type PolicyApproval, type SetupFacts} from './native-wallet.js';
+import {APPROVE_POLICY, SET_UP_WALLET, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, delegateIsSetUp, messageHash, ownerStepsOf, plainDecimal, policyApproval,
+  sameFound, setupFound, setupOf, units, walletAddressOf, walletOnChain, type OwnerStepsFacts, type PolicyApproval, type SetupFacts} from './native-wallet.js';
 import {assets, canonicalNetwork, type AssetInfo} from './networks.js';
 import {translate, type Translated} from './policy-translator.js';
 import {account, type Send} from './rpc.js';
-import {RULE_TYPES, RULES_PROGRAMS, STANDARD_PARAMS, VAULT_DECIMALS, associatedTokenAccount, describeVaultStep, vaultProgram, vaultPrograms, vaultState, vaultStepHolds, vaultStepOf,
-  vaultStepRefusal, type VaultExpected, type VaultStepFacts} from './vault.js';
+import {RULE_TYPES, RULES_PROGRAMS, STANDARD_PARAMS, VAULT_DECIMALS, associatedTokenAccount, describeVaultStep, policyIsReviewed, storedPolicyOf, vaultProgram, vaultPrograms,
+  vaultState, vaultStepHolds, vaultStepOf, vaultStepRefusal, type VaultExpected, type VaultStepFacts} from './vault.js';
 
 /** The refusal of a step that is not the owner's request, or that the page cannot compare with it. */
 export type RefusalCode = 'owner_step_differs' | 'wallet_mismatch' | 'network_unavailable';
@@ -51,19 +51,24 @@ const optionalText = (v: unknown): v is string | undefined => v === undefined ||
  */
 export function ownerIntentOf(value: unknown): OwnerIntent | null {
   if (!object(value) || !object(value.reviewed)) return null;
-  const {action, owner, walletKind, wallet, installation, agent, amount, codeHash} = value, {source, params, asset} = value.reviewed;
+  const {action, owner, walletKind, wallet, installation, agent, amount, codeHash} = value, {source, params, asset, rules, tier} = value.reviewed;
   if (!ACTIONS.includes(action as OwnerIntentAction) || !KINDS.includes(walletKind as WalletKindId) || !text(owner) || typeof source !== 'string'
     || !object(params) || !optionalText(wallet) || !optionalText(installation) || !optionalText(agent) || !optionalText(amount) || !optionalText(codeHash)) return null;
   if (asset !== undefined && asset !== null && !(object(asset) && text(asset.symbol) && (asset.issuer === null || text(asset.issuer)))) return null;
-  let values: OwnerIntent['reviewed']['params'];
+  // The reviewed policy is copied whole: its rules and its tier bind an approval too (`approvalHolds`).
+  let values: OwnerIntent['reviewed']['params'], stated: {rules?: unknown; tier?: unknown};
   try {
     values = JSON.parse(JSON.stringify(params)) as OwnerIntent['reviewed']['params'];
+    stated = JSON.parse(JSON.stringify({rules, tier})) as {rules?: unknown; tier?: unknown};
   } catch {
     return null;
   }
+  // A value that JSON cannot carry is not the value that the host reviewed.
+  if ((rules !== undefined && stated.rules === undefined) || (tier !== undefined && stated.tier === undefined)) return null;
   return {
     action: action as OwnerIntentAction, owner, walletKind: walletKind as WalletKindId,
-    reviewed: {source, params: values, ...(object(asset) ? {asset: {symbol: asset.symbol as string, issuer: asset.issuer as string | null}} : {})},
+    reviewed: {source, params: values, ...(object(asset) ? {asset: {symbol: asset.symbol as string, issuer: asset.issuer as string | null}} : {}),
+      ...(rules === undefined ? {} : {rules: stated.rules}), ...(tier === undefined ? {} : {tier: stated.tier})},
     ...(wallet === undefined ? {} : {wallet}), ...(installation === undefined ? {} : {installation}), ...(agent === undefined ? {} : {agent}),
     ...(amount === undefined ? {} : {amount}), ...(codeHash === undefined ? {} : {codeHash}),
   };
@@ -92,7 +97,9 @@ export function asked(intent: OwnerIntent, network: string): string {
   const amount = intent.amount === undefined ? '' : ` with ${intent.amount}${unit}`;
   switch (intent.action) {
     case 'create_wallet': return `You asked to create the ${KIND_NAMES[intent.walletKind]} wallet of this policy${intent.agent ? ` for the agent ${intent.agent}` : ''} and to fund it${amount}.`;
-    case 'fund': return `You asked to fund the wallet of this policy${amount}.`;
+    case 'fund': return intent.walletKind === 'native'
+      ? `You asked to let the agent and the server of this policy spend up to ${intent.amount ?? 'an amount'}${unit} from its wallet.`
+      : `You asked to fund the wallet of this policy${amount}.`;
     case 'update_params': return 'You asked to change the values of this policy to the values that you reviewed.';
     case 'pause': return 'You asked to pause the wallet of this policy.';
     case 'resume': return 'You asked to resume the wallet of this policy.';
@@ -112,8 +119,10 @@ export function describe(facts: OwnerStepsFacts, network: string): string[] {
     ? `${plainDecimal(value, listed.decimals)} ${listed.symbol}` : `${value} base units of the token ${facts.mint}`;
   return [...facts.steps.map(step => {
     switch (step.kind) {
-      case 'approve': return `Let the wallet's agent and the server spend up to ${amount(step.allowance, step.decimals)} from the wallet ${facts.wallet}. This replaces the earlier allowance and moves no tokens.`;
-      case 'stop': return `Stop the wallet ${facts.wallet}: the agent and the server can pay nothing until you approve an allowance again.`;
+      case 'approve': return step.allowance === 0n
+        ? `Stop the wallet ${facts.wallet}: its agent and its server can pay nothing until you approve an allowance again. The wallet keeps its agent and its server.`
+        : `Let the wallet's agent and the server spend up to ${amount(step.allowance, step.decimals)} from the wallet ${facts.wallet}. This replaces the earlier allowance: what they could still spend before is not added to it. It moves no tokens.`;
+      case 'stop': return `Revoke the delegate of the wallet ${facts.wallet}: the agent and the server can pay nothing, and the network no longer names the wallet's server. Only a new setup resumes it.`;
       case 'recover': return `Move ${amount(step.amount, step.decimals)} from the wallet ${facts.wallet} to the token account ${step.to}.`;
       case 'close': return `Close the empty wallet ${facts.wallet}. Its deposit returns to your account.`;
     }
@@ -196,12 +205,13 @@ function statedValue(type: typeof RULE_TYPES[number], value: unknown): unknown {
 }
 
 /** A vault's state in the finalized bank: its fixed head (`docs/vault-abi3.md`), or null for anything else. */
-interface HeldVault {program: string; kind: number; paused: boolean; version: number; owner: string; agent: string; server: string; mint: string}
+interface HeldVault {program: string; kind: number; paused: boolean; version: number; owner: string; agent: string; server: string; mint: string; data: Uint8Array}
 async function vaultOnChain(network: string, wallet: string, send?: Send): Promise<HeldVault | null> {
   const state = await account(network, wallet, send);
   if (!state || !vaultPrograms(network).includes(state.owner) || state.data.length < 136 || state.data[0] !== 3) return null;
   const at = (offset: number) => base58(state.data.subarray(offset, offset + 32));
-  return {program: state.owner, kind: state.data[2], paused: state.data[3] === 1, version: readU32(state.data, 4), owner: at(8), agent: at(40), server: at(72), mint: at(104)};
+  return {program: state.owner, kind: state.data[2], paused: state.data[3] === 1, version: readU32(state.data, 4), owner: at(8), agent: at(40), server: at(72), mint: at(104),
+    data: state.data};
 }
 
 const sourceHash = (intent: OwnerIntent): string => hex(sha256(utf8(intent.reviewed.source)));
@@ -246,12 +256,18 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
     if (setup.validUntil - now > 300) throw differs('The step stays valid for longer than five minutes.');
     if (!own.some(candidate => candidate.wallet === setup.wallet)) throw otherWallet();
     const roles = {owner: intent.owner, mint: setup.mint, agent: setup.agent, server: setup.server};
+    // What the setup opens follows from the network, never from the step: at each of the two addresses the account
+    // that is there, or the deposit that the network asks for one that is not, less what someone sent there already.
+    // A delegate account takes no more lamports than its deposit: SPL Token never closes a multisig.
+    const found = await setupFound(id, roles, send);
+    if (found.token === null) throw mismatch('The wallet\'s address holds an account that is not this wallet\'s token account.');
+    if (found.delegate === null) throw mismatch('The delegate address of this wallet holds an account that is not the two-of-two multisig of this agent and this server.');
+    if (!sameFound(setup.opens.token, found.token) || !sameFound(setup.opens.delegate, found.delegate))
+      throw mismatch('The step opens the accounts of this wallet with other deposits than the network asks for them now.');
+    if (found.token !== 'ready') return;
     // The server's key is the service's own value. A wallet that the network already holds keeps its server.
-    if (!await delegateIsTheirs(id, roles, send)) throw mismatch('The delegate address of this wallet holds an account that is not the two-of-two multisig of this agent and this server.');
     const held = await walletOnChain(id, setup.wallet, send);
-    if (held === 'absent') return;
-    if (held === 'foreign') throw mismatch('The wallet\'s address holds an account that is not this wallet\'s token account.');
-    if (held.owner !== intent.owner || held.mint !== setup.mint) throw mismatch('The account at the wallet\'s address has another owner or another token than this setup names.');
+    if (typeof held !== 'object' || held.owner !== intent.owner || held.mint !== setup.mint) throw mismatch('The account at the wallet\'s address has another owner or another token than this setup names.');
     if (held.installation && (held.installation.agent !== setup.agent || held.installation.server !== setup.server))
       throw mismatch('This wallet exists on the network with another server than the one of this step: a setup would hand its allowance to that other server.');
     if (!held.installation && !await delegateIsSetUp(id, roles, send))
@@ -264,35 +280,52 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
     if (facts.agent !== intent.agent) throw differs(`The step acts on the wallet of the agent ${facts.agent}: its agent key is not the agent key of this policy.`);
     if (facts.mint !== listed.id) throw differs(`The step acts on a wallet of the token ${facts.mint}, which is not the token of this policy.`);
     if (!own.some(candidate => candidate.wallet === facts.wallet)) throw otherWallet();
-    const kinds: Partial<Record<OwnerIntentAction, string>> = {fund: 'approve', pause: 'stop', return: 'recover', close: 'close'};
     const [one] = facts.steps;
-    if (facts.steps.length !== 1 || kinds[intent.action] !== one.kind) throw differs(does(id, reading));
-    if (one.kind === 'recover') {
-      // A return goes to the owner's own token account of the wallet's token, and to no other account.
-      const home = associatedTokenAccount(intent.owner, listed.id);
-      if (one.to !== home) throw differs(`The step moves the funds to the token account ${one.to}, which is not the token account of your account (${home}).`);
-      if (one.decimals !== listed.decimals) throw differs('The step counts the token in other decimals than the network lists.');
+    // A pause approves nothing to the wallet's own delegate: the network then still names the wallet's server, which
+    // a refill keeps. A revocation would leave the network naming none. A refill approves a positive allowance.
+    if (facts.steps.length === 1 && intent.action === 'pause' && one.kind === 'stop')
+      throw differs('The step revokes the delegate of the wallet: the network would then name no server for it, and no refill could be held to its server. A pause approves nothing to the delegate instead.');
+    const fits = facts.steps.length === 1 && (intent.action === 'pause' ? one.kind === 'approve' && one.allowance === 0n
+      : intent.action === 'fund' ? one.kind === 'approve' && one.allowance > 0n
+        : intent.action === 'return' ? one.kind === 'recover' : intent.action === 'close' && one.kind === 'close');
+    if (!fits) throw differs(does(id, reading));
+    if ((one.kind === 'recover' || one.kind === 'approve') && one.decimals !== listed.decimals) throw differs('The step counts the token in other decimals than the network lists.');
+    // A return goes to the owner's own token account of the wallet's token, and to no other account.
+    const home = associatedTokenAccount(intent.owner, listed.id);
+    if (one.kind === 'recover' && one.to !== home) throw differs(`The step moves the funds to the token account ${one.to}, which is not the token account of your account (${home}).`);
+    // A refill approves the amount of the request and no more: the allowance that it states replaces the earlier one,
+    // so what the delegate spends while the owner signs is never approved a second time.
+    if (intent.action === 'fund' && one.kind === 'approve') {
+      const funding = amount(listed.decimals, 'the refill');
+      if (one.allowance !== funding)
+        throw differs(`The step lets the agent and the server spend up to ${plainDecimal(one.allowance, listed.decimals)} ${listed.symbol}. A refill approves the amount of your request, ${plainDecimal(funding, listed.decimals)} ${listed.symbol}, and replaces what the wallet could still spend.`);
     }
-    const funding = one.kind === 'approve' ? amount(listed.decimals, 'the funding') : 0n;
-    if (one.kind === 'approve' && one.decimals !== listed.decimals) throw differs('The step counts the token in other decimals than the network lists.');
-    const roles = {owner: intent.owner, mint: listed.id, agent: facts.agent, server: facts.server};
     const held = await walletOnChain(id, facts.wallet, send);
     if (held === 'absent') throw mismatch('This wallet does not exist on the network.');
     if (held === 'foreign') throw mismatch('The wallet\'s address holds an account that is not this wallet\'s token account.');
     if (held.owner !== intent.owner) throw mismatch('This wallet belongs to another owner than the account that signs.');
     if (held.mint !== listed.id) throw mismatch('This wallet holds another token than the one of this policy.');
-    // The wallet's address leaves the server out: the network names it. A wallet that names a delegate keeps that
-    // delegate's server. A wallet that names none (stopped, or never approved) takes only a server that the owner's
-    // account set the wallet up with before: the delegate account of that server exists by the owner's signature alone.
-    if (held.installation ? held.installation.agent !== facts.agent || held.installation.server !== facts.server : !await delegateIsSetUp(id, roles, send))
+    // The wallet's address leaves the server out: the network names it. An approval, a refill or a pause, keeps the
+    // server of the delegate that the wallet names: SPL Token keeps the multisig of every server that the owner ever
+    // set the wallet up with, so an account at a server's delegate address does not tell the current server from an
+    // earlier one. A wallet that names no delegate of its own takes no approval: the owner sets it up again.
+    if (one.kind === 'approve' && !held.installation)
+      throw mismatch('This wallet names no agent and server on the network: its delegate was revoked, or never approved. The network cannot tell its server from an earlier one, so it takes no approval. Set the wallet up again.');
+    if (held.installation ? held.installation.agent !== facts.agent || held.installation.server !== facts.server
+      : !await delegateIsSetUp(id, {owner: intent.owner, mint: listed.id, agent: facts.agent, server: facts.server}, send))
       throw mismatch(held.installation ? 'The server of this wallet on the network differs from the server that the step names.'
         : 'This wallet names no agent and server on the network, and your account never set it up with the server that the step names.');
-    if (one.kind === 'approve') {
-      if (!await delegateIsTheirs(id, roles, send)) throw mismatch('The delegate address of this wallet holds an account that is not the two-of-two multisig of this agent and this server.');
-      // A refill approves what the wallet's own delegate may still spend and the funding of the request.
-      const allowance = (held.installation ? held.allowance : 0n) + funding;
-      if (one.allowance !== allowance)
-        throw differs(`The step lets the agent and the server spend up to ${plainDecimal(one.allowance, listed.decimals)} ${listed.symbol}. With your funding, the allowance of this wallet is ${plainDecimal(allowance, listed.decimals)} ${listed.symbol}.`);
+    // SPL Token closes only an empty token account and moves no more than the account holds.
+    if (one.kind === 'close' && held.balance !== 0n)
+      throw mismatch(`This wallet still holds ${plainDecimal(held.balance, listed.decimals)} ${listed.symbol}: a token account closes only when it is empty. Return its funds first.`);
+    if (one.kind === 'recover') {
+      if (one.amount > held.balance) throw mismatch(`The step moves ${plainDecimal(one.amount, listed.decimals)} ${listed.symbol}, and the wallet holds ${plainDecimal(held.balance, listed.decimals)} ${listed.symbol} on the network.`);
+      // The owner's associated token account is the owner's while the network names the owner as its holder: SPL Token
+      // lets the holder of a token account hand it to another key, and the tokens would then be that key's.
+      const to = await account(id, home, send);
+      if (!to || to.owner !== TOKEN_PROGRAM || to.data.length !== TOKEN_ACCOUNT_LEN || base58(to.data.subarray(0, 32)) !== listed.id
+        || base58(to.data.subarray(32, 64)) !== intent.owner || to.data[108] !== 1)
+        throw mismatch(`Your token account ${home} is not open on the network as an account of your account and this token: the funds would not be yours there.`);
     }
     return;
   }
@@ -305,9 +338,9 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
     const one = facts.step;
     if (actions[one.kind] !== intent.action) throw differs(does(id, reading));
     const expected: VaultExpected & {kind: string} = {kind, sourceHash: sourceHash(intent), mint: facts.mint};
-    if (one.kind === 'create_wallet' || one.kind === 'update_params') {
-      // What the wallet enforces is read from the reviewed source: none for a Simple wallet, and the canonical checks
-      // that the source keeps on chain for a Standard one, each with its reviewed value.
+    // What the wallet enforces is read from the reviewed source: none for a Simple wallet, and the canonical checks
+    // that the source keeps on chain for a Standard one, each with its reviewed value.
+    const enforced = async (): Promise<void> => {
       let rules: string[] = [];
       if (kind === 'standard') {
         const read = (await translated(intent, send)).standard;
@@ -317,6 +350,10 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
       const values = intent.reviewed.params as Record<string, unknown>;
       expected.rules = rules;
       expected.params = Object.fromEntries(rules.map(rule => [rule, statedValue(RULE_TYPES[STANDARD_PARAMS.indexOf(rule as never)], Object.hasOwn(values, rule) ? values[rule] : undefined)]));
+    };
+    if (one.kind === 'create_wallet' || one.kind === 'update_params') {
+      await enforced();
+      const rules = expected.rules as string[];
       if (one.policy.sourceHash !== expected.sourceHash) throw differs('The step writes the hash of another policy source than the one that you reviewed.');
       const stored = one.policy.rules.map(rule => STANDARD_PARAMS[rule] ?? `rule ${rule}`);
       if (stored.length !== rules.length || stored.some((rule, i) => rule !== rules[i]))
@@ -349,6 +386,23 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
       throw differs(one.kind === 'update_params' ? 'The step writes values to the wallet: its set of values is not the values that you reviewed.' : does(id, reading));
     const refusal = await vaultStepRefusal(id, facts, installation, send, kind);
     if (refusal) throw mismatch(refusal);
+    // A deposit and a resume let the wallet pay under the policy that it holds: that policy is the one that the owner
+    // reviewed. A record that the page holds of an earlier policy of the wallet funds nothing that pays under another.
+    if (one.kind === 'fund' || one.kind === 'resume') {
+      const stored = storedPolicyOf(held.data);
+      const other = (what: string) => mismatch(`This wallet on the network ${what} than the policy that you reviewed. Load the policy of the wallet again before you ${intent.action === 'fund' ? 'fund' : 'resume'} it.`);
+      if (!stored || stored.sourceHash !== expected.sourceHash) throw other('runs another policy source');
+      if (kind !== 'custom') {
+        await enforced();
+        if (!policyIsReviewed(stored, expected.rules, expected.params)) throw other('enforces other rules or other values');
+      } else {
+        const custom = await customExpected(intent, send, differs);
+        if ((custom.plan !== undefined) !== isRulesProgram(stored.checkProgram) || (custom.plan !== undefined && RULES_PROGRAMS[id] !== stored.checkProgram))
+          throw other('runs another check program');
+        const values = await customValuesRefusal(id, reading.wallet, stored.checkProgram, readU64(held.data, 168), {...custom, mint: facts.mint}, send);
+        if (values) throw mismatch(values);
+      }
+    }
     return;
   }
 
@@ -360,16 +414,14 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
   if (intent.action !== (creating ? 'create_wallet' : 'update_params')) throw differs(does(id, reading));
   // The label of a step that stages values under a change of values, as the rail's runtime names it.
   const action = creating ? 'create_wallet' : one.kind === 'stage_values' ? 'stage_params' : 'update_params';
-  const read = (await translated(intent, send)).custom;
-  if ('error' in read) throw differs(`The policy that you reviewed makes no Custom wallet on this network: ${read.error}.`);
+  const reviewed = await customExpected(intent, send, differs);
   // A source with a rules plan runs in the shared rules program of the network, and no other source does.
-  const plan = 'plan' in read ? read.plan : null;
+  const plan = reviewed.plan ?? null;
   if ((plan !== null) !== isRulesProgram(facts.checkProgram) || (plan !== null && RULES_PROGRAMS[id] !== facts.checkProgram))
     throw differs(plan !== null ? `The step names the check program ${facts.checkProgram}. The policy that you reviewed runs in the shared rules program of this network.`
       : 'The step names the shared rules program. The policy that you reviewed has no rules plan, and its wallet runs a check program of its own.');
   if (creating && (intent.codeHash === undefined || !HASH.test(intent.codeHash))) throw differs('This page names no code hash of your build of the policy, so the code of the wallet cannot be compared with it.');
-  const expected: CustomExpected = {kind: 'custom', sourceHash: sourceHash(intent), params: intent.reviewed.params, mint: facts.mint,
-    ...(plan === null ? {} : {plan}), ...(intent.codeHash === undefined ? {} : {codeHash: intent.codeHash})};
+  const expected: CustomExpected = {...reviewed, mint: facts.mint, ...(intent.codeHash === undefined ? {} : {codeHash: intent.codeHash})};
   let installation: {wallet: string; agent: string; server: string};
   if (one.kind === 'create_wallet') {
     if (!intent.agent || one.agent !== intent.agent) throw differs(`The step creates a wallet for the agent ${one.agent}: its agent key is not the agent key of this policy.`);
@@ -391,6 +443,16 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
   if (refusal) throw mismatch(refusal);
 }
 
+/**
+ * What a Custom wallet of the reviewed policy holds, read from its source: its kind, its source hash, its values, the
+ * rules plan of a source that has one and the room of the state that the policy keeps on chain.
+ */
+async function customExpected(intent: OwnerIntent, send: Send | undefined, differs: (what: string) => OwnerStepRefused): Promise<CustomExpected & {plan?: string}> {
+  const read = (await translated(intent, send)).custom;
+  if ('error' in read) throw differs(`The policy that you reviewed makes no Custom wallet on this network: ${read.error}.`);
+  return {kind: 'custom', sourceHash: sourceHash(intent), params: intent.reviewed.params, kept: read.kept, ...('plan' in read ? {plan: read.plan} : {})};
+}
+
 /** The translator's answer for the reviewed source. A translator that cannot be loaded is a refusal that the owner can retry. */
 async function translated(intent: OwnerIntent, send?: Send): Promise<Translated> {
   try {
@@ -402,9 +464,18 @@ async function translated(intent: OwnerIntent, send?: Send): Promise<Translated>
 
 /** The labels that the rail's runtime and a server give the steps of each request of the owner. */
 const LABELS: Readonly<Record<OwnerIntentAction, readonly string[]>> = {
-  create_wallet: ['create_wallet', SET_UP_WALLET], fund: ['fund'], update_params: ['update_params', 'stage_params'], pause: ['pause'], resume: ['resume'],
+  create_wallet: ['create_wallet', SET_UP_WALLET], fund: ['fund'], update_params: ['update_params'], pause: ['pause'], resume: ['resume'],
   return: ['return', 'withdraw'], close: ['close'], extend: ['extend'],
 };
+/**
+ * The labels of the step `reading` under the request of `intent`. Under a change of values, the transaction that
+ * stages a part of a Custom wallet's values is `stage_params` and changes nothing that a payment reads; every other
+ * transaction is `update_params`, the one that completes the change. A host stops preparing steps after it.
+ */
+function labelsOf(intent: OwnerIntent, reading: StepReading | null): readonly string[] {
+  if (intent.action === 'update_params' && reading?.kind === 'custom' && reading.custom.step.kind === 'stage_values') return ['stage_params'];
+  return LABELS[intent.action];
+}
 
 /**
  * The check that every transaction step passes before the wallet opens: the step is the owner's request. `data.intent`
@@ -426,7 +497,7 @@ export async function ownerStepCheck(network: string, step: OwnerStep, data: {in
   try {
     await compare(id, step, tx, intent, send, now);
     // The bytes are the owner's request. The name of the step is the service's word for it, and must fit them.
-    if (!LABELS[intent.action].includes(step.action)) throw new OwnerStepRefused(`The step is named ${step.action}. ${request}`);
+    if (!labelsOf(intent, readStep(id, tx, intent)).includes(step.action)) throw new OwnerStepRefused(`The step is named ${step.action}. ${request}`);
   } catch (error) {
     if (error instanceof OwnerStepRefused) throw error;
     // Anything else is a read that failed: the step was compared with nothing.
@@ -466,8 +537,8 @@ export function readApproval(network: string, step: OwnerStep, value: unknown, o
 
 /**
  * The check of the network right before the wallet signs an approval that `readApproval` read: the wallet is the
- * token account of `signer` and of the approval's token, and its server on the network is the approval's. A wallet
- * that names no delegate takes only a server that the owner's account set it up with before.
+ * token account of `signer` and of the approval's token, and the delegate that it names on the network is the
+ * approval's agent and server. A wallet that names no delegate of its own takes no approval.
  */
 export async function approvalCheck(network: string, read: ApprovalReading, signer: string, send?: Send): Promise<void> {
   try {
@@ -475,10 +546,11 @@ export async function approvalCheck(network: string, read: ApprovalReading, sign
     if (held === 'absent') throw mismatch('This wallet does not exist on the network.');
     if (held === 'foreign') throw mismatch('The wallet\'s address holds an account that is not this wallet\'s token account.');
     if (held.owner !== signer) throw mismatch('This wallet belongs to another owner than the account that signs.');
-    const roles = {owner: held.owner, mint: held.mint, agent: read.agent, server: read.server};
-    if (held.installation ? held.installation.agent !== read.agent || held.installation.server !== read.server : !await delegateIsSetUp(network, roles, send))
-      throw mismatch(held.installation ? 'The server of this wallet on the network differs from the server that the approval names.'
-        : 'This wallet names no agent and server on the network, and your account never set it up with the server that the approval names.');
+    // The wallet keeps the server of the delegate that it names. SPL Token keeps the multisig of every server that the
+    // owner ever set the wallet up with, so a wallet that names no delegate of its own cannot tell its server from an
+    // earlier one: it takes no approval until the owner sets it up again.
+    if (!held.installation) throw mismatch('This wallet names no agent and server on the network: its delegate was revoked, or never approved. Set the wallet up again before you approve its policy.');
+    if (held.installation.agent !== read.agent || held.installation.server !== read.server) throw mismatch('The server of this wallet on the network differs from the server that the approval names.');
   } catch (error) {
     if (error instanceof OwnerStepRefused) throw error;
     throw new OwnerStepRefused(`${error instanceof Error ? error.message : String(error)} The network could not be read, so this approval cannot be compared with your request. Try again.`, 'network_unavailable');

@@ -16,13 +16,17 @@
 //!
 //! ```json
 //! {"standard": {"rules": ["payment_limit"]} | {"error": "…"},
-//!  "custom": {"plan": "01…", "keys": ["payment_limit"]} | {"refusal": "…"} | {"error": "…"}}
+//!  "custom": {"plan": "01…", "keys": ["payment_limit"], "kept": 4}
+//!    | {"refusal": "…", "kept": 4} | {"error": "…"}}
 //! ```
 //!
 //! `standard.rules` are the canonical checks that a Standard wallet enforces, in source order.
 //! `custom.plan` is the stored form of the rules plan, as hexadecimal text, and `keys` are the
 //! params that it reads; `refusal` says why the source has no plan, and its wallet then takes a
-//! check program of its own. `error` is a source that no wallet of that kind holds.
+//! check program of its own. `kept` is the number of bytes that the wallet's check state holds
+//! after the owner's values: the kept state's length and the room of the state that the policy
+//! keeps on chain (`vault::check_state_len` of the crate). `error` is a source that no wallet of
+//! that kind holds.
 #[path = "../../../../crates/allowit-solana/src/custom_plan.rs"]
 pub mod custom_plan;
 
@@ -86,6 +90,20 @@ pub mod vault {
     pub const STANDARD_PARAMS: [&str; 9] = super::custom_plan::RULES;
     /// The most state keys that a check program keeps on chain.
     pub const MAX_KEPT_KEYS: usize = 8;
+    /// The most bytes of the stored form of one state value that a check program keeps.
+    pub const MAX_STATE_VALUE: usize = 64;
+
+    /// The bytes of a check state of `source` after the owner's values: the kept state's
+    /// length, then the room of its keys (`vault::check_state_len` and `vault::kept_room` of
+    /// the crate).
+    pub fn kept_len(source: &str) -> Result<usize> {
+        let keys = kept_keys(source)?;
+        Ok(2 + 2
+            + keys
+                .iter()
+                .map(|(key, _)| 1 + key.len() + 8 + MAX_STATE_VALUE)
+                .sum::<usize>())
+    }
 
     /// The state keys that the check program of `source` keeps on chain: `vault::kept_keys` of
     /// the crate.
@@ -138,11 +156,12 @@ fn plan_keys(steps: &[custom_plan::Step]) -> Vec<String> {
 }
 
 fn custom(source: &str) -> Value {
-    match custom_plan::plan(source) {
+    let read = custom_plan::plan(source).and_then(|plan| Ok((plan, vault::kept_len(source)?)));
+    match read {
         Err(error) => json!({"error": error.message}),
-        Ok(Err(refusal)) => json!({"refusal": refusal.0}),
-        Ok(Ok(steps)) => match custom_plan::encode(&steps) {
-            Ok(plan) => json!({"plan": hex(&plan), "keys": plan_keys(&steps)}),
+        Ok((Err(refusal), kept)) => json!({"refusal": refusal.0, "kept": kept}),
+        Ok((Ok(steps), kept)) => match custom_plan::encode(&steps) {
+            Ok(plan) => json!({"plan": hex(&plan), "keys": plan_keys(&steps), "kept": kept}),
             Err(error) => json!({"error": error.message}),
         },
     }

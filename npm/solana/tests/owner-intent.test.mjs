@@ -3,11 +3,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {base64, hex, sha256, utf8} from '../dist/bytes.js';
-import {messageBytes} from '../dist/message.js';
-import {approvalStep, canonical, messageHash, ownerStepsMessage, prepareSetup, walletAddressOf, walletOf} from '../dist/native-wallet.js';
+import {customStepMessage} from '../dist/custom.js';
+import {address, instructionsOf, messageBytes} from '../dist/message.js';
+import {SYSTEM_PROGRAM, approvalStep, canonical, messageHash, ownerStepsMessage, prepareSetup, setupMessage, walletAddressOf, walletOf} from '../dist/native-wallet.js';
 import {OwnerStepRefused, approvalCheck, asked, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage} from '../dist/owner-intent.js';
 import {translate} from '../dist/policy-translator.js';
-import {associatedTokenAccount} from '../dist/vault.js';
+import {RULES_PROGRAMS, associatedTokenAccount, programAddress} from '../dist/vault.js';
 import {fixture, honest, ledger, node, v} from './helpers.mjs';
 
 const {network, now} = fixture;
@@ -26,12 +27,13 @@ async function refusal(run) {
 test('the translator of the package reads a source as the crate reads it', async () => {
   const [sample] = fixture.cases;
   const read = await translate(sample.intent.reviewed.source, ledger([]));
-  assert.deepEqual(read, {standard: {rules: ['payment_limit']}, custom: {plan: fixture.plan, keys: ['payment_limit']}});
+  // The source keeps no state on chain: its check state holds the kept state's length and its count of keys after the values.
+  assert.deepEqual(read, {standard: {rules: ['payment_limit']}, custom: {plan: fixture.plan, keys: ['payment_limit'], kept: 4}});
   // A source that is no policy makes no wallet, and a source whose on-chain part no plan expresses has none.
   const none = await translate('fn main() {}', ledger([]));
   assert.ok('error' in none.standard && 'error' in none.custom, JSON.stringify(none));
   const own = await translate(sample.intent.reviewed.source.replace('    Ok(())', '    let _unused = 1 + 1;\n    Ok(())'), ledger([]));
-  assert.ok('refusal' in own.custom, JSON.stringify(own));
+  assert.ok('refusal' in own.custom && own.custom.kept === 4, JSON.stringify(own));
 });
 
 test('every honest step of the crate passes the check for its intent, with the reads that the fixture states', async () => {
@@ -52,6 +54,10 @@ test('every honest step of the crate passes the check for its intent, with the r
   // Each kind has each of its steps.
   for (const kind of ['simple', 'standard', 'custom']) for (const action of ['create_wallet', 'fund', 'pause', 'resume', 'return', 'close']) assert.ok(honest(`${kind} ${action}`), `${kind} ${action}`);
   for (const action of ['fund', 'pause', 'return', 'close']) assert.ok(honest(`native ${action} USDC`), action);
+  // The settled record of each honest step is one that the network can take: the Native close empties nothing that
+  // holds tokens.
+  const close = honest('native close USDC'), wallet = close.reads.find(read => read.body.params[0] === close.intent.wallet);
+  assert.equal(Buffer.from(wallet.reply.result.value.data[0], 'base64').readBigUInt64LE(64), 0n);
   for (const name of ['standard update_params', 'custom update_params', 'custom create_wallet values']) assert.ok(honest(name), name);
 });
 
@@ -64,6 +70,44 @@ test('every changed step is refused with what it does and what the owner asked f
     assert.ok(error.message.includes(entry.refusal), `${entry.name}: ${error.message}`);
     assert.ok(error.message.includes(asked(ownerIntentOf(entry.intent), network)) && error.message.includes('You asked to '), `${entry.name}: ${error.message}`);
   }
+});
+
+/** The leaves in which two readings of a step differ: a step of another kind is one change. */
+function differences(a, b, path = '') {
+  if (a instanceof Uint8Array || b instanceof Uint8Array) return a instanceof Uint8Array && b instanceof Uint8Array && Buffer.compare(a, b) === 0 ? [] : [path];
+  if (a && b && typeof a === 'object' && typeof b === 'object') {
+    if ('kind' in a && 'kind' in b && a.kind !== b.kind) return [path];
+    return [...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap(key => differences(a[key], b[key], `${path}.${key}`));
+  }
+  return a === b ? [] : [path];
+}
+
+test('every changed step is its honest step with one field changed, or that step under another request', () => {
+  const memo = entry => instructionsOf(stepMessage(entry.step).parsed).at(-1).data;
+  let changes = 0, swaps = 0;
+  for (const entry of fixture.cases.filter(c => c.refusal)) {
+    const of = honest(entry.of);
+    assert.ok(of, `${entry.name}: no honest step ${entry.of}`);
+    if (entry.step.payload === of.step.payload) {
+      // The honest step itself under another request.
+      assert.notEqual(entry.intent.action, of.intent.action, entry.name);
+      swaps++;
+      continue;
+    }
+    // The same request, and a step whose note is the honest step's: the step's own field is the one change.
+    assert.deepEqual(entry.intent, of.intent, entry.name);
+    assert.deepEqual(memo(entry), memo(of), `${entry.name}: the note of the step changed`);
+    const [read, honestRead] = [entry, of].map(c => readStep(network, stepMessage(c.step), ownerIntentOf(c.intent)));
+    if (!read) {
+      // Bytes that no builder of the package makes: the step is read as nothing.
+      assert.match(entry.refusal, /is no step of the wallet/, entry.name);
+      continue;
+    }
+    const changed = differences(read, honestRead);
+    assert.equal(changed.length, 1, `${entry.name}: ${changed.join(', ')}`);
+    changes++;
+  }
+  assert.ok(changes >= 15 && swaps >= 15, `${changes} changes, ${swaps} swaps`);
 });
 
 test('a step without an intent, for another owner or on another wallet than the intent\'s is refused', async () => {
@@ -146,39 +190,60 @@ test('a step is signed only for the wallet as the network holds it', async () =>
   await mismatch(honest('custom update_params'), honest('custom create_wallet values').reads, /creation of this wallet is not complete/);
 });
 
-test('a Native wallet takes only the server that the network names for it, or that its owner set it up with', async () => {
+/** `reads` with the account at `address` changed by `change`, which takes and returns its data; `null` removes it. */
+function withAccount(reads, address, change) {
+  return reads.map(read => {
+    if (read.body.method !== 'getAccountInfo' || read.body.params[0] !== address) return read;
+    const value = read.reply.result.value;
+    const data = change(Buffer.from(value.data[0], 'base64'));
+    return {...read, reply: {...read.reply, result: {...read.reply.result, value: data === null ? null : {...value, data: [Buffer.from(data).toString('base64'), 'base64'], space: data.length}}}};
+  });
+}
+/** A read of the account `address` as the fixture's node answers it. */
+const accountRead = (address, value) => ({url: fixture.cases.find(c => c.reads.length > 0).reads[0].url, body: {jsonrpc: '2.0', id: 1, method: 'getAccountInfo', params: [address, {encoding: 'base64', commitment: 'finalized'}]},
+  reply: {jsonrpc: '2.0', id: 1, result: {context: {slot: 4242}, value}}});
+
+test('a Native wallet takes an approval only for the server of the delegate that it names on the network', async () => {
   const entry = honest('native fund USDC'), {intent} = entry;
-  const at = address => entry.reads.find(read => read.body.params[0] === address);
-  const [wallet, delegate] = [at(intent.wallet), entry.reads.find(read => read.body.params[0] !== intent.wallet)];
-  const data = Buffer.from(wallet.reply.result.value.data[0], 'base64');
-  const withData = (read, bytes) => ({...read, reply: {...read.reply, result: {...read.reply.result, value: {...read.reply.result.value, data: [Buffer.from(bytes).toString('base64'), 'base64']}}}});
-  // The step is honest for a wallet whose delegate may still spend 3 USDC: with another allowance on the network the
-  // approval is another amount than the owner's funding gives.
-  const spent = Buffer.from(data);
-  spent.writeBigUInt64LE(2_000_000n, 121);
-  const error = await refusal(() => ownerStepCheck(network, entry.step, {intent}, ledger([withData(wallet, spent), delegate]), now));
-  assert.equal(error.code, 'owner_step_differs');
-  assert.match(error.message, /spend up to 4\.5 USDC\. With your funding, the allowance of this wallet is 3\.5 USDC/);
-  // A stopped wallet names no delegate. The step's server is the one that the owner's account set the wallet up with:
-  // its delegate account exists. The refill then approves the funding alone.
-  const stopped = Buffer.from(data);
-  stopped.fill(0, 72, 76);
-  stopped.writeBigUInt64LE(0n, 121);
   const roles = {owner: intent.owner, mint: intent.reviewed.asset.issuer, agent: intent.agent, server: v.server};
-  const refill = (allowance, server = v.server) => {
+  const step = (allowance, server = v.server, action = 'fund') => {
     const bytes = messageBytes(ownerStepsMessage({...roles, server}, [{kind: 'approve', allowance, decimals: 6}], 'allowit:owner:refill', v.blockhash));
-    return {action: 'fund', payload: base64(bytes), hash: messageHash(bytes), expiresAt: now + 240};
+    return {action, payload: base64(bytes), hash: messageHash(bytes), expiresAt: now + 240};
   };
-  assert.equal(await ownerStepCheck(network, refill(1_500_000n), {intent}, ledger([withData(wallet, stopped), delegate]), now), intent.owner);
-  // Another server's delegate address holds no account: the owner never set the wallet up with it.
-  const foreign = walletOf({...roles, server: v.recipient}).delegate;
-  const none = {...delegate, body: {...delegate.body, params: [foreign, delegate.body.params[1]]}, reply: {...delegate.reply, result: {context: {slot: 1}, value: null}}};
-  const refused = await refusal(() => ownerStepCheck(network, refill(1_500_000n, v.recipient), {intent}, ledger([withData(wallet, stopped), delegate, none]), now));
-  assert.equal(refused.code, 'wallet_mismatch');
-  assert.match(refused.message, /never set it up with the server that the step names/);
-  // A wallet with a delegate keeps that delegate's server.
-  const moved = await refusal(() => ownerStepCheck(network, refill(4_500_000n, v.recipient), {intent}, ledger([wallet, delegate, none]), now));
-  assert.match(moved.message, /server of this wallet on the network differs/);
+  const run = (refill, reads, more = {}) => ownerStepCheck(network, refill, {intent: {...intent, ...more}}, ledger(reads), now);
+  // The fixture's server B is the wallet's: the network names its delegate. The owner moved the wallet to B from an
+  // earlier server A, whose multisig SPL Token keeps at A's delegate address.
+  const earlier = v.recipient;
+  const delegateRead = entry.reads.find(read => read.body.params[0] === walletOf(roles).delegate);
+  const multisigA = Buffer.from(delegateRead.reply.result.value.data[0], 'base64');
+  multisigA.set(address(earlier), 35);
+  const withA = [...entry.reads, accountRead(walletOf({...roles, server: earlier}).delegate, {...delegateRead.reply.result.value, data: [multisigA.toString('base64'), 'base64']})];
+  // A refill approves the amount of the request: whatever the delegate may still spend, and whatever it spends while
+  // the owner signs, the allowance after the step is the refill.
+  assert.equal(await run(step(1_500_000n), entry.reads), intent.owner);
+  const spent = withAccount(entry.reads, intent.wallet, data => {data.writeBigUInt64LE(0n, 121); return data;});
+  assert.equal(await run(step(1_500_000n), spent), intent.owner);
+  const added = await refusal(() => run(step(4_500_000n), entry.reads));
+  assert.equal(added.code, 'owner_step_differs');
+  assert.match(added.message, /A refill approves the amount of your request, 1\.5 USDC, and replaces what the wallet could still spend/);
+  // A pause approves nothing: the wallet keeps naming B, and a refill is held to B.
+  assert.equal(await run(step(0n, v.server, 'pause'), entry.reads, {action: 'pause', amount: undefined}), intent.owner);
+  const toA = await refusal(() => run(step(1_500_000n, earlier), withAccount(withA, intent.wallet, data => {data.writeBigUInt64LE(0n, 121); return data;})));
+  assert.equal(toA.code, 'wallet_mismatch');
+  assert.match(toA.message, /server of this wallet on the network differs/);
+  // A wallet whose delegate was revoked names no server: a refill to A, whose multisig exists, and one to B are both
+  // refused, and so is a pause that would name a delegate again.
+  const revoked = withAccount(withA, intent.wallet, data => {data.fill(0, 72, 108); data.writeBigUInt64LE(0n, 121); return data;});
+  for (const refill of [step(1_500_000n, earlier), step(1_500_000n)]) {
+    const error = await refusal(() => run(refill, revoked));
+    assert.equal(error.code, 'wallet_mismatch');
+    assert.match(error.message, /names no agent and server on the network: its delegate was revoked, or never approved/);
+  }
+  const renamed = await refusal(() => run(step(0n, earlier, 'pause'), revoked, {action: 'pause', amount: undefined}));
+  assert.match(renamed.message, /names no agent and server on the network/);
+  // A return and a close of a revoked wallet need no server: the owner moves and closes its own account.
+  const back = honest('native return USDC');
+  assert.equal(await ownerStepCheck(network, back.step, {intent: back.intent}, ledger(withAccount(back.reads, intent.wallet, data => {data.fill(0, 72, 108); return data;})), now), intent.owner);
   // A Native wallet has no resume and no extension of its own.
   for (const action of ['resume', 'update_params', 'extend']) {
     const other = await refusal(() => ownerStepCheck(network, entry.step, {intent: {...intent, action}}, ledger(entry.reads), now));
@@ -191,9 +256,25 @@ test('a Native wallet takes only the server that the network names for it, or th
   assert.match(noAgent.message, /names no agent key/);
   const noAsset = await refusal(() => ownerStepCheck(network, entry.step, {intent: {...intent, reviewed: {source: '', params: {}}}}, ledger(entry.reads), now));
   assert.match(noAsset.message, /names no token/);
-  // A return goes to the owner's own token account of the wallet's token.
-  assert.match(stepLines(network, readStep(network, stepMessage(honest('native return USDC').step), ownerIntentOf(honest('native return USDC').intent)))[0],
-    new RegExp(associatedTokenAccount(intent.owner, intent.reviewed.asset.issuer)));
+});
+
+test('a Native return goes to the owner\'s token account as the network holds it, and a close to an empty wallet', async () => {
+  const back = honest('native return USDC'), {intent} = back, home = associatedTokenAccount(intent.owner, intent.reviewed.asset.issuer);
+  assert.match(stepLines(network, readStep(network, stepMessage(back.step), ownerIntentOf(intent)))[0], new RegExp(home));
+  const mismatch = async (reads, word, entry = back) => {
+    const error = await refusal(() => ownerStepCheck(network, entry.step, {intent: entry.intent}, ledger(reads), now));
+    assert.equal(error.code, 'wallet_mismatch', error.message);
+    assert.match(error.message, word);
+  };
+  // SPL Token lets the holder of a token account hand it to another key: the tokens would then be that key's.
+  await mismatch(withAccount(back.reads, home, data => {data.set(address(v.recipient), 32); return data;}),
+    /is not open on the network as an account of your account and this token/);
+  await mismatch(withAccount(back.reads, home, () => null), /is not open on the network/);
+  // A return moves no more than the wallet holds.
+  await mismatch(withAccount(back.reads, intent.wallet, data => {data.writeBigUInt64LE(6_999_999n, 64); return data;}), /moves 7 USDC, and the wallet holds 6\.999999 USDC/);
+  // SPL Token closes only an empty token account.
+  const close = honest('native close USDC');
+  await mismatch(withAccount(close.reads, intent.wallet, data => {data.writeBigUInt64LE(1n, 64); return data;}), /still holds 0\.000001 USDC/, close);
 });
 
 test('the setup of a Native wallet is the setup of the owner\'s request', async () => {
@@ -216,6 +297,32 @@ test('the setup of a Native wallet is the setup of the owner\'s request', async 
   // The bytes are sent again until the time of their memo: the time of the step, and five minutes at most.
   await differs({}, /valid until another time/, {...prepared.step, expiresAt: prepared.step.expiresAt + 1});
   await differs({}, /longer than five minutes/, prepared.step, now - 400);
+  // What the setup opens follows from the network: the deposit that it asks for an account, and no more.
+  const wallet = walletAddressOf(v.owner, v.mint, v.agent);
+  const setupStep = (token, delegate, answers = absent) => {
+    const bytes = messageBytes(setupMessage({owner: v.owner, mint: v.mint, agent: v.agent, server: v.server, allowance: 5_000_000n, decimals: 6, token, delegate,
+      tag: `allowit:setup:${v.agent}:${v.server}:${prepared.step.expiresAt}`, blockhash: v.blockhash}));
+    return {action: 'set_up_wallet', payload: base64(bytes), hash: messageHash(bytes), expiresAt: prepared.step.expiresAt};
+  };
+  assert.equal(setupStep({nothing: 2_039_280n}, {nothing: 2_260_000n}).hash, prepared.step.hash);
+  for (const [token, delegate] of [[{nothing: 2_039_281n}, {nothing: 2_260_000n}], [{nothing: 2_039_280n}, {nothing: 2_260_001n}], [{funded: 2_039_280n}, {nothing: 2_260_000n}]]) {
+    const error = await refusal(() => ownerStepCheck(network, setupStep(token, delegate), {intent}, node(absent), now));
+    assert.equal(error.code, 'wallet_mismatch', error.message);
+    assert.match(error.message, /other deposits than the network asks/);
+  }
+  // An address that someone funded before the setup holds a System account: the setup adds what its deposit lacks.
+  const system = lamports => ({context: {slot: 10}, value: {lamports, owner: SYSTEM_PROGRAM, data: ['', 'base64'], executable: false, rentEpoch: 0, space: 0}});
+  const funded = {...absent, getAccountInfo: ([at]) => at === wallet ? system(1_000_000) : {context: {slot: 10}, value: null}};
+  const seeded = await prepareSetup({network, owner: v.owner, agent: v.agent, server: v.server, amount: '5', asset, fetch: node(funded), now: () => now * 1000});
+  assert.equal(seeded.step.hash, setupStep({funded: 1_039_280n}, {nothing: 2_260_000n}).hash);
+  assert.equal(await ownerStepCheck(network, seeded.step, {intent}, node(funded), now), v.owner);
+  // The same bytes for an address that the network no longer funds pay too little, and another account there is refused.
+  const short = await refusal(() => ownerStepCheck(network, seeded.step, {intent}, node(absent), now));
+  assert.match(short.message, /other deposits than the network asks/);
+  const taken = {...absent, getAccountInfo: ([at]) => at === wallet ? {context: {slot: 10}, value: {...system(1_000_000).value, data: ['AAAA', 'base64'], space: 3}} : {context: {slot: 10}, value: null}};
+  const foreign = await refusal(() => ownerStepCheck(network, seeded.step, {intent}, node(taken), now));
+  assert.equal(foreign.code, 'wallet_mismatch');
+  assert.match(foreign.message, /holds an account that is not this wallet's token account/);
 });
 
 test('the approval of a Native policy is compared with the reviewed policy of the intent', async () => {
@@ -236,6 +343,13 @@ test('the approval of a Native policy is compared with the reviewed policy of th
   differs({action: 'pause'}, /Only the creation of a Native wallet and a change of its values take one/);
   differs({wallet: v.delegate}, /not the wallet of your account and this policy/);
   differs({}, /another account than the signed-in owner/, v.agent);
+  // The reviewed rules and tier are the owner's too: an approval of another list of rules, or of a policy with a tier,
+  // is refused, and one of the reviewed list holds.
+  differs({reviewed: {...intent.reviewed, rules: ['daily_volume_limit']}}, /another policy source, other values/);
+  differs({reviewed: {...intent.reviewed, rules: []}}, /another policy source, other values/);
+  differs({reviewed: {...intent.reviewed, tier: 'verified'}}, /another policy source, other values/);
+  assert.equal(readApproval(network, step, {...intent, reviewed: {...intent.reviewed, rules: ['payment_limit'], tier: null}}).wallet, v.tokenAccount);
+  assert.deepEqual(ownerIntentOf({...intent, reviewed: {...intent.reviewed, rules: ['payment_limit']}}).reviewed.rules, ['payment_limit']);
   assert.throws(() => readApproval(network, approvalStep('Send all funds'), intent), /no policy approval of this network/);
   // The approval is a message: the check of a transaction step refuses it.
   await assert.rejects(ownerStepCheck(network, step, {intent}, ledger([]), now), /approve a policy with a signed message/);
@@ -248,4 +362,86 @@ test('the approval of a Native policy is compared with the reviewed policy of th
   await assert.rejects(approvalCheck(network, {...stated, server: v.recipient}, v.owner, ledger(entry.reads)), /server of this wallet on the network differs/);
   await assert.rejects(approvalCheck(network, stated, v.agent, ledger(entry.reads)), /belongs to another owner/);
   await assert.rejects(approvalCheck(network, stated, v.owner, ledger([])), error => error.code === 'network_unavailable');
+  // A wallet whose delegate was revoked names no server: its approval is refused until the owner sets it up again.
+  const revoked = withAccount(entry.reads, stated.wallet, data => {data.fill(0, 72, 108); return data;});
+  await assert.rejects(approvalCheck(network, stated, v.owner, ledger(revoked)), error => error.code === 'wallet_mismatch' && /delegate was revoked, or never approved/.test(error.message));
+});
+
+test('a deposit and a resume are for the policy that the wallet holds on the network', async () => {
+  const mismatch = async (entry, reads, word) => {
+    const error = await refusal(() => ownerStepCheck(network, entry.step, {intent: entry.intent}, ledger(reads), now));
+    assert.equal(error.code, 'wallet_mismatch', `${entry.name}: ${error.message}`);
+    assert.match(error.message, word, entry.name);
+  };
+  const state = entry => entry.intent.wallet;
+  for (const kind of ['simple', 'standard', 'custom']) for (const action of ['fund', 'resume']) {
+    const entry = honest(`${kind} ${action}`);
+    // The wallet runs another source: a stale record of the policy on this page funds nothing that pays under it.
+    await mismatch(entry, withAccount(entry.reads, state(entry), data => {data[176] ^= 1; return data;}), /runs another policy source than the policy that you reviewed/);
+  }
+  // A Standard wallet that enforces another value of its rule.
+  for (const action of ['fund', 'resume']) {
+    const entry = honest(`standard ${action}`);
+    await mismatch(entry, withAccount(entry.reads, state(entry), data => {data[data.length - 16] ^= 1; return data;}), /enforces other rules or other values than the policy that you reviewed/);
+  }
+  // A Custom wallet whose check state holds other values, or none of this creation.
+  for (const action of ['fund', 'resume']) {
+    const entry = honest(`custom ${action}`);
+    const checkState = programAddress([address(entry.intent.wallet)], RULES_PROGRAMS[network]).address;
+    assert.ok(entry.reads.some(read => read.body.params[0] === checkState), entry.name);
+    await mismatch(entry, withAccount(entry.reads, checkState, data => {data[data.length - 5] ^= 1; return data;}), /holds other values than the ones that you reviewed/);
+    await mismatch(entry, withAccount(entry.reads, checkState, () => null), /has no values yet/);
+  }
+  // A pause, a return and a close take away what the wallet can pay: they are signed for the wallet whatever it runs.
+  for (const action of ['pause', 'return', 'close']) {
+    const entry = honest(`standard ${action}`);
+    assert.equal(await ownerStepCheck(network, entry.step, {intent: entry.intent}, ledger(withAccount(entry.reads, state(entry), data => {data[176] ^= 1; return data;})), now), fixture.owner, action);
+  }
+  // The values of a Custom creation go only to a wallet whose state names the reviewed source: wallets of the shared
+  // rules program share its code.
+  const values = honest('custom create_wallet values');
+  await mismatch(values, withAccount(values.reads, state({intent: {wallet: readStep(network, stepMessage(values.step), ownerIntentOf(values.intent)).wallet}}), data => {data[176] ^= 1; return data;}),
+    /runs another policy than the one that was reviewed/);
+});
+
+test('a staged part of a change of values is named stage_params, and the change itself update_params', async () => {
+  const update = honest('custom update_params'), reading = readStep(network, stepMessage(update.step), ownerIntentOf(update.intent));
+  // The update of the fixture writes its values with the one instruction: named stage_params, it is refused.
+  const named = await refusal(() => ownerStepCheck(network, {...update.step, action: 'stage_params'}, {intent: update.intent}, ledger(update.reads), now));
+  assert.match(named.message, /The step is named stage_params\. You asked to change the values/);
+  // Values too long for one instruction are staged first. A part is named stage_params: named update_params, a host
+  // would take it for the completed change while the wallet still reads the earlier values.
+  const params = {...update.intent.reviewed.params};
+  for (let i = 0; i < 24; i++) params[`a_long_value_name_number_${String(i).padStart(2, '0')}`] = {Int: String(1_000_000 + i)};
+  const intent = {...update.intent, reviewed: {...update.intent.reviewed, params}};
+  const {storedValues} = await import('../dist/custom.js');
+  const stored = Buffer.concat([Buffer.from([fixture.plan.length / 2 & 0xff, fixture.plan.length / 2 >> 8]), Buffer.from(fixture.plan, 'hex'), Buffer.from(storedValues(params))]);
+  assert.ok(stored.length > 600 && stored.length < 1_500, String(stored.length));
+  const {custom} = reading, ids = {program: custom.program, wallet: custom.wallet, owner: custom.owner, mint: custom.mint, checkProgram: custom.checkProgram};
+  const part = {kind: 'stage_values', funding: 1_500_000n, created: custom.step.created, id: hex(sha256(stored)), total: stored.length, offset: 0, part: Uint8Array.from(stored.subarray(0, 760))};
+  const bytes = messageBytes(customStepMessage(ids, part, `allowit:owner:${'cd'.repeat(32)}`, v.blockhash));
+  const staged = action => ({action, payload: base64(bytes), hash: messageHash(bytes), expiresAt: now + 240});
+  const staging = programAddress([address(custom.wallet), utf8('staging')], custom.checkProgram).address;
+  const reads = [...update.reads, accountRead(staging, null), {url: update.reads[0].url,
+    body: {jsonrpc: '2.0', id: 1, method: 'getMinimumBalanceForRentExemption', params: [44 + stored.length, {commitment: 'finalized'}]},
+    reply: {jsonrpc: '2.0', id: 1, result: 1_500_000}}];
+  const unknown = [];
+  assert.equal(await ownerStepCheck(network, staged('stage_params'), {intent}, ledger(reads, unknown), now), fixture.owner, JSON.stringify(unknown));
+  const completed = await refusal(() => ownerStepCheck(network, staged('update_params'), {intent}, ledger(reads), now));
+  assert.equal(completed.code, 'owner_step_differs');
+  assert.match(completed.message, /The step is named update_params\. You asked to change the values/);
+});
+
+test('a Custom creation is refused for values that the check state does not hold beside the state that the policy keeps', async () => {
+  const {customStepHolds} = await import('../dist/custom.js');
+  const created = honest('custom create_wallet'), reading = readStep(network, stepMessage(created.step), ownerIntentOf(created.intent));
+  const installation = {wallet: reading.wallet, agent: reading.custom.step.agent, server: reading.custom.step.server};
+  const expected = {kind: 'custom', sourceHash: hex(sha256(utf8(created.intent.reviewed.source))), params: created.intent.reviewed.params, plan: fixture.plan,
+    amount: '25000000', mint: reading.custom.mint, codeHash: fixture.codeHash};
+  assert.equal(customStepHolds(reading.custom, 'create_wallet', installation, {...expected, kept: 4}), true);
+  // The values and the kept state of a policy that keeps state on chain fill the whole check state.
+  const {storedValues} = await import('../dist/custom.js');
+  const length = 2 + fixture.plan.length / 2 + storedValues(created.intent.reviewed.params).length;
+  assert.equal(customStepHolds(reading.custom, 'create_wallet', installation, {...expected, kept: 2_048 - 43 - length}), true);
+  assert.equal(customStepHolds(reading.custom, 'create_wallet', installation, {...expected, kept: 2_048 - 43 - length + 1}), false);
 });

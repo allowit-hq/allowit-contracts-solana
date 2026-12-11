@@ -148,6 +148,8 @@ export interface SetupFacts extends Roles {
   decimals: number;
   /** The deposits that the owner pays for accounts that the setup opens, in lamports. */
   deposits: bigint;
+  /** What the setup opens at the wallet's address and at its delegate's: the step's own account of the ledger. */
+  opens: {token: Found; delegate: Found};
   /** Until when, as a Unix time, the same signed bytes are sent again. The blockhash decides whether they can still run. */
   validUntil: number;
   blockhash: string;
@@ -187,7 +189,8 @@ export function setupOf(messageBytesIn: Uint8Array, parsed: Message): SetupFacts
     const rebuilt = setupMessage({...roles, allowance, decimals, token: tokenFound, delegate: delegateFound, tag, blockhash: parsed.blockhash});
     if (!equal(messageBytes(rebuilt), messageBytesIn)) return null;
     const lamports = (f: Found) => f === 'ready' ? 0n : 'nothing' in f ? f.nothing : f.funded;
-    return {...roles, wallet, delegate, allowance, decimals, deposits: lamports(tokenFound) + lamports(delegateFound), validUntil: Number(until), blockhash: parsed.blockhash};
+    return {...roles, wallet, delegate, allowance, decimals, deposits: lamports(tokenFound) + lamports(delegateFound), opens: {token: tokenFound, delegate: delegateFound},
+      validUntil: Number(until), blockhash: parsed.blockhash};
   } catch {
     return null;
   }
@@ -304,13 +307,38 @@ export function plainDecimal(value: bigint, decimals: number): string {
   return `${value / scale}${fraction ? `.${fraction}` : ''}`;
 }
 
-/** What the setup finds at `at`, for an account that needs `needs` lamports and is ready when `ready` says so. */
-async function find(network: string, at: string, length: number, ready: (data: Uint8Array) => boolean, what: string, send?: Send): Promise<Found> {
+/**
+ * What a setup finds at `at`, for an account of `length` bytes that is ready when `ready` says so: the deposit that
+ * the finalized bank asks for an account that is not there, the rest of it for a System account that someone funded,
+ * or nothing for the account itself. Null for another account. An unreadable node throws.
+ */
+async function foundAt(network: string, at: string, length: number, ready: (data: Uint8Array) => boolean, send?: Send): Promise<Found | null> {
   const [needs, seen] = [await deposit(network, length, send), await account(network, at, send)];
   if (!seen || (seen.lamports === 0n && seen.data.length === 0)) return {nothing: needs};
   if (seen.owner === SYSTEM_PROGRAM && seen.data.length === 0) return {funded: needs > seen.lamports ? needs - seen.lamports : 0n};
   if (seen.owner === TOKEN_PROGRAM && ready(seen.data)) return 'ready';
-  throw new Error(`The ${what} address holds another account. Nothing was signed.`);
+  return null;
+}
+async function find(network: string, at: string, length: number, ready: (data: Uint8Array) => boolean, what: string, send?: Send): Promise<Found> {
+  const found = await foundAt(network, at, length, ready, send);
+  if (found === null) throw new Error(`The ${what} address holds another account. Nothing was signed.`);
+  return found;
+}
+/**
+ * What a setup of `roles` must open at the wallet's address and at its delegate's, as the finalized bank holds them
+ * now (`prepareSetup` builds the setup from the same reads). Null at an address that holds another account.
+ */
+export async function setupFound(network: string, roles: Roles, send?: Send): Promise<{token: Found | null; delegate: Found | null}> {
+  const own = walletOf(roles);
+  return {
+    token: await foundAt(network, own.tokenAccount, TOKEN_ACCOUNT_LEN, data => isTokenAccount(data, roles.mint, roles.owner), send),
+    delegate: await foundAt(network, own.delegate, MULTISIG_LEN, data => isDelegate(data, roles.agent, roles.server), send),
+  };
+}
+/** Whether two findings ask the same of a setup: the same kind of opening with the same lamports. */
+export function sameFound(a: Found | null, b: Found | null): boolean {
+  if (a === null || b === null || a === 'ready' || b === 'ready') return a !== null && a === b;
+  return 'nothing' in a ? 'nothing' in b && a.nothing === b.nothing : 'funded' in b && a.funded === b.funded;
 }
 /** Whether `data` is the wallet's token account: the mint, the owner, initialized, not frozen, closable by the owner. */
 export function isTokenAccount(data: Uint8Array, mint: string, owner: string): boolean {
@@ -447,7 +475,9 @@ export async function installationOnChain(network: string, wallet: string, send?
  */
 export type HeldWallet = 'absent' | 'foreign' | {owner: string; mint: string; delegated: boolean; installation: HeldInstallation | null;
   /** What the named delegate may still spend, in base units: 0 without a delegate. */
-  allowance: bigint};
+  allowance: bigint;
+  /** What the token account holds, in base units. */
+  balance: bigint};
 /**
  * Whether the delegate address of `roles` is free for them: no account sits there, or the rail's two-of-two multisig
  * of exactly their agent and server. An approval names the delegate by its address alone, so an account there with
@@ -467,13 +497,17 @@ export async function delegateIsSetUp(network: string, roles: Roles, send?: Send
   return !!held && held.owner === TOKEN_PROGRAM && isDelegate(held.data, roles.agent, roles.server);
 }
 /**
- * The owner steps that each action of the rail's runtime makes: one step, of one kind. A transaction under one of
- * these actions that does anything else is not that action.
+ * The owner steps that each action of the rail's runtime makes: one step, of one kind. A pause approves nothing to the
+ * wallet's own delegate, so the network still names the wallet's server; a refill approves a positive allowance. A
+ * transaction under one of these actions that does anything else is not that action.
  */
-const NATIVE_ACTIONS: Readonly<Record<string, OwnerStepFact['kind']>> = {fund: 'approve', pause: 'stop', withdraw: 'recover', close: 'close'};
+const NATIVE_ACTIONS: Readonly<Record<string, (step: OwnerStepFact) => boolean>> = {
+  fund: step => step.kind === 'approve' && step.allowance > 0n, pause: step => step.kind === 'approve' && step.allowance === 0n,
+  withdraw: step => step.kind === 'recover', close: step => step.kind === 'close',
+};
 /** Whether `facts` are the owner steps of the action `action` of the request. */
 export function stepsAre(facts: OwnerStepsFacts, action: string): boolean {
-  return Object.hasOwn(NATIVE_ACTIONS, action) && facts.steps.length === 1 && facts.steps[0].kind === NATIVE_ACTIONS[action];
+  return Object.hasOwn(NATIVE_ACTIONS, action) && facts.steps.length === 1 && NATIVE_ACTIONS[action](facts.steps[0]);
 }
 export async function walletOnChain(network: string, wallet: string, send?: Send): Promise<HeldWallet> {
   if (!address(wallet)) return 'foreign';
@@ -484,7 +518,7 @@ export async function walletOnChain(network: string, wallet: string, send?: Send
   // The wallet's token account as the rail knows it: initialized, not frozen, and closable by its owner alone.
   if (!isTokenAccount(held.data, mint, owner)) return 'foreign';
   const delegated = equal(held.data.subarray(72, 76), Uint8Array.of(1, 0, 0, 0));
-  const none = {owner, mint, delegated, installation: null, allowance: delegated ? readU64(held.data, 121) : 0n};
+  const none = {owner, mint, delegated, installation: null, allowance: delegated ? readU64(held.data, 121) : 0n, balance: readU64(held.data, 64)};
   if (!delegated) return none;
   const signers = await account(network, delegate, send);
   if (!signers || signers.owner !== TOKEN_PROGRAM || signers.data.length !== MULTISIG_LEN

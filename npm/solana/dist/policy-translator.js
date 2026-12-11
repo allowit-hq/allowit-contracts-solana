@@ -8,7 +8,7 @@
 import { hex, sha256, utf8 } from './bytes.js';
 /** The most bytes of a source and of an answer: the buffer of the translator. */
 const BUFFER_BYTES = 512 * 1024;
-const translatorHash = 'a09c8a99d299c702629801c7658e04bb9bc915c116bde345db62e3081122a990';
+const translatorHash = '7893a6e1c746edaf8c3f950851b7df3236c8040da8b47dc1c0eab7b46829e23c';
 let translator;
 const unavailable = (message) => Object.assign(new Error(message), { code: 'network_unavailable' });
 async function load(send) {
@@ -33,8 +33,9 @@ function answerOf(value) {
         return null;
     const { standard, custom } = value;
     const rules = texts(standard.rules) ? { rules: standard.rules } : typeof standard.error === 'string' ? { error: standard.error } : null;
-    const plan = typeof custom.plan === 'string' && /^([0-9a-f]{2})+$/.test(custom.plan) && texts(custom.keys) ? { plan: custom.plan, keys: custom.keys }
-        : typeof custom.refusal === 'string' ? { refusal: custom.refusal } : typeof custom.error === 'string' ? { error: custom.error } : null;
+    const kept = Number.isSafeInteger(custom.kept) && custom.kept >= 4 ? custom.kept : null;
+    const plan = typeof custom.plan === 'string' && /^([0-9a-f]{2})+$/.test(custom.plan) && texts(custom.keys) && kept !== null ? { plan: custom.plan, keys: custom.keys, kept }
+        : typeof custom.refusal === 'string' && kept !== null ? { refusal: custom.refusal, kept } : typeof custom.error === 'string' ? { error: custom.error } : null;
     return rules && plan ? { standard: rules, custom: plan } : null;
 }
 /**

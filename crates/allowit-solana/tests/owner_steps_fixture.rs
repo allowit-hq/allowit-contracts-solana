@@ -3,7 +3,10 @@
 //! makes, each with the owner's intent, with what the finalized bank answers for the reads of
 //! the package's signing element and with the owner's signed bytes; and steps with a changed
 //! amount, agent, recipient, value or action, each with a part of the text that the element
-//! refuses it with. The package's own tests and a host's browser tests of the real element
+//! refuses it with. Each changed step names the honest step that it changes (`of`): it is
+//! that step with one field changed, under the same intent, or that step itself under another
+//! intent. A vault's step takes the memo of the honest step that it changes, so the memo is no
+//! second change. The package's own tests and a host's browser tests of the real element
 //! read it. The file is committed; this test fails when the crate no longer makes it, and
 //! writes it anew with `ALLOWIT_WRITE_VECTORS=1`.
 //!
@@ -15,7 +18,7 @@ use allowit_solana::{
     DEVNET, KEYS, KeySigner, USDC_DEVNET, custom_build, custom_plan,
     native::{Address, MEMO_PROGRAM, OwnerStep, Prepared, TOKEN_PROGRAM, Wallet},
     packets::message_hash,
-    vault::{self, StoredPolicy, Vault},
+    vault::{self, Figures, StoredPolicy, Vault, VaultState},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
@@ -132,7 +135,8 @@ impl Bank {
     }
 }
 
-/// The state of a vault as the vault program writes its fixed head (`docs/vault-abi3.md`).
+/// The state of a vault as the vault program writes it (`docs/vault-abi3.md`): the whole
+/// state, its stored rules and values included.
 fn vault_state(
     vault: &Vault,
     kind: u8,
@@ -142,20 +146,35 @@ fn vault_state(
     server: &Address,
     policy: &StoredPolicy,
 ) -> Vec<u8> {
-    let mut data = vec![0u8; 256];
-    data[0] = 3;
-    data[1] = vault.state_and_bump().1;
-    data[2] = kind;
-    data[3] = u8::from(paused);
-    data[4..8].copy_from_slice(&version.to_le_bytes());
-    data[8..40].copy_from_slice(vault.owner.as_ref());
-    data[40..72].copy_from_slice(agent.as_ref());
-    data[72..104].copy_from_slice(server.as_ref());
-    data[104..136].copy_from_slice(vault.mint.as_ref());
-    data[168..176].copy_from_slice(&CREATED.to_le_bytes());
-    data[176..208].copy_from_slice(&policy.source_hash);
-    data[208..240].copy_from_slice(&policy.check_program);
-    data
+    borsh::to_vec(&VaultState {
+        abi: 3,
+        bump: vault.state_and_bump().1,
+        kind,
+        paused,
+        version,
+        owner: vault.owner.to_bytes(),
+        agent: agent.to_bytes(),
+        server: server.to_bytes(),
+        mint: vault.mint.to_bytes(),
+        instance_id: vault.instance,
+        created_slot: CREATED,
+        source_hash: policy.source_hash,
+        check_program: policy.check_program,
+        nonce: 0,
+        figures: Figures::default(),
+        rules: policy.rules.clone(),
+        params: policy.params.clone(),
+    })
+    .unwrap()
+}
+
+/// The honest step that a changed step of the case `name` changes: the step that it names
+/// after "the step of", or the step of the case before the colon.
+fn honest_of(kind: &str, name: &str) -> String {
+    match name.split_once(": the step of ") {
+        Some((_, of)) => of.to_string(),
+        None => format!("{kind} {}", name.split(':').next().unwrap()),
+    }
 }
 
 /// The transaction of a case: the instructions of a vault's step, which take the memo of the
@@ -168,6 +187,8 @@ enum Body {
 /// One case of the fixture.
 struct Case {
     name: String,
+    /// The honest case whose step this case's step is, or changes in one field.
+    of: String,
     action: &'static str,
     body: Body,
     intent: Value,
@@ -278,11 +299,37 @@ fn fixture() -> Value {
                 .with(&rules_program, LOADER, program.clone())
                 .with(&program_data, LOADER, program_code.clone())
         };
-        let active = || {
-            let bank = if custom { coded() } else { Bank::default() };
-            bank.with(&wallet, &held.program.to_string(), state(false, 1))
+        // The values of a Custom wallet, in its check state: the plan, then the values.
+        let blob = |units: i128| {
+            custom_plan::values_blob(&plan, &vault::check_values(&values(units)).unwrap()).unwrap()
         };
-        let paused = || Bank::default().with(&wallet, &held.program.to_string(), state(true, 2));
+        let mut check_state = vec![3u8];
+        check_state.extend_from_slice(wallet.as_ref());
+        check_state.extend_from_slice(&CREATED.to_le_bytes());
+        check_state.extend_from_slice(&(blob(8_000_000).len() as u16).to_le_bytes());
+        check_state.extend_from_slice(&blob(8_000_000));
+        check_state.extend_from_slice(&[0; 4]);
+        // A wallet as the network holds it after its creation: a Custom wallet with its program
+        // and its written values.
+        let held_by = |bank: Bank| {
+            if custom {
+                let mut bank = bank;
+                for (at, account) in &coded().0 {
+                    bank.0.insert(at.clone(), account.clone());
+                }
+                bank.with(
+                    &held.check_state(),
+                    &rules_program.to_string(),
+                    check_state.clone(),
+                )
+            } else {
+                bank
+            }
+        };
+        let active =
+            || held_by(Bank::default().with(&wallet, &held.program.to_string(), state(false, 1)));
+        let paused =
+            || held_by(Bank::default().with(&wallet, &held.program.to_string(), state(true, 2)));
         let create = |agent: &Address, units: i128, deposit: u64| {
             let mut ixs = vec![
                 held.initialize(kind, agent, &server_at, &policy(units))
@@ -317,12 +364,18 @@ fn fixture() -> Value {
                        bank: Bank,
                        lengths: Vec<usize>,
                        refusal: Option<&'static str>| {
+            let full = if case.is_empty() {
+                format!("{name} {}", intent["action"].as_str().unwrap())
+            } else {
+                format!("{name} {case}")
+            };
             cases.push(Case {
-                name: if case.is_empty() {
-                    format!("{name} {}", intent["action"].as_str().unwrap())
+                of: if refusal.is_some() {
+                    honest_of(name, case)
                 } else {
-                    format!("{name} {case}")
+                    full.clone()
                 },
+                name: full,
                 action,
                 body: Body::Instructions(ixs),
                 intent,
@@ -546,10 +599,6 @@ fn fixture() -> Value {
             _ => {
                 // The owner writes the plan and the values after the creation, and an update writes
                 // the values of the change with the same plan.
-                let blob = |units: i128| {
-                    custom_plan::values_blob(&plan, &vault::check_values(&values(units)).unwrap())
-                        .unwrap()
-                };
                 let length = 43 + blob(8_000_000).len() + 4;
                 let write = |units: i128| {
                     vec![
@@ -558,19 +607,7 @@ fn fixture() -> Value {
                     ]
                 };
                 let unwritten = || active().without(&held.check_state());
-                let mut check_state = vec![3u8];
-                check_state.extend_from_slice(wallet.as_ref());
-                check_state.extend_from_slice(&CREATED.to_le_bytes());
-                check_state.extend_from_slice(&(blob(8_000_000).len() as u16).to_le_bytes());
-                check_state.extend_from_slice(&blob(8_000_000));
-                check_state.extend_from_slice(&[0; 4]);
-                let written = || {
-                    active().with(
-                        &held.check_state(),
-                        &rules_program.to_string(),
-                        check_state.clone(),
-                    )
-                };
+                let written = active;
                 let update = |units: i128| {
                     vec![
                         held.update_policy(2, &agent_at, &server_at, &policy(units)),
@@ -587,7 +624,7 @@ fn fixture() -> Value {
                     None,
                 );
                 add(
-                    "create_wallet: other values",
+                    "create_wallet values: other values",
                     "create_wallet",
                     write(9_000_000),
                     creation(json!({})),
@@ -618,39 +655,49 @@ fn fixture() -> Value {
     }
 
     // The Native wallet: the owner's token account for the agent, with the delegate of the agent
-    // and the server. It holds 7 USDC, of which its delegate may still spend 3.
+    // and the server. It holds 7 USDC, of which its delegate may still spend 3. The owner's
+    // associated token account of the token is open: a return goes there.
     let native = Wallet {
         owner: owner_at,
         mint,
         agent: agent_at,
         server: server_at,
     };
-    let mut account = vec![0u8; 165];
-    account[0..32].copy_from_slice(mint.as_ref());
-    account[32..64].copy_from_slice(owner_at.as_ref());
-    account[64..72].copy_from_slice(&7_000_000u64.to_le_bytes());
-    account[72..76].copy_from_slice(&1u32.to_le_bytes());
-    account[76..108].copy_from_slice(native.delegate().as_ref());
-    account[108] = 1;
-    account[121..129].copy_from_slice(&3_000_000u64.to_le_bytes());
+    let token_account = |balance: u64, allowance: u64| {
+        let mut account = vec![0u8; 165];
+        account[0..32].copy_from_slice(mint.as_ref());
+        account[32..64].copy_from_slice(owner_at.as_ref());
+        account[64..72].copy_from_slice(&balance.to_le_bytes());
+        account[72..76].copy_from_slice(&1u32.to_le_bytes());
+        account[76..108].copy_from_slice(native.delegate().as_ref());
+        account[108] = 1;
+        account[121..129].copy_from_slice(&allowance.to_le_bytes());
+        account
+    };
     let mut multisig = vec![0u8; 355];
     multisig[0..3].copy_from_slice(&[2, 2, 1]);
     multisig[3..35].copy_from_slice(agent_at.as_ref());
     multisig[35..67].copy_from_slice(server_at.as_ref());
-    let bank = || {
+    let home = vault::associated_token_account(&owner_at, &mint);
+    let mut home_account = vec![0u8; 165];
+    home_account[0..32].copy_from_slice(mint.as_ref());
+    home_account[32..64].copy_from_slice(owner_at.as_ref());
+    home_account[108] = 1;
+    // The wallet with `balance` in its account: the close takes an empty one.
+    let bank = |balance: u64| {
         Bank::default()
             .with(
                 &native.token_account(),
                 &TOKEN_PROGRAM.to_string(),
-                account.clone(),
+                token_account(balance, 3_000_000),
             )
             .with(
                 &native.delegate(),
                 &TOKEN_PROGRAM.to_string(),
                 multisig.clone(),
             )
+            .with(&home, &TOKEN_PROGRAM.to_string(), home_account.clone())
     };
-    let home = vault::associated_token_account(&owner_at, &mint);
     let stranger = vault::associated_token_account(&other_at, &mint);
     let steps = |steps: &[OwnerStep]| {
         Body::Ready(
@@ -670,6 +717,8 @@ fn fixture() -> Value {
         }
         intent
     };
+    // A refill approves the amount of the request; a pause approves nothing, so the wallet
+    // keeps naming its delegate and with it its server.
     let approve = |allowance: u64| OwnerStep::Approve {
         allowance,
         decimals: 6,
@@ -700,14 +749,14 @@ fn fixture() -> Value {
         (
             "",
             "fund",
-            steps(&[approve(4_500_000)]),
+            steps(&[approve(1_500_000)]),
             intent("fund", json!({"amount": "1.5"})),
             None,
         ),
         (
             "",
             "pause",
-            steps(&[OwnerStep::Stop]),
+            steps(&[approve(0)]),
             intent("pause", json!({})),
             None,
         ),
@@ -728,9 +777,23 @@ fn fixture() -> Value {
         (
             ": another amount",
             "fund",
-            steps(&[approve(4_500_001)]),
+            steps(&[approve(1_500_001)]),
             intent("fund", json!({"amount": "1.5"})),
-            Some("spend up to 4.500001 USDC"),
+            Some("spend up to 1.500001 USDC"),
+        ),
+        (
+            ": what is left and the refill",
+            "fund",
+            steps(&[approve(4_500_000)]),
+            intent("fund", json!({"amount": "1.5"})),
+            Some("spend up to 4.5 USDC"),
+        ),
+        (
+            ": a revocation",
+            "pause",
+            steps(&[OwnerStep::Stop]),
+            intent("pause", json!({})),
+            Some("revokes the delegate of the wallet"),
         ),
         (
             ": another destination",
@@ -770,17 +833,32 @@ fn fixture() -> Value {
         (
             ": the step of native pause USDC",
             "pause",
-            steps(&[OwnerStep::Stop]),
+            steps(&[approve(0)]),
             intent("close", json!({})),
             Some("Stop the wallet"),
         ),
+        (
+            ": the step of native pause USDC",
+            "pause",
+            steps(&[approve(0)]),
+            intent("fund", json!({"amount": "1.5"})),
+            Some("Stop the wallet"),
+        ),
     ] {
+        let name = format!("native {} USDC{case}", intent["action"].as_str().unwrap());
+        let of = match case.split_once(": the step of ") {
+            Some((_, of)) => of.to_string(),
+            None if refusal.is_some() => name.split(':').next().unwrap().to_string(),
+            None => name.clone(),
+        };
+        let closing = intent["action"] == "close";
         cases.push(Case {
-            name: format!("native {} USDC{case}", intent["action"].as_str().unwrap()),
+            name,
+            of,
             action,
             body,
             intent,
-            bank: bank(),
+            bank: bank(if closing { 0 } else { 7_000_000 }),
             lengths: vec![],
             refusal,
         });
@@ -789,12 +867,13 @@ fn fixture() -> Value {
     let written: Vec<Value> = cases
         .into_iter()
         .map(|case| {
-            // A vault's step ends with the memo of its tag; a Native wallet's steps hold theirs.
+            // A vault's step ends with the memo of its tag: the tag of the honest step that it is
+            // or changes. A Native wallet's steps hold theirs.
             let prepared = match case.body {
                 Body::Ready(prepared) => prepared,
                 Body::Instructions(mut ixs) => {
                     if ixs.last().is_none_or(|ix| ix.program_id != MEMO_PROGRAM) {
-                        let tag = format!("allowit:owner:{}", hex(&Sha256::digest(case.name.as_bytes())));
+                        let tag = format!("allowit:owner:{}", hex(&Sha256::digest(case.of.as_bytes())));
                         ixs.push(Instruction::new_with_bytes(MEMO_PROGRAM, tag.as_bytes(), vec![]));
                     }
                     Prepared::new(&ixs, &owner_at, blockhash).unwrap()
@@ -803,6 +882,7 @@ fn fixture() -> Value {
             let hash = hex(&message_hash(prepared.message_bytes()));
             let mut entry = Map::new();
             entry.insert("name".into(), json!(case.name));
+            entry.insert("of".into(), json!(case.of));
             entry.insert("step".into(), json!({"action": case.action, "payload": STANDARD.encode(prepared.message_bytes()), "hash": hash, "expiresAt": NOW + 240}));
             entry.insert("intent".into(), case.intent);
             entry.insert("reads".into(), case.bank.reads(&case.lengths));

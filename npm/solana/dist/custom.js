@@ -340,6 +340,8 @@ function stepOfProgram(messageBytesIn, parsed, network, program, wallet, mint) {
         return null;
     }
 }
+/** The bytes of the check state after the values, as `expected` states them, or the least that a check state keeps. */
+const keptOf = (expected) => Number.isSafeInteger(expected?.kept) && expected.kept >= KEPT_MIN ? expected.kept : KEPT_MIN;
 const statedUnits = (value) => typeof value === 'bigint' ? (value >= 0n ? value : null)
     : typeof value === 'number' ? (Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null)
         : typeof value === 'string' && /^(0|[1-9][0-9]{0,38})$/.test(value) ? BigInt(value) : null;
@@ -494,17 +496,17 @@ export function customStepHolds(facts, action, installation, expected) {
     if (!coded && (action === 'create_wallet' || (expected.codeHash !== undefined && expected.codeHash !== null)))
         return false;
     const step = facts.step, reviewed = reviewedValues(expected);
-    // Values that no check state of the rail holds are no review, for any step that writes or stages them.
-    const stored = reviewed && CHECK_STATE_HEAD + reviewed.length + KEPT_MIN <= MAX_CHECK_STATE ? reviewed : null;
+    // Values that no check state of the rail holds beside the state that the policy keeps are no review, for any step
+    // that writes or stages them.
+    const stored = reviewed && CHECK_STATE_HEAD + reviewed.length + keptOf(expected) <= MAX_CHECK_STATE ? reviewed : null;
     const part = (staged) => !!stored && stored.length > DIRECT_VALUES && staged.total === stored.length
         && staged.id === hex(sha256(stored)) && staged.part.length > 0 && staged.part.length <= STAGED_PART
         && equal(staged.part, stored.subarray(staged.offset, staged.offset + staged.part.length));
     switch (step.kind) {
         case 'create_wallet':
             // Values that no check state holds are refused before the creation pays anything: the values come after it.
-            // The check state holds the head, the values, the kept state's length and at least its count of keys; the room
-            // of the keys themselves follows from the policy source, which this element does not read, and the rail's own
-            // preparation and the owner's Rust client check the whole size.
+            // The check state holds the head, the values, the kept state's length and the room of the state that the policy
+            // keeps (`expected.kept`), as the rail's own preparation and the owner's Rust client count it.
             // Values that this module cannot read, or that lack a param of the plan, are no review: nothing is created for them.
             if (!stored)
                 return false;
@@ -607,6 +609,11 @@ export async function customStepRefusal(network, facts, installation, expected, 
     const at = (offset) => base58(state.data.subarray(offset, offset + 32));
     if (state.data[2] !== CUSTOM_KIND || at(208) !== facts.checkProgram)
         return 'This wallet is of another kind or program than the one that was reviewed.';
+    // Every step after the creation is for the policy that the vault holds: the reviewed source. Wallets of the shared
+    // rules program share their check program and the code of their build, so neither tells their policies apart, and a
+    // write of one source's values into a wallet of another would be taken.
+    if (hex(state.data.subarray(176, 208)) !== expected.sourceHash)
+        return 'This wallet runs another policy than the one that was reviewed.';
     if (at(8) !== facts.owner)
         return 'This wallet belongs to another owner.';
     if (at(104) !== facts.mint)
@@ -615,10 +622,6 @@ export async function customStepRefusal(network, facts, installation, expected, 
         return 'The agent or the server of this wallet on the network differs from the ones shown.';
     if (step.kind === 'update_params' && step.version !== readU32(state.data, 4) + 1)
         return 'This step was prepared for another state of the wallet than the network holds now.';
-    // An update keeps the wallet's source: the one that the vault holds is the reviewed one. Wallets of the shared rules
-    // program share their check program, so the program does not tell their policies apart.
-    if (step.kind === 'update_params' && hex(state.data.subarray(176, 208)) !== step.sourceHash)
-        return 'This wallet runs another policy than the one that was reviewed.';
     // The check program takes the step only for the vault of the creation that the step names.
     if (step.created !== readU64(state.data, 168))
         return 'This step was prepared for another creation of this wallet than the network holds now.';
@@ -663,8 +666,8 @@ export async function customStepRefusal(network, facts, installation, expected, 
             return 'The values that are prepared on the network are not the ones that this step goes on with.';
     }
     // The owner's lamports stay in the account that the step writes: exactly what its deposit lacks, where its size is
-    // known (a staging, and the check state of a wallet of the shared rules program), and no more than the largest
-    // deposit otherwise, since a program of the wallet's own keeps a state whose room this module does not read.
+    // known (a staging, the check state of a wallet of the shared rules program, and any check state whose kept room
+    // `expected.kept` states), and no more than the largest deposit otherwise.
     const shortfall = async (at, len) => {
         const deposit = await rentOf(network, len, send), held = (await wholeAccount(network, at, send))?.lamports ?? 0n;
         return deposit > held ? deposit - held : 0n;
@@ -675,10 +678,10 @@ export async function customStepRefusal(network, facts, installation, expected, 
         if (step.funding !== need)
             return 'This step sends other lamports to the wallet than its deposit lacks.';
     }
-    else if (isRulesProgram(facts.checkProgram)) {
+    else if (isRulesProgram(facts.checkProgram) || keptOf(expected) === expected.kept) {
         if (!reviewed)
             return 'The values that were reviewed are unreadable.';
-        const need = await shortfall(checkStateOf(facts.wallet, facts.checkProgram), CHECK_STATE_HEAD + reviewed.length + KEPT_MIN);
+        const need = await shortfall(checkStateOf(facts.wallet, facts.checkProgram), CHECK_STATE_HEAD + reviewed.length + keptOf(expected));
         if (step.funding !== need)
             return 'This step sends other lamports to the wallet than its deposit lacks.';
     }
@@ -686,6 +689,25 @@ export async function customStepRefusal(network, facts, installation, expected, 
         return 'This step sends more lamports to the wallet than its deposit asks.';
     }
     return null;
+}
+/**
+ * Why a Custom wallet does not hold the reviewed values, or null: its check state on the network, of the vault's
+ * creation in the slot `created`, holds exactly the values that the owner writes for the review (with the plan before
+ * them for a wallet of the shared rules program). A step that lets the wallet pay again or pays into it is held to
+ * them. An unreadable node throws.
+ */
+export async function customValuesRefusal(network, wallet, checkProgram, created, expected, send) {
+    const reviewed = reviewedValues(expected);
+    if (!reviewed)
+        return 'The values that were reviewed are unreadable.';
+    const values = await wholeAccount(network, checkStateOf(wallet, checkProgram), send);
+    const written = !!values && values.owner === checkProgram && values.data.length >= CHECK_STATE_HEAD && values.data[0] === CHECK_STATE_LAYOUT
+        && base58(values.data.subarray(1, 33)) === wallet && readU64(values.data, 33) === created;
+    if (!written)
+        return 'The creation of this wallet is not complete: it has no values yet.';
+    const length = values.data[CHECK_STATE_HEAD - 2] | values.data[CHECK_STATE_HEAD - 1] << 8;
+    return equal(values.data.subarray(CHECK_STATE_HEAD, CHECK_STATE_HEAD + length), reviewed) ? null
+        : 'This wallet on the network holds other values than the ones that you reviewed.';
 }
 /** Lamports as SOL, in decimal text. */
 function sol(lamports) {

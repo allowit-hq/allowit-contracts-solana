@@ -100,7 +100,7 @@ test('a prepared setup opens what the finalized bank lacks and is read back from
   const facts = setupOf(message, readMessage(message));
   assert.deepEqual({...facts, allowance: String(facts.allowance), deposits: String(facts.deposits)}, {
     ...roles, wallet: v.tokenAccount, delegate: v.delegate, allowance: '5000000', decimals: 6, deposits: String(1_488_440 + 2_810_840),
-    validUntil: 1_800_000_090, blockhash: v.blockhash,
+    opens: {token: {nothing: 1_488_440n}, delegate: {nothing: 2_810_840n}}, validUntil: 1_800_000_090, blockhash: v.blockhash,
   });
   // The same roles on the crate's tag and deposits give the crate's first message.
   const same = setupMessage({...roles, allowance: 5_000_000n, decimals: 6, token: {nothing: 1_488_440n}, delegate: {nothing: 2_810_840n}, tag: v.tag, blockhash: v.blockhash});

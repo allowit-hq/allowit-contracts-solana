@@ -23,7 +23,7 @@ tags. `define()` registers the elements once; importing the module touches no DO
 | `explorer-link` | `allowit-solana-explorer-link` | `{network, kind, id, text?}` | none |
 | `amount` | `allowit-solana-amount` | `{network, asset, units}` | none |
 | `wallet-sign-in` | `allowit-solana-wallet-sign-in` | `{network, message}` | `allowit-signed-in {address, signature}`, `allowit-error` |
-| `owner-sign` | `allowit-solana-owner-sign` | `{network, step, summary, intent?, owner?, expected?}` | `allowit-signed {signedPayload, hash}`, `allowit-cancel`, `allowit-error` |
+| `owner-sign` | `allowit-solana-owner-sign` | `{network, step, summary, intent, owner?}` | `allowit-signed {signedPayload, hash}`, `allowit-cancel`, `allowit-error` |
 | `owner-answer` | `allowit-solana-owner-answer` | `{network, owner, message}` | `allowit-signed {signature, answer, snapshot}`, `allowit-cancel`, `allowit-error` |
 | `receipt` | `allowit-solana-receipt` | `{network, receipt}` | none |
 | `binding-review` | `allowit-solana-binding-review` | `{network, installation}` | `allowit-verified {ok, detail}` |
@@ -71,6 +71,13 @@ as `ownerSignComparesIntent`: a host offers the owner steps of a rail only when 
 - A creation writes the agent of the intent, the hash of the reviewed source and the kind of the intent, and moves
   the amount of the intent. A deposit moves the amount of the intent. A return goes to the owner's associated token
   account of the wallet's token and to no other account; its amount is the step's.
+- A deposit and a resume of a vault are signed only while the wallet on the network holds the reviewed policy: its
+  source hash, for a Standard wallet its stored rules and values, and for a Custom wallet its check program and the
+  values in its check state. A pause, a return and a close take away what a wallet can pay and are signed whatever it
+  holds. Every step of a Custom wallet after its creation, the first write of its values included, is signed only
+  for a vault whose state names the reviewed source: wallets of the shared rules program share its code.
+- The labels of a change of values: the transaction that stages a part of a Custom wallet's values is
+  `stage_params`, and the one that completes the change is `update_params`.
 - What a Standard wallet enforces is derived from the reviewed source in the page: the canonical checks that the
   source keeps on chain, in source order, each with its reviewed value. A Simple wallet stores no rules. The rules
   plan of a Custom wallet is derived the same way, and the values that a step writes are the reviewed params in the
@@ -79,9 +86,18 @@ as `ownerSignComparesIntent`: a host offers the owner steps of a rail only when 
 - The code of a Custom wallet is the owner's build: `intent.codeHash` is required for every transaction of a
   creation and is compared with the program on the network (`customStepRefusal`). A later step names the program
   that the wallet pins, whose code cannot change.
-- A Native refill approves what the wallet's own delegate may still spend on the network and the amount of the
-  intent, and no other allowance. A Native wallet has no resume: a stopped wallet resumes with a refill.
-- The setup of a Native wallet is valid until the time that the step states, and for five minutes at most.
+- A Native refill approves the amount of the intent, and no other allowance: SPL Token's approval states an
+  absolute allowance, which replaces what the delegate may still spend. A refill that added what the network showed
+  would approve again what the delegate spent while the owner signed. A Native pause approves nothing to the wallet's
+  own delegate: the wallet keeps naming its delegate, and with it its server. A revocation is refused for a pause. A
+  Native wallet has no resume: a stopped wallet resumes with a refill.
+- A Native return goes to the owner's associated token account while the network names the owner as its holder (SPL
+  Token lets a holder hand a token account to another key), and moves no more than the wallet holds. A Native close
+  is signed only for an empty wallet: SPL Token closes no other.
+- The setup of a Native wallet is valid until the time that the step states, and for five minutes at most. What it
+  opens follows from the network, as `prepareSetup` reads it (`setupFound`): at each of the wallet's two addresses
+  the account that is there, the deposit that the network asks for one that is not, or the rest of it for a System
+  account that someone funded, and no more lamports (SPL Token never closes a multisig).
 
 The server's key is the one value of an installation that the owner does not review:
 
@@ -89,18 +105,20 @@ The server's key is the one value of an installation that the owner does not rev
 - an installed vault keeps the server that its state names on the network: an update that writes another one is
   refused;
 - a Native wallet that names a delegate on the network keeps that delegate's agent and server (`walletOnChain`). A
-  Native wallet that names none (stopped, or never approved) takes only a server whose delegate account exists
-  (`delegateIsSetUp`): that account is at an address of the owner's key, so only a setup that the owner signed opened
-  it. A setup never moves a wallet that exists to a server that the owner never set it up with.
+  Native wallet that names none (revoked, or never approved) takes no approval, no refill and no pause, and its
+  policy approval is refused: SPL Token keeps the multisig of every server that the owner ever set the wallet up
+  with, so an account at a server's delegate address does not tell the current server from an earlier one. The
+  owner sets such a wallet up again; at that setup, as at a creation, the server is the step's, and an existing
+  wallet takes only a server whose delegate account the owner's account opened before (`delegateIsSetUp`). A return
+  and a close of such a wallet name no server that they use.
 
 An approval of a Native policy (`approve_policy`) signs a message. With `data.intent` it is compared with the intent
 (`readApproval`): the intent is the creation of a Native wallet or a change of its values, the approval is for the
 wallet of the owner, the token and the agent of the intent, and every field that the wallet signs is the reviewed one
-(`approvalHolds`: source, values, token, agent, no tier). Right before the wallet signs, the server that the approval
-names must be the wallet's server on the network (`approvalCheck`). Without an intent, an approval is held to what the
-host states in `data.expected`: the hashes `sourceHash` and `paramsHash` of the reviewed source and values, which are
-required, `policyId` when stated, and the installation `{wallet, agent, server}`; a host that states no installation
-leaves it to the wallet's delegate on the network.
+(`approvalHolds`: source, values, token, agent, no tier; the rules and the tier of the reviewed policy when the intent
+states them). Right before the wallet signs, the wallet must name the delegate of the approval's agent and server on
+the network (`approvalCheck`). An approval without an intent is not signed: `data.expected` binds neither the rules
+nor the tier nor the fee ceiling of the message.
 
 What the check does not establish:
 

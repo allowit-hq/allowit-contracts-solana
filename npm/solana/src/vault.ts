@@ -254,6 +254,21 @@ function readPolicy(reader: Reader): StoredPolicy {
   const params = Array.from({length: readLength(reader)}, () => readParam(reader));
   return {sourceHash, checkProgram, rules, params};
 }
+/**
+ * The policy that the state of a vault stores (`docs/vault-abi3.md`): its source hash and check program at bytes 176
+ * to 240, its rules and values after the nonce and the figures, at byte 312, to the end of the state. Null for bytes
+ * that are no ABI 3 state.
+ */
+export function storedPolicyOf(data: Uint8Array): StoredPolicy | null {
+  try {
+    if (data.length < 320 || data[0] !== 3) return null;
+    const reader = new Reader(concat(data.subarray(176, 240), data.subarray(312)));
+    const policy = readPolicy(reader);
+    return reader.done ? policy : null;
+  } catch {
+    return null;
+  }
+}
 
 /** The type of the value that the vault stores for the rule of each index. */
 export const RULE_TYPES: readonly VaultParam['type'][] = ['amount', 'amount', 'amount', 'amount', 'count', 'addresses', 'addresses', 'expiry', 'operations'];
@@ -494,7 +509,7 @@ function sameValue(stored: VaultParam, reviewed: unknown): boolean {
  * Whether the policy that a step stores is the reviewed one: exactly the rules `rules`, by their canonical names and
  * in their order, each with its value of `params`, and no value that names no stored rule.
  */
-function policyIsReviewed(policy: StoredPolicy, rules: unknown, params: unknown): boolean {
+export function policyIsReviewed(policy: StoredPolicy, rules: unknown, params: unknown): boolean {
   if (!Array.isArray(rules) || rules.length !== policy.rules.length || !policy.rules.every((_, i) => Object.hasOwn(rules, i) && typeof rules[i] === 'string') || policy.params.length !== policy.rules.length
     || !params || typeof params !== 'object' || Array.isArray(params)) return false;
   const values = params as Record<string, unknown>;

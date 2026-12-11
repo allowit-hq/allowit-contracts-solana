@@ -102,7 +102,7 @@ export interface ApprovalReading {
 export declare function readApproval(network: string, step: OwnerStep, value: unknown, owner?: unknown): ApprovalReading;
 /**
  * The check of the network right before the wallet signs an approval that `readApproval` read: the wallet is the
- * token account of `signer` and of the approval's token, and its server on the network is the approval's. A wallet
- * that names no delegate takes only a server that the owner's account set it up with before.
+ * token account of `signer` and of the approval's token, and the delegate that it names on the network is the
+ * approval's agent and server. A wallet that names no delegate of its own takes no approval.
  */
 export declare function approvalCheck(network: string, read: ApprovalReading, signer: string, send?: Send): Promise<void>;
