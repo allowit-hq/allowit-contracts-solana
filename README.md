@@ -54,10 +54,18 @@ The request of a paid call names the seller's wallet address, as the challenge n
 address. A contract wallet's transfer pays that address's associated token account already. A Native wallet's
 request marks the purchase (`purchase`), and its payment then credits the associated token account of the address
 and not the address itself. The rail refuses, before anyone signs, a seller without that account or with an account
-that another owner holds.
+that another owner holds. The seller can still hand the account to another owner before the payment runs, so the
+payment also checks it on the ledger: after its transfer, the Associated Token Account program's `CreateIdempotent`
+of that account, which creates nothing and fails unless the seller still owns it. A payment to a seller that changed
+the owner fails and moves nothing. The facilitator's check of an `exact` payment takes this instruction between the
+transfer and the memo.
 
-A seller's offer may end (`expiresAt`). The agent signs no payment that could still settle at that time: the
-payment can settle until the last valid height of its blockhash, which the rail counts at 500 ms a block.
+A seller's offer may end (`expiresAt`). The agent signs no payment that could still settle at that time. A
+blockhash that is valid when the agent signs lives at most 150 more blocks, whatever height the server reports, and
+the rail counts them at 500 ms a block from the agent's clock. The ledger binds a blockhash to a height, not to a
+time: on blocks slower than that a Native wallet's payment can land later, and nothing in its transfer stops it. A
+contract wallet's payment carries its expiry, at which the vault program refuses it by the ledger's clock, so its
+bound is the earlier of the two.
 
 An `exact` request also names the facilitator's key, the purchase memo and the seller's settlement time. The
 server signs on the newest finalized blockhash and takes no older one, so it pays no seller that allows less than
@@ -68,9 +76,12 @@ valid height with no such transaction, the authorization failed and moved nothin
 holds the facilitator's signature of its message. A client with its own RPC reads the settlement by the signature
 that the server or its journal names, and its journal keeps that signature.
 
-An operation gets only the context of its challenge, which does not name the facilitator. The hook keeps the
-challenges that its process read, and a later run of a request goes on with the facilitator that the journal
-retains for the same purchase. A request that no journal retains needs a new challenge.
+An operation gets only the context of its challenge, which names neither the facilitator nor the end of the offer.
+The hook keeps the last 64 challenges that its process read, and a later run of a request goes on with the
+facilitator and the end of the offer that the journal retains for the same purchase. A request that no journal
+retains needs the challenge in the hook's memory, and is refused without it. Two offers with one context that the
+seller settles, with another facilitator or other terms, are refused too: the context does not say which one the
+payment is for. Of two offers with one context that the payer settles, the earlier end decides.
 
 ## The facilitator
 

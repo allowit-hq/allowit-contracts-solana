@@ -87,10 +87,20 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     /// block height of that bank. A read whose height cannot be established is an uncertain
     /// error.
     fn account_at(&self, address: &Address) -> Result<(u64, Option<Account>)>;
-    /// The signatures of every finalized transaction that names `address` and whose block time
-    /// is `since` or later, or unknown, read from a node at the finalized bank or past it. An
-    /// answer that may be incomplete is an error: the caller proves an absence with it.
-    fn history(&self, address: &Address, since: u64) -> Result<Vec<[u8; 64]>>;
+    /// The signatures of the finalized transactions that name `address` and whose block time
+    /// is `since` or later, or unknown, newest first, read from a node at the finalized bank or
+    /// past it. A read can stop at a bound of its own before `since`: it then keeps what it read
+    /// and says that the history is not complete, which proves no absence.
+    fn history(&self, address: &Address, since: u64) -> Result<History>;
+}
+
+/// What one read of an account's history gave ([`Chain::history`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct History {
+    /// The signatures that the read listed, newest first.
+    pub signatures: Vec<[u8; 64]>,
+    /// Whether they are every transaction since the time asked for.
+    pub complete: bool,
 }
 
 /// What a receipt is checked against ([`Runtime::receipt_of`]).
@@ -410,10 +420,9 @@ impl Runtime {
                 );
                 refused
             })?;
-        // The token program changes an account's owner only with the signature of its current
-        // owner. The seller owns the account now, so only the seller can hand it to someone else
-        // before the payment lands: a choice of where its own income goes, as a transfer onward
-        // after the payment would be. The transfer pays the account that the seller named.
+        // The seller can still hand the account to another owner before the payment runs. The
+        // payment checks the owner again on the ledger ([`crate::native::owner_guard`]) and
+        // fails then, so it never credits an account that the seller no longer owns.
         if owner != payee {
             return Err(Error::coded(
                 OPERATION_REFUSED,
@@ -429,10 +438,13 @@ impl Runtime {
     /// The finalized transaction that carried the message of the prepared payment `doc`,
     /// whoever paid its fee, from the finalized history of the wallet's token account since
     /// the payment's preparation: a payment moves that account, so its transaction names it.
-    /// `None` when that history holds no such transaction.
+    /// `None` when that history holds no such transaction. A history longer than the read takes
+    /// is searched as far as it was read: a transaction there is found, and its absence there is
+    /// an uncertain error, since an older row could hold it.
     fn carried(&self, doc: &PreparedDoc) -> Result<Option<Finalized>> {
         let since = doc.created_at.saturating_sub(HISTORY_CLOCK_MARGIN_SECS);
-        for signature in self.chain.history(&doc.config.token_account()?, since)? {
+        let history = self.chain.history(&doc.config.token_account()?, since)?;
+        for signature in history.signatures {
             let finalized = self.chain.transaction(&signature)?.ok_or_else(|| {
                 Error::uncertain(
                     "The ledger lists a transaction of the wallet that it does not return; the read decides nothing",
@@ -443,6 +455,11 @@ impl Runtime {
             if message_hash(message) == doc.transaction_hash {
                 return Ok(Some(finalized));
             }
+        }
+        if !history.complete {
+            return Err(Error::uncertain(
+                "The wallet's history is longer than the rail reads, and its newest part holds no transaction of the payment; the absence of a transaction is not proven",
+            ));
         }
         Ok(None)
     }

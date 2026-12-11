@@ -24,8 +24,9 @@
 //! signature of the settled transaction and the seller's challenge id.
 //!
 //! An operation gets only the context of its challenge ([`Challenge::context`]), which does not
-//! name the facilitator. The payment of an `exact` offer names it as fee payer, so the hook
-//! keeps the challenges that this process read ([`remembered`]).
+//! name the facilitator or the end of the offer. The payment of an `exact` offer names the
+//! facilitator as fee payer, and no payment is signed that could settle after the offer ends,
+//! so the hook keeps the challenges that this process read ([`remembered`]).
 //!
 //! A payment names its purchase and expires at a block height. Its memo binds the challenge and
 //! the request ID of the operation that pays it, which a retry of the operation keeps: two
@@ -828,7 +829,8 @@ pub struct Facilitated<'a> {
 }
 
 /// The message of a Native wallet's `exact` payment: `units` of the wallet's mint to the
-/// associated token account of `pay_to`, as `settlement` states it. The fee payer is a key that
+/// associated token account of `pay_to`, which fails unless `pay_to` owns that account when it
+/// runs ([`crate::native::Wallet::purchase`]), as `settlement` states it. The fee payer is a key that
 /// can sign, none of the wallet's own keys and no account of the payment; the budget is one
 /// that a proof can present. [`payment`] builds this message for a challenge; a server that
 /// holds only the request of such a payment builds the same bytes from it.
@@ -864,8 +866,8 @@ pub fn transfer(
             "The payment's network fee of {fee} lamports is above the bound of {MAX_FEE}."
         )));
     }
-    let prepared = wallet.payment(
-        &associated_token_account(pay_to, &wallet.mint),
+    let prepared = wallet.purchase(
+        pay_to,
         units,
         decimals,
         budget,
@@ -931,18 +933,58 @@ fn remember(challenge: &Challenge) {
     kept.push(challenge.clone());
 }
 
-/// The newest challenge that the hook read in this process whose operation context is
-/// `context`. An operation gets only that context, and the payment of an `exact` offer needs
-/// the challenge's facilitator and terms (see the module documentation). `None` in a process
-/// that did not read the challenge: the request that retains such a payment keeps what it needs.
-pub fn remembered(context: &allowit_core::vendor::paid_service::PaidService) -> Option<Challenge> {
-    REMEMBERED
+/// The challenge that the hook read in this process whose operation context is `context`, and
+/// that the seller still accepts. An operation gets only that context, and its payment needs
+/// what the context does not name: the facilitator and the terms of an `exact` offer, the end
+/// of every offer (see the module documentation). `Ok(None)` in a process that did not read the
+/// challenge, or whose memory of it gave way to 64 later ones: the payment of such a context
+/// needs the request that the journal retains for it.
+///
+/// Two offers with one context can differ. A payment that the seller settles binds its
+/// facilitator and its terms, which the proof of the one offer would refuse for the other, so
+/// such a context is refused. A payment that the payer settles depends on nothing beyond the
+/// context but the end of the offer: the earliest end of them decides.
+pub fn remembered(
+    context: &allowit_core::vendor::paid_service::PaidService,
+) -> Result<Option<Challenge>> {
+    remembered_at(context, unix_now()?)
+}
+
+/// [`remembered`] at the Unix time `now`.
+fn remembered_at(
+    context: &allowit_core::vendor::paid_service::PaidService,
+    now: u64,
+) -> Result<Option<Challenge>> {
+    let kept = REMEMBERED
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let read: Vec<&Challenge> = kept
         .iter()
-        .rev()
-        .find(|challenge| challenge.context() == *context)
-        .cloned()
+        .filter(|challenge| challenge.context() == *context)
+        .collect();
+    let live: Vec<&Challenge> = read
+        .iter()
+        .copied()
+        .filter(|challenge| self::live(challenge, now).is_ok())
+        .collect();
+    let Some(first) = live.first() else {
+        return match read.is_empty() {
+            true => Ok(None),
+            false => Err(Error::usage("The seller's payment offer has expired.")),
+        };
+    };
+    if context.settled_by == SettledBy::Seller {
+        if live.iter().any(|other| other != first) {
+            return Err(Error::usage(
+                "This process read more than one offer of the seller for this payment, with another facilitator, end or terms, and the payment does not say which one it pays. Nothing was signed. Request the resource again with a new request ID once the seller's offers agree.",
+            ));
+        }
+        return Ok(Some((*first).clone()));
+    }
+    Ok(live
+        .into_iter()
+        .min_by_key(|challenge| challenge.expires_at.unwrap_or(u64::MAX))
+        .cloned())
 }
 
 /// A signed `exact` payment, parsed and checked against its requirement.
@@ -1141,7 +1183,8 @@ fn read_u64(bytes: &[u8]) -> u64 {
 /// Check `wire`, a client's signed payment with the fee payer's place empty, against `accepted`,
 /// the requirement that the seller accepted: a legacy message of the compute-unit limit, the
 /// compute-unit price, one `TransferChecked` of exactly the required amount of the required mint
-/// to the recipient's associated token account, and an optional UTF-8 memo; the fee payer is the
+/// to the recipient's associated token account, an optional check that the recipient owns that
+/// account ([`crate::native::owner_guard`]), and an optional UTF-8 memo; the fee payer is the
 /// one that the requirement names and appears in no instruction; every other required signature
 /// is present and valid; the network fee is at most `max_fee` lamports.
 pub fn check_payment(wire: &[u8], accepted: &Value, max_fee: u64) -> Result<PaymentCheck> {
@@ -1212,6 +1255,12 @@ pub fn check_payment(wire: &[u8], accepted: &Value, max_fee: u64) -> Result<Paym
             "its third instruction is not a token TransferChecked",
         ));
     }
+    // After the transfer, the check that the recipient owns the credited account, then the
+    // memo; each is optional.
+    let (guard, rest) = match rest {
+        [guard, rest @ ..] if guard.program == ASSOCIATED_TOKEN_PROGRAM => (Some(guard), rest),
+        _ => (None, rest),
+    };
     let memo = match rest {
         [] => None,
         [memo]
@@ -1242,6 +1291,27 @@ pub fn check_payment(wire: &[u8], accepted: &Value, max_fee: u64) -> Result<Paym
         return Err(Error::usage(
             "The payment pays the recipient's account from itself.",
         ));
+    }
+    // The check of the recipient's account is the Associated Token Account program's
+    // `CreateIdempotent` of exactly that account for the recipient and the mint, funded by a
+    // signer of the payment other than the fee payer, which no writable account lets it pay:
+    // it creates nothing, and fails unless the recipient owns the account.
+    if let Some(guard) = guard {
+        let named = |i: usize| guard.accounts.get(i).map(|a| tx.keys[*a]);
+        let funder = guard.accounts.first().copied().unwrap_or(0);
+        if guard.data != [crate::native::OWNER_GUARD_TAG]
+            || guard.accounts.len() != 6
+            || guard.accounts[1] != transfer.accounts[2]
+            || named(2) != Some(pay_to)
+            || named(3) != Some(mint)
+            || named(4) != Some(crate::native::SYSTEM_PROGRAM)
+            || named(5) != Some(TOKEN_PROGRAM)
+            || !(1..tx.required).contains(&funder)
+        {
+            return Err(invalid(
+                "its fourth instruction is not the check of the recipient's account",
+            ));
+        }
     }
     // The transfer's accounts are distinct, and none is a program of the transaction: the source
     // is not the mint, and a multisig signer is listed once.
@@ -2097,20 +2167,57 @@ mod tests {
             "{}",
             refused.message
         );
+        // The check of the recipient's account names the server as its funder: a server that
+        // the multisig does not list signs for nothing else.
         let mut unlisted = wire.clone();
         unlisted[at - 1] -= 1;
         unlisted.remove(at + 5);
         let refused = check_payment(&unlisted, &accepted(), MAX_FEE).unwrap_err();
         assert!(
-            refused.message.contains("no instruction"),
+            refused.message.contains("signers are not exactly"),
             "{}",
             refused.message
         );
-        // A source that the runtime reserves, here the System Program, is never write-locked.
+        // The check of the recipient's account follows the transfer. It is exactly the
+        // idempotent creation of the credited account for the recipient and the mint, funded by
+        // a client signer: another instruction there, another owner or an unsigned funder is
+        // refused.
+        let guard = parse(&wire).unwrap().instructions[3].accounts.clone();
+        assert_eq!(
+            parse(&wire).unwrap().instructions[3].program,
+            ASSOCIATED_TOKEN_PROGRAM
+        );
+        let pattern: Vec<u8> = std::iter::once(6u8)
+            .chain(guard.iter().map(|i| *i as u8))
+            .chain([1u8, crate::native::OWNER_GUARD_TAG])
+            .collect();
+        let g = wire
+            .windows(pattern.len())
+            .position(|w| w == pattern.as_slice())
+            .unwrap()
+            + 1;
+        for (offset, value, what) in [
+            (7, 0u8, "Create in place of CreateIdempotent"),
+            (2, guard[3] as u8, "another owner"),
+            (0, guard[2] as u8, "an unsigned funder"),
+            (1, accounts[0] as u8, "another account"),
+        ] {
+            let mut bad = wire.clone();
+            bad[g + offset] = value;
+            let refused = check_payment(&bad, &accepted(), MAX_FEE).unwrap_err();
+            assert!(
+                refused.message.contains("check of the recipient's account"),
+                "{what}: {}",
+                refused.message
+            );
+        }
+        // A source that the runtime reserves, here the Rent sysvar, is never write-locked. (The
+        // System Program is an account of the check of the recipient's account already.)
         let source = usize::from(wire[at]);
         let key_at = header + 3 + 1 + 32 * source;
         let mut system = wire.clone();
-        system[key_at..key_at + 32].fill(0);
+        system[key_at..key_at + 32]
+            .copy_from_slice(address!("SysvarRent111111111111111111111111111111111").as_ref());
         let refused = check_payment(&system, &accepted(), MAX_FEE).unwrap_err();
         assert!(refused.message.contains("reserves"), "{}", refused.message);
         // A source that is the mint, or a program, is refused before anything else about it.
@@ -2552,10 +2659,10 @@ mod tests {
             body: &body,
         };
         let c = PaidService.challenge(DEVNET, RESOURCE, &reply).unwrap();
-        assert_eq!(remembered(&c.context()), Some(c.clone()));
+        assert_eq!(remembered(&c.context()).unwrap(), Some(c.clone()));
         let mut unread = c.context();
         unread.resource = "https://seller.example/never-read".into();
-        assert_eq!(remembered(&unread), None);
+        assert_eq!(remembered(&unread).unwrap(), None);
         // What the request of the payment names beside its transfer, and the message that a
         // server builds from the request alone: the bytes of the challenge's own payment.
         let (fee_payer, memo, within) = facilitated(&c, REQUEST).unwrap();
@@ -2594,8 +2701,82 @@ mod tests {
                 },
             )
             .unwrap();
+        // Two offers with one context that the seller settles: the payment of the one is no
+        // payment of the other, and the context does not say which one is paid.
         assert_eq!(again.context(), c.context());
-        assert_eq!(remembered(&c.context()), Some(again));
+        assert!(
+            remembered(&c.context())
+                .unwrap_err()
+                .message
+                .contains("more than one offer")
+        );
+    }
+
+    #[test]
+    fn the_memory_of_offers_answers_only_for_a_live_offer_and_its_earliest_end() {
+        let settled = |expires_at: Option<u64>, note: &str| {
+            let mut accepted = settled_accepted();
+            accepted["resource"] = json!("https://seller.example/memory");
+            accepted["extra"]["note"] = json!(note);
+            match expires_at {
+                Some(at) => accepted["extra"]["expiresAt"] = json!(at),
+                None => {
+                    accepted["extra"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("expiresAt");
+                }
+            }
+            let c = settled_requirement("https://seller.example/memory", &accepted)
+                .unwrap()
+                .unwrap();
+            remember(&c);
+            c
+        };
+        // A payment that the payer settles depends on the end of the offer alone: of two
+        // offers with one context, the earlier end decides, and an offer that ended answers
+        // for none.
+        let late = settled(Some(2_000), "late");
+        let early = settled(Some(1_500), "early");
+        let open = settled(None, "open");
+        assert_eq!(late.context(), early.context());
+        assert_eq!(late.context(), open.context());
+        assert_eq!(remembered_at(&late.context(), 1_000).unwrap(), Some(early));
+        assert_eq!(
+            remembered_at(&late.context(), 1_600).unwrap(),
+            Some(late.clone())
+        );
+        assert_eq!(remembered_at(&late.context(), 2_100).unwrap(), Some(open));
+        // An offer of a seller that settles, read again with another facilitator, is refused
+        // until the one that ended no longer answers.
+        let exact = |seed: u8, expires_at: u64| {
+            let mut accepted = accepted();
+            accepted["extra"]["feePayer"] = json!(key(seed));
+            accepted["extra"]["expiresAt"] = json!(expires_at);
+            let c = requirement(
+                "https://seller.example/rotating-memory",
+                &json!({"x402Version": 2, "resource": {"url": "https://seller.example/rotating-memory"}}),
+                &accepted,
+            )
+            .unwrap()
+            .unwrap();
+            remember(&c);
+            c
+        };
+        let first = exact(21, 1_500);
+        let second = exact(22, 3_000);
+        assert_eq!(first.context(), second.context());
+        assert!(remembered_at(&first.context(), 1_000).is_err());
+        assert_eq!(
+            remembered_at(&first.context(), 2_000).unwrap(),
+            Some(second.clone())
+        );
+        assert!(
+            remembered_at(&first.context(), 3_000)
+                .unwrap_err()
+                .message
+                .contains("expired")
+        );
     }
 
     #[test]

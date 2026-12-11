@@ -325,6 +325,48 @@ impl Wallet {
         payer: &Address,
         blockhash: Hash,
     ) -> Result<Prepared> {
+        let ixs = self.payment_ixs(destination, amount, decimals, budget, memo, payer)?;
+        Prepared::new(&ixs, payer, blockhash)
+    }
+
+    /// The payment of a purchase from the seller whose wallet address is `pay_to`: [`Self::payment`]
+    /// of `amount` to the associated token account of `pay_to`, and after the transfer the
+    /// check that `pay_to` still owns that account when the payment runs ([`owner_guard`]). The
+    /// seller can hand its account to another owner after the server read it; the payment then
+    /// fails and moves nothing, and never credits an account that the seller no longer owns.
+    /// The server's key is the check's funder. With `pay_to` as the fee payer there is no
+    /// check: the fee payer appears in no instruction, and the seller that settles its own
+    /// payment owns both.
+    #[allow(clippy::too_many_arguments)]
+    pub fn purchase(
+        &self,
+        pay_to: &Address,
+        amount: u64,
+        decimals: u8,
+        budget: Budget,
+        memo: Option<&str>,
+        payer: &Address,
+        blockhash: Hash,
+    ) -> Result<Prepared> {
+        let destination = crate::x402::associated_token_account(pay_to, &self.mint);
+        let mut ixs = self.payment_ixs(&destination, amount, decimals, budget, memo, payer)?;
+        if pay_to != payer {
+            // After the compute budget and the transfer, before the memo: the transfer keeps
+            // its place of the x402 `exact` scheme.
+            ixs.insert(3, owner_guard(pay_to, &self.mint, &self.server));
+        }
+        Prepared::new(&ixs, payer, blockhash)
+    }
+
+    fn payment_ixs(
+        &self,
+        destination: &Address,
+        amount: u64,
+        decimals: u8,
+        budget: Budget,
+        memo: Option<&str>,
+        payer: &Address,
+    ) -> Result<Vec<Instruction>> {
         self.check()?;
         // The fee payer signs too: a key that can sign, and never the agent, which holds no account.
         crate::keys::signer_identity(&payer.to_bytes())?;
@@ -370,7 +412,7 @@ impl Wallet {
                 vec![],
             ));
         }
-        Prepared::new(&ixs, payer, blockhash)
+        Ok(ixs)
     }
 
     /// Steps that the owner takes alone, in one transaction that the owner signs and pays.
@@ -556,6 +598,29 @@ fn r(address: Address) -> AccountMeta {
 fn rs(address: Address) -> AccountMeta {
     AccountMeta::new_readonly(address, true)
 }
+
+/// The check that `owner` owns its associated token account of `mint` when the transaction runs:
+/// the Associated Token Account program's `CreateIdempotent`. On an account that exists it
+/// creates nothing and fails unless the account's owner is `owner` and its mint `mint`. The
+/// funder is `funder`, a signer of the payment that the payment does not let pay for an account:
+/// the transfer before it already fails on an account that does not exist.
+pub fn owner_guard(owner: &Address, mint: &Address, funder: &Address) -> Instruction {
+    Instruction::new_with_bytes(
+        crate::x402::ASSOCIATED_TOKEN_PROGRAM,
+        &[OWNER_GUARD_TAG],
+        vec![
+            AccountMeta::new_readonly(*funder, true),
+            w(crate::x402::associated_token_account(owner, mint)),
+            r(*owner),
+            r(*mint),
+            r(SYSTEM_PROGRAM),
+            r(TOKEN_PROGRAM),
+        ],
+    )
+}
+
+/// The instruction tag of the Associated Token Account program's `CreateIdempotent`.
+pub const OWNER_GUARD_TAG: u8 = 1;
 
 fn token_ix(tag: u8, accounts: Vec<AccountMeta>, rest: &[u8]) -> Instruction {
     let mut data = Vec::with_capacity(1 + rest.len());

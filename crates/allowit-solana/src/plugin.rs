@@ -27,7 +27,7 @@ use allowit_core::{
         },
         kinds::WalletKind,
         owner,
-        paid_service::{PaidService, PaidServiceProvider, SettledBy},
+        paid_service::{Challenge, PaidService, PaidServiceProvider, SettledBy},
         plugin::{
             Deadlines, ExecutionProvider, Feature, Fixtures, GenerateContext, LinkKind,
             OwnerRuntime, RailPlugin, ServerHooks, StoreOpener, TestSupport,
@@ -717,17 +717,25 @@ fn facilitator(
     if let Some(kept) = retained(context)? {
         return Ok(Some(kept));
     }
-    let challenge = crate::x402::remembered(context).ok_or_else(|| {
-        Error::usage(
-            "The seller's challenge of this payment is not at hand: the rail reads the seller's facilitator from the challenge, in the process that reads it. Request the resource again with a new request ID.",
-        )
-    })?;
-    let (fee_payer, memo, settle_within) = crate::x402::facilitated(&challenge, request_id)?;
-    Ok(Some(Facilitator {
+    let challenge = crate::x402::remembered(context)?.ok_or_else(not_at_hand)?;
+    facilitated(&challenge, request_id).map(Some)
+}
+
+/// The facilitator that the payment of `challenge` under `request_id` names.
+fn facilitated(challenge: &Challenge, request_id: &str) -> Result<Facilitator> {
+    let (fee_payer, memo, settle_within) = crate::x402::facilitated(challenge, request_id)?;
+    Ok(Facilitator {
         fee_payer: fee_payer.to_string(),
         memo,
         settle_within,
-    }))
+    })
+}
+
+/// The refusal of a new payment whose challenge this process does not hold.
+fn not_at_hand() -> Error {
+    Error::usage(
+        "The seller's challenge of this payment is not at hand: the rail reads the seller's facilitator and the end of the offer from the challenge, in the process that reads it. Nothing was signed. Request the resource again with a new request ID.",
+    )
 }
 
 /// The rail's request of the host request `request` under `request_id`: a transfer, a deposit
@@ -894,14 +902,24 @@ impl ExecutionProvider for Execution {
             let Some(context) = &request.paid_service else {
                 return client.execute_operation(id, &recipient, units, op, request.wait);
             };
-            // A run in a process that did not read the challenge goes on with the request that
-            // the journal retains for this purchase.
-            let facilitator = facilitator(bundle, id, context, &|context| {
-                client.retained_facilitator(id, context)
-            })?;
-            // The end of the offer: only the challenge that this process read states it.
-            let expires_at =
-                crate::x402::remembered(context).and_then(|challenge| challenge.expires_at);
+            // A repeat of a request goes on with what the journal retains for this purchase:
+            // its facilitator and the end of its offer, whatever offer this process read since.
+            // A new request takes both from the challenge that this process read, and is
+            // refused without it: the context names neither.
+            let (facilitator, expires_at) = match client.retained_purchase(id, context)? {
+                Some(record) => (
+                    record.request.facilitator().cloned(),
+                    record.offer_expires_at,
+                ),
+                None => {
+                    let read = crate::x402::remembered(context)?.ok_or_else(not_at_hand)?;
+                    let facilitator = (context.settled_by == SettledBy::Seller
+                        && bundle.config.route == Route::Native)
+                        .then(|| facilitated(&read, id))
+                        .transpose()?;
+                    (facilitator, read.expires_at)
+                }
+            };
             client.pay_seller(id, context, facilitator, expires_at, request.wait)
         })
     }
@@ -1409,7 +1427,7 @@ mod tests {
         const RESOURCE: &str = "https://seller.example/rotating";
         let seller = solana_address::Address::new_from_array([8; 32]).to_string();
         // Two offers without a challenge id that differ only in the facilitator: their contexts
-        // are the same, and the newest that this process read answers for it.
+        // are the same.
         let offer = |seed: u8| {
             let facilitator = KeySigner(KEYS.derive(&[seed; 32]).unwrap());
             let accepted = json!({
@@ -1449,9 +1467,14 @@ mod tests {
         assert_eq!(again.context(), context);
         assert_ne!(first, second);
         let bundle = fixture_bundle();
-        // A new request takes the newest offer's facilitator.
-        let fresh = facilitator(&bundle, "call-0002", &context, &|_| Ok(None)).unwrap();
-        assert_eq!(fresh.unwrap().fee_payer, second);
+        // A new request does not say which of the two it pays: it is refused before anything
+        // is signed, and signs for neither facilitator.
+        let fresh = facilitator(&bundle, "call-0002", &context, &|_| Ok(None)).unwrap_err();
+        assert!(
+            fresh.message.contains("more than one offer"),
+            "{}",
+            fresh.message
+        );
         // The request that the journal retains goes on with its own.
         let retained = |_: &PaidService| Ok(Some(kept.clone()));
         let resumed = facilitator(&bundle, "call-0001", &context, &retained).unwrap();

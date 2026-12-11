@@ -455,6 +455,15 @@ pub const PAYMENT_BUDGET: Budget = Budget {
     micro_lamports_per_unit: 1,
 };
 
+/// The compute budget of a Native wallet's purchase: [`PAYMENT_BUDGET`] and the check that the
+/// seller owns the credited account ([`native::owner_guard`]), which the Associated Token Account
+/// program runs on an account that exists ([`payment::GUARD_UNITS`]). The fee is the same as a
+/// payment's: the priority fee rounds up to one lamport.
+pub const PURCHASE_BUDGET: Budget = Budget {
+    units: 60_000,
+    micro_lamports_per_unit: 1,
+};
+
 /// The compute budget of a vault payment: the vault's `Execute` with a Standard vault's rules,
 /// its `TransferChecked` by the PDA and the memo: the ledger tests run such a payment within it. The fee
 /// is the same as a Native payment's: the priority fee rounds up to one lamport.
@@ -587,13 +596,14 @@ pub fn payment_message(
         );
     };
     // A purchase names the seller's wallet address: the payment credits that address's
-    // associated token account of the wallet's mint.
+    // associated token account of the wallet's mint, and fails unless the address still owns
+    // it when the payment runs.
     let Some(facilitator) = &purchase.settled_by else {
-        return wallet.payment(
-            &crate::x402::associated_token_account(&recipient, &wallet.mint),
+        return wallet.purchase(
+            &recipient,
             request.units,
             config.decimals,
-            PAYMENT_BUDGET,
+            PURCHASE_BUDGET,
             Some(&memo(request)),
             &wallet.server,
             blockhash,
@@ -615,8 +625,8 @@ pub fn payment_message(
             "The settlement time of the payment is out of range",
         ));
     }
-    // The facilitator pays the fee of this budget. It covers the transfer and the purchase
-    // memo, as a payment's budget covers its own memo of nearly the same length.
+    // The facilitator pays the fee of this budget. It covers the transfer, the check of the
+    // seller's account and the purchase memo.
     crate::x402::transfer(
         wallet,
         &recipient,
@@ -625,7 +635,7 @@ pub fn payment_message(
         &crate::x402::Facilitated {
             fee_payer,
             memo: &facilitator.memo,
-            budget: PAYMENT_BUDGET,
+            budget: PURCHASE_BUDGET,
         },
         blockhash,
     )
@@ -1815,7 +1825,20 @@ pub(crate) mod tests {
         let to_account = payment_message(&wallet, &config, &transfer, blockhash, None).unwrap();
         let keys = |message: &Message| payment::account_keys(message.message_bytes()).unwrap();
         assert!(keys(&to_account).contains(&seller) && !keys(&to_account).contains(&account));
-        assert!(keys(&to_seller).contains(&account) && !keys(&to_seller).contains(&seller));
+        // It names the seller's address only in the check that the address owns that account
+        // when the payment runs: the Associated Token Account program's `CreateIdempotent`.
+        assert!(keys(&to_seller).contains(&account) && keys(&to_seller).contains(&seller));
+        let compiled = to_seller.message();
+        let guard = &compiled.instructions[3];
+        assert_eq!(
+            compiled.account_keys[usize::from(guard.program_id_index)],
+            crate::x402::ASSOCIATED_TOKEN_PROGRAM
+        );
+        assert_eq!(guard.data, [native::OWNER_GUARD_TAG]);
+        assert_eq!(
+            compiled.account_keys[usize::from(guard.accounts[2])],
+            seller
+        );
         // The server pays and sends it, as it does a transfer.
         assert_eq!(to_seller.signers(), [wallet.server, wallet.agent]);
         bought.validate().unwrap();

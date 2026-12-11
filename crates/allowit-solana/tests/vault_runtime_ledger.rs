@@ -341,7 +341,8 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
         heights: BTreeMap::new(),
         issued: BTreeMap::new(),
         recent_lag: 0,
-        long_history: false,
+        history_bound: None,
+        stale_histories: 0,
     })));
     if created {
         let policy: StoredPolicy = config.stored_policy().unwrap();
@@ -4771,5 +4772,26 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
         assert_eq!(refused.message, allowit_solana::packets::EXACT_NEEDS_NATIVE);
         assert_eq!(server.calls.borrow().len(), asked, "nothing was asked");
         assert_eq!(f.balance(&f.payee), PRICE);
+
+        // The vault program refuses the payment at its expiry, 60 seconds after its
+        // preparation by the ledger's clock. An offer that ends in 70 seconds is paid, though
+        // the payment's blockhash could outlive it; one that ends before the expiry is not.
+        let late = client
+            .pay_seller("call-0003", &context, None, Some(NOW + 70), Duration::ZERO)
+            .unwrap();
+        assert_eq!(late.status, Status::Confirmed, "{tier:?}");
+        assert_eq!(f.balance(&f.payee), 2 * PRICE);
+        let refused = client
+            .pay_seller("call-0004", &context, None, Some(NOW + 59), Duration::ZERO)
+            .err()
+            .unwrap();
+        assert!(
+            refused
+                .message
+                .contains("could still settle until 1800000059"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(f.balance(&f.payee), 2 * PRICE);
     }
 }

@@ -192,6 +192,15 @@ impl Seller {
     }
 }
 
+/// The owner of the token account `at` becomes `owner`, as the SPL Token program's
+/// `SetAuthority` makes it at the request of its current owner.
+pub fn hand_over(chain: &Svm, at: &Address, owner: &Address) {
+    let mut state = chain.0.lock().unwrap();
+    let mut account = state.svm.get_account(at).unwrap();
+    account.data[32..64].copy_from_slice(owner.as_ref());
+    state.svm.set_account(*at, account).unwrap();
+}
+
 /// The ledger holds the associated token account of `owner` for Devnet USDC. Returns it.
 pub fn open_account(chain: &Svm, owner: &Address) -> Address {
     let mint: Address = USDC_DEVNET.parse().unwrap();
@@ -221,6 +230,9 @@ pub struct Server<'a> {
     pub key: &'a KeySigner,
     /// The server answers no receipt and says `Failed` for every signed payment.
     pub claims_lapse: std::cell::Cell<bool>,
+    /// The block height that the server reports in every prepared payment in place of the one
+    /// it read, as a server that lies about how long the payment's blockhash lives.
+    pub reports_height: std::cell::Cell<Option<u64>>,
     pub prepared: RefCell<BTreeMap<String, Prepared>>,
     pub signed: RefCell<BTreeMap<String, Signed>>,
     /// The receipts that the server read, which it keeps as the Allowit server does.
@@ -237,6 +249,7 @@ impl<'a> Server<'a> {
             installation,
             key,
             claims_lapse: std::cell::Cell::new(false),
+            reports_height: std::cell::Cell::new(None),
             prepared: RefCell::default(),
             signed: RefCell::default(),
             receipts: RefCell::default(),
@@ -268,6 +281,9 @@ impl<'a> Server<'a> {
         }
         let mut reply = json!({"prepared": prepared, "operation": {"status": status},
             "signedOperation": signed, "receipt": receipt});
+        if let Some(height) = self.reports_height.get() {
+            reply["prepared"]["observedHeight"] = json!(height);
+        }
         if let Some(context) = self.paid.borrow().get(id) {
             reply["paidService"] = context.clone();
         }

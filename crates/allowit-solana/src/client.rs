@@ -418,6 +418,17 @@ impl Client<'_> {
                         } else {
                             Status::Prepared
                         };
+                // An authorization's status is also `failed` when its transaction finalized
+                // with an error, which can happen after the read above. Past the last valid
+                // height nothing more lands, so a read now finds that transaction or proves the
+                // lapse.
+                if lapsed && seller_settles {
+                    receipt = chain
+                        .observe(&packet)?
+                        .map(|receipt| packets::decode::<ReceiptDoc>(&receipt.0))
+                        .transpose()?;
+                    lapsed = receipt.is_none();
+                }
             } else if let Some(claimed) = &reply.receipt {
                 PACKETS.verify_receipt(&packets::receipt(claimed)?.0, &packet.0)?;
                 receipt = Some(claimed.clone());
@@ -582,9 +593,20 @@ impl Client<'_> {
         context: &PaidService,
     ) -> Result<Option<Facilitator>> {
         Ok(self
-            .retained(None, request_id)?
-            .filter(|record| record.paid_service.as_ref() == Some(context))
+            .retained_purchase(request_id, context)?
             .and_then(|record| record.request.facilitator().cloned()))
+    }
+
+    /// The retained request of `request_id`, when it pays the challenge of `context`: its
+    /// facilitator and the end of its offer are what a later run of the request continues with.
+    pub fn retained_purchase(
+        &self,
+        request_id: &str,
+        context: &PaidService,
+    ) -> Result<Option<Record>> {
+        Ok(self
+            .retained(None, request_id)?
+            .filter(|record| record.paid_service.as_ref() == Some(context)))
     }
 
     /// Take `request` from the agent's intent to its outcome. `paid` is what it buys, when it
@@ -676,19 +698,27 @@ impl Client<'_> {
     }
 }
 
-/// The seller takes the payment of its offer until `expires_at`. A payment can land until the
-/// last valid height of its blockhash, which blocks at [`crate::x402::BLOCK_MILLIS`] reach from
-/// the height that the server read for it: a payment that could land at `expires_at` or later
-/// is not signed, since the seller could refuse its proof after the money moved.
+/// The seller takes the payment of its offer until `expires_at`. A payment that could land at
+/// `expires_at` or later is not signed, since the seller could refuse its proof after the money
+/// moved.
+///
+/// A payment lands at the latest at the last valid height of its blockhash. The server's word on
+/// that height is no bound: a blockhash that is valid now is valid for at most
+/// [`crate::x402::MAX_VALID_BLOCKS`] more blocks, whatever the server reports, and the bound
+/// counts them at [`crate::x402::BLOCK_MILLIS`] from the agent's own clock. The ledger binds the
+/// blockhash to a height, not to a time: blocks that come more slowly than that reach the height
+/// later, and nothing in a Native wallet's transfer stops it then. A vault payment also carries
+/// its expiry, at which the vault program refuses it by the ledger's clock: it lands before it.
 fn within_offer(doc: &PreparedDoc, expires_at: u64, now: u64) -> Result<()> {
-    let blocks = doc
-        .last_valid_block_height
-        .saturating_sub(doc.observed_height);
-    let lands_by = now.saturating_add(
-        blocks
+    let by_blockhash = now.saturating_add(
+        crate::x402::MAX_VALID_BLOCKS
             .saturating_mul(crate::x402::BLOCK_MILLIS)
             .div_ceil(1000),
     );
+    let lands_by = match &doc.vault {
+        Some(binding) => by_blockhash.min(binding.expires_at.saturating_sub(1)),
+        None => by_blockhash,
+    };
     if lands_by >= expires_at {
         return Err(Error::usage(format!(
             "The seller's offer ends at {expires_at}, and this payment could still settle until {lands_by}: the seller could refuse it after the money moved. Nothing was signed. Request the resource again for a new offer."

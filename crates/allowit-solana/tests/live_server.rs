@@ -339,7 +339,7 @@ fn the_ledger_reads_parse_what_a_real_devnet_node_answers() {
     assert_eq!(ledger.transaction(&[7; 64]).unwrap(), None);
 
     // The mint's recent finalized history, and one of its transactions read back whole.
-    let history = ledger.history(&mint, now - 120).unwrap();
+    let history = ledger.history(&mint, now - 120).unwrap().signatures;
     if let Some(signature) = history.first() {
         let finalized = ledger
             .transaction(signature)

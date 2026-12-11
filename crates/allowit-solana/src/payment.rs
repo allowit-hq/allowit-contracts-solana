@@ -36,6 +36,11 @@ pub fn memo_units(len: usize) -> u32 {
     1_500u32.saturating_add(370u32.saturating_mul(u32::try_from(len).unwrap_or(u32::MAX)))
 }
 
+/// The compute units of the check that a seller owns its associated token account
+/// ([`crate::native::owner_guard`]), with room: the Associated Token Account program derives the
+/// account's address and reads it.
+pub const GUARD_UNITS: u32 = 15_000;
+
 /// The least compute-unit limit of a payment with a memo of `memo_len` bytes. A lower limit
 /// fails on the ledger after the fee is paid.
 pub fn min_units(memo_len: usize) -> u32 {

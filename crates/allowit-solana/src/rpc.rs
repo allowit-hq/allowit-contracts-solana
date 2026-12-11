@@ -10,7 +10,7 @@ use crate::owner::{
     Account, BLOCKHASH_LIFE_BLOCKS, Journal, Ledger, Observation, Recent, Retained, Status,
 };
 use crate::payment::{Finalized, Receipts, TokenBalance};
-use crate::runtime::{Bank, Chain, Program};
+use crate::runtime::{Bank, Chain, History, Program};
 use crate::vault::UPGRADEABLE_LOADER;
 use allowit_core::{
     client::store::Store,
@@ -486,8 +486,9 @@ impl Chain for Rpc {
 
     /// Pages of `getSignaturesForAddress`, newest first, from a node that has finalized the slot
     /// of the bank read just before. The read ends at the first row older than `since`, or at a
-    /// short page; more pages than `HISTORY_PAGES` are an error, not a partial answer.
-    fn history(&self, address: &Address, since: u64) -> Result<Vec<[u8; 64]>> {
+    /// short page: the history is complete. After `HISTORY_PAGES` full pages it ends with the
+    /// rows read so far, and the history is not complete.
+    fn history(&self, address: &Address, since: u64) -> Result<History> {
         let bad = || malformed("getSignaturesForAddress");
         let slot = self.call("getEpochInfo", json!([{"commitment":"finalized"}]))?["absoluteSlot"]
             .as_u64()
@@ -508,7 +509,10 @@ impl Chain for Rpc {
             for row in rows {
                 let text = row["signature"].as_str().ok_or_else(bad)?;
                 if row["blockTime"].as_u64().is_some_and(|time| time < since) {
-                    return Ok(found);
+                    return Ok(History {
+                        signatures: found,
+                        complete: true,
+                    });
                 }
                 let signature: [u8; 64] = Some(text)
                     .filter(|text| text.len() <= 88)
@@ -519,12 +523,16 @@ impl Chain for Rpc {
                 before = Some(text.into());
             }
             if rows.len() < HISTORY_PAGE {
-                return Ok(found);
+                return Ok(History {
+                    signatures: found,
+                    complete: true,
+                });
             }
         }
-        Err(Error::uncertain(
-            "The wallet's history is longer than the rail reads; the absence of a transaction is not proven",
-        ))
+        Ok(History {
+            signatures: found,
+            complete: false,
+        })
     }
 }
 
@@ -977,20 +985,27 @@ mod tests {
         // The read ends at the first row older than the floor; a row without a time is kept.
         assert_eq!(
             ledger.history(&address, 1_000).unwrap(),
-            vec![[1u8; 64], [2u8; 64]]
+            History {
+                signatures: vec![[1u8; 64], [2u8; 64]],
+                complete: true,
+            }
         );
         let asked = node.asked.lock().unwrap()[1].1.clone();
         assert_eq!(asked[0], address.to_string());
         assert_eq!(asked[1]["minContextSlot"], 320);
         assert_eq!(asked[1]["commitment"], "finalized");
         drop(asked);
-        // Full pages without an end are not an absence.
+        // Full pages without an end are not the whole history: the rows read are kept, and
+        // the history is not complete.
         let full: Vec<Value> = (0..HISTORY_PAGE).map(|_| row(1, json!(2_000))).collect();
         let (ledger, node) = rpc(vec![
             epoch.clone(),
             ("getSignaturesForAddress", json!(full)),
         ]);
-        assert!(ledger.history(&address, 1_000).is_err());
+        let partial = ledger.history(&address, 1_000).unwrap();
+        assert!(!partial.complete);
+        assert_eq!(partial.signatures.len(), HISTORY_PAGE * HISTORY_PAGES);
+        assert_eq!(partial.signatures[0], [1u8; 64]);
         assert_eq!(node.asked.lock().unwrap().len(), 1 + HISTORY_PAGES);
         assert!(node.asked.lock().unwrap()[2].1[1]["before"].is_string());
         for bad in [

@@ -89,8 +89,11 @@ pub struct State {
     pub issued: BTreeMap<[u8; 32], u64>,
     /// How many blocks the bank that gives a blockhash is behind the bank that `bank` reads.
     pub recent_lag: u64,
-    /// The history of every account is longer than the rail reads: each read is refused.
-    pub long_history: bool,
+    /// The history of every account is longer than the rail reads: a read lists at most this
+    /// many of its newest rows, and says that it is not complete when there are more.
+    pub history_bound: Option<usize>,
+    /// The next reads of a history that list nothing, as reads before a transaction finalized.
+    pub stale_histories: usize,
 }
 impl State {
     /// The answer of a read of a transaction: the stated error of a ledger that cannot be read.
@@ -286,18 +289,28 @@ impl Chain for Svm {
         let height = self.0.lock().unwrap().height;
         Ok((height, Ledger::account(self, address)?))
     }
-    fn history(&self, address: &Address, _: u64) -> Result<Vec<[u8; 64]>> {
-        let state = self.0.lock().unwrap();
-        if state.long_history {
-            return Err(Error::uncertain(
-                "The wallet's history is longer than the rail reads; the absence of a transaction is not proven",
-            ));
+    fn history(&self, address: &Address, _: u64) -> Result<allowit_solana::runtime::History> {
+        let mut state = self.0.lock().unwrap();
+        if state.stale_histories > 0 {
+            state.stale_histories -= 1;
+            return Ok(allowit_solana::runtime::History {
+                signatures: Vec::new(),
+                complete: true,
+            });
         }
-        Ok(state
+        let mut signatures: Vec<[u8; 64]> = state
             .named
             .get(address)
             .map(|ids| ids.iter().rev().copied().collect())
-            .unwrap_or_default())
+            .unwrap_or_default();
+        let complete = state
+            .history_bound
+            .is_none_or(|bound| signatures.len() <= bound);
+        signatures.truncate(state.history_bound.unwrap_or(usize::MAX));
+        Ok(allowit_solana::runtime::History {
+            signatures,
+            complete,
+        })
     }
 }
 
@@ -361,7 +374,8 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
         heights: BTreeMap::new(),
         issued: BTreeMap::new(),
         recent_lag: 0,
-        long_history: false,
+        history_bound: None,
+        stale_histories: 0,
     })));
     let setup = Request::Setup {
         allowance,
