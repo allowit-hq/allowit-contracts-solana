@@ -228,6 +228,13 @@ test('a Native wallet takes an approval only for the server of the delegate that
   assert.match(added.message, /A refill approves the amount of your request, 1\.5 USDC, and replaces what the wallet could still spend/);
   // A pause approves nothing: the wallet keeps naming B, and a refill is held to B.
   assert.equal(await run(step(0n, v.server, 'pause'), entry.reads, {action: 'pause', amount: undefined}), intent.owner);
+  // A pause that bundles a return is refused, and the refusal names the return as well as the pause.
+  const home = associatedTokenAccount(intent.owner, roles.mint);
+  const bundled = messageBytes(ownerStepsMessage(roles, [{kind: 'approve', allowance: 0n, decimals: 6}, {kind: 'recover', to: home, amount: 5_000_000n, decimals: 6}],
+    'allowit:owner:pause', v.blockhash));
+  const both = await refusal(() => run({action: 'pause', payload: base64(bundled), hash: messageHash(bundled), expiresAt: now + 240}, entry.reads, {action: 'pause', amount: undefined}));
+  assert.equal(both.code, 'owner_step_differs');
+  assert.match(both.message, /^The step does this: Stop the wallet .* Move 5 USDC from the wallet .* to the token account .*\. You asked to pause the wallet of this policy\.$/);
   const toA = await refusal(() => run(step(1_500_000n, earlier), withAccount(withA, intent.wallet, data => {data.writeBigUInt64LE(0n, 121); return data;})));
   assert.equal(toA.code, 'wallet_mismatch');
   assert.match(toA.message, /server of this wallet on the network differs/);
@@ -336,18 +343,26 @@ test('the approval of a Native policy is compared with the reviewed policy of th
   assert.deepEqual([read.wallet, read.agent, read.server], [v.tokenAccount, v.agent, v.server]);
   const differs = (more, word, owner) => assert.throws(() => readApproval(network, step, {...intent, ...more}, owner),
     error => error instanceof OwnerStepRefused && error.code === 'owner_step_differs' && word.test(error.message));
-  differs({reviewed: {...intent.reviewed, params: {payment_limit: {Int: '1000001'}}}}, /another policy source, other values/);
-  differs({reviewed: {...intent.reviewed, source: `${source} `}}, /another policy source, other values/);
+  differs({reviewed: {...intent.reviewed, params: {payment_limit: {Int: '1000001'}}}}, /^The approval names other values than the ones that you reviewed\. You asked/);
+  differs({reviewed: {...intent.reviewed, source: `${source} `}}, /^The approval names another policy source than the one that you reviewed\. You asked/);
   differs({agent: v.recipient}, /not the wallet of your account and this policy/);
   differs({walletKind: 'simple'}, /Only the creation of a Native wallet and a change of its values take one/);
   differs({action: 'pause'}, /Only the creation of a Native wallet and a change of its values take one/);
   differs({wallet: v.delegate}, /not the wallet of your account and this policy/);
   differs({}, /another account than the signed-in owner/, v.agent);
   // The reviewed rules and tier are the owner's too: an approval of another list of rules, or of a policy with a tier,
-  // is refused, and one of the reviewed list holds.
-  differs({reviewed: {...intent.reviewed, rules: ['daily_volume_limit']}}, /another policy source, other values/);
-  differs({reviewed: {...intent.reviewed, rules: []}}, /another policy source, other values/);
-  differs({reviewed: {...intent.reviewed, tier: 'verified'}}, /another policy source, other values/);
+  // is refused, and one of the reviewed list holds. The refusal names that cause, not a field that is the same.
+  differs({reviewed: {...intent.reviewed, rules: ['daily_volume_limit']}}, /^The approval names the rules payment_limit, which are not the rules of the policy that you reviewed \(daily_volume_limit\)\. You asked/);
+  differs({reviewed: {...intent.reviewed, rules: []}}, /^The approval names the rules payment_limit, which are not the rules of the policy that you reviewed \(no rules\)\./);
+  differs({reviewed: {...intent.reviewed, tier: 'verified'}}, /^The policy that you reviewed has the tier "verified"\. A Native wallet has no tier/);
+  differs({reviewed: {...intent.reviewed, rules: ['payment_limit'], tier: 'verified'}}, /has the tier "verified"/);
+  // An approval of another token, or one whose fee is above the rail's ceiling, names that cause too.
+  const approvalOf = more => approvalStep(`Allowit: I approve this policy source for my wallet.\n${JSON.stringify({...fields, ...more})}`);
+  const otherMint = v.recipient;
+  assert.throws(() => readApproval(network, approvalOf({mint: otherMint}), intent),
+    error => error.code === 'owner_step_differs' && error.message.startsWith(`The approval names the token ${otherMint}, which is not the token`));
+  assert.throws(() => readApproval(network, approvalOf({maxFeeLamports: 10 ** 12}), intent),
+    error => error.code === 'owner_step_differs' && /a fee above the rail's ceiling/.test(error.message));
   assert.equal(readApproval(network, step, {...intent, reviewed: {...intent.reviewed, rules: ['payment_limit'], tier: null}}).wallet, v.tokenAccount);
   assert.deepEqual(ownerIntentOf({...intent, reviewed: {...intent.reviewed, rules: ['payment_limit']}}).reviewed.rules, ['payment_limit']);
   assert.throws(() => readApproval(network, approvalStep('Send all funds'), intent), /no policy approval of this network/);
@@ -402,6 +417,58 @@ test('a deposit and a resume are for the policy that the wallet holds on the net
   const values = honest('custom create_wallet values');
   await mismatch(values, withAccount(values.reads, state({intent: {wallet: readStep(network, stepMessage(values.step), ownerIntentOf(values.intent)).wallet}}), data => {data[176] ^= 1; return data;}),
     /runs another policy than the one that was reviewed/);
+});
+
+test('a step is named as the runtime names it: a Native setup set_up_wallet, and a vault\'s creation create_wallet', async () => {
+  for (const kind of ['simple', 'standard', 'custom']) {
+    const created = honest(`${kind} create_wallet`);
+    const error = await refusal(() => ownerStepCheck(network, {...created.step, action: 'set_up_wallet'}, {intent: created.intent}, ledger(created.reads), now));
+    assert.equal(error.code, 'owner_step_differs', `${kind}: ${error.message}`);
+    assert.match(error.message, /^The step is named set_up_wallet\. You asked to create the /, kind);
+  }
+  const absent = {getAccountInfo: {context: {slot: 10}, value: null}, getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 2_039_280 : 2_260_000,
+    getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 100}}};
+  const asset = {symbol: 'USDC', issuer: v.mint};
+  const prepared = await prepareSetup({network, owner: v.owner, agent: v.agent, server: v.server, amount: '5', asset, fetch: node(absent), now: () => now * 1000});
+  const intent = {action: 'create_wallet', owner: v.owner, walletKind: 'native', reviewed: {source: 'pub fn execute() {}', params: {}, asset}, agent: v.agent, amount: '5'};
+  assert.equal(await ownerStepCheck(network, prepared.step, {intent}, node(absent), now), v.owner);
+  const named = await refusal(() => ownerStepCheck(network, {...prepared.step, action: 'create_wallet'}, {intent}, node(absent), now));
+  assert.match(named.message, /^The step is named create_wallet\. You asked to create the Native wallet/);
+});
+
+test('a deposit and a resume are checked on one read of the wallet: its policy, its version and its pause together', async () => {
+  // A node whose state of the wallet changes after its first answer: `later` changes the state of every later read.
+  const changing = (entry, first, later) => {
+    let reads = 0;
+    const firstReads = withAccount(entry.reads, entry.intent.wallet, first), laterReads = withAccount(entry.reads, entry.intent.wallet, later);
+    const send = async (url, init) => {
+      const body = JSON.parse(init.body);
+      const own = body.method === 'getAccountInfo' && body.params[0] === entry.intent.wallet;
+      if (own) reads++;
+      return ledger(own && reads > 1 ? laterReads : firstReads)(url, init);
+    };
+    return {send, reads: () => reads};
+  };
+  for (const kind of ['simple', 'standard', 'custom']) {
+    // The first read holds the reviewed policy at an older version; a later read holds another policy at the version
+    // that the resume is for. Neither state alone takes the step, so it is refused.
+    const resume = honest(`${kind} resume`);
+    const node1 = changing(resume, data => {data.writeUInt32LE(data.readUInt32LE(4) - 1, 4); return data;}, data => {data[176] ^= 1; return data;});
+    const error = await refusal(() => ownerStepCheck(network, resume.step, {intent: resume.intent}, node1.send, now));
+    assert.equal(error.code, 'wallet_mismatch', `${kind}: ${error.message}`);
+    assert.match(error.message, /prepared for another state of the wallet/, kind);
+    // The honest steps read the wallet's state once.
+    for (const action of ['fund', 'resume']) {
+      const entry = honest(`${kind} ${action}`), once = changing(entry, data => data, data => {data[176] ^= 1; return data;});
+      assert.equal(await ownerStepCheck(network, entry.step, {intent: entry.intent}, once.send, now), fixture.owner, `${kind} ${action}`);
+      assert.equal(once.reads(), 1, `${kind} ${action}`);
+    }
+  }
+  // A deposit whose first read is of another agent and whose later reads are honest is refused on the first read.
+  const fund = honest('standard fund');
+  const moved = changing(fund, data => {data.set(address(v.recipient), 40); return data;}, data => data);
+  const error = await refusal(() => ownerStepCheck(network, fund.step, {intent: fund.intent}, moved.send, now));
+  assert.equal(error.code, 'wallet_mismatch', error.message);
 });
 
 test('a staged part of a change of values is named stage_params, and the change itself update_params', async () => {

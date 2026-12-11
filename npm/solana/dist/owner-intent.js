@@ -1,7 +1,7 @@
 import { base58, hex, readU32, readU64, sha256, unbase64, utf8 } from './bytes.js';
 import { customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram } from './custom.js';
 import { canSign, readMessage } from './message.js';
-import { APPROVE_POLICY, SET_UP_WALLET, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, delegateIsSetUp, messageHash, ownerStepsOf, plainDecimal, policyApproval, sameFound, setupFound, setupOf, units, walletAddressOf, walletOnChain } from './native-wallet.js';
+import { APPROVE_POLICY, SET_UP_WALLET, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, canonical, delegateIsSetUp, messageHash, ownerStepsOf, plainDecimal, policyApproval, sameFound, setupFound, setupOf, units, walletAddressOf, walletOnChain } from './native-wallet.js';
 import { assets, canonicalNetwork } from './networks.js';
 import { translate } from './policy-translator.js';
 import { account } from './rpc.js';
@@ -156,10 +156,14 @@ export function stepLines(network, reading) {
         case 'custom': return describeCustomStep(reading.custom, network);
     }
 }
-/** The first sentence of a refusal: what the step does, as `The step …`. */
+/**
+ * The first sentence of a refusal: what the step does, as `The step …`. A Native step can bundle several operations:
+ * the refusal names each of them, so that the one that does not fit the request is never left out. A vault's step is
+ * one operation, and its first line says what it is.
+ */
 function does(network, reading) {
-    const [first] = stepLines(network, reading);
-    return `The step does this: ${first}`;
+    const lines = stepLines(network, reading);
+    return `The step does this: ${(reading.kind === 'native' ? lines : lines.slice(0, 1)).join(' ')}`;
 }
 /** The plain value that `vaultStepHolds` compares a stored value with, of a reviewed value as Core states it. */
 function statedValue(type, value) {
@@ -181,7 +185,7 @@ async function vaultOnChain(network, wallet, send) {
         return null;
     const at = (offset) => base58(state.data.subarray(offset, offset + 32));
     return { program: state.owner, kind: state.data[2], paused: state.data[3] === 1, version: readU32(state.data, 4), owner: at(8), agent: at(40), server: at(72), mint: at(104),
-        data: state.data };
+        data: state.data, state };
 }
 const sourceHash = (intent) => hex(sha256(utf8(intent.reviewed.source)));
 const mismatch = (message) => new OwnerStepRefused(message, 'wallet_mismatch');
@@ -389,7 +393,9 @@ async function compare(id, step, tx, intent, send, now) {
         }
         if (!vaultStepHolds(facts, one.kind, installation, expected))
             throw differs(one.kind === 'update_params' ? 'The step writes values to the wallet: its set of values is not the values that you reviewed.' : does(id, reading));
-        const refusal = await vaultStepRefusal(id, facts, installation, send, kind);
+        // The state of the wallet is read once: its version, its pause and its roles are checked on the read whose policy
+        // is compared below, so that no step passes with the policy of one state and the version of another.
+        const refusal = await vaultStepRefusal(id, facts, installation, send, kind, held.state);
         if (refusal)
             throw mismatch(refusal);
         // A deposit and a resume let the wallet pay under the policy that it holds: that policy is the one that the owner
@@ -485,15 +491,18 @@ async function translated(intent, send) {
 }
 /** The labels that the rail's runtime and a server give the steps of each request of the owner. */
 const LABELS = {
-    create_wallet: ['create_wallet', SET_UP_WALLET], fund: ['fund'], update_params: ['update_params'], pause: ['pause'], resume: ['resume'],
+    create_wallet: ['create_wallet'], fund: ['fund'], update_params: ['update_params'], pause: ['pause'], resume: ['resume'],
     return: ['return', 'withdraw'], close: ['close'], extend: ['extend'],
 };
 /**
- * The labels of the step `reading` under the request of `intent`. Under a change of values, the transaction that
+ * The labels of the step `reading` under the request of `intent`. The setup of a Native wallet is `set_up_wallet`,
+ * and only that setup is: a vault's creation is `create_wallet`. Under a change of values, the transaction that
  * stages a part of a Custom wallet's values is `stage_params` and changes nothing that a payment reads; every other
  * transaction is `update_params`, the one that completes the change. A host stops preparing steps after it.
  */
 function labelsOf(intent, reading) {
+    if (reading?.kind === 'setup')
+        return [SET_UP_WALLET];
     if (intent.action === 'update_params' && reading?.kind === 'custom' && reading.custom.step.kind === 'stage_values')
         return ['stage_params'];
     return LABELS[intent.action];
@@ -562,8 +571,29 @@ export function readApproval(network, step, value, owner) {
         throw differs(`The approval is for the wallet ${approval.wallet}, which is not the wallet of your account and this policy.`);
     const server = approval.fields.server;
     if (typeof server !== 'string' || !approvalHolds(approval, wallet, intent.reviewed, { wallet, agent: intent.agent, server }))
-        throw differs('The approval names another policy source, other values, another token or another agent than the ones that you reviewed.');
+        throw differs(approvalDifference(approval, intent, token.id));
     return { message, approval, wallet, agent: intent.agent, server };
+}
+/**
+ * What an approval that `approvalHolds` refused differs in from the reviewed policy, in the owner's words. It names
+ * the first field that differs; `approvalHolds` stays the one check of the approval.
+ */
+function approvalDifference(approval, intent, mint) {
+    const f = approval.fields, { reviewed } = intent;
+    const names = (rules) => Array.isArray(rules) && rules.every(rule => typeof rule === 'string') ? rules.join(', ') || 'no rules' : canonical(rules);
+    if (reviewed.tier !== undefined && reviewed.tier !== null)
+        return `The policy that you reviewed has the tier ${canonical(reviewed.tier)}. A Native wallet has no tier, so no approval of its policy is the policy that you reviewed.`;
+    if (reviewed.rules !== undefined && canonical(f.rules) !== canonical(reviewed.rules))
+        return `The approval names the rules ${names(f.rules)}, which are not the rules of the policy that you reviewed (${names(reviewed.rules)}).`;
+    if (f.source !== reviewed.source || f.sourceHash !== sourceHash(intent))
+        return 'The approval names another policy source than the one that you reviewed.';
+    if (canonical(f.params) !== canonical(reviewed.params) || f.paramsHash !== hex(sha256(utf8(canonical(reviewed.params)))))
+        return 'The approval names other values than the ones that you reviewed.';
+    if (f.mint !== mint)
+        return `The approval names the token ${String(f.mint)}, which is not the token of the policy that you reviewed.`;
+    if (f.agent !== intent.agent)
+        return `The approval names the agent ${String(f.agent)}, which is not the agent key of this policy.`;
+    return 'The approval holds a field or a value that no approval of this wallet holds: another route, a fee above the rail\'s ceiling, the server as its agent, or a field that the wallet does not sign.';
 }
 /**
  * The check of the network right before the wallet signs an approval that `readApproval` read: the wallet is the

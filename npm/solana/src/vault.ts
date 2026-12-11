@@ -13,7 +13,7 @@ import {ed25519} from '@noble/curves/ed25519';
 import {Reader, base58, concat, equal, hex, sha256, u32, u64, utf8} from './bytes.js';
 import {address, compile, instructionsOf, messageBytes, type AccountMeta, type Instruction, type Message} from './message.js';
 import {DEVNET, assets, canonicalNetwork} from './networks.js';
-import {account, type Send} from './rpc.js';
+import {account, type Account, type Send} from './rpc.js';
 import {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} from './native-wallet.js';
 
 export const ASSOCIATED_TOKEN_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
@@ -578,10 +578,13 @@ export function vaultStepHolds(facts: VaultStepFacts, action: string, installati
  * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
  * installation's, which the owner reads, unless the step is the update that writes them. A Simple vault takes no
  * rules, and the vault is of the reviewed `kind` when the host states one. A creation needs no state and is not checked. An unreadable node throws: nothing is signed then.
+ * A caller that compares more of the state, such as the policy that it holds, passes the state that it read as `read`:
+ * every check of the step is then made on that one read, never on two states of the wallet.
  */
-export async function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {agent: string; server: string}, send?: Send, kind?: unknown): Promise<string | null> {
+export async function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {agent: string; server: string}, send?: Send, kind?: unknown,
+  read?: Account | null): Promise<string | null> {
   if (facts.step.kind === 'create_wallet') return null;
-  const state = await account(network, facts.wallet, send);
+  const state = read === undefined ? await account(network, facts.wallet, send) : read;
   // The state's fixed head: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
   if (!state || state.owner !== facts.program || state.data.length < 136 || state.data[0] !== 3) return 'This wallet does not exist on the network.';
   const at = (offset: number) => base58(state.data.subarray(offset, offset + 32));

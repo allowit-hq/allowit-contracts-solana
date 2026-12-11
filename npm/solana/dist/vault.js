@@ -545,11 +545,13 @@ export function vaultStepHolds(facts, action, installation, expected) {
  * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
  * installation's, which the owner reads, unless the step is the update that writes them. A Simple vault takes no
  * rules, and the vault is of the reviewed `kind` when the host states one. A creation needs no state and is not checked. An unreadable node throws: nothing is signed then.
+ * A caller that compares more of the state, such as the policy that it holds, passes the state that it read as `read`:
+ * every check of the step is then made on that one read, never on two states of the wallet.
  */
-export async function vaultStepRefusal(network, facts, installation, send, kind) {
+export async function vaultStepRefusal(network, facts, installation, send, kind, read) {
     if (facts.step.kind === 'create_wallet')
         return null;
-    const state = await account(network, facts.wallet, send);
+    const state = read === undefined ? await account(network, facts.wallet, send) : read;
     // The state's fixed head: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
     if (!state || state.owner !== facts.program || state.data.length < 136 || state.data[0] !== 3)
         return 'This wallet does not exist on the network.';
