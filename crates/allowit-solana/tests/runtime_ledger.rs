@@ -473,8 +473,9 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
             .is_err(),
         "a stopped wallet takes no request"
     );
-    // A refill approves the wallet's own delegate again: it resumes the wallet with exactly
-    // that allowance, and a second refill adds to what is left.
+    // The stop approved nothing to the wallet's own delegate: the wallet still names it, and
+    // with it its server. A refill approves that delegate the amount of the request: it resumes
+    // the wallet with exactly that allowance, and a second refill replaces what is left.
     assert!(
         f.runtime
             .prepare_owner(&i, OwnerAction::SetPause { paused: false }, 5_000, NOW)
@@ -491,6 +492,20 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
         u64::from_le_bytes(data[121..129].try_into().unwrap())
     };
     assert_eq!(allowance(&f), 0);
+    {
+        let state = f.chain.0.lock().unwrap();
+        let data = state
+            .svm
+            .get_account(&f.wallet.token_account())
+            .unwrap()
+            .data;
+        assert_eq!(
+            data[72..76],
+            [1, 0, 0, 0],
+            "the stopped wallet names its delegate"
+        );
+        assert_eq!(data[76..108], f.wallet.delegate().to_bytes());
+    }
     assert_eq!(
         run(
             OwnerAction::Fund {
@@ -513,7 +528,7 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
         .unwrap(),
         Status::Confirmed
     );
-    assert_eq!(allowance(&f), 5 * TOKEN);
+    assert_eq!(allowance(&f), 2 * TOKEN);
     assert!(
         f.runtime
             .prepare_owner(&i, OwnerAction::Fund { units: 0 }, 5_000, NOW)
