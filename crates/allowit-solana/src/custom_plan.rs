@@ -153,18 +153,61 @@ fn readable_key(key: &str) -> bool {
 }
 
 /// The first key of a read by a text in `part` that is no readable key: `ctx.params["KEY"]`, or
-/// any other value indexed by a text, such as `(ctx).params["KEY"]` or a name that holds the
-/// params. Only a map is indexed by a text, and no map of a policy holds such a key, so the
-/// read stops wherever it runs. The tokens are read, not the syntax, so a read inside any macro
-/// counts, whatever the macro's own syntax; parentheses and a block around the text are taken
-/// away. A text is the same key in every scope; a key named by a constant is checked where the
-/// translator resolves it.
+/// any other value indexed by a text, such as `(ctx).params["KEY"]`, `{ &ctx.params }["KEY"]`
+/// or a name that holds the params, and a call of `param` or `index` with such a text, such as
+/// `allowit::param(ctx, "KEY")` or `ctx.params.index("KEY")`. Only a map is indexed by a text,
+/// and no map of a policy holds such a key, so the read stops wherever it runs. The tokens are
+/// read, not the syntax, so a read inside any macro counts, whatever the macro's own syntax;
+/// parentheses and a block around the text are taken away. A text is the same key in every
+/// scope; a key named by a constant is checked where the translator resolves it.
 fn unreadable_text_key(part: &str) -> Option<String> {
     use proc_macro2::{Delimiter, TokenStream, TokenTree};
     use syn::ext::IdentExt;
+    /// The unreadable text among the arguments `args` of a call, if any.
+    fn text_argument(args: TokenStream) -> Option<String> {
+        let args =
+            syn::parse::Parser::parse2(Punctuated::<Expr, Token![,]>::parse_terminated, args)
+                .ok()?;
+        args.into_iter().find_map(|arg| match unparenthesized(arg) {
+            Expr::Lit(syn::ExprLit {
+                lit: Lit::Str(text),
+                ..
+            }) if !readable_key(&text.value()) => Some(text.value()),
+            _ => None,
+        })
+    }
     fn scan(stream: TokenStream) -> Option<String> {
         let tokens: Vec<TokenTree> = stream.into_iter().collect();
         for (at, token) in tokens.iter().enumerate() {
+            // A call of `param` or `index`, with or without a turbofish: its arguments.
+            if let TokenTree::Ident(ident) = token
+                && matches!(ident.unraw().to_string().as_str(), "param" | "index")
+            {
+                let mut next = at + 1;
+                let punct = |at: usize, sign: char| matches!(tokens.get(at), Some(TokenTree::Punct(punct)) if punct.as_char() == sign);
+                if punct(next, ':') && punct(next + 1, ':') && punct(next + 2, '<') {
+                    let mut depth = 0usize;
+                    next += 2;
+                    while next < tokens.len() {
+                        if punct(next, '<') {
+                            depth += 1;
+                        } else if punct(next, '>') {
+                            depth -= 1;
+                            if depth == 0 {
+                                next += 1;
+                                break;
+                            }
+                        }
+                        next += 1;
+                    }
+                }
+                if let Some(TokenTree::Group(args)) = tokens.get(next)
+                    && args.delimiter() == Delimiter::Parenthesis
+                    && let Some(key) = text_argument(args.stream())
+                {
+                    return Some(key);
+                }
+            }
             let TokenTree::Group(group) = token else {
                 continue;
             };
@@ -172,9 +215,9 @@ fn unreadable_text_key(part: &str) -> Option<String> {
                 return Some(key);
             }
             // An index: brackets after the end of an expression, which is a name, a group in
-            // parentheses or brackets, or `?`. Brackets after anything else, such as a keyword,
-            // an operator or a macro's `!`, are a list of their own, and the brackets of an
-            // attribute hold no value.
+            // parentheses, brackets or braces (a block is an expression), or `?`. Brackets
+            // after anything else, such as a keyword, an operator or a macro's `!`, are a list
+            // of their own, and the brackets of an attribute hold no value.
             let punct = |at: usize, sign: char| matches!(&tokens[at], TokenTree::Punct(punct) if punct.as_char() == sign);
             let attribute = |at: usize| {
                 (at >= 1 && punct(at - 1, '#'))
@@ -187,9 +230,8 @@ fn unreadable_text_key(part: &str) -> Option<String> {
                         !NOT_A_VALUE.contains(&ident.unraw().to_string().as_str())
                     }
                     TokenTree::Group(before) => match before.delimiter() {
-                        Delimiter::Parenthesis => true,
                         Delimiter::Bracket => !attribute(at - 1),
-                        _ => false,
+                        Delimiter::Parenthesis | Delimiter::Brace | Delimiter::None => true,
                     },
                     TokenTree::Punct(_) => punct(at - 1, '?'),
                     TokenTree::Literal(_) => false,
@@ -735,6 +777,27 @@ impl Reader {
         let Some(Arm { body, .. }) = taken else {
             return refuse("the policy has no rules for a transfer");
         };
+        // Rust compiles a `match` on a text only when an arm takes every text: the source has
+        // a program only with `_ =>`. Every arm is texts or `_`, without a guard, and its value
+        // is `()` or never comes, as a `match` that stands as a statement needs: a plan of a
+        // source that does not compile would allow what no program of it runs.
+        let mut every = false;
+        for arm in &matched.arms {
+            if arm.guard.is_some() {
+                return refuse("an arm of the operation's `match` has a guard");
+            }
+            match &arm.pat {
+                Pat::Wild(_) => every = true,
+                pattern if pattern_texts(pattern).is_some() => {}
+                _ => return refuse("an arm of the operation's `match` is not texts or `_`"),
+            }
+            if !unit_or_never(&arm.body) {
+                return refuse("an arm of the operation's `match` has a value");
+            }
+        }
+        if !every {
+            return refuse("the operation's `match` has no arm `_`, so it does not compile");
+        }
         let Expr::Block(block) = &**body else {
             return refuse("the transfer arm is not a block");
         };
@@ -744,6 +807,28 @@ impl Reader {
         self.reads = reads;
         self.operation = operation;
         Ok(())
+    }
+}
+
+/// Whether `expr` is `()` or never ends, as an arm of a `match` that stands as a statement must
+/// be: a block that ends with a statement or with such an expression, a `return`, or a macro
+/// that stops.
+fn unit_or_never(expr: &Expr) -> bool {
+    let stops = |mac: &syn::Macro| {
+        ["panic", "unreachable", "todo", "unimplemented"]
+            .iter()
+            .any(|name| mac.path.is_ident(name))
+    };
+    match expr {
+        Expr::Return(_) => true,
+        Expr::Macro(mac) => stops(&mac.mac),
+        Expr::Block(block) if block.label.is_none() => match block.block.stmts.last() {
+            None => true,
+            Some(Stmt::Expr(last, None)) => unit_or_never(last),
+            Some(Stmt::Macro(mac)) => mac.semi_token.is_some() || stops(&mac.mac),
+            Some(_) => true,
+        },
+        _ => false,
     }
 }
 
@@ -1065,6 +1150,14 @@ mod tests {
             "ctx.params[{ (\"a-cap\") }].ok()",
             "list[0][\"a-cap\"]",
             "held()?[\"a-cap\"]",
+            // A block is an expression, and a read by `param` or `index` takes the key as well.
+            "{ &ctx.params }[\"a-cap\"].ok()",
+            "let cap: i128 = { &ctx.params }[\"a-cap\"].ok()",
+            "let cap: i128 = allowit::param(ctx, \"a-cap\")",
+            "let cap = allowit::param::<i128>(ctx, (\"a-cap\"))",
+            "let cap = allowit::param::<Vec<Address>>(ctx, \"a-cap\")",
+            "ctx.params.index(\"a-cap\")",
+            "Index::index(&ctx.params, \"a-cap\")",
         ] {
             assert_eq!(
                 unreadable_text_key(&format!("fn f() {{ {read}; }}\n")),
@@ -1217,6 +1310,18 @@ mod tests {
     match op { \"transfer\" if ctx.request.amount > 10 => return Err(AllowitError::OperationNotAllowed), \"transfer\" => {} _ => {} }",
             "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
     match op { _ => return Err(AllowitError::OperationNotAllowed), }",
+            // A `match` on a text without `_`, which does not compile, and arms that are not
+            // texts or `_`, or whose value is not `()`.
+            "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
+    match op { \"transfer\" => {} }",
+            "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
+    match op { \"transfer\" => {} other => {} }",
+            "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
+    match op { \"transfer\" => {} 1 => {} _ => {} }",
+            "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
+    match op { \"transfer\" => {} _ => Ok(()) }",
+            "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
+    match op { \"transfer\" => {} \"swap\" => { 5 } _ => {} }",
             // A read shadowed by a rule's result, and a literal with a suffix or out of its type.
             "    let cap: i128 = ctx.params[\"cap\"].ok();
     let cap = allowit::payment_limit(ctx, &ctx.params[\"limit\"])?;
