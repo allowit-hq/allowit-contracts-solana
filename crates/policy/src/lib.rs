@@ -23,12 +23,20 @@ pub mod solana {
     use alloc::rc::Rc;
     use core::cell::{RefCell, RefMut};
 
+    // A check program frees no memory: every allocation of an instruction stays until it ends,
+    // and its heap is 32 KiB. Core's rules take a copy of a value and of every item of a list
+    // that they read, on each call. The text, the address and the list of this binding hold
+    // their contents behind a shared count, so a copy of one takes no heap: a compiled source
+    // that calls a rule on a long list many times takes no more heap than one call, as the
+    // shared rules program's plan of the same source (`tests/heap.rs`).
+
     /// Portable text with the traits of a native contract string: comparison, ordering, `clone`
     /// and `{:?}`. It has no `str` dereference, `Display`, `Default`, `AsRef` or `Add`, so
     /// authored code cannot use it as a key, compare it with a literal, format it with `{}` or
-    /// extend it. Host integration builds one with `From` and reads it with `as_str`.
+    /// extend it. Host integration builds one with `From` and reads it with `as_str`. A clone
+    /// shares the bytes.
     #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-    pub struct String(alloc::string::String);
+    pub struct String(Rc<str>);
 
     impl String {
         /// The text, for the server.
@@ -40,27 +48,32 @@ pub mod solana {
     impl From<&str> for String {
         /// The portable text of `text`.
         fn from(text: &str) -> Self {
-            Self(text.into())
+            Self(Rc::from(text))
         }
     }
 
     impl From<alloc::string::String> for String {
         /// The portable text of `text`.
         fn from(text: alloc::string::String) -> Self {
-            Self(text)
+            Self(Rc::from(text))
         }
     }
 
     /// Exact account or contract identity, held as the text that its rail supplies. It compares
     /// only for equality. Rails own native address validation and ordering. Portable authored
-    /// code cannot order addresses.
+    /// code cannot order addresses. A clone shares the text.
     #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct Address(alloc::string::String);
+    pub struct Address(Rc<str>);
 
     impl Address {
         /// The address with this text. The rail supplies text that it has validated.
         pub fn new(text: impl Into<alloc::string::String>) -> Self {
-            Self(text.into())
+            Self(Rc::from(text.into()))
+        }
+
+        /// The address with the text `text`, copied once.
+        pub(crate) fn of_text(text: &str) -> Self {
+            Self(Rc::from(text))
         }
 
         /// The text of this address.
@@ -71,9 +84,10 @@ pub mod solana {
 
     /// Portable list. Iterating a borrowed list yields owned clones, including a list borrowed
     /// from `ctx.params[key]`. Authored code cannot dereference the list to a slice.
-    /// Host integration can read a slice with `as_slice`.
+    /// Host integration can read a slice with `as_slice`. A clone shares the items, and a clone
+    /// of an item of this binding takes no heap.
     #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct Vec<T>(alloc::vec::Vec<T>);
+    pub struct Vec<T>(Rc<alloc::vec::Vec<T>>);
 
     impl<T> Vec<T> {
         /// The items, for the server.
@@ -85,25 +99,26 @@ pub mod solana {
     impl<T> From<alloc::vec::Vec<T>> for Vec<T> {
         /// The list of these items.
         fn from(items: alloc::vec::Vec<T>) -> Self {
-            Self(items)
+            Self(Rc::new(items))
         }
     }
 
     impl<T> FromIterator<T> for Vec<T> {
         /// The list of the iterated items.
         fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
-            Self(items.into_iter().collect())
+            Self(Rc::new(items.into_iter().collect()))
         }
     }
 
-    impl<T> IntoIterator for Vec<T> {
+    impl<T: Clone> IntoIterator for Vec<T> {
         /// An owned item.
         type Item = T;
         /// The items in order.
         type IntoIter = alloc::vec::IntoIter<T>;
-        /// The items in order.
+        /// The items in order: the list's own when no clone shares them, and clones of them
+        /// otherwise.
         fn into_iter(self) -> Self::IntoIter {
-            self.0.into_iter()
+            Rc::unwrap_or_clone(self.0).into_iter()
         }
     }
 
@@ -246,9 +261,9 @@ pub mod solana {
         (text.0.len() <= MAX_TEXT as usize).then_some(text.0.as_bytes())
     }
 
-    /// The text of an address, as its rail supplied it.
+    /// The text of an address, as its rail supplied it: the same bytes, shared.
     fn address_text(address: &Address) -> String {
-        String::from(address.as_str())
+        String(address.0.clone())
     }
 
     /// Stop the program with a message that names `error` and `key`.
@@ -605,7 +620,7 @@ pub mod solana {
                     if !address_ok(text) {
                         return None;
                     }
-                    AllowitValue::Addr(Address::new(core::str::from_utf8(text).ok()?))
+                    AllowitValue::Addr(Address::of_text(core::str::from_utf8(text).ok()?))
                 }
                 LIST if depth < MAX_DEPTH => {
                     let count = u16::from_le_bytes(take(rest, 2)?.try_into().ok()?);
