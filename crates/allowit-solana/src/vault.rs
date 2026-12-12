@@ -733,9 +733,11 @@ impl Vault {
     /// the version after the reviewed one. The program loads the state at this owner's and
     /// instance's address and takes the owner's signature. It fails when the state is closed or
     /// another step moved its version first, such as an update of its values: a deposit or a
-    /// write of the values in the same transaction then lands under no other values than the
-    /// reviewed ones, and never in a token account that no vault controls. Like every move of
-    /// the version, it refuses a payment that was prepared before it.
+    /// write of the values in the same transaction then lands under no other values of this life
+    /// of the vault than the reviewed ones, and never in a token account that no vault controls.
+    /// It binds no life: a vault that its owner closed and created again starts at version 0
+    /// again (docs/vault-abi3.md). Like every move of the version, it refuses a payment that was
+    /// prepared before it.
     pub fn holds_version(&self, paused: bool, version: u32) -> Instruction {
         self.set_pause(paused, version)
     }

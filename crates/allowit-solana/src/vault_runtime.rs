@@ -1082,8 +1082,8 @@ impl Runtime {
             // The deposit is a token transfer, which the vault's program does not see. The
             // check before it moves the vault to its next version and keeps its pause: it fails
             // when the vault closed after this preparation, or when another step moved the
-            // version first, such as a change of its values. The funds land only under the
-            // values that the owner reviewed for this deposit.
+            // version first, such as a change of its values. Within this life of the vault the
+            // funds land only under the values that the owner reviewed for this deposit.
             OwnerAction::Fund { units } => (
                 "fund",
                 vec![

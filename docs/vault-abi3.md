@@ -75,10 +75,17 @@ Owner instructions never call the check program. Agent and server never act alon
   rail's deposit therefore carries, before the transfer, `SetPause` with the vault's own pause at the version
   after the one that the owner reviewed: the program loads the state of this owner and instance, takes the
   owner's signature and moves the version. The deposit fails with it when the state is closed, and when another
-  step moved the version first: a change of the values, a pause, a close. So the funds land only under the
-  values that the owner reviewed for the deposit. Like every move of the version, the deposit refuses a payment
-  that was prepared before it. A creation's first deposit follows Initialize in the same transaction and needs
-  no second check.
+  step moved the version first: a change of the values, a pause, a close. So within one life of the vault the
+  funds land only under the values that the owner reviewed for the deposit. Like every move of the version, the
+  deposit refuses a payment that was prepared before it. A creation's first deposit follows Initialize in the same
+  transaction and needs no second check.
+- The check binds the version and no life of the vault: no owner instruction reads `created_slot`, and Initialize
+  starts every life at version 0. A vault that its owner closes and creates again at the same address, with other
+  values, while a deposit that the owner signed at the same version of the earlier life can still run (its blockhash
+  is valid, about a minute), takes that deposit under the new values. The close, the creation and the deposit are
+  each the owner's signature, and the owner can take the deposit back with `Recover`. Only a program that binds an
+  owner's step to the life of the vault, such as `SetPause` with the `created_slot`, closes this; the deployed
+  program does not.
 
 ## Account order
 

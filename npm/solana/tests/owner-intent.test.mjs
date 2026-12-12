@@ -127,18 +127,21 @@ test('every changed step changes one signed field, replaces one operation, or is
     const [read, honestRead] = [entry, of].map(c => readStep(network, stepMessage(c.step), ownerIntentOf(c.intent)));
     if (!read) {
       // Bytes that no builder of the package makes: the step is read as nothing. Its one changed instruction is the
-      // honest one with one signed field changed: the same program and data, and one other account at the same place.
-      // (The roles of a key are the message's: the owner signs wherever it is named.) A second change, such as of the
-      // instruction's data, is no such case.
+      // honest one with one signed field changed: the same program and data, and one other account at the same place,
+      // which the instruction writes or only reads as it did the honest one. The roles of a key are the message's: the
+      // owner, who pays, signs wherever it is named, so another key at the owner's place takes no signature there. A
+      // second change, such as of the instruction's data or of whether it writes the account, is no such case.
       assert.equal(entry.change, 'field', entry.name);
       assert.match(entry.refusal, /is no step of the wallet/, entry.name);
       const at = mine.findIndex((ix, i) => ix !== theirs[i]);
-      const fieldsOf = ix => ({program: ix.program, data: ix.data, accounts: ix.accounts.map(meta => meta.address)});
-      const [changedIx, honestIx] = [entry, of].map(c => fieldsOf(instructions(c)[at]));
+      const [changedIx, honestIx] = [entry, of].map(c => instructions(c)[at]);
       const changed = differences(changedIx, honestIx, false);
-      assert.equal(changed.length, 1, `${entry.name}: ${changed.join(', ')}`);
-      assert.match(changed[0], /^\.accounts\.\d+$/, entry.name);
-      unread.add(`${honestIx.program}:${changed[0]}`);
+      const place = /^\.accounts\.(\d+)\.address$/.exec(changed[0] ?? '');
+      assert.ok(place, `${entry.name}: ${changed.join(', ')}`);
+      const payer = stepMessage(of.step).parsed.keys[0];
+      const roles = honestIx.accounts[Number(place[1])].address === payer ? [`.accounts.${place[1]}.signer`] : [];
+      assert.deepEqual(changed, [place[0], ...roles], entry.name);
+      unread.add(`${honestIx.program}:${place[0]}`);
       continue;
     }
     if (entry.change === 'field') {
@@ -157,7 +160,7 @@ test('every changed step changes one signed field, replaces one operation, or is
   // The signed fields that the changed steps compare, each in a case of its own; and the one field of an instruction
   // that no builder of the package makes: the destination of a Native close.
   assert.deepEqual([...fields].sort(), FIELDS);
-  assert.deepEqual([...unread], ['TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA:.accounts.1']);
+  assert.deepEqual([...unread], ['TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA:.accounts.1.address']);
   assert.ok(operations >= 3 && requests >= 15, `${operations} operations, ${requests} requests`);
 });
 
@@ -660,10 +663,20 @@ test('a Custom creation of a source that keeps state is refused for values that 
   const bytes = messageBytes(customStepMessage(ids, step, `allowit:owner:${'ef'.repeat(32)}`, v.blockhash));
   const owned = {action: 'create_wallet', payload: base64(bytes), hash: messageHash(bytes), expiresAt: now + 240};
   // Values of exactly the room that the check state has beside the kept state, and of one byte more.
+  // A key has at most 32 letters and a text at most 256 bytes: texts of up to 256 bytes fill the room. Each takes its
+  // key's length and key, its tag, its text's length and its text: ten bytes and the text for the keys `note_<digit>`.
   const sized = extra => {
     const params = {daily_spending_limit: {Int: '1'}, daily_volume_limit: {Int: '1'}, payment_cap: {Int: '1'}, day_payments: {Int: '1'}};
-    const base = storedValues({...params, x: {Int: '1'}}).length;
-    return {...params, [`x${'y'.repeat(2_048 - 43 - kept - base + extra)}`]: {Int: '1'}};
+    let missing = 2_048 - 43 - kept - storedValues(params).length + extra;
+    for (let i = 0; missing > 0; i++) {
+      let text = Math.min(256, missing - 10);
+      const after = missing - 10 - text;
+      // What is left after this text holds one more entry of a text of at least one byte.
+      if (after > 0 && after < 11) text -= 11 - after;
+      params[`note_${i}`] = {Str: 'y'.repeat(text)};
+      missing -= 10 + text;
+    }
+    return params;
   };
   assert.equal(storedValues(sized(0)).length, 2_048 - 43 - kept);
   const intent = params => ({...created.intent, codeHash: 'ab'.repeat(32), reviewed: {...created.intent.reviewed, source, params}});

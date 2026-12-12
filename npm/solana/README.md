@@ -140,6 +140,11 @@ What the check does not establish:
   takes no such transfer, a payment that a server made outside the rail, or a revocation that the owner signed
   elsewhere) takes a setup with any server that the owner set it up with before: the network keeps the multisig of
   each.
+- A vault's deposit, and the write of a Custom creation's values, move the vault to the version after the reviewed
+  one, so they fail when another step of the same life of the vault landed first. The vault program binds no life
+  of the vault in an owner's step: a vault that the owner closes and creates again at the same address within the
+  minute that a signed deposit can still run starts at that version again and takes the deposit under its new
+  values (`docs/vault-abi3.md`).
 - The deposits that a step pays are bounded as `customStepRefusal` bounds them, and are not in the intent.
 - `recover_shares` has no action in Core's intent: the element signs no such step. The close of a wallet recovers
   its shares.

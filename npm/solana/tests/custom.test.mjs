@@ -461,7 +461,8 @@ test('a wallet of the shared rules program is created without a deployment, writ
   const account = (owner, data, lamports = 2_000_000) => ({value: {lamports, owner, data: [base64(data), 'base64']}});
   const dataAt = programAddress([address(rules.program)], UPGRADEABLE_LOADER).address;
   const vaultState = new Uint8Array(240);
-  vaultState.set([3, vault.bump, 3, 0, 3, 0, 0, 0]);
+  // The ABI, the bump, the kind, no pause and version 0: the write moves the wallet to version 1.
+  vaultState.set([3, vault.bump, 3, 0, 0, 0, 0, 0]);
   [v.owner, v.agent, v.server, v.mint].forEach((key, i) => vaultState.set(address(key), 8 + 32 * i));
   vaultState.set(Uint8Array.from({length: 8}, (_, i) => Number(BigInt(rules.created) >> BigInt(8 * i) & 0xffn)), 168);
   vaultState.set(hexBytes(vault.sourceHash), 176);

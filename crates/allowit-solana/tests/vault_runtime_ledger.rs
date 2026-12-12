@@ -1492,7 +1492,7 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
         assert!(refused.message.contains("more of the installation"));
     }
     assert_eq!(owner_step(&f, &step), Status::Confirmed);
-    assert_eq!(f.state().version, 1);
+    assert_eq!(f.state().version, 2);
     assert_eq!(
         stored_values(),
         Some(vault::check_values(&changes).unwrap())
@@ -3465,7 +3465,7 @@ fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
     assert!(stored.len() > vault::STAGED_PART);
     let update = allowit_core::vendor::runtime::ParamsUpdate {
         policy_id: "policy-1".into(),
-        expected_revision: Some(0),
+        expected_revision: Some(1),
         changes: changes.clone(),
     };
     let mut approved = f.config.clone();
@@ -3524,7 +3524,7 @@ fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
                     .and_then(|held| vault::staged(&held.data).map(|(_, of, _, _)| of)),
                 Some(id)
             );
-            assert_eq!(f.state().version, 0);
+            assert_eq!(f.state().version, 1);
             assert_eq!(values_on_the_ledger(&f), Some(first.clone()));
             // The rail stages the approved values again from the start.
             continue;
@@ -3536,7 +3536,7 @@ fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
         // A staged part changes nothing that a payment reads: the version and the values stay,
         // and the wallet pays with the earlier values.
         assert_eq!(info.action, STAGE_PARAMS);
-        assert_eq!(f.state().version, 0);
+        assert_eq!(f.state().version, 1);
         assert_eq!(values_on_the_ledger(&f), Some(first.clone()));
         if round == 0 {
             assert_eq!(pay(&i, 1, 2), Status::Confirmed);
@@ -3553,7 +3553,7 @@ fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
             UPDATE_PARAMS
         ]
     );
-    assert_eq!(f.state().version, 1);
+    assert_eq!(f.state().version, 2);
     assert_eq!(values_on_the_ledger(&f), Some(stored));
     assert!(account_on_the_ledger(&f, &f.vault.check_staging()).is_none());
 
