@@ -522,6 +522,14 @@ fn an_authorization_that_nobody_settles_lapses_with_its_blockhash() {
     w.f.chain.0.lock().unwrap().height = 1_150;
     assert_eq!(w.f.runtime.status(&signed).unwrap(), Status::Submitted);
     assert!(!w.f.runtime.lapsed(&prepared).unwrap());
+    // The agent's own RPC finds the blockhash valid at this bank, and its journal keeps it: a
+    // later bank that no longer takes the blockhash proves the lapse to it.
+    let read = w
+        .client(&server, true)
+        .status("call-0001", Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::Submitted);
+    assert!(read.document.get("lapsed").is_none(), "{}", read.document);
     w.f.chain.0.lock().unwrap().height = 1_151;
     w.f.chain.0.lock().unwrap().genesis = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d".into();
     assert!(w.f.runtime.status(&signed).unwrap_err().config);
@@ -1073,7 +1081,18 @@ fn the_agents_own_read_takes_no_last_valid_height_from_the_server() {
         true,
     );
     assert_eq!(outcome.status, Status::Submitted);
-    w.f.chain.0.lock().unwrap().height = 1_151;
+    // At its last valid height the blockhash is still taken; one block past it, it is not.
+    let last_valid = outcome.document["paymentAuthorization"]["lastValidBlockHeight"]
+        .as_u64()
+        .unwrap();
+    w.f.chain.0.lock().unwrap().height = last_valid;
+    let read = w
+        .client(&server, true)
+        .status("call-0502", Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::Submitted);
+    assert!(read.document.get("lapsed").is_none(), "{}", read.document);
+    w.f.chain.0.lock().unwrap().height = last_valid + 1;
     let read = w
         .client(&server, true)
         .status("call-0502", Duration::ZERO)
