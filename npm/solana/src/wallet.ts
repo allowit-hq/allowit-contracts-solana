@@ -77,7 +77,8 @@ async function accountOf(address: string, network: string): Promise<Connected> {
 
 /**
  * Whether the review that asks for a signature is still shown. A wallet can ask the owner for access first, which
- * takes the owner's time: a review that ended in between opens no prompt to sign.
+ * takes the owner's time: a review that ended in between opens no prompt to sign. The check can also throw the reason
+ * why nothing may be signed now, such as a step that expired while the wallet connected: that error is the answer.
  */
 export type StillShown = () => boolean;
 const ended = () => Object.assign(new Error('The page replaced this step before the wallet opened. Nothing was signed.'), {code: 'review_replaced'});

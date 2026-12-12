@@ -104,6 +104,18 @@ export function ownerSignElement() {
             const status = h('p', { class: 'status', role: 'status' });
             const named = typeof data.owner === 'string' && canSign(data.owner) ? data.owner : null;
             const expired = () => Object.assign(new Error('This owner step expired. Prepare it again.'), { code: 'expired' });
+            const lapsed = () => step.expiresAt <= Date.now() / 1000;
+            /**
+             * Whether the wallet may open its prompt now: the review is still shown, and the step is still in its time. The
+             * wallet can take the owner's time to connect first; a step that expired in between opens no prompt.
+             */
+            const open = () => {
+                if (!live())
+                    return false;
+                if (lapsed())
+                    throw expired();
+                return true;
+            };
             /**
              * A refusal of the comparison says of this step only that it was not signed: an earlier step of the same request
              * can have been signed. A network that could not be read says so itself.
@@ -120,11 +132,14 @@ export function ownerSignElement() {
                     node.disabled = true;
                     status.textContent = 'Checking the step…';
                     try {
-                        if (step.expiresAt <= Date.now() / 1000)
+                        if (lapsed())
                             throw expired();
                         const signedPayload = await sign();
                         if (signedPayload === null || !live())
                             return;
+                        // A signature that the wallet returns after the step's time is of no step that the host can still use.
+                        if (lapsed())
+                            throw expired();
                         status.textContent = 'Signed.';
                         emit(this, 'allowit-signed', { signedPayload, hash: step.hash });
                     }
@@ -170,12 +185,10 @@ export function ownerSignElement() {
                     const { connectWallet, signWalletMessage } = await import('../wallet.js');
                     const account = named ?? await connectWallet(id);
                     await approvalCheck(id, read, account);
-                    if (step.expiresAt <= Date.now() / 1000)
-                        throw expired();
-                    if (!live())
+                    if (!open())
                         return null;
                     status.textContent = 'Waiting for the wallet…';
-                    const signature = await signWalletMessage(read.message, account, id, live);
+                    const signature = await signWalletMessage(read.message, account, id, open);
                     return live() ? signature : null;
                 });
                 this.replaceChildren(h('dl', { class: 'owner-step' }, ...rows), h('div', { class: 'actions' }, sign, cancel), status);
@@ -226,13 +239,11 @@ export function ownerSignElement() {
                 const owner = await ownerStepCheck(id, step, stated);
                 // The read of the network took time: the step is not signed past its expiry, and an element that its host
                 // removed or gave other data in between opens no wallet.
-                if (step.expiresAt <= Date.now() / 1000)
-                    throw expired();
-                if (!live())
+                if (!open())
                     return null;
                 status.textContent = 'Waiting for the wallet…';
                 const { signWalletTransaction } = await import('../wallet.js');
-                const signedPayload = await signWalletTransaction(tx.bytes, owner, id, live);
+                const signedPayload = await signWalletTransaction(tx.bytes, owner, id, open);
                 if (!live())
                     return null;
                 const signed = readWire(unbase64(signedPayload) ?? new Uint8Array());

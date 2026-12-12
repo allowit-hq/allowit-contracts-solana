@@ -626,3 +626,57 @@ test('owner-sign signs the approval of a Native policy for the intent, and refus
     globalThis.fetch = fetchBefore;
   }
 });
+
+test('owner-sign opens no wallet prompt for a step that expires while the wallet connects, and reports no late signature', async () => {
+  // A transaction step one second before its end, and a wallet that takes two seconds to connect: nothing is asked.
+  const fund = honest('standard fund');
+  let now = (fund.step.expiresAt - 1) * 1000;
+  const late = async (step, button, connecting, signing) => {
+    const nowBefore = Date.now;
+    Date.now = () => now;
+    try {
+      return await atFixture(fund.reads, async page => {
+        Date.now = () => now;
+        const made = ownerSign(fund, {step});
+        const seen = events(made, 'allowit-signed', 'allowit-error');
+        await click(made, button);
+        return {seen, page};
+      }, {onConnect: connecting, onSign: signing});
+    } finally {
+      Date.now = nowBefore;
+    }
+  };
+  const connected = await late(fund.step, 'Sign in wallet', () => {now += 2_000;});
+  assert.deepEqual(connected.seen.map(([type, detail]) => [type, detail.code]), [['allowit-error', 'expired']], JSON.stringify(connected.seen));
+  assert.deepEqual(connected.page.asked, []);
+  // A wallet whose prompt the owner answers after the step's end: the signature is reported nowhere as a signed step.
+  now = (fund.step.expiresAt - 1) * 1000;
+  const answered = await late(fund.step, 'Sign in wallet', null, () => {now += 2_000;});
+  assert.deepEqual(answered.seen.map(([type, detail]) => [type, detail.code]), [['allowit-error', 'expired']], JSON.stringify(answered.seen));
+  assert.deepEqual(answered.page.asked, [fund.step.payload]);
+  // The approval of a Native policy, as the review found it: one second left, two seconds to connect, no prompt.
+  const source = 'pub fn execute() {}', params = {payment_limit: {Int: '1000000'}};
+  const {sha256, hex} = await import('../dist/bytes.js');
+  const json = v.consent.message.slice(v.consent.message.indexOf('\n') + 1);
+  const fields = {...JSON.parse(json), source, sourceHash: hex(sha256(utf8(source))), params, paramsHash: hex(sha256(utf8(canonical(params))))};
+  const message = `Allowit: I approve this policy source for my wallet.\n${JSON.stringify(fields)}`;
+  const entry = honest('native fund USDC'), key = Uint8Array.from({length: 32}, () => 1);
+  const intent = {action: 'update_params', owner: fixture.owner, walletKind: 'native', agent: v.agent, reviewed: {source, params, asset: USDC}};
+  const [fetchBefore, nowBefore] = [globalThis.fetch, Date.now];
+  globalThis.fetch = fixtureLedger(entry.reads);
+  now = fixture.now * 1000;
+  Date.now = () => now;
+  const step = {...approvalStep(message, now), expiresAt: fixture.now + 1};
+  const page = wallet({key, onConnect: () => {now += 2_000;}});
+  try {
+    const made = element('owner-sign', {network, step, summary: [], owner: fixture.owner, intent});
+    const seen = events(made, 'allowit-signed', 'allowit-error');
+    await click(made, 'Sign the approval');
+    assert.deepEqual(seen.map(([type, detail]) => [type, detail.code]), [['allowit-error', 'expired']], JSON.stringify(seen));
+    assert.deepEqual(page.asked, []);
+  } finally {
+    page.remove();
+    globalThis.fetch = fetchBefore;
+    Date.now = nowBefore;
+  }
+});

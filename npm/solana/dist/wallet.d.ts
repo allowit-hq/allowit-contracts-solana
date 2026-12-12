@@ -14,7 +14,8 @@ export interface Connected {
 export declare function connect(network: string): Promise<Connected>;
 /**
  * Whether the review that asks for a signature is still shown. A wallet can ask the owner for access first, which
- * takes the owner's time: a review that ended in between opens no prompt to sign.
+ * takes the owner's time: a review that ended in between opens no prompt to sign. The check can also throw the reason
+ * why nothing may be signed now, such as a step that expired while the wallet connected: that error is the answer.
  */
 export type StillShown = () => boolean;
 /** The account of the wallet on `network`. */

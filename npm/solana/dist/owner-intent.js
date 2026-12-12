@@ -2,7 +2,7 @@ import { base58, hex, readU32, readU64, sha256, unbase64, utf8 } from './bytes.j
 import { checkCodeRefusal, customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram } from './custom.js';
 import { canSign, readMessage } from './message.js';
 import { APPROVE_POLICY, MAX_FEE_LAMPORTS, SET_UP_WALLET, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, canonical, delegateIsSetUp, messageHash, ownerStepsOf, plainDecimal, policyApproval, sameFound, setupFound, setupOf, units, walletAddressOf, walletOnChain } from './native-wallet.js';
-import { assets, canonicalNetwork } from './networks.js';
+import { SOL_MINT, assets, canonicalNetwork } from './networks.js';
 import { translate } from './policy-translator.js';
 import { account } from './rpc.js';
 import { RULE_TYPES, RULES_PROGRAMS, STANDARD_PARAMS, VAULT_DECIMALS, associatedTokenAccount, describeVaultStep, policyIsReviewed, storedPolicyOf, vaultProgram, vaultPrograms, vaultState, vaultStepHolds, vaultStepOf, vaultStepRefusal } from './vault.js';
@@ -58,18 +58,24 @@ export function stepMessage(step) {
     const parsed = bytes ? readMessage(bytes) : null;
     return bytes && parsed && parsed.signers === 1 && messageHash(bytes) === step.hash ? { bytes, owner: parsed.keys[0], parsed } : null;
 }
-/** The token of the reviewed policy as the rail lists it, `null` when the intent names none, or `'unlisted'`. */
+/**
+ * The token of the reviewed policy as the rail lists it, `'native'` for SOL, or `'unlisted'`. A policy that names no
+ * asset pays in the asset of the network itself (Core's `ReviewedPolicy.asset`): SOL. A wallet of this rail holds a
+ * listed token, so no step of a policy in SOL is the owner's request.
+ */
 function tokenOf(network, intent) {
     const asset = intent.reviewed.asset;
-    if (asset === undefined || asset === null)
-        return null;
+    if (asset === undefined || asset === null || (asset.symbol === 'SOL' && (asset.issuer === null || asset.issuer === SOL_MINT)))
+        return 'native';
     return assets(network).find(item => item.symbol !== 'SOL' && item.id === asset.issuer && item.symbol === asset.symbol) ?? 'unlisted';
 }
+/** A token that a wallet of the rail holds, or null for a policy in SOL or in a token that the network does not list. */
+const heldToken = (token) => typeof token === 'object' ? token : null;
 const KIND_NAMES = { native: 'Native', simple: 'Simple', standard: 'Standard', custom: 'Custom' };
 /** What the owner asked for, in the owner's words: the second sentence of a refusal. */
 export function asked(intent, network) {
     const token = tokenOf(network, intent);
-    const unit = token && token !== 'unlisted' ? ` ${token.symbol}` : '';
+    const unit = token === 'native' ? ' SOL' : token !== 'unlisted' ? ` ${token.symbol}` : '';
     const amount = intent.amount === undefined ? '' : ` with ${intent.amount}${unit}`;
     switch (intent.action) {
         case 'create_wallet': return `You asked to create the ${KIND_NAMES[intent.walletKind]} wallet of this policy${intent.agent ? ` for the agent ${intent.agent}` : ''} and to fund it${amount}.`;
@@ -106,7 +112,7 @@ export function describe(facts, network) {
 /** The wallets of an intent: the one wallet of a Native policy, or the state address under each vault program. */
 function walletsOf(network, intent, token) {
     if (intent.walletKind === 'native') {
-        const wallet = token && intent.agent ? walletAddressOf(intent.owner, token.id, intent.agent) : null;
+        const wallet = intent.agent ? walletAddressOf(intent.owner, token.id, intent.agent) : null;
         return wallet ? [{ wallet, program: null }] : [];
     }
     if (!canSign(intent.owner) || intent.installation === undefined || !HASH.test(intent.installation))
@@ -122,8 +128,8 @@ function walletsOf(network, intent, token) {
  * beyond the wallet's address for a vault: `ownerStepCheck` does.
  */
 export function readStep(network, tx, intent) {
-    const id = canonicalNetwork(network), token = id ? tokenOf(id, intent) : 'unlisted';
-    if (!id || token === 'unlisted')
+    const id = canonicalNetwork(network), token = id ? heldToken(tokenOf(id, intent)) : null;
+    if (!id || !token)
         return null;
     if (intent.walletKind === 'native') {
         const setup = setupOf(tx.bytes, tx.parsed);
@@ -134,10 +140,10 @@ export function readStep(network, tx, intent) {
     }
     const named = walletsOf(id, intent, token).filter(candidate => intent.wallet === undefined || candidate.wallet === intent.wallet);
     for (const { wallet } of named) {
-        const vault = vaultStepOf(tx.bytes, tx.parsed, id, wallet, token?.id ?? null);
+        const vault = vaultStepOf(tx.bytes, tx.parsed, id, wallet, token.id);
         if (vault)
             return { kind: 'vault', wallet, vault };
-        const custom = customStepOf(tx.bytes, tx.parsed, id, wallet, token?.id ?? null);
+        const custom = customStepOf(tx.bytes, tx.parsed, id, wallet, token.id);
         if (custom)
             return { kind: 'custom', wallet, custom };
     }
@@ -198,14 +204,16 @@ const keepsAgent = (held, written) => mismatch(`This wallet on the network has t
 async function compare(id, step, tx, intent, send, now) {
     const request = asked(intent, id);
     const differs = (what) => new OwnerStepRefused(`${what} ${request}`);
-    const token = tokenOf(id, intent);
-    if (token === 'unlisted')
+    const stated = tokenOf(id, intent);
+    if (stated === 'unlisted')
         throw differs('The policy that you reviewed pays in a token that this network does not list, so no step of it can be compared.');
+    // Core reads a policy that names no asset as one in the asset of the network itself.
+    if (stated === 'native')
+        throw differs('The policy that you reviewed pays in SOL, the asset of this network itself. A wallet of this network holds a listed token, and no step of a policy in SOL moves or holds one.');
+    const token = stated;
     if (intent.action === 'extend')
         throw differs('A wallet on this network has no lifetime to extend.');
     const native = intent.walletKind === 'native';
-    if (native && !token)
-        throw differs('This page names no token of the policy, so the wallet of the step cannot be told from another wallet.');
     if (native && !intent.agent)
         throw differs('This page names no agent key of the policy, so the wallet of the step cannot be told from another wallet.');
     if (!native && (intent.installation === undefined || !HASH.test(intent.installation)))
@@ -334,7 +342,7 @@ async function compare(id, step, tx, intent, send, now) {
     }
     if (reading.kind === 'vault') {
         const facts = reading.vault, kind = intent.walletKind;
-        if (token && facts.mint !== token.id)
+        if (facts.mint !== token.id)
             throw differs(`The step is for a wallet of the token ${facts.mint}, which is not the token of this policy.`);
         const actions = { create_wallet: 'create_wallet', fund: 'fund', pause: 'pause', resume: 'resume', withdraw: 'return', close: 'close', update_params: 'update_params' };
         const one = facts.step;
@@ -452,7 +460,7 @@ async function compare(id, step, tx, intent, send, now) {
     const facts = reading.custom, one = facts.step;
     if (intent.walletKind !== 'custom')
         throw differs(does(id, reading));
-    if (token && facts.mint !== token.id)
+    if (facts.mint !== token.id)
         throw differs(`The step is for a wallet of the token ${facts.mint}, which is not the token of this policy.`);
     const creating = one.kind === 'create_wallet' || one.kind === 'write_values' || one.kind === 'commit_values' || (one.kind === 'stage_values' && intent.action === 'create_wallet');
     if (intent.action !== (creating ? 'create_wallet' : 'update_params'))
@@ -588,27 +596,79 @@ export function readApproval(network, step, value, owner) {
     const request = asked(intent, id), differs = (what) => new OwnerStepRefused(`${what} ${request}`);
     if (intent.walletKind !== 'native' || (intent.action !== 'create_wallet' && intent.action !== 'update_params'))
         throw differs('The step asks you to approve a policy with a signed message. Only the creation of a Native wallet and a change of its values take one.');
-    const token = tokenOf(id, intent);
-    const wallet = token && token !== 'unlisted' && intent.agent ? walletAddressOf(intent.owner, token.id, intent.agent) : null;
+    const token = heldToken(tokenOf(id, intent));
+    if (!token)
+        throw differs('The policy that you reviewed pays in SOL or in a token that this network does not list: a Native wallet holds a listed token, so no approval of it is the policy that you reviewed.');
+    const wallet = intent.agent ? walletAddressOf(intent.owner, token.id, intent.agent) : null;
     if (!wallet)
-        throw differs('This page names no listed token or no agent key of the policy, so the wallet of the approval cannot be told from another wallet.');
+        throw differs('This page names no agent key of the policy, so the wallet of the approval cannot be told from another wallet.');
     if (intent.wallet !== undefined && intent.wallet !== wallet)
         throw differs(`This page names the wallet ${intent.wallet}, which is not the wallet of your account and this policy (${wallet}).`);
-    const message = approvalMessage(step), approval = policyApproval(message, id);
+    const message = approvalMessage(step);
+    // A fee of more lamports than JSON numbers hold exactly is read as the fee that it is: above the ceiling, or no fee.
+    const large = message === null ? null : largeFee(message);
+    const approval = policyApproval(large ? large.read : message, id);
     if (message === null || !approval)
         throw differs('The step is no policy approval of this network.');
     if (approval.wallet !== wallet)
         throw differs(`The approval is for the wallet ${approval.wallet}, which is not the wallet of your account and this policy.`);
     const server = approval.fields.server;
-    if (typeof server !== 'string' || !approvalHolds(approval, wallet, intent.reviewed, { wallet, agent: intent.agent, server }))
-        throw differs(approvalDifference(approval, intent, token.id));
+    if (large || typeof server !== 'string' || !approvalHolds(approval, wallet, intent.reviewed, { wallet, agent: intent.agent, server }))
+        throw differs(approvalDifference(approval, intent, token.id, large?.literal));
     return { message, approval, wallet, agent: intent.agent, server };
+}
+/**
+ * The fee of an approval message whose `maxFeeLamports` is a whole number that a JSON number does not hold exactly,
+ * such as 9007199254740993: its literal, and the message with a fee that reads as the same cause in its place, the
+ * ceiling and one for a positive fee and -1 for a negative one. Null for any other message. Only the top-level field
+ * counts: a text in a string, or a field of the values, is not the fee.
+ */
+const nameOf = (item) => {
+    try {
+        return JSON.parse(item);
+    }
+    catch {
+        return null;
+    }
+};
+function largeFee(message) {
+    const at = message.indexOf('\n');
+    if (at < 0)
+        return null;
+    const text = message.slice(at + 1), token = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}[\]:,]|true|false|null|[^]/g;
+    let depth = 0, key = null, colon = false;
+    for (let match = token.exec(text); match; match = token.exec(text)) {
+        const item = match[0];
+        if (item === '{' || item === '[') {
+            depth++;
+            key = null;
+            colon = false;
+            continue;
+        }
+        if (item === '}' || item === ']') {
+            depth--;
+            key = null;
+            colon = false;
+            continue;
+        }
+        if (depth === 1 && item === ':') {
+            colon = key !== null;
+            continue;
+        }
+        if (depth === 1 && colon && key === 'maxFeeLamports' && /^-?\d+$/.test(item) && !Number.isSafeInteger(Number(item))) {
+            const stand = item.startsWith('-') ? '-1' : String(MAX_FEE_LAMPORTS + 1);
+            return { literal: item, read: `${message.slice(0, at + 1)}${text.slice(0, match.index)}${stand}${text.slice(match.index + item.length)}` };
+        }
+        key = depth === 1 && !colon && item.startsWith('"') ? nameOf(item) : null;
+        colon = false;
+    }
+    return null;
 }
 /**
  * What an approval that `approvalHolds` refused differs in from the reviewed policy, in the owner's words. It names
  * the first field that differs; `approvalHolds` stays the one check of the approval.
  */
-function approvalDifference(approval, intent, mint) {
+function approvalDifference(approval, intent, mint, feeLiteral) {
     const f = approval.fields, { reviewed } = intent;
     const names = (rules) => Array.isArray(rules) && rules.every(rule => typeof rule === 'string') ? rules.join(', ') || 'no rules' : canonical(rules);
     if (reviewed.tier !== undefined && reviewed.tier !== null)
@@ -627,12 +687,12 @@ function approvalDifference(approval, intent, mint) {
         return `The approval names the agent ${String(f.agent)}, which is not the agent key of this policy.`;
     if (f.server === f.agent)
         return 'The approval names the agent as its server: the agent alone could then pay.';
-    const fee = f.maxFeeLamports;
+    const fee = f.maxFeeLamports, named = feeLiteral ?? canonical(fee);
     // A whole number of lamports above the ceiling names the ceiling, however large it is.
     if (!Number.isInteger(fee) || fee <= 0)
-        return `The approval allows a network fee of ${canonical(fee)} lamports: the fee is a whole number of lamports above 0.`;
+        return `The approval allows a network fee of ${named} lamports: the fee is a whole number of lamports above 0.`;
     if (fee > MAX_FEE_LAMPORTS)
-        return `The approval allows a network fee of ${canonical(fee)} lamports, above the rail's ceiling of ${MAX_FEE_LAMPORTS}.`;
+        return `The approval allows a network fee of ${named} lamports, above the rail's ceiling of ${MAX_FEE_LAMPORTS}.`;
     return 'The approval holds a field or a value that no approval of this wallet holds: a field that the wallet does not sign, a field that it lacks, or a language or a key that is not well formed.';
 }
 /**

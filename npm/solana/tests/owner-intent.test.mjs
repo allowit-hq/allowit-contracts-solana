@@ -6,7 +6,7 @@ import test from 'node:test';
 import {base64, hex, sha256, utf8} from '../dist/bytes.js';
 import {customStepMessage} from '../dist/custom.js';
 import {address, instructionsOf, messageBytes} from '../dist/message.js';
-import {SYSTEM_PROGRAM, approvalStep, canonical, messageHash, ownerStepsMessage, prepareSetup, setupMessage, walletAddressOf, walletOf} from '../dist/native-wallet.js';
+import {SYSTEM_PROGRAM, approvalMessage, approvalStep, canonical, messageHash, ownerStepsMessage, prepareSetup, setupMessage, walletAddressOf, walletOf} from '../dist/native-wallet.js';
 import {OwnerStepRefused, approvalCheck, asked, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage} from '../dist/owner-intent.js';
 import {translate} from '../dist/policy-translator.js';
 import {RULES_PROGRAMS, associatedTokenAccount, programAddress} from '../dist/vault.js';
@@ -95,7 +95,7 @@ const instructionText = ix => JSON.stringify([ix.program, ix.accounts, Buffer.fr
 
 test('every changed step changes one signed field, replaces one operation, or is an honest step under another request', () => {
   const instructions = entry => instructionsOf(stepMessage(entry.step).parsed);
-  const fields = new Set();
+  const fields = new Set(), unread = new Set();
   let operations = 0, requests = 0;
   for (const entry of fixture.cases.filter(c => c.refusal)) {
     const of = honest(entry.of);
@@ -121,9 +121,19 @@ test('every changed step changes one signed field, replaces one operation, or is
     assert.equal(mine.at(-1), theirs.at(-1), `${entry.name}: the note of the step changed`);
     const [read, honestRead] = [entry, of].map(c => readStep(network, stepMessage(c.step), ownerIntentOf(c.intent)));
     if (!read) {
-      // Bytes that no builder of the package makes: the step is read as nothing.
+      // Bytes that no builder of the package makes: the step is read as nothing. Its one changed instruction is the
+      // honest one with one signed field changed: the same program and data, and one other account at the same place.
+      // (The roles of a key are the message's: the owner signs wherever it is named.) A second change, such as of the
+      // instruction's data, is no such case.
       assert.equal(entry.change, 'field', entry.name);
       assert.match(entry.refusal, /is no step of the wallet/, entry.name);
+      const at = mine.findIndex((ix, i) => ix !== theirs[i]);
+      const fieldsOf = ix => ({program: ix.program, data: ix.data, accounts: ix.accounts.map(meta => meta.address)});
+      const [changedIx, honestIx] = [entry, of].map(c => fieldsOf(instructions(c)[at]));
+      const changed = differences(changedIx, honestIx, false);
+      assert.equal(changed.length, 1, `${entry.name}: ${changed.join(', ')}`);
+      assert.match(changed[0], /^\.accounts\.\d+$/, entry.name);
+      unread.add(`${honestIx.program}:${changed[0]}`);
       continue;
     }
     if (entry.change === 'field') {
@@ -139,8 +149,10 @@ test('every changed step changes one signed field, replaces one operation, or is
       operations++;
     }
   }
-  // The signed fields that the changed steps compare, each in a case of its own.
+  // The signed fields that the changed steps compare, each in a case of its own; and the one field of an instruction
+  // that no builder of the package makes: the destination of a Native close.
   assert.deepEqual([...fields].sort(), FIELDS);
+  assert.deepEqual([...unread], ['TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA:.accounts.1']);
   assert.ok(operations >= 3 && requests >= 15, `${operations} operations, ${requests} requests`);
 });
 
@@ -165,9 +177,17 @@ test('a step without an intent, for another owner or on another wallet than the 
   // The name of the step is the service's word for it: it must fit the request.
   const named = await refusal(() => ownerStepCheck(network, {...entry.step, action: 'resume'}, {intent: entry.intent}, ledger(entry.reads), now));
   assert.match(named.message, /The step is named resume\. You asked to pause/);
-  // A host that states no token for a vault leaves it to the step's listed token.
-  const {asset: _asset, ...reviewed} = entry.intent.reviewed;
-  assert.equal(await ownerStepCheck(network, entry.step, {intent: {...entry.intent, reviewed}}, ledger(entry.reads), now), fixture.owner);
+  // A policy that names no asset pays in the asset of the network itself, SOL (Core's `ReviewedPolicy.asset`): no
+  // step of a wallet of a token is its step, the honest creation and funding of USDC included.
+  for (const name of ['standard create_wallet', 'standard fund', 'standard pause', 'custom create_wallet values', 'native fund USDC', 'native close USDC']) {
+    const honestStep = honest(name), {asset: _asset, ...reviewed} = honestStep.intent.reviewed;
+    for (const asset of [undefined, null, {symbol: 'SOL', issuer: null}]) {
+      const intent = {...honestStep.intent, reviewed: asset === undefined ? reviewed : {...reviewed, asset}};
+      const error = await refusal(() => ownerStepCheck(network, honestStep.step, {intent}, ledger(honestStep.reads), now));
+      assert.equal(error.code, 'owner_step_differs', `${name}: ${error.message}`);
+      assert.match(error.message, /^The policy that you reviewed pays in SOL, the asset of this network itself\./, name);
+    }
+  }
 });
 
 test('the reviewed source, values and kind bind what a creation and a change of values write', async () => {
@@ -337,7 +357,7 @@ test('a Native wallet takes an approval only for the server of the delegate that
   const noAgent = await refusal(() => ownerStepCheck(network, entry.step, {intent: {...intent, agent: undefined}}, ledger(entry.reads), now));
   assert.match(noAgent.message, /names no agent key/);
   const noAsset = await refusal(() => ownerStepCheck(network, entry.step, {intent: {...intent, reviewed: {source: '', params: {}}}}, ledger(entry.reads), now));
-  assert.match(noAsset.message, /names no token/);
+  assert.match(noAsset.message, /pays in SOL, the asset of this network itself/);
 });
 
 test('a Native return goes to the owner\'s token account as the network holds it, and a close to an empty wallet', async () => {
@@ -438,11 +458,26 @@ test('the approval of a Native policy is compared with the reviewed policy of th
     error => error.code === 'owner_step_differs' && error.message.startsWith(`The approval names the token ${otherMint}, which is not the token`));
   assert.throws(() => readApproval(network, approvalOf({maxFeeLamports: 10 ** 12}), intent),
     error => error.code === 'owner_step_differs' && /^The approval allows a network fee of 1000000000000 lamports, above the rail's ceiling of 20000\./.test(error.message));
-  // A whole number of lamports above the largest exact integer is still a fee above the ceiling.
+  // A whole number of lamports above the largest exact integer is still a fee above the ceiling, as the message writes
+  // it: a literal that a JSON number does not hold exactly is not rounded into another refusal.
   for (const fee of [2 ** 53, 2 ** 60]) {
     assert.throws(() => readApproval(network, approvalOf({maxFeeLamports: fee}), intent),
       error => error.code === 'owner_step_differs' && error.message.startsWith(`The approval allows a network fee of ${fee} lamports, above the rail's ceiling of 20000.`), String(fee));
   }
+  const literal = text => approvalStep(`Allowit: I approve this policy source for my wallet.\n${JSON.stringify({...fields, maxFeeLamports: 7}).replace('"maxFeeLamports":7', `"maxFeeLamports":${text}`)}`);
+  for (const text of ['9007199254740993', '9007199254740992', '123456789012345678901234567890']) {
+    assert.ok(approvalMessage(literal(text)).includes(`"maxFeeLamports":${text}`), text);
+    assert.throws(() => readApproval(network, literal(text), intent),
+      error => error.code === 'owner_step_differs' && error.message.startsWith(`The approval allows a network fee of ${text} lamports, above the rail's ceiling of 20000.`), text);
+  }
+  assert.throws(() => readApproval(network, literal('-9007199254740993'), intent),
+    error => error.code === 'owner_step_differs' && error.message.startsWith('The approval allows a network fee of -9007199254740993 lamports: the fee is a whole number of lamports above 0.'));
+  // The fee is the approval's own field: the same literal in its values, or in a text, is no fee.
+  const inValues = approvalStep(`Allowit: I approve this policy source for my wallet.\n${JSON.stringify(fields).replace('"payment_limit":{"Int":"1000000"}', '"payment_limit":{"Int":"1000000"},"maxFeeLamports":9007199254740993')}`);
+  assert.throws(() => readApproval(network, inValues, intent), error => error.code === 'owner_step_differs' && error.message.startsWith('The step is no policy approval of this network.'));
+  // Another field that differs is named before the fee, as for a fee that a JSON number holds.
+  const withAgent = approvalStep(`Allowit: I approve this policy source for my wallet.\n${JSON.stringify({...fields, agent: v.recipient, maxFeeLamports: 7}).replace('"maxFeeLamports":7', '"maxFeeLamports":9007199254740993')}`);
+  assert.throws(() => readApproval(network, withAgent, intent), error => error.message.startsWith(`The approval names the agent ${v.recipient}`));
   // A fee of no lamports, or of a part of one, is no fee: the refusal says that the fee must be above 0, not that it is
   // above the ceiling.
   for (const fee of [0, -1, 1.5]) {
