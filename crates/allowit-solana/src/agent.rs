@@ -61,7 +61,8 @@ pub fn check_prepared(
     profile.validate()?;
     let doc: PreparedDoc = serde_json::from_slice(prepared)
         .map_err(|_| Error::usage("The server's reply is not a prepared Solana payment"))?;
-    let (_, message) = doc.validate()?;
+    // The agent signs only a payment that the rail makes now.
+    let (_, message) = doc.validate_signable()?;
     if doc.config != profile.config {
         return Err(Error::usage(
             "The server prepared a payment of another installation than the agent's wallet profile",
@@ -211,5 +212,27 @@ mod tests {
             sign(&profile, &asked, b"{}", &key(2), 1_800_000_000).is_err(),
             "not a prepared payment"
         );
+        // The asked payment in the rail's earlier plain form, which reads but is not signed: its
+        // last transfer could clear the wallet's delegate.
+        let mut plain = prepared(&profile, &asked);
+        let wallet = profile.config.roles().unwrap();
+        let earlier = wallet
+            .payment(
+                &asked.recipient.parse().unwrap(),
+                asked.units,
+                profile.config.decimals,
+                crate::packets::PLAIN_PAYMENT_BUDGET,
+                Some(&format!(
+                    "allowit:{}",
+                    crate::config::hex32::encode(&asked.nonce)
+                )),
+                &wallet.server,
+                Hash::new_from_array([3; 32]),
+            )
+            .unwrap();
+        plain.message = STANDARD.encode(earlier.message_bytes());
+        plain.transaction_hash = message_hash(earlier.message_bytes());
+        plain.validate().unwrap();
+        assert!(refused(&plain));
     }
 }

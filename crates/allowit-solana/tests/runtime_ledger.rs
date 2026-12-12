@@ -198,6 +198,115 @@ fn a_payment_leaves_the_last_base_unit_of_the_allowance() {
 }
 
 #[test]
+fn a_payment_of_the_earlier_form_settles_and_is_no_longer_signed() {
+    use allowit_solana::packets::{self, PLAIN_PAYMENT_BUDGET, PreparedDoc, SignedDoc};
+    let f = fixture(5 * TOKEN, 10 * TOKEN);
+    let i = f.installed();
+    let accounting = Accounting::default();
+    let request = f
+        .runtime
+        .request(&i, [45; 32], f.transfer(2 * TOKEN), Some(&accounting))
+        .unwrap();
+    let prepared = f
+        .runtime
+        .prepare(
+            &i,
+            &request,
+            &Terms::default(),
+            Some(&accounting),
+            f.validity(),
+        )
+        .unwrap();
+    // The same payment as the rail made it before its payments kept the delegate: the plain
+    // transfer and the memo, under the earlier compute limit, on the same blockhash. Its packet
+    // was retained before the upgrade.
+    let mut doc: PreparedDoc = serde_json::from_str(prepared.0.document().get()).unwrap();
+    let current = STANDARD.decode(&doc.message).unwrap();
+    let keys = usize::from(current[3]);
+    let at = 4 + 32 * keys;
+    let blockhash = solana_hash::Hash::new_from_array(current[at..at + 32].try_into().unwrap());
+    let wallet = doc.config.roles().unwrap();
+    let memo = format!(
+        "allowit:{}",
+        doc.request
+            .nonce
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    let plain = wallet
+        .payment(
+            &doc.request.recipient.parse().unwrap(),
+            doc.request.units,
+            doc.config.decimals,
+            PLAIN_PAYMENT_BUDGET,
+            Some(&memo),
+            &wallet.server,
+            blockhash,
+        )
+        .unwrap();
+    assert_ne!(plain.message_bytes(), &current[..]);
+    doc.message = STANDARD.encode(plain.message_bytes());
+    doc.transaction_hash = packets::message_hash(plain.message_bytes());
+    let earlier = packets::prepared(&doc).unwrap();
+    // The rail no longer admits or signs it: its last transfer could clear the delegate.
+    assert!(f.runtime.revalidate(&i, &earlier, NOW).is_err());
+    assert!(f.runtime.sign(&i, &earlier, &f.server, NOW).is_err());
+    // Signed before the upgrade, it lands after it: its status, receipt and settlement read.
+    let wire = plain
+        .wire(&[
+            plain.sign(&f.server).unwrap(),
+            plain.sign(&f.agent).unwrap(),
+        ])
+        .unwrap();
+    let signed = packets::signed(&SignedDoc {
+        prepared: doc.clone(),
+        wire: STANDARD.encode(wire),
+    })
+    .unwrap();
+    assert_eq!(
+        f.runtime.status(&signed).unwrap(),
+        Status::SubmissionUnknown
+    );
+    assert_eq!(
+        f.runtime.broadcast(&signed, NOW).unwrap(),
+        Status::Submitted
+    );
+    assert_eq!(f.runtime.status(&signed).unwrap(), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), 2 * TOKEN);
+    let receipt = f.runtime.observe(&signed).unwrap().unwrap();
+    let provider = receipt.0.provider();
+    provider.verify_receipt(&receipt.0, &signed.0).unwrap();
+    assert_eq!(
+        provider.receipt_info(&receipt.0).unwrap().fee.native_units,
+        10_001
+    );
+    let settlement = f
+        .runtime
+        .settle_receipt(&earlier, &signed, &receipt, Some(&accounting), 0)
+        .unwrap();
+    assert_eq!(settlement.outcome, OperationOutcome::Executed);
+    // The same transfer under another limit is no payment of the rail, earlier or now.
+    let other = wallet
+        .payment(
+            &doc.request.recipient.parse().unwrap(),
+            doc.request.units,
+            doc.config.decimals,
+            allowit_solana::native::Budget {
+                units: 41_000,
+                micro_lamports_per_unit: 1,
+            },
+            Some(&memo),
+            &wallet.server,
+            blockhash,
+        )
+        .unwrap();
+    doc.message = STANDARD.encode(other.message_bytes());
+    doc.transaction_hash = packets::message_hash(other.message_bytes());
+    assert!(packets::prepared(&doc).is_err());
+}
+
+#[test]
 fn no_payment_is_prepared_admitted_or_signed_in_the_last_two_minutes_of_a_utc_day() {
     let f = fixture(5 * TOKEN, 10 * TOKEN);
     let i = f.installed();

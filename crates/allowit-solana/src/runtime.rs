@@ -425,7 +425,8 @@ impl Runtime {
     ) -> Result<(PreparedDoc, Wallet, Vec<u8>)> {
         let (config, _) = self.config(i)?;
         let doc: PreparedDoc = decode(&p.0)?;
-        let (wallet, message) = doc.validate()?;
+        // Only a payment that the rail makes now is admitted or signed.
+        let (wallet, message) = doc.validate_signable()?;
         if doc.config != config {
             return Err(Error::config(
                 "The prepared payment belongs to another installation",
