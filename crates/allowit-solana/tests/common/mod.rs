@@ -92,7 +92,8 @@ pub struct State {
     /// The history of every account is longer than the rail reads: a read lists at most this
     /// many of its newest rows, and says that it is not complete when there are more.
     pub history_bound: Option<usize>,
-    /// The next reads of a history that list nothing, as reads before a transaction finalized.
+    /// The next reads of a history that come from a node behind every block of the test: they
+    /// list nothing ([`Chain::history`] of [`Svm`]).
     pub stale_histories: usize,
 }
 impl State {
@@ -289,14 +290,34 @@ impl Chain for Svm {
         let height = self.0.lock().unwrap().height;
         Ok((height, Ledger::account(self, address)?))
     }
-    fn history(&self, address: &Address, _: u64) -> Result<allowit_solana::runtime::History> {
+    /// The ledger's slots are its block heights. A stale read comes from a node that has
+    /// finalized none of the test's blocks: it lists nothing, its bank is at height 0, and it
+    /// cannot answer for a later slot.
+    fn history(
+        &self,
+        address: &Address,
+        _: u64,
+        min_slot: u64,
+    ) -> Result<allowit_solana::runtime::History> {
         let mut state = self.0.lock().unwrap();
         if state.stale_histories > 0 {
             state.stale_histories -= 1;
+            if min_slot > 0 {
+                return Err(Error::uncertain(
+                    "Minimum context slot has not been reached",
+                ));
+            }
             return Ok(allowit_solana::runtime::History {
                 signatures: Vec::new(),
                 complete: true,
+                slot: 0,
+                height: 0,
             });
+        }
+        if min_slot > state.height {
+            return Err(Error::uncertain(
+                "Minimum context slot has not been reached",
+            ));
         }
         let mut signatures: Vec<[u8; 64]> = state
             .named
@@ -310,6 +331,29 @@ impl Chain for Svm {
         Ok(allowit_solana::runtime::History {
             signatures,
             complete,
+            slot: state.height,
+            height: state.height,
+        })
+    }
+    /// A blockhash that `recent` gave is valid up to its last valid height; the ledger takes no
+    /// other.
+    fn blockhash_valid(
+        &self,
+        blockhash: &solana_hash::Hash,
+        min_slot: u64,
+    ) -> Result<allowit_solana::runtime::BlockhashRead> {
+        let state = self.0.lock().unwrap();
+        if min_slot > state.height {
+            return Err(Error::uncertain(
+                "Minimum context slot has not been reached",
+            ));
+        }
+        Ok(allowit_solana::runtime::BlockhashRead {
+            slot: state.height,
+            valid: state
+                .issued
+                .get(&blockhash.to_bytes())
+                .is_some_and(|last_valid| *last_valid >= state.height),
         })
     }
 }

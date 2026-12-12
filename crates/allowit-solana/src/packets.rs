@@ -1120,8 +1120,10 @@ impl PacketProvider for Packets {
             }
             let request = &signed.prepared.request;
             // An authorization's transaction is the one that its facilitator signed as fee
-            // payer: the receipt holds that signature over the payment's message. The
-            // authorization itself, with the fee payer's place empty, is no transaction.
+            // payer: the receipt holds that signature over the payment's message, and in the
+            // other places the agent's and the server's signatures that the authorization
+            // holds. The authorization itself, with the fee payer's place empty, is no
+            // transaction, and neither is a wire that lacks a signature the ledger requires.
             if ours.is_none() {
                 let payer: Address = request
                     .facilitator()
@@ -1132,14 +1134,18 @@ impl PacketProvider for Packets {
                 let wire = STANDARD
                     .decode(&receipt.wire)
                     .map_err(|_| bad("the wire"))?;
-                let message = wire
-                    .get(1 + 64 * usize::from(wire[0])..)
-                    .ok_or_else(|| bad("the wire"))?;
-                if payment::account_keys(message)?.first() != Some(&payer)
+                let authorization = STANDARD.decode(&signed.wire).map_err(|_| bad("the wire"))?;
+                // The authorization's own layout, which its validation checked: the count of
+                // signatures, the fee payer's empty place, the other places and the message.
+                let message = &authorization[1 + 64 * crate::x402::MAX_SIGNATURES..];
+                if wire.len() != authorization.len()
+                    || wire[0] != authorization[0]
+                    || wire[65..] != authorization[65..]
+                    || payment::account_keys(message)?.first() != Some(&payer)
                     || payment::verify(&payer, message, &signature).is_err()
                 {
                     return Err(bad(
-                        "the receipt holds no signature of the facilitator that settles the payment",
+                        "the receipt is no transaction of the payment that its facilitator signed",
                     ));
                 }
             }
@@ -2036,6 +2042,21 @@ pub(crate) mod tests {
             })
             .is_err()
         );
+        // The facilitator's signature with the agent's and the server's places empty, or with
+        // another signature in one of them, is no transaction that the ledger takes.
+        for place in [65..129, 129..193] {
+            for fill in [0u8, 7] {
+                let mut lacking = settled.clone();
+                lacking[place.clone()].fill(fill);
+                assert!(
+                    verify(&ReceiptDoc {
+                        wire: STANDARD.encode(&lacking),
+                        ..receipt_with(Some(2_000_000))
+                    })
+                    .is_err()
+                );
+            }
+        }
         // The receipt of another transaction, such as the server-sent payment, is not its own.
         assert!(verify(&receipt_of(&sent, Some(2_000_000))).is_err());
     }

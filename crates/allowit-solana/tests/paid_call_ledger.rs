@@ -10,7 +10,7 @@ use common::*;
 
 use allowit_core::vendor::{
     paid_service::{Challenge, SettledBy},
-    runtime::ObservedAuthorization,
+    runtime::{ObservedAuthorization, Signed},
 };
 use allowit_solana::client::Client;
 use allowit_solana::packets::Facilitator;
@@ -667,8 +667,8 @@ fn a_seller_that_allows_less_than_one_blockhash_gets_no_authorization() {
 fn a_payment_that_could_settle_after_the_sellers_offer_ends_is_not_signed() {
     let w = world();
     let server = w.server();
-    // The server's blockhash is valid for 150 blocks, which take 75 seconds at the bound's
-    // block time: a payment prepared now could settle until NOW + 75.
+    // The server's blockhash is valid for 150 blocks, which take 150 seconds at the bound's
+    // block time: a payment prepared now could settle until NOW + 150.
     for (exact, settled, id, request) in [
         (false, true, "northwind.0.1800000000.a1b2c3", "call-0101"),
         (true, false, "quickfx.1.1800000000.0a0b0c", "call-0102"),
@@ -682,7 +682,7 @@ fn a_payment_that_could_settle_after_the_sellers_offer_ends_is_not_signed() {
                 request,
                 &challenge.context(),
                 named,
-                Some(NOW + 75),
+                Some(NOW + 150),
                 Duration::ZERO,
             )
             .err()
@@ -710,15 +710,32 @@ fn a_payment_that_could_settle_after_the_sellers_offer_ends_is_not_signed() {
     assert_eq!(server.phases(), ["prepare"; 4], "nothing was signed");
     assert_eq!(w.submissions(), 0);
     assert_eq!(w.f.balance(&w.seller_account), 0);
-    // An offer that outlasts the payment's blockhash is paid.
+    // An offer that ends 80 seconds from now is not paid: with a fifth of the slots skipped,
+    // 150 blocks take 80 seconds, and the transfer could land as the offer ends.
     let seller = w.seller("northwind.0.1800000000.d4e5f6", false, true);
+    let context = seller.challenge().unwrap().context();
+    let refused = w
+        .client(&server, false)
+        .pay_seller("call-0001", &context, None, Some(NOW + 80), Duration::ZERO)
+        .err()
+        .unwrap();
+    assert!(
+        refused
+            .message
+            .contains("could still settle until 1800000150"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(w.submissions(), 0);
+    // An offer that outlasts the payment's blockhash at the bound's block time is paid.
+    let seller = w.seller("northwind.0.1800000000.d4e5f7", false, true);
     let outcome = w
         .client(&server, false)
         .pay_seller(
-            "call-0001",
+            "call-0002",
             &seller.challenge().unwrap().context(),
             None,
-            Some(NOW + 76),
+            Some(NOW + 151),
             Duration::ZERO,
         )
         .unwrap();
@@ -793,23 +810,87 @@ fn a_seller_that_hands_its_account_to_another_owner_after_the_check_is_not_paid(
     assert_eq!(w.f.balance(&w.seller_account), 0);
     assert_eq!(w.f.balance(&w.f.wallet.token_account()), 10 * TOKEN);
 
-    // The failed settlement finalizes between the client's read of the receipt and its read
-    // of the status, which then says `failed`: that is no lapse. The client reads the receipt
-    // again and states the transaction and the fee that the facilitator paid.
+    // The server claims a lapse, and the agent's own read comes from a node that has not
+    // finalized the settlement yet: it proves nothing, and no lapse is stated.
     server.claims_lapse.set(true);
     w.f.chain.0.lock().unwrap().stale_histories = 1;
     let read = w
         .client(&server, true)
         .status("call-0202", Duration::ZERO)
         .unwrap();
-    assert_eq!(read.status, Status::Failed);
+    assert_eq!(read.status, Status::SubmissionUnknown);
     assert!(read.document.get("lapsed").is_none(), "{}", read.document);
-    assert_eq!(
-        read.document["signature"],
-        bs58::encode(settled).into_string()
+    assert!(read.document["paymentAuthorization"].is_object());
+    // A node that has finalized it shows the failed settlement: its transaction and the fee
+    // that the facilitator paid.
+    let failed = |read: &allowit_core::vendor::execution::Outcome| {
+        assert_eq!(read.status, Status::Failed);
+        assert!(read.document.get("lapsed").is_none(), "{}", read.document);
+        assert_eq!(
+            read.document["signature"],
+            bs58::encode(settled).into_string()
+        );
+        assert_eq!(read.document["settlement"]["fee"]["units"], "15001");
+        assert!(read.document["settlement"]["amount"].is_null());
+    };
+    failed(
+        &w.client(&server, true)
+            .status("call-0202", Duration::ZERO)
+            .unwrap(),
     );
-    assert_eq!(read.document["settlement"]["fee"]["units"], "15001");
-    assert!(read.document["settlement"]["amount"].is_null());
+    // The journal keeps that transaction: once the wallet's history is longer than a read
+    // takes, and the server names no receipt, the read by its signature still shows it.
+    w.f.chain.0.lock().unwrap().history_bound = Some(0);
+    failed(
+        &w.client(&server, true)
+            .status("call-0202", Duration::ZERO)
+            .unwrap(),
+    );
+    w.f.chain.0.lock().unwrap().history_bound = None;
+}
+
+#[test]
+fn a_seller_whose_pay_to_is_the_servers_key_is_checked_when_the_payment_runs() {
+    let w = world();
+    let treasury = address(&signer(43));
+    // The seller names the wallet's server key as its pay-to address, which also pays the fee
+    // of a payment that the payer settles. The payment still checks that the key owns the
+    // credited account when it runs: handed to another owner, the account is not paid.
+    let key = address(&w.f.server);
+    let account = open_account(&w.f.chain, &key);
+    let seller = Seller {
+        pay_to: key,
+        ..w.seller("northwind.0.1800000000.6b6b6b", false, true)
+    };
+    let context = seller.challenge().unwrap().context();
+    let request = allowit_solana::agent::purchase(&w.profile, "call-0251", &context, None).unwrap();
+    let (rt, i) = (&w.f.runtime, w.f.installed());
+    let packet = rt
+        .read_request(&i, &serde_json::to_vec(&request).unwrap())
+        .unwrap();
+    let prepared = rt
+        .prepare(
+            &i,
+            &packet,
+            &Terms::default(),
+            Some(&Accounting::default()),
+            Validity {
+                now: NOW,
+                expires_at: NOW + 60,
+            },
+        )
+        .unwrap();
+    let prepared = rt.revalidate(&i, &prepared, NOW).unwrap();
+    let signatures = [
+        rt.sign(&i, &prepared, &w.f.agent, NOW).unwrap(),
+        rt.sign(&i, &prepared, &w.f.server, NOW).unwrap(),
+    ];
+    let signed = rt.authorize(&i, &prepared, &signatures, NOW).unwrap();
+    hand_over(&w.f.chain, &account, &treasury);
+    rt.broadcast(&signed, NOW).unwrap();
+    assert_eq!(rt.status(&signed).unwrap(), Status::Failed);
+    assert_eq!(w.f.balance(&account), 0);
+    assert_eq!(w.f.balance(&w.f.wallet.token_account()), 10 * TOKEN);
 }
 
 #[test]
@@ -880,7 +961,7 @@ fn the_offer_check_takes_no_block_height_from_the_server() {
     let server = w.server();
     // The server reports that the payment's blockhash has no block left, so that a payment
     // signed now would seem to land at once. A blockhash that is valid now can live 150 more
-    // blocks, 75 seconds at the bound's block time: an offer that ends in 20 seconds is not
+    // blocks, 150 seconds at the bound's block time: an offer that ends in 20 seconds is not
     // paid, whatever the server says.
     server.reports_height.set(Some(1_150));
     let seller = w.seller("northwind.0.1800000000.3a3a3a", false, true);
@@ -898,10 +979,228 @@ fn the_offer_check_takes_no_block_height_from_the_server() {
     assert!(
         refused
             .message
-            .contains("could still settle until 1800000075"),
+            .contains("could still settle until 1800000150"),
         "{}",
         refused.message
     );
     assert_eq!(server.phases(), ["prepare"], "nothing was signed");
     assert_eq!(w.f.balance(&w.seller_account), 0);
+}
+
+/// An `exact` payment of a fresh offer of the test seller with challenge id `id`, which the
+/// client of `w` makes through `server` under `request`. Returns the challenge, the outcome and
+/// the signed authorization that the server keeps.
+fn authorize(
+    w: &World,
+    server: &Server<'_>,
+    id: &'static str,
+    request: &str,
+    chain: bool,
+) -> (
+    Seller,
+    Challenge,
+    allowit_core::vendor::execution::Outcome,
+    Signed,
+) {
+    let seller = w.seller(id, true, false);
+    let challenge = seller.challenge().unwrap();
+    let named = facilitator_of(&challenge, request);
+    let outcome = w
+        .client(server, chain)
+        .pay_seller(
+            request,
+            &challenge.context(),
+            Some(named),
+            None,
+            Duration::ZERO,
+        )
+        .unwrap();
+    let signed = server.signed.borrow()[request].clone();
+    (seller, challenge, outcome, signed)
+}
+
+#[test]
+fn the_agents_own_read_takes_no_last_valid_height_from_the_server() {
+    let w = world();
+    let server = w.server();
+    // The server reports that the authorization's blockhash has no block left: its last valid
+    // height is the height that it read. The blockhash is fresh and lives 150 more blocks.
+    server.reports_last_valid.set(Some(1_000));
+    let (seller, challenge, outcome, _) = authorize(
+        &w,
+        &server,
+        "quickfx.1.1800000000.7d7d7d",
+        "call-0501",
+        true,
+    );
+    assert_eq!(outcome.status, Status::Submitted);
+    assert_eq!(
+        outcome.document["paymentAuthorization"]["lastValidBlockHeight"],
+        1_000
+    );
+    // One block later, by the server's heights, nobody could settle it any more, and the
+    // server says it failed. The agent's own read finds the blockhash valid: no lapse, and
+    // no replacement payment may start.
+    w.f.chain.0.lock().unwrap().height = 1_001;
+    let read = w
+        .client(&server, true)
+        .status("call-0501", Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::SubmissionUnknown);
+    assert!(read.document.get("lapsed").is_none(), "{}", read.document);
+    // It can still settle, and the agent reads the settlement.
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    let settled = seller.settles(&w.f.chain, &w.facilitator, &proof);
+    assert_eq!(w.f.balance(&w.seller_account), PRICE);
+    let read = w
+        .client(&server, true)
+        .status("call-0501", Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::Confirmed);
+    assert_eq!(
+        read.document["signature"],
+        bs58::encode(settled).into_string()
+    );
+    server.reports_last_valid.set(None);
+
+    // An authorization that nobody settles lapses once a bank after the one at which the
+    // agent found its blockhash valid no longer takes it.
+    let (_, _, outcome, _) = authorize(
+        &w,
+        &server,
+        "quickfx.1.1800000000.7e7e7e",
+        "call-0502",
+        true,
+    );
+    assert_eq!(outcome.status, Status::Submitted);
+    w.f.chain.0.lock().unwrap().height = 1_151;
+    let read = w
+        .client(&server, true)
+        .status("call-0502", Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::Failed);
+    assert_eq!(read.document["lapsed"], true);
+}
+
+#[test]
+fn a_busy_wallet_still_hands_its_authorization_over() {
+    let w = world();
+    let server = w.server();
+    // The wallet's history is longer than a read takes, and the new authorization has no
+    // transaction yet: the read proves nothing, and the authorization goes to the caller.
+    w.f.chain.0.lock().unwrap().history_bound = Some(0);
+    let (seller, challenge, outcome, _) = authorize(
+        &w,
+        &server,
+        "quickfx.1.1800000000.8a8a8a",
+        "call-0601",
+        true,
+    );
+    assert_eq!(outcome.status, Status::Submitted);
+    assert!(outcome.document["paymentAuthorization"].is_object());
+    // A ledger that does not answer is no reason to keep it either.
+    {
+        let mut state = w.f.chain.0.lock().unwrap();
+        state.history_bound = None;
+        state.unread = Some(allowit_solana::plugin::NETWORK_UNAVAILABLE);
+    }
+    let read = w
+        .client(&server, true)
+        .status("call-0601", Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::SubmissionUnknown);
+    assert!(read.document["paymentAuthorization"].is_object());
+    w.f.chain.0.lock().unwrap().unread = None;
+    // The seller settles it with the proof.
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    seller.settles(&w.f.chain, &w.facilitator, &proof);
+    assert_eq!(w.f.balance(&w.seller_account), PRICE);
+    let read = w
+        .client(&server, true)
+        .status("call-0601", Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::Confirmed);
+}
+
+#[test]
+fn a_history_from_a_node_behind_the_bank_proves_no_lapse() {
+    let w = world();
+    let server = w.server();
+    let (seller, challenge, outcome, signed) = authorize(
+        &w,
+        &server,
+        "quickfx.1.1800000000.9b9b9b",
+        "call-0701",
+        false,
+    );
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    seller.settles(&w.f.chain, &w.facilitator, &proof);
+    let (_, _, _, unsent) = authorize(
+        &w,
+        &server,
+        "quickfx.1.1800000000.9c9c9c",
+        "call-0702",
+        false,
+    );
+    // Past the blockhash's last valid height. The history comes from a node that has not
+    // finalized the settlement: its own bank is before that height, so it proves no lapse of
+    // either authorization.
+    w.f.chain.0.lock().unwrap().height = 1_151;
+    for (packet, fresh) in [(&signed, Status::Confirmed), (&unsent, Status::Failed)] {
+        w.f.chain.0.lock().unwrap().stale_histories = 1;
+        assert_eq!(w.f.runtime.status(packet).unwrap(), Status::Submitted);
+        assert_eq!(w.f.runtime.status(packet).unwrap(), fresh);
+    }
+    let prepared = server.prepared.borrow()["call-0702"].clone();
+    w.f.chain.0.lock().unwrap().stale_histories = 1;
+    assert!(!w.f.runtime.lapsed(&prepared).unwrap());
+    assert!(w.f.runtime.lapsed(&prepared).unwrap());
+}
+
+#[test]
+fn a_receipt_without_the_agents_and_the_servers_signatures_is_no_settlement() {
+    use allowit_core::vendor::runtime::PacketProvider as _;
+    use allowit_solana::packets::{PACKETS, ReceiptDoc};
+    let w = world();
+    let server = w.server();
+    let (seller, challenge, outcome, signed) = authorize(
+        &w,
+        &server,
+        "quickfx.1.1800000000.4d4d4d",
+        "call-0801",
+        false,
+    );
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    seller.settles(&w.f.chain, &w.facilitator, &proof);
+    let receipt = w.f.runtime.observe(&signed).unwrap().unwrap();
+    PACKETS.verify_receipt(&receipt.0, &signed.0).unwrap();
+    // The same receipt, whose transaction holds the facilitator's signature over the
+    // payment's message and nothing in the agent's and the server's places: the ledger takes
+    // no such transaction.
+    let mut doc: ReceiptDoc =
+        serde_json::from_value(serde_json::to_value(&receipt).unwrap()).unwrap();
+    let mut wire = STANDARD.decode(&doc.wire).unwrap();
+    wire[65..193].fill(0);
+    doc.wire = STANDARD.encode(&wire);
+    let forged = allowit_solana::packets::receipt(&doc).unwrap();
+    assert!(PACKETS.verify_receipt(&forged.0, &signed.0).is_err());
+    // A client without its own RPC refuses it from the server.
+    server
+        .receipts
+        .borrow_mut()
+        .insert("call-0801".into(), forged);
+    assert!(
+        w.client(&server, false)
+            .status("call-0801", Duration::ZERO)
+            .is_err()
+    );
+    server
+        .receipts
+        .borrow_mut()
+        .insert("call-0801".into(), receipt);
+    let read = w
+        .client(&server, false)
+        .status("call-0801", Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::Confirmed);
 }

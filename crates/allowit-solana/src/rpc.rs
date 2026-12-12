@@ -10,7 +10,7 @@ use crate::owner::{
     Account, BLOCKHASH_LIFE_BLOCKS, Journal, Ledger, Observation, Recent, Retained, Status,
 };
 use crate::payment::{Finalized, Receipts, TokenBalance};
-use crate::runtime::{Bank, Chain, History, Program};
+use crate::runtime::{Bank, BlockhashRead, Chain, History, Program};
 use crate::vault::UPGRADEABLE_LOADER;
 use allowit_core::{
     client::store::Store,
@@ -485,14 +485,26 @@ impl Chain for Rpc {
     }
 
     /// Pages of `getSignaturesForAddress`, newest first, from a node that has finalized the slot
-    /// of the bank read just before. The read ends at the first row older than `since`, or at a
+    /// of the bank read just before, which is at `min_slot` or past it. That bank is the one
+    /// that the history states. The read ends at the first row older than `since`, or at a
     /// short page: the history is complete. After `HISTORY_PAGES` full pages it ends with the
     /// rows read so far, and the history is not complete.
-    fn history(&self, address: &Address, since: u64) -> Result<History> {
+    fn history(&self, address: &Address, since: u64, min_slot: u64) -> Result<History> {
         let bad = || malformed("getSignaturesForAddress");
-        let slot = self.call("getEpochInfo", json!([{"commitment":"finalized"}]))?["absoluteSlot"]
-            .as_u64()
-            .ok_or_else(|| malformed("getEpochInfo"))?;
+        let bank = self.call(
+            "getEpochInfo",
+            json!([{"commitment":"finalized","minContextSlot":min_slot}]),
+        )?;
+        let (Some(slot), Some(height)) =
+            (bank["absoluteSlot"].as_u64(), bank["blockHeight"].as_u64())
+        else {
+            return Err(malformed("getEpochInfo"));
+        };
+        if slot < min_slot {
+            return Err(Error::uncertain(
+                "The Solana RPC answered from a bank before the one that the read needs; read again",
+            ));
+        }
         let mut found = Vec::new();
         let mut before: Option<String> = None;
         for _ in 0..HISTORY_PAGES {
@@ -512,6 +524,8 @@ impl Chain for Rpc {
                     return Ok(History {
                         signatures: found,
                         complete: true,
+                        slot,
+                        height,
                     });
                 }
                 let signature: [u8; 64] = Some(text)
@@ -526,13 +540,35 @@ impl Chain for Rpc {
                 return Ok(History {
                     signatures: found,
                     complete: true,
+                    slot,
+                    height,
                 });
             }
         }
         Ok(History {
             signatures: found,
             complete: false,
+            slot,
+            height,
         })
+    }
+
+    /// `isBlockhashValid` at the finalized bank of a node at `min_slot` or past it, and the
+    /// slot of that bank, which the reply's context names.
+    fn blockhash_valid(&self, blockhash: &Hash, min_slot: u64) -> Result<BlockhashRead> {
+        let bad = || malformed("isBlockhashValid");
+        let reply = self.call(
+            "isBlockhashValid",
+            json!([blockhash.to_string(), {"commitment":"finalized","minContextSlot":min_slot}]),
+        )?;
+        let slot = reply["context"]["slot"].as_u64().ok_or_else(bad)?;
+        let valid = reply["value"].as_bool().ok_or_else(bad)?;
+        if slot < min_slot {
+            return Err(Error::uncertain(
+                "The Solana RPC answered from a bank before the one that the read needs; read again",
+            ));
+        }
+        Ok(BlockhashRead { slot, valid })
     }
 }
 
@@ -983,18 +1019,23 @@ mod tests {
             ),
         ]);
         // The read ends at the first row older than the floor; a row without a time is kept.
+        // The history states the bank that it is of.
         assert_eq!(
-            ledger.history(&address, 1_000).unwrap(),
+            ledger.history(&address, 1_000, 310).unwrap(),
             History {
                 signatures: vec![[1u8; 64], [2u8; 64]],
                 complete: true,
+                slot: 320,
+                height: 300,
             }
         );
-        let asked = node.asked.lock().unwrap()[1].1.clone();
-        assert_eq!(asked[0], address.to_string());
-        assert_eq!(asked[1]["minContextSlot"], 320);
-        assert_eq!(asked[1]["commitment"], "finalized");
-        drop(asked);
+        let asked = node.asked.lock().unwrap().clone();
+        assert_eq!(asked[0].1[0]["minContextSlot"], 310);
+        assert_eq!(asked[1].1[0], address.to_string());
+        assert_eq!(asked[1].1[1]["minContextSlot"], 320);
+        assert_eq!(asked[1].1[1]["commitment"], "finalized");
+        // A bank before the slot that the read needs dates nothing.
+        assert!(ledger.history(&address, 1_000, 321).is_err());
         // Full pages without an end are not the whole history: the rows read are kept, and
         // the history is not complete.
         let full: Vec<Value> = (0..HISTORY_PAGE).map(|_| row(1, json!(2_000))).collect();
@@ -1002,7 +1043,7 @@ mod tests {
             epoch.clone(),
             ("getSignaturesForAddress", json!(full)),
         ]);
-        let partial = ledger.history(&address, 1_000).unwrap();
+        let partial = ledger.history(&address, 1_000, 0).unwrap();
         assert!(!partial.complete);
         assert_eq!(partial.signatures.len(), HISTORY_PAGE * HISTORY_PAGES);
         assert_eq!(partial.signatures[0], [1u8; 64]);
@@ -1014,8 +1055,31 @@ mod tests {
             json!([{"signature":"short"}]),
         ] {
             let (ledger, _) = rpc(vec![epoch.clone(), ("getSignaturesForAddress", bad)]);
-            assert!(ledger.history(&address, 1_000).is_err());
+            assert!(ledger.history(&address, 1_000, 0).is_err());
         }
+    }
+
+    #[test]
+    fn a_blockhash_is_read_at_a_bank_that_is_not_before_the_one_asked_for() {
+        let hash = Hash::new_from_array([9; 32]);
+        let (ledger, node) = rpc(vec![(
+            "isBlockhashValid",
+            json!({"context":{"slot":320},"value":false}),
+        )]);
+        assert_eq!(
+            ledger.blockhash_valid(&hash, 300).unwrap(),
+            BlockhashRead {
+                slot: 320,
+                valid: false
+            }
+        );
+        let asked = node.asked.lock().unwrap()[0].1.clone();
+        assert_eq!(asked[0], hash.to_string());
+        assert_eq!(asked[1]["commitment"], "finalized");
+        assert_eq!(asked[1]["minContextSlot"], 300);
+        assert!(ledger.blockhash_valid(&hash, 321).is_err());
+        let (ledger, _) = rpc(vec![("isBlockhashValid", json!({"value":true}))]);
+        assert!(ledger.blockhash_valid(&hash, 0).is_err());
     }
 
     /// A lapsed transaction is proven absent only by a history that reaches a transaction no

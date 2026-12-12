@@ -334,9 +334,11 @@ impl Wallet {
     /// check that `pay_to` still owns that account when the payment runs ([`owner_guard`]). The
     /// seller can hand its account to another owner after the server read it; the payment then
     /// fails and moves nothing, and never credits an account that the seller no longer owns.
-    /// The server's key is the check's funder. With `pay_to` as the fee payer there is no
-    /// check: the fee payer appears in no instruction, and the seller that settles its own
-    /// payment owns both.
+    /// The server's key is the check's funder. Only a seller's facilitator that is `pay_to`
+    /// itself, as the fee payer of the payment that it settles, takes no check: the fee payer
+    /// appears in no instruction, and that seller owns both. The server's key, which pays the
+    /// fee of a payment that the payer settles, always takes it, also when the seller names
+    /// that key.
     #[allow(clippy::too_many_arguments)]
     pub fn purchase(
         &self,
@@ -350,7 +352,7 @@ impl Wallet {
     ) -> Result<Prepared> {
         let destination = crate::x402::associated_token_account(pay_to, &self.mint);
         let mut ixs = self.payment_ixs(&destination, amount, decimals, budget, memo, payer)?;
-        if pay_to != payer {
+        if pay_to != payer || *payer == self.server {
             // After the compute budget and the transfer, before the memo: the transfer keeps
             // its place of the x402 `exact` scheme.
             ixs.insert(3, owner_guard(pay_to, &self.mint, &self.server));

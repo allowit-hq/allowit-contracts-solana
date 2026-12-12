@@ -62,8 +62,9 @@ transfer and the memo.
 
 A seller's offer may end (`expiresAt`). The agent signs no payment that could still settle at that time. A
 blockhash that is valid when the agent signs lives at most 150 more blocks, whatever height the server reports, and
-the rail counts them at 500 ms a block from the agent's clock. The ledger binds a blockhash to a height, not to a
-time: on blocks slower than that a Native wallet's payment can land later, and nothing in its transfer stops it. A
+the rail counts them at one second a block from the agent's clock, two and a half slots. The ledger binds a
+blockhash to a height, not to a time: on blocks slower still, as in a halt of the network, a Native wallet's payment
+can land later, and nothing in its transfer reads the ledger's clock to stop it. A
 contract wallet's payment carries its expiry, at which the vault program refuses it by the ledger's clock, so its
 bound is the earlier of the two.
 
@@ -72,16 +73,22 @@ server signs on the newest finalized blockhash and takes no older one, so it pay
 75 seconds, the whole life of a blockhash, whatever height the server reads after it. The outcome of the operation
 is `submitted` with the authorization. The server then reads the wallet's history for the transaction that carried
 the authorization: its receipt settles the operation, and the facilitator paid its fee. Past the blockhash's last
-valid height with no such transaction, the authorization failed and moved nothing. A receipt of an authorization
-holds the facilitator's signature of its message. A client with its own RPC reads the settlement by the signature
-that the server or its journal names, and its journal keeps that signature.
+valid height, by the bank that its history read is of, with no such transaction, the authorization failed and moved
+nothing. A receipt of an authorization holds the facilitator's signature of its message and, in the other places,
+the agent's and the server's signatures. A client with its own RPC takes no height from the server: it reads the
+settlement by the signature that the server or its journal names, or else in the wallet's history, and it states a
+lapse only when a finalized bank after one at which it found the blockhash valid no longer takes it, with a history
+of that bank that holds no such transaction. Its journal keeps the transaction it found, a failed one too, and the
+bank at which the blockhash was valid. A read that decides nothing still hands the authorization over.
 
 An operation gets only the context of its challenge, which names neither the facilitator nor the end of the offer.
 The hook keeps the last 64 challenges that its process read, and a later run of a request goes on with the
 facilitator and the end of the offer that the journal retains for the same purchase. A request that no journal
-retains needs the challenge in the hook's memory, and is refused without it. Two offers with one context that the
-seller settles, with another facilitator or other terms, are refused too: the context does not say which one the
-payment is for. Of two offers with one context that the payer settles, the earlier end decides.
+retains needs the challenge in the hook's memory, and is refused without it. Of every context that the process
+read, the hook also keeps, for the life of the process, whether its offers differed and their earliest end, since
+the caller may hold any of them. Two offers with one context that the seller settles, with another facilitator or
+other terms, are refused, also once one of them ended or gave way: the context does not say which one the payment
+is for. Of the offers with one context that the payer settles, the earliest end decides, also once it passed.
 
 ## The facilitator
 

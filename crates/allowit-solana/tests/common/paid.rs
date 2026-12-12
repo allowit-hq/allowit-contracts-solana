@@ -233,10 +233,14 @@ pub struct Server<'a> {
     /// The block height that the server reports in every prepared payment in place of the one
     /// it read, as a server that lies about how long the payment's blockhash lives.
     pub reports_height: std::cell::Cell<Option<u64>>,
+    /// The last valid height of the blockhash, and the block height, that the server states in
+    /// the payment that it prepares in place of the ones it read: a server that says the
+    /// blockhash has no block left.
+    pub reports_last_valid: std::cell::Cell<Option<u64>>,
     pub prepared: RefCell<BTreeMap<String, Prepared>>,
     pub signed: RefCell<BTreeMap<String, Signed>>,
     /// The receipts that the server read, which it keeps as the Allowit server does.
-    receipts: RefCell<BTreeMap<String, Receipt>>,
+    pub receipts: RefCell<BTreeMap<String, Receipt>>,
     paid: RefCell<BTreeMap<String, Value>>,
     /// The bodies of the calls, in order.
     pub calls: RefCell<Vec<Value>>,
@@ -250,6 +254,7 @@ impl<'a> Server<'a> {
             key,
             claims_lapse: std::cell::Cell::new(false),
             reports_height: std::cell::Cell::new(None),
+            reports_last_valid: std::cell::Cell::new(None),
             prepared: RefCell::default(),
             signed: RefCell::default(),
             receipts: RefCell::default(),
@@ -271,7 +276,7 @@ impl<'a> Server<'a> {
         let receipt = match (&signed, kept) {
             (Some(_), _) if self.claims_lapse.get() => None,
             (Some(_), Some(kept)) => Some(kept),
-            (Some(signed), None) => self.runtime.observe(signed)?,
+            (Some(signed), None) => undecided(self.runtime.observe(signed), None)?,
             (None, _) => None,
         };
         if let Some(receipt) = &receipt {
@@ -298,7 +303,7 @@ impl<'a> Server<'a> {
             let status = match (self.signed.borrow().get(&id), kept) {
                 (Some(_), _) if self.claims_lapse.get() => Status::Failed,
                 (Some(_), Some(kept)) => kept.info()?.status,
-                (Some(signed), None) => rt.status(signed)?,
+                (Some(signed), None) => undecided(rt.status(signed), Status::SubmissionUnknown)?,
                 (None, _) => Status::Prepared,
             };
             return self.answer(&id, status);
@@ -322,7 +327,7 @@ impl<'a> Server<'a> {
                     assert_eq!(units.to_string(), context.amount);
                     assert_eq!(context.asset, USDC_DEVNET);
                 }
-                let prepared = rt.prepare(
+                let mut prepared = rt.prepare(
                     i,
                     &request,
                     &Terms::default(),
@@ -332,6 +337,13 @@ impl<'a> Server<'a> {
                         expires_at: NOW + 60,
                     },
                 )?;
+                if let Some(height) = self.reports_last_valid.get() {
+                    let mut doc: allowit_solana::packets::PreparedDoc =
+                        serde_json::from_value(serde_json::to_value(&prepared).unwrap()).unwrap();
+                    doc.last_valid_block_height = height;
+                    doc.observed_height = height;
+                    prepared = allowit_solana::packets::prepared(&doc)?;
+                }
                 // The request and its context agree on who settles the payment.
                 assert_eq!(
                     prepared.metadata()?.seller_settles,
@@ -358,6 +370,20 @@ impl<'a> Server<'a> {
             }
             other => panic!("unknown phase {other}"),
         }
+    }
+}
+
+/// A read of the ledger that decides nothing, since the ledger did not answer or its answer
+/// proves nothing, gives `unknown`: the server says that it does not know.
+fn undecided<T>(read: Result<T>, unknown: T) -> Result<T> {
+    match read {
+        Err(error)
+            if error.code == Error::uncertain("").code
+                || error.code == allowit_solana::plugin::NETWORK_UNAVAILABLE =>
+        {
+            Ok(unknown)
+        }
+        read => read,
     }
 }
 

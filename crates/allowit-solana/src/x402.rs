@@ -917,20 +917,67 @@ pub fn facilitated(challenge: &Challenge, request_id: &str) -> Result<(Address, 
     ))
 }
 
-/// The most challenges that the hook keeps.
+/// The most challenges that the hook keeps whole.
 const MAX_REMEMBERED: usize = 64;
-/// The challenges that the hook read in this process, the newest last.
-static REMEMBERED: std::sync::Mutex<Vec<Challenge>> = std::sync::Mutex::new(Vec::new());
+
+/// What the hook keeps of the challenges that this process read.
+struct Memory {
+    /// The newest challenges, whole, the newest last.
+    kept: Vec<Challenge>,
+    /// Of every operation context that this process read, by the SHA-256 of the context: what
+    /// a payment of it must not lose when its challenges give way to newer ones. A few dozen
+    /// bytes a context, kept for the life of the process.
+    seen: std::collections::BTreeMap<[u8; 32], Seen>,
+}
+
+/// What the challenges of one operation context hold in common ([`Memory::seen`]).
+struct Seen {
+    /// The SHA-256 of the first challenge read with the context.
+    first: [u8; 32],
+    /// Whether a later challenge with the context differed from the first.
+    differ: bool,
+    /// The earliest end of them, `u64::MAX` for none.
+    earliest_end: u64,
+}
+
+static MEMORY: std::sync::Mutex<Memory> = std::sync::Mutex::new(Memory {
+    kept: Vec::new(),
+    seen: std::collections::BTreeMap::new(),
+});
+
+/// The SHA-256 of a serialized value; a value that cannot be serialized gives a digest of its
+/// own, which differs from any other.
+fn value_digest(value: &impl serde::Serialize, own: &[u8]) -> [u8; 32] {
+    match serde_json::to_vec(value) {
+        Ok(bytes) => Sha256::digest(bytes).into(),
+        Err(_) => Sha256::digest([b"unencoded:".as_slice(), own].concat()).into(),
+    }
+}
 
 fn remember(challenge: &Challenge) {
-    let mut kept = REMEMBERED
+    let mut memory = MEMORY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    kept.retain(|known| known != challenge);
-    if kept.len() >= MAX_REMEMBERED {
-        kept.remove(0);
+    let context = value_digest(&challenge.context(), b"context");
+    let whole = value_digest(challenge, b"challenge");
+    let end = challenge.expires_at.unwrap_or(u64::MAX);
+    memory
+        .seen
+        .entry(context)
+        .and_modify(|seen| {
+            seen.differ |= seen.first != whole;
+            seen.earliest_end = seen.earliest_end.min(end);
+        })
+        .or_insert(Seen {
+            first: whole,
+            differ: false,
+            earliest_end: end,
+        });
+    memory.kept.retain(|known| known != challenge);
+    if memory.kept.len() >= MAX_REMEMBERED {
+        memory.kept.remove(0);
     }
-    kept.push(challenge.clone());
+    memory.kept.push(challenge.clone());
 }
 
 /// The challenge that the hook read in this process whose operation context is `context`, and
@@ -940,10 +987,13 @@ fn remember(challenge: &Challenge) {
 /// challenge, or whose memory of it gave way to 64 later ones: the payment of such a context
 /// needs the request that the journal retains for it.
 ///
-/// Two offers with one context can differ. A payment that the seller settles binds its
-/// facilitator and its terms, which the proof of the one offer would refuse for the other, so
-/// such a context is refused. A payment that the payer settles depends on nothing beyond the
-/// context but the end of the offer: the earliest end of them decides.
+/// Two offers with one context can differ, and the caller can hold either of them. The hook
+/// remembers that of every context that this process read, also once the offers ended or gave
+/// way to newer ones, so that a payment never takes another offer than the caller's. A payment
+/// that the seller settles binds its facilitator and its terms, which the proof of the one
+/// offer would refuse for the other, so such a context is refused. A payment that the payer
+/// settles depends on nothing beyond the context but the end of the offer: the earliest end
+/// of every offer read with the context decides, and the challenge returned states it.
 pub fn remembered(
     context: &allowit_core::vendor::paid_service::PaidService,
 ) -> Result<Option<Challenge>> {
@@ -955,36 +1005,36 @@ fn remembered_at(
     context: &allowit_core::vendor::paid_service::PaidService,
     now: u64,
 ) -> Result<Option<Challenge>> {
-    let kept = REMEMBERED
+    let memory = MEMORY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let read: Vec<&Challenge> = kept
-        .iter()
-        .filter(|challenge| challenge.context() == *context)
-        .collect();
-    let live: Vec<&Challenge> = read
-        .iter()
-        .copied()
-        .filter(|challenge| self::live(challenge, now).is_ok())
-        .collect();
-    let Some(first) = live.first() else {
-        return match read.is_empty() {
-            true => Ok(None),
-            false => Err(Error::usage("The seller's payment offer has expired.")),
-        };
+    let Some(seen) = memory.seen.get(&value_digest(context, b"context")) else {
+        return Ok(None);
     };
-    if context.settled_by == SettledBy::Seller {
-        if live.iter().any(|other| other != first) {
-            return Err(Error::usage(
-                "This process read more than one offer of the seller for this payment, with another facilitator, end or terms, and the payment does not say which one it pays. Nothing was signed. Request the resource again with a new request ID once the seller's offers agree.",
-            ));
-        }
-        return Ok(Some((*first).clone()));
+    let Some(read) = memory
+        .kept
+        .iter()
+        .rev()
+        .find(|challenge| challenge.context() == *context)
+    else {
+        return Ok(None);
+    };
+    if seen.differ && context.settled_by == SettledBy::Seller {
+        return Err(Error::usage(
+            "This process read more than one offer of the seller for this payment, with another facilitator, end or terms, and the payment does not say which one it pays. Nothing was signed. A payment from a new process reads the seller's offer anew.",
+        ));
     }
-    Ok(live
-        .into_iter()
-        .min_by_key(|challenge| challenge.expires_at.unwrap_or(u64::MAX))
-        .cloned())
+    let mut read = read.clone();
+    read.expires_at = (seen.earliest_end != u64::MAX).then_some(seen.earliest_end);
+    if live(&read, now).is_err() {
+        return Err(Error::usage(match seen.differ {
+            false => "The seller's payment offer has expired.",
+            true => {
+                "An offer of the seller for this payment that this process read has expired, and the payment does not say which offer it pays. Nothing was signed. A payment from a new process reads the seller's offer anew."
+            }
+        }));
+    }
+    Ok(Some(read))
 }
 
 /// A signed `exact` payment, parsed and checked against its requirement.
@@ -1598,6 +1648,9 @@ mod tests {
     use allowit_core::vendor::{KeyProvider, runtime::Signer};
 
     const RESOURCE: &str = "https://seller.example/report?id=7";
+    /// The tests that read the process's memory of challenges, one at a time: one of them
+    /// fills it until the others' challenges give way.
+    static MEMORY_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn signer(seed: u8) -> KeySigner {
         KeySigner(crate::KEYS.derive(&[seed; 32]).unwrap())
@@ -2652,6 +2705,7 @@ mod tests {
 
     #[test]
     fn the_hook_keeps_what_it_read_for_the_operation_that_pays_it() {
+        let _memory = MEMORY_TEST.lock().unwrap_or_else(|p| p.into_inner());
         let (headers, body) = reply_of(&document(vec![accepted()]));
         let reply = SellerReply {
             status: 402,
@@ -2714,6 +2768,7 @@ mod tests {
 
     #[test]
     fn the_memory_of_offers_answers_only_for_a_live_offer_and_its_earliest_end() {
+        let _memory = MEMORY_TEST.lock().unwrap_or_else(|p| p.into_inner());
         let settled = |expires_at: Option<u64>, note: &str| {
             let mut accepted = settled_accepted();
             accepted["resource"] = json!("https://seller.example/memory");
@@ -2733,29 +2788,35 @@ mod tests {
             remember(&c);
             c
         };
-        // A payment that the payer settles depends on the end of the offer alone: of two
-        // offers with one context, the earlier end decides, and an offer that ended answers
-        // for none.
+        // A payment that the payer settles depends on the end of the offer alone: of the
+        // offers with one context, the earliest end decides, also once it passed, since the
+        // caller may hold that offer.
         let late = settled(Some(2_000), "late");
         let early = settled(Some(1_500), "early");
         let open = settled(None, "open");
         assert_eq!(late.context(), early.context());
         assert_eq!(late.context(), open.context());
-        assert_eq!(remembered_at(&late.context(), 1_000).unwrap(), Some(early));
-        assert_eq!(
-            remembered_at(&late.context(), 1_600).unwrap(),
-            Some(late.clone())
-        );
-        assert_eq!(remembered_at(&late.context(), 2_100).unwrap(), Some(open));
-        // An offer of a seller that settles, read again with another facilitator, is refused
-        // until the one that ended no longer answers.
-        let exact = |seed: u8, expires_at: u64| {
+        let read = remembered_at(&late.context(), 1_000).unwrap().unwrap();
+        assert_eq!(read.context(), late.context());
+        assert_eq!(read.expires_at, Some(1_500));
+        for at in [1_500, 1_600, 2_100] {
+            assert!(
+                remembered_at(&late.context(), at)
+                    .unwrap_err()
+                    .message
+                    .contains("has expired"),
+                "{at}"
+            );
+        }
+        // An offer of a seller that settles, read again with another facilitator, is refused,
+        // also once the first one ended.
+        let exact = |resource: &str, seed: u8, expires_at: u64| {
             let mut accepted = accepted();
             accepted["extra"]["feePayer"] = json!(key(seed));
             accepted["extra"]["expiresAt"] = json!(expires_at);
             let c = requirement(
-                "https://seller.example/rotating-memory",
-                &json!({"x402Version": 2, "resource": {"url": "https://seller.example/rotating-memory"}}),
+                resource,
+                &json!({"x402Version": 2, "resource": {"url": resource}}),
                 &accepted,
             )
             .unwrap()
@@ -2763,19 +2824,38 @@ mod tests {
             remember(&c);
             c
         };
-        let first = exact(21, 1_500);
-        let second = exact(22, 3_000);
+        let rotating = "https://seller.example/rotating-memory";
+        let first = exact(rotating, 21, 1_500);
+        let second = exact(rotating, 22, 3_000);
         assert_eq!(first.context(), second.context());
-        assert!(remembered_at(&first.context(), 1_000).is_err());
+        for at in [1_000, 2_000] {
+            assert!(
+                remembered_at(&first.context(), at)
+                    .unwrap_err()
+                    .message
+                    .contains("more than one offer"),
+                "{at}"
+            );
+        }
+        // An offer that gave way to 64 later ones answers nothing. Read again with another
+        // facilitator, its context is still refused: the caller may hold the first offer.
+        let evicted = "https://seller.example/evicted-memory";
+        let held = exact(evicted, 21, 3_000);
         assert_eq!(
-            remembered_at(&first.context(), 2_000).unwrap(),
-            Some(second.clone())
+            remembered_at(&held.context(), 1_000).unwrap(),
+            Some(held.clone())
         );
+        for n in 0..MAX_REMEMBERED {
+            exact(&format!("https://seller.example/filler/{n}"), 23, 3_000);
+        }
+        assert_eq!(remembered_at(&held.context(), 1_000).unwrap(), None);
+        let other = exact(evicted, 22, 3_000);
+        assert_eq!(other.context(), held.context());
         assert!(
-            remembered_at(&first.context(), 3_000)
+            remembered_at(&held.context(), 1_000)
                 .unwrap_err()
                 .message
-                .contains("expired")
+                .contains("more than one offer")
         );
     }
 

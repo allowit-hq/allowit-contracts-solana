@@ -34,6 +34,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
+use solana_hash::Hash;
 use std::sync::Arc;
 
 mod owner_pass;
@@ -88,10 +89,24 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     /// error.
     fn account_at(&self, address: &Address) -> Result<(u64, Option<Account>)>;
     /// The signatures of the finalized transactions that name `address` and whose block time
-    /// is `since` or later, or unknown, newest first, read from a node at the finalized bank or
-    /// past it. A read can stop at a bound of its own before `since`: it then keeps what it read
-    /// and says that the history is not complete, which proves no absence.
-    fn history(&self, address: &Address, since: u64) -> Result<History>;
+    /// is `since` or later, or unknown, newest first, read from a node whose finalized bank is
+    /// at the slot `min_slot` or past it. The history states that bank: every transaction that
+    /// it finalized is listed. A read can stop at a bound of its own before `since`: it then
+    /// keeps what it read and says that the history is not complete, which proves no absence.
+    fn history(&self, address: &Address, since: u64, min_slot: u64) -> Result<History>;
+    /// Whether the finalized bank of a node at the slot `min_slot` or past it still takes a
+    /// transaction with `blockhash`, and the slot of that bank.
+    fn blockhash_valid(&self, blockhash: &Hash, min_slot: u64) -> Result<BlockhashRead>;
+}
+
+/// What one read of a blockhash gave ([`Chain::blockhash_valid`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockhashRead {
+    /// The slot of the finalized bank that answered.
+    pub slot: u64,
+    /// Whether that bank takes a transaction with the blockhash. A bank that does not know the
+    /// blockhash, since it is behind the bank that gave it, says no too.
+    pub valid: bool,
 }
 
 /// What one read of an account's history gave ([`Chain::history`]).
@@ -101,6 +116,37 @@ pub struct History {
     pub signatures: Vec<[u8; 64]>,
     /// Whether they are every transaction since the time asked for.
     pub complete: bool,
+    /// The finalized bank that the read is of: its slot and its block height. A transaction
+    /// that this bank or a bank before it finalized is listed.
+    pub slot: u64,
+    pub height: u64,
+}
+
+/// The transaction that carried a payment's message, if the history held one, and that
+/// history ([`Runtime::carried_at`]).
+struct Carried {
+    finalized: Option<Finalized>,
+    history: History,
+}
+
+/// The absence of a transaction in a history that the read did not reach to the end.
+fn incomplete() -> Error {
+    Error::uncertain(
+        "The wallet's history is longer than the rail reads, and its newest part holds no transaction of the payment; the absence of a transaction is not proven",
+    )
+}
+
+/// The agent's own read of a payment authorization ([`Runtime::read_authorization`]).
+#[derive(Clone, Debug, Default)]
+pub struct AuthorizationRead {
+    /// The receipt of the transaction that carried it, a failed one too.
+    pub receipt: Option<Receipt>,
+    /// That transaction's signature: a later read asks for it by this signature.
+    pub carrier: Option<[u8; 64]>,
+    /// The slot of a finalized bank that still takes the authorization's blockhash.
+    pub valid_at: Option<u64>,
+    /// The authorization ended and moved nothing: nobody can settle it any more.
+    pub lapsed: bool,
 }
 
 /// What a receipt is checked against ([`Runtime::receipt_of`]).
@@ -442,10 +488,23 @@ impl Runtime {
     /// is searched as far as it was read: a transaction there is found, and its absence there is
     /// an uncertain error, since an older row could hold it.
     fn carried(&self, doc: &PreparedDoc) -> Result<Option<Finalized>> {
+        let read = self.carried_at(doc, 0)?;
+        if read.finalized.is_none() && !read.history.complete {
+            return Err(incomplete());
+        }
+        Ok(read.finalized)
+    }
+
+    /// [`Self::carried`] from a node whose finalized bank is at the slot `min_slot` or past
+    /// it, with the history that it searched: that bank, and whether the read reached the
+    /// payment's preparation. A history that the read did not reach to the end is no error here.
+    fn carried_at(&self, doc: &PreparedDoc, min_slot: u64) -> Result<Carried> {
         let since = doc.created_at.saturating_sub(HISTORY_CLOCK_MARGIN_SECS);
-        let history = self.chain.history(&doc.config.token_account()?, since)?;
-        for signature in history.signatures {
-            let finalized = self.chain.transaction(&signature)?.ok_or_else(|| {
+        let history = self
+            .chain
+            .history(&doc.config.token_account()?, since, min_slot)?;
+        for signature in &history.signatures {
+            let finalized = self.chain.transaction(signature)?.ok_or_else(|| {
                 Error::uncertain(
                     "The ledger lists a transaction of the wallet that it does not return; the read decides nothing",
                 )
@@ -453,15 +512,16 @@ impl Runtime {
             let signatures = usize::from(*finalized.wire.first().unwrap_or(&0));
             let message = finalized.wire.get(1 + 64 * signatures..).unwrap_or(&[]);
             if message_hash(message) == doc.transaction_hash {
-                return Ok(Some(finalized));
+                return Ok(Carried {
+                    finalized: Some(finalized),
+                    history,
+                });
             }
         }
-        if !history.complete {
-            return Err(Error::uncertain(
-                "The wallet's history is longer than the rail reads, and its newest part holds no transaction of the payment; the absence of a transaction is not proven",
-            ));
-        }
-        Ok(None)
+        Ok(Carried {
+            finalized: None,
+            history,
+        })
     }
 
     /// The receipt of the transaction `signature` when it carried the message of the payment
@@ -504,19 +564,104 @@ impl Runtime {
 
     /// Where a payment authorization stands: the seller's facilitator settles it, so the
     /// ledger is asked for the transaction that carried it. Without one it stays handed over
-    /// while its blockhash lives. Past the blockhash's last valid height, with a history read
-    /// after that which holds no transaction of it, it lapsed: it ended and moved nothing.
+    /// while its blockhash lives. Past the blockhash's last valid height, with no transaction
+    /// of it in the history, it lapsed: it ended and moved nothing. The height is that of the
+    /// bank that the history is of: a node that did not finalize the transaction yet is also
+    /// before that height, and proves no lapse.
     fn authorization_status(&self, doc: &PreparedDoc) -> Result<Status> {
-        let past = self.chain.bank()?.height > doc.last_valid_block_height;
-        if past {
-            // The heights and the history of another network's endpoint prove no lapse.
-            self.endpoint_network()?;
-        }
-        Ok(match self.carried(doc)? {
+        let read = self.carried_at(doc, 0)?;
+        let past = read.history.height > doc.last_valid_block_height;
+        Ok(match read.finalized {
             Some(finalized) if finalized.failed => Status::Failed,
             Some(_) => Status::Confirmed,
-            None if past => Status::Failed,
+            None if !read.history.complete => return Err(incomplete()),
+            None if past => {
+                // The heights and the history of another network's endpoint prove no lapse.
+                self.endpoint_network()?;
+                Status::Failed
+            }
             None => Status::Submitted,
+        })
+    }
+
+    /// The agent's own read of the payment authorization `p`, which takes no block height from
+    /// the server. The transaction that carried it is read by its signature when the caller
+    /// names one (`named`, as [`Self::observe_carrier`]), and else searched in the wallet's
+    /// history. Without one, the authorization lapsed when its blockhash is no longer valid at
+    /// a finalized bank at or past the slot `valid_at` (a bank of this ledger at which the
+    /// agent's earlier read found it valid), and the history of that bank, read to the payment's
+    /// preparation, holds no transaction of it: the bank then descends from the bank that took
+    /// the blockhash, so the blockhash expired, and every transaction that could carry the
+    /// payment is in that history. A bank that never took the blockhash, or a history that the
+    /// read did not reach to the end, proves nothing. A read that finds the blockhash valid
+    /// states its bank's slot, for the next read.
+    pub fn read_authorization(
+        &self,
+        p: &Signed,
+        named: Option<&[u8; 64]>,
+        valid_at: Option<u64>,
+    ) -> Result<AuthorizationRead> {
+        if let Some(named) = named
+            && let Some(receipt) = self.observe_carrier(p, named)?
+        {
+            return Ok(AuthorizationRead {
+                receipt: Some(receipt),
+                carrier: Some(*named),
+                ..Default::default()
+            });
+        }
+        let SignedPacket::Payment(doc) = SignedPacket::read(&p.0)? else {
+            return Err(Error::config("Only a payment authorization is carried"));
+        };
+        if doc.validate()?.is_some() {
+            return Err(Error::config("Only a payment authorization is carried"));
+        }
+        if doc.prepared.config.network != self.network {
+            return Err(Error::config("The payment belongs to another network"));
+        }
+        let wire = STANDARD
+            .decode(&doc.wire)
+            .map_err(|_| Error::config("Invalid signed payment"))?;
+        let message = wire
+            .get(193..)
+            .ok_or_else(|| Error::config("Invalid signed payment"))?;
+        let blockhash = payment::blockhash(message)?;
+        let bank = self
+            .chain
+            .blockhash_valid(&blockhash, valid_at.unwrap_or(0))?;
+        let read = self.carried_at(&doc.prepared, bank.slot)?;
+        if let Some(finalized) = read.finalized {
+            let carrier: [u8; 64] = finalized
+                .wire
+                .get(1..65)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| Error::config("Invalid transaction of the ledger"))?;
+            let wallet = doc.prepared.config.roles()?;
+            let receipt = self.receipt_of(
+                &finalized,
+                Against::Message(message),
+                Some((&wallet, &doc.prepared.config, &doc.prepared.request)),
+            )?;
+            return Ok(AuthorizationRead {
+                receipt: Some(receipt),
+                carrier: Some(carrier),
+                ..Default::default()
+            });
+        }
+        if bank.valid {
+            return Ok(AuthorizationRead {
+                valid_at: Some(bank.slot),
+                ..Default::default()
+            });
+        }
+        let lapsed = valid_at.is_some() && read.history.complete;
+        if lapsed {
+            // The banks and the history of another network's endpoint prove no lapse.
+            self.endpoint_network()?;
+        }
+        Ok(AuthorizationRead {
+            lapsed,
+            ..Default::default()
         })
     }
 
@@ -1524,17 +1669,22 @@ impl RuntimeProvider for Runtime {
     /// that the ledger holds, a failed one too, is no lapse: its receipt settles the operation.
     fn lapsed(&self, p: &Prepared) -> Result<bool> {
         let doc: PreparedDoc = decode(&p.0)?;
-        let (wallet, _) = doc.validate()?;
+        doc.validate()?;
         if doc.config.network != self.network {
             return Err(Error::config("The payment belongs to another network"));
         }
-        if self.chain.bank()?.height <= doc.last_valid_block_height {
+        // The height is that of the bank that the history is of: a node that did not finalize
+        // a transaction of the payment yet is also before it.
+        let read = self.carried_at(&doc, 0)?;
+        if read.history.height <= doc.last_valid_block_height || read.finalized.is_some() {
             return Ok(false);
+        }
+        if !read.history.complete {
+            return Err(incomplete());
         }
         // The heights and the history of another network's endpoint prove no lapse.
         self.endpoint_network()?;
-        let _ = wallet;
-        Ok(self.carried(&doc)?.is_none())
+        Ok(true)
     }
 
     /// The settlements of the payment authorizations among `prepared`: for each one that the
