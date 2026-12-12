@@ -99,6 +99,8 @@ impl Wallet {
     fn write(&self, blob: &[u8]) -> (ProgramResult, Vec<u8>, usize) {
         let mut data = vec![SET_VALUES];
         data.extend_from_slice(&CREATED.to_le_bytes());
+        // The vault's version, 0 in its header.
+        data.extend_from_slice(&0u32.to_le_bytes());
         data.extend_from_slice(blob);
         // The head, the values, and the kept state's length and count of keys: the program
         // keeps no state of a plan.

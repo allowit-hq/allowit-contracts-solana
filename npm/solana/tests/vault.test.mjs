@@ -165,10 +165,11 @@ test('a step on an existing vault is signed only for the vault that the network 
   const versions = {pause: 1, resume: 2, close: 3, update_params: 4};
   let asked = 'fund';
   const state = ({abi = 3, kind = 2, owner = v.owner, agent = v.agent, server = v.server, mint = v.mint, program = vault.program,
-    version = versions[asked] ?? 1, paused = asked === 'resume'} = {}) => {
-    const data = new Uint8Array(200);
+    version = versions[asked] ?? 1, paused = asked === 'resume', source = vault.sourceHash, length = 240} = {}) => {
+    const data = new Uint8Array(length);
     data.set([abi, vault.bump, kind, paused ? 1 : 0, version, 0, 0, 0]);
     [owner, agent, server, mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
+    if (length >= 208) data.set(Uint8Array.from(source.match(/../g), byte => parseInt(byte, 16)), 176);
     return node({getAccountInfo: {value: {lamports: 2_000_000, owner: program, data: [base64(data), 'base64']}}});
   };
   const facts = action => read(step(action).message);
@@ -203,6 +204,11 @@ test('a step on an existing vault is signed only for the vault that the network 
   // The update writes the roles, so it is not held to the stored ones; a Simple vault takes no rules.
   assert.equal(await refusal('update_params', () => state({agent: v.recipient})), null);
   assert.match(await refusal('update_params', () => state({kind: 1})), /stores no rules/);
+  // An update keeps the wallet's source: one that was reviewed for another policy is not signed for this vault, at
+  // the expected version or not, nor for a state too short to say.
+  assert.match(await refusal('update_params', () => state({source: 'cd'.repeat(32)})), /another policy/);
+  assert.match(await refusal('update_params', () => state({length: 200})), /another policy/);
+  assert.equal(await refusal('fund', () => state({source: 'cd'.repeat(32)})), null);
   // A creation needs no state: the node is not asked.
   assert.equal(await refusal('create_wallet', node({})), null);
 });

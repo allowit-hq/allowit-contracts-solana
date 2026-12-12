@@ -129,15 +129,12 @@ impl WalletConfig {
             return Ok(None);
         }
         let roles = self.roles()?;
-        // A Custom wallet whose installation names the shared rules program's code calls that
-        // program. The installation decides, not the source: a wallet created with a program of
-        // its own keeps it, also when its source has a rules plan.
-        let rules = match self.kind() {
-            WalletKind::Custom
-                if vault::rules_program_sha256(&self.network).ok() == Some(self.module_digest) =>
-            {
-                Some(vault::rules_program(&self.network)?)
-            }
+        // A Custom wallet whose installation names the code of a shared rules program of the
+        // network calls that program: the program of new wallets, or an earlier one whose
+        // wallets keep working. The installation decides, not the source: a wallet created with
+        // a program of its own keeps it, also when its source has a rules plan.
+        let shared = match self.kind() {
+            WalletKind::Custom => self.rules_program(),
             _ => None,
         };
         let of = |program: Address| Vault {
@@ -145,7 +142,7 @@ impl WalletConfig {
             owner: roles.owner,
             instance: self.policy_instance,
             mint: roles.mint,
-            rules,
+            rules: shared.map(|rules| rules.program),
         };
         // The program whose state of the owner and the instance is the document's wallet: the
         // program of new wallets first, then an earlier one, whose wallets keep working. A
@@ -158,10 +155,19 @@ impl WalletConfig {
             .unwrap_or_else(|| of(programs[0].0));
         // The shared rules program takes the states of the vault programs that its code names,
         // and of no other: a rules wallet of another vault program would never get its values.
-        if rules.is_some() {
-            vault::rules_serve(&self.network, &vault.program)?;
+        if let Some(rules) = shared {
+            vault::rules_serve_of(rules, &vault.program)?;
         }
         Ok(Some(vault))
+    }
+
+    /// The shared rules program whose code the installation names as its module digest, for a
+    /// Custom wallet; `None` for a wallet of a check program of its own.
+    pub fn rules_program(&self) -> Option<&'static vault::RulesProgram> {
+        if self.kind() != WalletKind::Custom {
+            return None;
+        }
+        vault::rules_of_code(&self.network, &self.module_digest)
     }
 
     /// The bytes that the owner writes to a Custom wallet's check state: the stored form of the
@@ -779,6 +785,40 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             assert_eq!((own.program, own.rules), (program, None));
             assert_eq!(own.check_program(), own.own_check_program());
         }
+    }
+
+    /// A Custom document that names the code of the earlier shared rules program of Devnet is a
+    /// wallet of that program, at its address: its payments, withdrawals and close name the
+    /// check state there. That program takes a state of the earlier vault program only.
+    #[test]
+    fn a_document_of_the_earlier_rules_program_keeps_that_program() {
+        let mut config = vault_sample(Tier::Simple);
+        config.tier = Some(Tier::Custom);
+        config.module_digest = vault::RULES_DEVNET_EARLIER_SHA256;
+        let roles = config.roles().unwrap();
+        let mut held = Vault {
+            program: vault::DEVNET_EARLIER_PROGRAM,
+            owner: roles.owner,
+            instance: config.policy_instance,
+            mint: roles.mint,
+            rules: Some(vault::RULES_DEVNET_EARLIER),
+        };
+        config.wallet = held.state().to_string();
+        config.validate().unwrap();
+        let vault = config.vault().unwrap().unwrap();
+        assert_eq!(vault.program, vault::DEVNET_EARLIER_PROGRAM);
+        assert_eq!(vault.rules, Some(vault::RULES_DEVNET_EARLIER));
+        assert_eq!(
+            config.stored_policy().unwrap().check_program,
+            vault::RULES_DEVNET_EARLIER.to_bytes()
+        );
+        let rules = config.rules_program().unwrap();
+        assert!(!rules.writes);
+        // Under the vault program of new wallets it would never be served.
+        let mut current = config.clone();
+        held.program = vault::DEVNET_PROGRAM;
+        current.wallet = held.state().to_string();
+        assert!(current.vault().is_err());
     }
 
     #[test]

@@ -76,7 +76,30 @@ export const isRulesProgram = (program: string): boolean => Object.values(RULES_
  * the crate). It refuses every instruction for a state of another program, so such a wallet would never get its values.
  */
 export const rulesServe = (rules: string, program: string): boolean =>
-  Object.entries(RULES_PROGRAMS).some(([network, named]) => named === rules && vaultPrograms(network).includes(program));
+  Object.entries(RULES_PROGRAMS).some(([network, named]) => named === rules && vaultPrograms(network).includes(program))
+  || Object.values(RULES_CODES).some(codes => codes.some(code => code.program === rules && code.vaults.includes(program)));
+/**
+ * A shared rules program as its code names it: its address, the SHA-256 of its code, the vault programs whose states
+ * it takes, and whether it takes the writes of the values that this package makes (`vault::RulesProgram` of the crate).
+ */
+export interface RulesCode {program: string; codeHash: string; vaults: readonly string[]; writes: boolean}
+/**
+ * The shared rules programs of each network that this package knows by their code: the program of new wallets, whose
+ * code is this revision's, and an earlier build, whose wallets keep working and take no write of the values that this
+ * package makes. The address does not tell them apart: while the program of new wallets is not deployed, its address
+ * is the earlier build's (the placeholder of `RULES_PROGRAMS`). `tests/vectors.json` holds the crate's table.
+ */
+export const RULES_CODES: Readonly<Record<string, readonly RulesCode[]>> = Object.freeze({
+  [DEVNET]: Object.freeze([
+    Object.freeze({program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: 'd21c8007a56a4e5a760c238a16bc81d4b30010388026040faeac587aead508af',
+      vaults: Object.freeze(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC', '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: true}),
+    Object.freeze({program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: '4d2301e91688f2616ed19cdc9469af7503854650a6d85e8a95c6ec59916e20b4',
+      vaults: Object.freeze(['4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: false}),
+  ]),
+});
+/** The shared rules program at `program` whose code is `codeHash` (hexadecimal SHA-256), or null for any other code. */
+export const rulesCodeOf = (program: string, codeHash: unknown): RulesCode | null =>
+  Object.values(RULES_CODES).flatMap(codes => codes).find(code => code.program === program && code.codeHash === codeHash) ?? null;
 /** The first seed of a state address. */
 const VAULT_SEED = utf8('allowit-vault-v3');
 /** The decimals of every mint that a vault holds. */
@@ -579,6 +602,11 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
   if (at(104) !== facts.mint) return 'This wallet holds another token than this step names.';
   if (facts.step.kind !== 'update_params' && (at(40) !== installation.agent || at(72) !== installation.server)) return 'The agent or the server of this wallet on the network differs from the ones shown.';
   if (facts.step.kind === 'update_params' && state.data[2] === KIND_BYTES.simple && facts.step.policy.rules.length !== 0) return 'A Simple wallet stores no rules.';
+  // An update keeps the wallet's source: the vault holds the reviewed one. An update that was reviewed for another
+  // policy would replace that policy's source hash and rules at the expected version.
+  if (facts.step.kind === 'update_params' && (state.data.length < 240 || hex(state.data.subarray(176, 208)) !== facts.step.policy.sourceHash)) {
+    return 'This wallet runs another policy than the one that was reviewed.';
+  }
   // A step that names a version is for the vault as it is now: the vault takes it at its next version only, and a
   // step for a later version could run after other steps changed the wallet's agent, server or rules.
   const step = facts.step;

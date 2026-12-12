@@ -1294,7 +1294,9 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
     // Only the wallet's owner writes the values. The server's key is refused, as the vault's
     // owner and under its own name; so are bytes that are not the stored form of values.
     let first = vault::check_values(&f.config.params).unwrap();
-    let write = f.vault.set_check_values(f.state().created_slot, &first);
+    let write = f
+        .vault
+        .set_check_values(f.state().created_slot, f.state().version, &first);
     let mut by_server = write.clone();
     by_server.accounts[1] = AccountMeta::new(address(&f.server), true);
     assert!(!funded(by_server, first.len(), &f.server));
@@ -1302,8 +1304,11 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
     unsigned.accounts[1] = AccountMeta::new_readonly(address(&f.owner), false);
     assert!(!funded(unsigned, first.len(), &f.server));
     assert!(!funded(
-        f.vault
-            .set_check_values(f.state().created_slot, &[1, 0, 1, b'a', 9]),
+        f.vault.set_check_values(
+            f.state().created_slot,
+            f.state().version,
+            &[1, 0, 1, b'a', 9]
+        ),
         5,
         &f.owner
     ));
@@ -1371,7 +1376,10 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
                 .unwrap()
                 + 1_000_000,
         )];
-        ixs.push(f.vault.set_check_values(f.state().created_slot, &first));
+        ixs.push(
+            f.vault
+                .set_check_values(f.state().created_slot, f.state().version, &first),
+        );
         ixs.push(Instruction::new_with_bytes(
             allowit_solana::native::MEMO_PROGRAM,
             format!("allowit:owner:{}", "0".repeat(64)).as_bytes(),
@@ -1403,7 +1411,7 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
     )
     .unwrap_err();
     assert!(refused.message.contains("already"), "{}", refused.message);
-    assert_eq!(stored_values(), Some(first));
+    assert_eq!(stored_values(), Some(first.clone()));
     assert_eq!(f.state().version, 0);
     assert_eq!(f.balance(&f.vault.token_account()), 40 * TOKEN);
     assert!(f.runtime.resources(&i).unwrap().wallet_present);
@@ -1474,6 +1482,38 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
     }
     assert_eq!(owner_step(&f, &step), Status::Confirmed);
     assert_eq!(f.state().version, 1);
+    assert_eq!(
+        stored_values(),
+        Some(vault::check_values(&changes).unwrap())
+    );
+    // The installation that did not see this update names the earlier values: an update of
+    // another param from it would write them back, a cap of three over the cap of one. The
+    // rail prepares none.
+    let stale = f
+        .runtime
+        .prepare_params_update(
+            &i,
+            &update(BTreeMap::from([("note".to_string(), text("x"))])),
+            10_000,
+            NOW,
+        )
+        .unwrap_err();
+    assert!(
+        stale.message.contains("another update changed them"),
+        "{}",
+        stale.message
+    );
+    // The creation's write, signed again and landing after the update, names the version of
+    // the creation: the check program refuses it, and the update's values stay. A second
+    // write at the update's version is refused as well.
+    for late in [
+        f.vault.set_check_values(f.state().created_slot, 0, &first),
+        f.vault.set_check_values(f.state().created_slot, 1, &first),
+    ] {
+        let deposit =
+            allowit_solana::loader::transfer(&address(&f.owner), &f.vault.check_state(), 1);
+        assert!(!try_send(&f.chain, &[deposit, late], &f.owner));
+    }
     assert_eq!(
         stored_values(),
         Some(vault::check_values(&changes).unwrap())
@@ -3182,7 +3222,8 @@ fn the_check_program_takes_staged_values_only_whole_and_only_from_the_owner() {
     let commit_of = |id: &[u8; 32]| {
         vec![
             fund_state(&f.owner),
-            f.vault.commit_check_values(f.state().created_slot, id),
+            f.vault
+                .commit_check_values(f.state().created_slot, f.state().version, id),
         ]
     };
     let commit = || commit_of(&id);
@@ -3654,13 +3695,16 @@ fn a_wallet_created_again_does_not_keep_the_closed_wallets_check_state() {
     );
     let id = vault::staging_id(&old);
     for late in [
-        vec![f.vault.set_check_values(old_slot, &old)],
+        vec![f.vault.set_check_values(old_slot, f.state().version, &old)],
         vec![
             fund,
             f.vault
                 .stage_check_values(old_slot, &id, old.len() as u16, 0, &old),
         ],
-        vec![f.vault.commit_check_values(old_slot, &id)],
+        vec![
+            f.vault
+                .commit_check_values(old_slot, f.state().version, &id),
+        ],
     ] {
         assert!(!try_send(&f.chain, &late, &f.owner));
     }
@@ -3671,6 +3715,16 @@ fn a_wallet_created_again_does_not_keep_the_closed_wallets_check_state() {
     // wallet's creation does not continue it and does not commit it. The same staging of this
     // wallet's creation is continued: the slot in the account alone decides.
     let new_slot = f.state().created_slot;
+    // The values of this wallet are written once at a version: a commit after the creation's
+    // write is the owner's update, which moves the vault to its next version first.
+    let next = f.state().version + 1;
+    let roles = f.config.roles().unwrap();
+    let update = f.vault.update_policy(
+        next,
+        &roles.agent,
+        &roles.server,
+        &f.config.stored_policy().unwrap(),
+    );
     let total = old.len() as u16;
     let half = old.len() / 2;
     let leave = |slot: u64, written: usize| {
@@ -3699,7 +3753,10 @@ fn a_wallet_created_again_does_not_keep_the_closed_wallets_check_state() {
     leave(old_slot, old.len());
     assert!(!try_send(
         &f.chain,
-        &[f.vault.commit_check_values(new_slot, &id)],
+        &[
+            update.clone(),
+            f.vault.commit_check_values(new_slot, next, &id)
+        ],
         &f.owner
     ));
     assert_eq!(values_on_the_ledger(f), Some(new.clone()));
@@ -3744,11 +3801,16 @@ fn a_wallet_created_again_does_not_keep_the_closed_wallets_check_state() {
     assert_eq!(f.runtime.status(&paid).unwrap(), Status::Confirmed);
     assert_eq!(f.balance(&f.payee), before + TOKEN);
 
-    // The staging of this creation, made whole above, is committed: the commit names this
-    // creation.
+    // The staging of this creation, made whole above, is committed with an update: the commit
+    // names this creation. A commit at the version of the creation's write is refused.
+    assert!(!try_send(
+        &f.chain,
+        &[f.vault.commit_check_values(new_slot, next - 1, &id)],
+        &f.owner
+    ));
     assert!(try_send(
         &f.chain,
-        &[f.vault.commit_check_values(new_slot, &id)],
+        &[update, f.vault.commit_check_values(new_slot, next, &id)],
         &f.owner
     ));
     assert_eq!(values_on_the_ledger(f), Some(old.clone()));
@@ -3872,10 +3934,15 @@ fn the_shared_rules_program_refuses_a_vault_of_another_program() {
         let data = state.svm.get_account(&vault.state()).unwrap().data;
         u64::from_le_bytes(data[168..176].try_into().unwrap())
     };
+    let version = |vault: &Vault| {
+        let state = f.chain.0.lock().unwrap();
+        let data = state.svm.get_account(&vault.state()).unwrap().data;
+        u32::from_le_bytes(data[4..8].try_into().unwrap())
+    };
     let write = |vault: &Vault| {
         error(&[
             allowit_solana::loader::transfer(&address(&f.owner), &vault.check_state(), deposit),
-            vault.set_check_values(created(vault), &blob),
+            vault.set_check_values(created(vault), version(vault), &blob),
         ])
     };
     let refused = write(&other).expect("a vault of another program gets no values");
@@ -3928,6 +3995,43 @@ fn a_rules_wallet_is_created_pays_refuses_and_closes() -> VaultFixture {
     let i = f.installed();
     // Nothing to upload: the code is on the ledger already.
     assert!(f.runtime.resources(&i).unwrap().code_present);
+    // The code that the build gives such a source is its rules plan: the code hooks take it, and
+    // upload nothing, also on a runtime with no sending account; another plan is refused.
+    {
+        let built = allowit_solana::custom_build::plan_code(PLAN_SOURCE)
+            .unwrap()
+            .unwrap();
+        assert!(
+            f.runtime
+                .check_buffer_upload(&f.config, &built)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            f.runtime
+                .prepare_code_within(&i, &built, 5_000, NOW)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            f.runtime
+                .prepare_code_until(&i, &built, 5_000, f.validity())
+                .unwrap()
+                .is_none()
+        );
+        let other = allowit_solana::custom_build::plan_code(&repeated_allowlist(2))
+            .unwrap()
+            .unwrap();
+        for code in [other.as_slice(), b"not a plan"] {
+            let refused = f.runtime.check_buffer_upload(&f.config, code).unwrap_err();
+            assert!(
+                refused.message.contains("rules plan"),
+                "{}",
+                refused.message
+            );
+            assert!(f.runtime.prepare_code_within(&i, code, 5_000, NOW).is_err());
+        }
+    }
     let error = f
         .runtime
         .prepare(
@@ -4019,14 +4123,22 @@ fn a_rules_wallet_is_created_pays_refuses_and_closes() -> VaultFixture {
     assert_eq!(&stored[2..2 + encoded.len()], &encoded[..]);
     assert!(f.runtime.resources(&i).unwrap().wallet_present);
 
-    // The program keeps the plan for the wallet's life: the owner writes the same plan with its
-    // values again, and no other plan; and no values that lack a key that the plan reads.
+    // The program keeps the plan for the wallet's life: the owner's update writes the same plan
+    // with its values again, and no other plan; and no values that lack a key that the plan
+    // reads. A write after the creation's is an update's, at the vault's next version.
     let created = f.state().created_slot;
     let values = vault::check_values(&f.config.params).unwrap();
+    let roles = f.config.roles().unwrap();
+    let policy = f.config.stored_policy().unwrap();
     let write = |blob: &[u8]| {
+        let next = f.state().version + 1;
         try_send(
             &f.chain,
-            &[f.vault.set_check_values(created, blob)],
+            &[
+                f.vault
+                    .update_policy(next, &roles.agent, &roles.server, &policy),
+                f.vault.set_check_values(created, next, blob),
+            ],
             &f.owner,
         )
     };
@@ -4040,6 +4152,17 @@ fn a_rules_wallet_is_created_pays_refuses_and_closes() -> VaultFixture {
             .unwrap();
     assert!(!write(&lacking));
     assert!(write(&f.config.check_values().unwrap()));
+    assert_eq!(f.state().version, 1);
+    // A write that names a version that is gone, as a second attempt of the creation's write
+    // that lands after the update, changes nothing; nor does a second write at this version.
+    for named in [0, 1] {
+        assert!(!try_send(
+            &f.chain,
+            &[f.vault
+                .set_check_values(created, named, &f.config.check_values().unwrap())],
+            &f.owner,
+        ));
+    }
 
     let pay = |i: &Installation, nonce, units: u64| {
         let (_, signed) = f.signed(i, nonce, units * TOKEN);
@@ -4280,7 +4403,13 @@ fn a_payment_that_was_signed_under_one_plan_never_runs_under_another() {
     };
     // The owner cannot write it over the wallet's plan, nor close the check state of the wallet
     // while it pays: a pause after the close, in the same transaction, is too late.
-    assert!(!sent(&[f.vault.set_check_values(created, &other)]));
+    let roles = f.config.roles().unwrap();
+    let policy = f.config.stored_policy().unwrap();
+    assert!(!sent(&[
+        f.vault
+            .update_policy(version + 1, &roles.agent, &roles.server, &policy),
+        f.vault.set_check_values(created, version + 1, &other),
+    ]));
     assert!(!sent(&[
         f.vault.close_check_values(created),
         f.vault.set_pause(true, version + 1),
@@ -4297,7 +4426,7 @@ fn a_payment_that_was_signed_under_one_plan_never_runs_under_another() {
         .unwrap();
     assert!(sent(&[
         allowit_solana::loader::transfer(&address(&f.owner), &f.vault.check_state(), deposit),
-        f.vault.set_check_values(created, &other),
+        f.vault.set_check_values(created, version + 1, &other),
     ]));
     assert_eq!(values_on_the_ledger(&f).unwrap(), other);
     // The wallet pays nothing while it is paused, and its resume moves its version: the payment
@@ -4415,8 +4544,8 @@ fn the_shared_rules_program_holds_a_write_to_the_rails_bounds() {
         }
         vault::check_values(&params).unwrap()
     };
-    // A transaction that funds the account at `at` for `len` bytes and then runs `write`.
-    let funded = |at: Address, len: usize, write: Instruction| {
+    // A transaction that funds the account at `at` for `len` bytes and then runs `writes`.
+    let funded = |at: Address, len: usize, writes: Vec<Instruction>| {
         let deposit = f.chain.deposit(len as u64).unwrap();
         let held = account_on_the_ledger(&f, &at).map_or(0, |account| account.lamports);
         let fund = allowit_solana::loader::transfer(
@@ -4424,13 +4553,14 @@ fn the_shared_rules_program_holds_a_write_to_the_rails_bounds() {
             &at,
             deposit.saturating_sub(held).max(1),
         );
-        try_send(&f.chain, &[fund, write], &f.owner)
+        try_send(&f.chain, &[vec![fund], writes].concat(), &f.owner)
     };
+    let version = f.state().version;
     let written = |blob: &[u8]| {
         funded(
             f.vault.check_state(),
             vault::CHECK_STATE_HEAD + blob.len() + 4,
-            f.vault.set_check_values(created, blob),
+            vec![f.vault.set_check_values(created, version, blob)],
         )
     };
     // A rule on a key of 32 bytes is 35 bytes: 21 of them and the plan's two first bytes are
@@ -4459,13 +4589,13 @@ fn the_shared_rules_program_holds_a_write_to_the_rails_bounds() {
         funded(
             f.vault.check_staging(),
             vault::CHECK_STAGING_HEAD + blob.len(),
-            f.vault.stage_check_values(
+            vec![f.vault.stage_check_values(
                 created,
                 &vault::staging_id(blob),
                 blob.len() as u16,
                 from as u16,
                 &blob[from..end],
-            ),
+            )],
         )
     };
     // One byte more than the room is not staged.
@@ -4476,11 +4606,21 @@ fn the_shared_rules_program_holds_a_write_to_the_rails_bounds() {
     for from in (0..full.len()).step_by(vault::STAGED_PART) {
         assert!(staged(&full, from), "{from}");
     }
+    // The commit after the first write is the owner's update, at the vault's next version.
+    let roles = f.config.roles().unwrap();
     assert!(funded(
         f.vault.check_state(),
         vault::MAX_CHECK_STATE,
-        f.vault
-            .commit_check_values(created, &vault::staging_id(&full)),
+        vec![
+            f.vault.update_policy(
+                version + 1,
+                &roles.agent,
+                &roles.server,
+                &f.config.stored_policy().unwrap(),
+            ),
+            f.vault
+                .commit_check_values(created, version + 1, &vault::staging_id(&full)),
+        ],
     ));
     assert_eq!(values_on_the_ledger(&f).unwrap(), full);
     assert_eq!(
@@ -4594,7 +4734,7 @@ fn the_largest_plan_and_values_run_within_the_heap_of_the_program() {
                 f.vault.check_state(),
                 vault::CHECK_STATE_HEAD + blob.len() + 4,
             ),
-            f.vault.commit_check_values(created, &id),
+            f.vault.commit_check_values(created, f.state().version, &id),
         ],
         &f.owner,
     );
@@ -4688,8 +4828,8 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
 
 /// The heaviest plan pays within the shared rules program's heap, which the program never frees:
 /// 32 steps, 31 of them the rule on a list of sellers as long as the check state holds, the
-/// payee last. Core's own rule takes a copy of every address of the list for each step, 48 KiB
-/// for this plan; the program reads the list where it is. One step more is no plan: the rail
+/// payee last; the program reads the list where it is, as a compiled source of these calls takes
+/// no copy of it either (`crates/policy/tests/heap.rs`). One step more is no plan: the rail
 /// makes none, and the program refuses its bytes at the write, so no payment ever meets it.
 #[test]
 fn the_heaviest_rules_plan_pays_and_one_step_more_is_refused_at_the_write() {
@@ -4778,7 +4918,10 @@ fn the_heaviest_rules_plan_pays_and_one_step_more_is_refused_at_the_write() {
         );
         try_send(
             &f.chain,
-            &[state, f.vault.commit_check_values(created, &id)],
+            &[
+                state,
+                f.vault.commit_check_values(created, f.state().version, &id),
+            ],
             &f.owner,
         )
     };

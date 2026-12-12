@@ -42,6 +42,25 @@ export declare const isRulesProgram: (program: string) => boolean;
  * the crate). It refuses every instruction for a state of another program, so such a wallet would never get its values.
  */
 export declare const rulesServe: (rules: string, program: string) => boolean;
+/**
+ * A shared rules program as its code names it: its address, the SHA-256 of its code, the vault programs whose states
+ * it takes, and whether it takes the writes of the values that this package makes (`vault::RulesProgram` of the crate).
+ */
+export interface RulesCode {
+    program: string;
+    codeHash: string;
+    vaults: readonly string[];
+    writes: boolean;
+}
+/**
+ * The shared rules programs of each network that this package knows by their code: the program of new wallets, whose
+ * code is this revision's, and an earlier build, whose wallets keep working and take no write of the values that this
+ * package makes. The address does not tell them apart: while the program of new wallets is not deployed, its address
+ * is the earlier build's (the placeholder of `RULES_PROGRAMS`). `tests/vectors.json` holds the crate's table.
+ */
+export declare const RULES_CODES: Readonly<Record<string, readonly RulesCode[]>>;
+/** The shared rules program at `program` whose code is `codeHash` (hexadecimal SHA-256), or null for any other code. */
+export declare const rulesCodeOf: (program: string, codeHash: unknown) => RulesCode | null;
 /** The decimals of every mint that a vault holds. */
 export declare const VAULT_DECIMALS = 6;
 /**

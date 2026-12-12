@@ -782,8 +782,8 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
   const params = {daily_spending_limit: {Int: '5000000'}, note: {Str: 'a note'}};
   const code = Uint8Array.from({length: 300}, (_, i) => i % 251);
   const payload = base64(messageBytes(customStepMessage({program, wallet: held, owner, mint: v.mint, checkProgram},
-    {kind: 'write_values', funding: 1_000_000n, created: 7n, values: storedValues(params)}, v.vault.tag, v.blockhash)));
-  const stated = {wallet: held, agent: v.agent, server: v.server, kind: 'custom', sourceHash: v.vault.sourceHash, codeHash: hex(sha256(code)), params};
+    {kind: 'write_values', funding: 1_000_000n, created: 7n, version: 1, values: storedValues(params)}, v.vault.tag, v.blockhash)));
+  const stated = {wallet: held, agent: v.agent, server: v.server, kind: 'custom', sourceHash: v.vault.sourceHash, codeHash: hex(sha256(code)), params, stateKeys: []};
   const later = Math.floor(Date.now() / 1000) + 60;
   const shown = (expected = stated, action = 'create_wallet') =>
     element('owner-sign', {network, step: {action, payload, hash: messageHash(unbase64(payload)), expiresAt: later}, summary: [], owner, expected});
@@ -797,6 +797,8 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
   assert.equal(shown({...stated, kind: 'standard'}).textContent, invalid);
   assert.equal(shown({...stated, wallet: v.vault.wallet}).textContent, invalid);
   assert.equal(shown({...stated, codeHash: undefined}).textContent, invalid);
+  // A wallet of its own program is reviewed with the state keys that its policy keeps.
+  assert.equal(shown({...stated, stateKeys: undefined}).textContent, invalid);
 
   // The network: the program at the wallet's own address without an upgrade authority, and the Custom vault.
   const account = (of, data, lamports = 2_000_000) => ({value: {lamports, owner: of, data: [base64(data), 'base64']}});
@@ -805,8 +807,9 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
   state.set([3, 255, 3, 0, 1, 0, 0, 0]);
   [owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
   state.set(address(checkProgram), 208);
-  // The slot of the vault's creation, which the step names.
+  // The slot of the vault's creation, which the step names, and the source that it runs.
   state[168] = 7;
+  state.set(Uint8Array.from(v.vault.sourceHash.match(/../g), byte => parseInt(byte, 16)), 176);
   const whole = (deployed = code) => ({
     [checkProgram]: account(UPGRADEABLE_LOADER, concat(u32(2), address(dataAt))),
     [dataAt]: account(UPGRADEABLE_LOADER, concat(u32(3), new Uint8Array(8), [0], new Uint8Array(32), deployed)),
@@ -815,7 +818,8 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
   const run = async accounts => {
     const page = wallet();
     const before = globalThis.fetch;
-    globalThis.fetch = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}, getMinimumBalanceForRentExemption: 20_000_000});
+    // The deposit of the check state is the 1,000,000 lamports that the write sends.
+    globalThis.fetch = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}, getMinimumBalanceForRentExemption: 1_000_000});
     try {
       const made = shown();
       const seen = events(made, 'allowit-signed', 'allowit-error');
@@ -839,7 +843,7 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
   await refused(whole(code.subarray(1)), /not the code that was reviewed/);
   await refused({...whole(), [held]: undefined}, /does not exist/);
   const written = new Uint8Array(300);
-  written[0] = 3;
+  written[0] = 4;
   written.set(address(held), 1);
   written[33] = 7;
   await refused({...whole(), [checkStateOf(held, checkProgram)]: account(checkProgram, written)}, /has its values already/);
@@ -858,7 +862,7 @@ test('every step of a Custom wallet is signed through the element, only for the 
   assert.ok(stored.length > half && stored.length < 2 * half);
   const code = Uint8Array.from({length: 300}, (_, i) => i % 251);
   const ids = {program, wallet: held, owner, mint: v.mint, checkProgram};
-  const stated = {wallet: held, agent: v.agent, server: v.server, kind: 'custom', sourceHash: v.vault.sourceHash, codeHash: hex(sha256(code)), params, amount: '1000000'};
+  const stated = {wallet: held, agent: v.agent, server: v.server, kind: 'custom', sourceHash: v.vault.sourceHash, codeHash: hex(sha256(code)), params, stateKeys: [], amount: '1000000'};
   const later = Math.floor(Date.now() / 1000) + 60;
   const RENT = 20_000_000;
 
@@ -881,8 +885,8 @@ test('every step of a Custom wallet is signed through the element, only for the 
     return {[held]: account(program, state)};
   };
   const valuesWritten = () => {
-    const values = new Uint8Array(43 + stored.length + 4);
-    values[0] = 3;
+    const values = new Uint8Array(47 + stored.length + 4);
+    values[0] = 4;
     values.set(address(held), 1);
     values[33] = 7;
     return {[checkStateOf(held, checkProgram)]: account(checkProgram, values)};
@@ -900,7 +904,9 @@ test('every step of a Custom wallet is signed through the element, only for the 
     const payload = base64(messageBytes(customStepMessage(ids, step, v.vault.tag, v.blockhash)));
     const page = wallet();
     const before = globalThis.fetch;
-    globalThis.fetch = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}, getMinimumBalanceForRentExemption: ([length]) => length === 44 + stored.length ? 3_000_000 : RENT});
+    // The deposits: of the staging, of the program account, and of a check state, which the wallet's accounts hold.
+    globalThis.fetch = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null},
+      getMinimumBalanceForRentExemption: ([length]) => length === 44 + stored.length ? 3_000_000 : length === 36 ? RENT : 1_000_000});
     try {
       const made = element('owner-sign', {network, step: {action, payload, hash: messageHash(unbase64(payload)), expiresAt: later}, summary: [], owner, expected});
       const text = made.textContent;
@@ -956,13 +962,14 @@ test('every step of a Custom wallet is signed through the element, only for the 
   await refused(part(half, stored.length), 'create_wallet', {...created, ...staged(half - 1)}, /not the ones that this step goes on with/);
   await refused(part(half, stored.length), 'create_wallet', {...created, ...staged(half, 'cd'.repeat(32))}, /not the ones that this step goes on with/);
   await refused(part(0, half, BigInt(RENT + 1)), 'create_wallet', created, /deposit lacks/);
-  const commit = {kind: 'commit_values', funding: 1_000_000n, created: 7n, id};
+  const commit = {kind: 'commit_values', funding: 1_000_000n, created: 7n, version: 1, id};
   await signs(commit, 'create_wallet', {...created, ...staged(stored.length)});
   await refused(commit, 'create_wallet', {...created, ...staged(half)}, /not the ones that this step goes on with/);
   // Values there already: the creation's own write is over.
   await refused(commit, 'create_wallet', {...created, ...staged(stored.length), ...valuesWritten()}, /has its values already/);
-  // A step of another creation of the wallet at this address.
+  // A step of another creation of the wallet at this address, and a commit for another version of the vault.
   await refused({...commit, created: 8n}, 'create_wallet', {...created, ...staged(stored.length)}, /another creation/);
+  await refused({...commit, version: 2}, 'create_wallet', {...created, ...staged(stored.length)}, /another state of the wallet/);
 
   // 3. An update of values that take parts: `stage_params` steps, then `update_params` that commits.
   const live = {...created, ...valuesWritten()};

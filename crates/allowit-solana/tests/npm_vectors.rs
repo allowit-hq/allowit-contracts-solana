@@ -283,13 +283,19 @@ fn vectors() -> Value {
     let update_custom = || held.update_policy(5, &address(&agent), &address(&server), &custom);
     // The slot of the vault's creation, which every instruction of the check program names.
     const CREATED: u64 = 0x0102_0304_0506;
+    // The vault's version that a write of the creation names; an update's write names the
+    // version of the update, 5.
+    const VERSION: u32 = 4;
     // The steps of a Custom wallet of the earlier program, which the rail serves with that
     // program: its check state is the check program's address of that program's state.
     let custom_earlier = || earlier.update_policy(5, &address(&agent), &address(&server), &custom);
     let earlier_custom_steps = vec![
         earlier_step(
             "update_params",
-            vec![custom_earlier(), earlier.set_check_values(CREATED, &stored)],
+            vec![
+                custom_earlier(),
+                earlier.set_check_values(CREATED, 5, &stored),
+            ],
         ),
         earlier_step(
             "stage_params",
@@ -331,7 +337,7 @@ fn vectors() -> Value {
             "create_wallet",
             vec![
                 lamports(&held.owner, &held.check_state(), 1_500_000),
-                held.set_check_values(CREATED, &stored),
+                held.set_check_values(CREATED, VERSION, &stored),
             ],
         ),
         step(
@@ -349,19 +355,19 @@ fn vectors() -> Value {
             "create_wallet",
             vec![
                 lamports(&held.owner, &held.check_state(), 1_500_000),
-                held.commit_check_values(CREATED, &id),
+                held.commit_check_values(CREATED, VERSION, &id),
             ],
         ),
         step(
             "update_params",
-            vec![update_custom(), held.set_check_values(CREATED, &stored)],
+            vec![update_custom(), held.set_check_values(CREATED, 5, &stored)],
         ),
         step(
             "update_params",
             vec![
                 lamports(&held.owner, &held.check_state(), 7),
                 update_custom(),
-                held.commit_check_values(CREATED, &id),
+                held.commit_check_values(CREATED, 5, &id),
             ],
         ),
         step(
@@ -432,7 +438,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             "create_wallet",
             vec![
                 lamports(&shared.owner, &shared.check_state(), 1_500_000),
-                shared.set_check_values(CREATED, &blob),
+                shared.set_check_values(CREATED, VERSION, &blob),
             ],
         ),
         step(
@@ -459,7 +465,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                     &shared_earlier.check_state(),
                     1_500_000,
                 ),
-                shared_earlier.set_check_values(CREATED, &blob),
+                shared_earlier.set_check_values(CREATED, VERSION, &blob),
             ],
         ),
         earlier_step(
@@ -539,6 +545,19 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         },
         "rules": {
             "program": vault::RULES_DEVNET.to_string(),
+            "codeHash": hex(&vault::RULES_DEVNET_SHA256),
+            // Every shared rules program that the crate knows by its code, on each network.
+            "codes": vault::rules_programs(allowit_solana::networks::DEVNET)
+                .unwrap()
+                .iter()
+                .map(|code| serde_json::json!({
+                    "network": allowit_solana::networks::DEVNET,
+                    "program": code.program.to_string(),
+                    "codeHash": hex(&code.sha256),
+                    "vaults": code.vaults.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    "writes": code.writes,
+                }))
+                .collect::<Vec<_>>(),
             "checkState": shared.check_state().to_string(),
             "plan": hex(&plan_bytes),
             "params": rules_values,

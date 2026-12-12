@@ -941,7 +941,10 @@ fn a_standard_destinations_rule_denies_another_vault() {
     );
     assert_eq!(f.config.rules, ["destinations"]);
     let i = f.installed();
-    let (prepared, _) = f.prepare(&i, 1, deposit(&f.other, TOKEN, TOKEN)).unwrap();
+    // Another vault that the rail knows, which the owner did not list.
+    let (prepared, _) = f
+        .prepare(&i, 1, deposit(&f.listed[1], TOKEN, TOKEN))
+        .unwrap();
     let signed = f.sign(&i, &prepared);
     assert_eq!(f.refusal(&signed), Some(POLICY_DENIED));
     let (status, _) = f.run(&signed);
@@ -1030,23 +1033,32 @@ fn only_a_simple_or_standard_wallet_converts_and_only_with_a_vault_of_its_progra
 }
 
 /// The owner's close recovers the wallet's shares of the vault that the rail knows first; the
-/// shares of another vault come back with a step of their own.
+/// shares of another vault, which the rail deposits nothing into, come back with a step of their
+/// own.
 #[test]
 fn the_owner_recovers_the_shares_and_closes_the_wallet() {
     let f = simple(10 * TOKEN);
     let i = f.installed();
-    for (id, tv) in [(1, f.tv), (2, f.other)] {
-        let (prepared, _) = f
-            .prepare(&i, id, deposit(&tv, 2 * TOKEN, 2 * TOKEN))
-            .unwrap();
-        assert_eq!(f.run(&f.sign(&i, &prepared)).0, Status::Confirmed);
-    }
-    // Every share of one vault redeemed: its empty share account stays open.
     let (prepared, _) = f
-        .prepare(&i, 3, redeem(&f.other, 2 * TOKEN, 2 * TOKEN))
+        .prepare(&i, 1, deposit(&f.tv, 2 * TOKEN, 2 * TOKEN))
         .unwrap();
     assert_eq!(f.run(&f.sign(&i, &prepared)).0, Status::Confirmed);
+    // The rail deposits into no other vault: a close would leave its shares.
+    let refused = f
+        .prepare(&i, 2, deposit(&f.other, 2 * TOKEN, 2 * TOKEN))
+        .unwrap_err();
+    assert!(
+        refused.message.contains("close of a wallet recovers"),
+        "{}",
+        refused.message
+    );
+    // A share account of the other vault that another client opened for the wallet, empty.
     let other_shares = f.vault.share_account(&f.other.share_mint);
+    {
+        let mut state = f.chain.0.lock().unwrap();
+        let account = token_account(&state.svm, &f.other.share_mint, &f.vault.state(), 0);
+        state.svm.set_account(other_shares, account).unwrap();
+    }
     assert!(f.exists(&other_shares));
     assert_eq!(f.balance(&other_shares), 0);
 
@@ -1100,6 +1112,39 @@ fn the_owner_recovers_the_shares_and_closes_the_wallet() {
     assert!(!f.exists(&f.vault.token_account()));
     assert_eq!(f.balance(&f.vault.owner_token_account()), 7 * TOKEN);
     assert!(f.runtime.wallet_closed(&i, 0).unwrap().is_some());
+}
+
+/// The rail prepares a deposit only into a vault whose shares the close of a wallet recovers, and
+/// only while the vault holds what its shares are worth at its price: at a price that its
+/// reserves do not cover, a deposit could not be paid back.
+#[test]
+fn a_deposit_goes_only_into_a_listed_vault_that_holds_what_its_shares_are_worth() {
+    let f = simple(10 * TOKEN);
+    let i = f.installed();
+    let refused = f
+        .prepare(&i, 1, deposit(&f.other, TOKEN, TOKEN))
+        .unwrap_err();
+    assert!(
+        refused.message.contains("close of a wallet recovers"),
+        "{}",
+        refused.message
+    );
+    let (prepared, _) = f
+        .prepare(&i, 2, deposit(&f.tv, 2 * TOKEN, 2 * TOKEN))
+        .unwrap();
+    assert_eq!(f.run(&f.sign(&i, &prepared)).0, Status::Confirmed);
+    // The admin doubles the price: two shares are worth four tokens, and the vault holds two.
+    f.price(&f.tv, 2 * PAR);
+    let refused = f.prepare(&i, 3, deposit(&f.tv, TOKEN, 1)).unwrap_err();
+    assert!(
+        refused.message.contains("could not be paid back"),
+        "{}",
+        refused.message
+    );
+    // At par again its reserves cover its shares.
+    f.price(&f.tv, PAR);
+    let (prepared, _) = f.prepare(&i, 4, deposit(&f.tv, TOKEN, TOKEN)).unwrap();
+    assert_eq!(f.run(&f.sign(&i, &prepared)).0, Status::Confirmed);
 }
 
 /// The close step reads no share account: prepared while the wallet has none, it still

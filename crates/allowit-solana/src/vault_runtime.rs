@@ -289,6 +289,12 @@ impl Runtime {
         };
         let state = vault::check_state_parts(&account.data, &vault.state())
             .ok_or_else(Self::check_state_unread)?;
+        // The earlier layout is the earlier shared rules program's, which the rail serves: of a
+        // program of the wallet's own it is an earlier build's, which the rail does not serve.
+        if state.written_at.is_none() && !config.rules_program().is_some_and(|rules| !rules.writes)
+        {
+            return Err(Self::check_state_unread());
+        }
         Ok((state.created_slot == created).then(|| (state.values.to_vec(), state.kept.to_vec())))
     }
 
@@ -491,11 +497,6 @@ impl Runtime {
         if config.kind() != WalletKind::Custom {
             return Err(Error::usage("Only a Custom wallet has a check program"));
         }
-        if <[u8; 32]>::from(Sha256::digest(code)) != config.module_digest {
-            return Err(Error::usage(
-                "The code is not the check program that the installation names",
-            ));
-        }
         let vault = config.vault()?.expect("a vault document");
         let roles = config.roles()?;
         let buffer_at = vault.check_buffer(&roles.server);
@@ -508,6 +509,23 @@ impl Runtime {
             code_len: code.len() as u64,
             pieces: Vec::new(),
         };
+        // A wallet of the shared rules program has the rules plan of its source as its code
+        // (`custom_build::plan_code`), and the network's program runs it: nothing is uploaded,
+        // once that program is the immutable code that the installation names.
+        if vault.rules.is_some() {
+            if crate::custom_build::plan_code(&config.policy_source)?.as_deref() != Some(code) {
+                return Err(Error::usage(
+                    "The code is not the rules plan of the installation's policy",
+                ));
+            }
+            self.check_program_ready(config)?;
+            return Ok(upload);
+        }
+        if <[u8; 32]>::from(Sha256::digest(code)) != config.module_digest {
+            return Err(Error::usage(
+                "The code is not the check program that the installation names",
+            ));
+        }
         if self.chain.program(&vault.check_program())?.is_some() {
             self.check_program_ready(config)?;
             return Ok(upload);
@@ -707,8 +725,48 @@ impl Runtime {
         refused: &dyn Fn(String) -> Error,
     ) -> Result<()> {
         let state = self.tokenized_vault(config, &request.recipient)?;
+        // The asset that the vault holds for its shares.
+        let reserves = || -> Result<u64> {
+            Ok(self
+                .chain
+                .account(&vault::Tokenized::of(&state.address, &state.asset_mint).assets)?
+                .filter(|account| {
+                    account.owner == TOKEN_PROGRAM
+                        && account.data.len() == TOKEN_ACCOUNT_LEN as usize
+                })
+                .map_or(0, |account| {
+                    u64::from_le_bytes(account.data[64..72].try_into().expect("8 bytes"))
+                }))
+        };
         let out = match operation.kind {
             OpKind::Deposit => {
+                // A close recovers the shares of the vaults that the rail lists on the network,
+                // and of no other: shares of another vault would stay with the closed wallet.
+                if !known_vaults(self.network).contains(&state.address) {
+                    return Err(refused(format!(
+                        "The vault {} is not one whose shares the close of a wallet recovers",
+                        state.address
+                    )));
+                }
+                // A vault that holds less of its asset than its shares are worth at its price
+                // takes a deposit at that price and could not pay it back: the shares would be
+                // worth less than the deposit, whatever the conversion bound says.
+                let supply = self
+                    .chain
+                    .account(&vault::Tokenized::of(&state.address, &state.asset_mint).share_mint)?
+                    .filter(|mint| mint.owner == TOKEN_PROGRAM && mint.data.len() >= 44)
+                    .map_or(0, |mint| {
+                        u64::from_le_bytes(mint.data[36..44].try_into().expect("8 bytes"))
+                    });
+                let held_reserves = reserves()?;
+                if state
+                    .preview_redeem(supply)
+                    .is_none_or(|owed| owed > held_reserves)
+                {
+                    return Err(refused(format!(
+                        "The vault holds {held_reserves} base units of its asset, less than its {supply} shares are worth at its price: a deposit at that price could not be paid back"
+                    )));
+                }
                 if held.balance < request.units {
                     return Err(refused(format!(
                         "The wallet holds {} base units, less than the deposit",
@@ -736,16 +794,7 @@ impl Runtime {
             )));
         }
         if operation.kind == OpKind::Redeem {
-            let reserves = self
-                .chain
-                .account(&vault::Tokenized::of(&state.address, &state.asset_mint).assets)?
-                .filter(|account| {
-                    account.owner == TOKEN_PROGRAM
-                        && account.data.len() == TOKEN_ACCOUNT_LEN as usize
-                })
-                .map_or(0, |account| {
-                    u64::from_le_bytes(account.data[64..72].try_into().expect("8 bytes"))
-                });
+            let reserves = reserves()?;
             if reserves < out {
                 return Err(refused(format!(
                     "The vault holds {reserves} base units of its asset, less than the redeem pays"
@@ -1228,12 +1277,11 @@ impl Runtime {
         config: &WalletConfig,
         vault: &vault::Vault,
     ) -> Result<Vec<Instruction>> {
-        let created = self
+        let held = self
             .vault_held(config)?
             .ok_or_else(|| Error::usage("The wallet is not on the ledger yet"))?
-            .state
-            .created_slot;
-        self.check_values_write_of(config, vault, created)
+            .state;
+        self.check_values_write_of(config, vault, held.created_slot, held.version)
     }
 
     /// The owner's instructions of the creation's next transaction that writes the values of
@@ -1246,27 +1294,35 @@ impl Runtime {
         config: &WalletConfig,
         vault: &vault::Vault,
     ) -> Result<Option<Vec<Instruction>>> {
-        let created = self
+        let held = self
             .vault_held(config)?
             .ok_or_else(|| Error::usage("The wallet is not on the ledger yet"))?
-            .state
-            .created_slot;
-        if self.check_state_of(config, created)?.is_some() {
+            .state;
+        if self.check_state_of(config, held.created_slot)?.is_some() {
             return Ok(None);
         }
-        self.check_values_write_of(config, vault, created).map(Some)
+        self.check_values_write_of(config, vault, held.created_slot, held.version)
+            .map(Some)
     }
 
-    /// [`Self::check_values_write`] for the vault that was created in the slot `created`.
-    /// Every instruction names that creation: one that the owner signs for this wallet writes
-    /// nothing to a wallet that is created again at its address, and a staging of a closed
-    /// wallet is not continued.
+    /// [`Self::check_values_write`] for the vault that was created in the slot `created`, at
+    /// the vault's version `version` when the write runs. Every instruction names that
+    /// creation: one that the owner signs for this wallet writes nothing to a wallet that is
+    /// created again at its address, and a staging of a closed wallet is not continued. The
+    /// write or the commit names the version: the check program writes the values once at a
+    /// version, and only at the version that the write names.
     fn check_values_write_of(
         &self,
         config: &WalletConfig,
         vault: &vault::Vault,
         created: u64,
+        version: u32,
     ) -> Result<Vec<Instruction>> {
+        if config.rules_program().is_some_and(|rules| !rules.writes) {
+            return Err(Error::unsupported(
+                "This wallet is of the earlier shared rules program, which takes no write of the values that this rail makes: the owner closes the wallet and creates a new one for other values",
+            ));
+        }
         let values = config.check_values()?;
         let roles = config.roles()?;
         let check_state = vault.check_state();
@@ -1332,9 +1388,9 @@ impl Runtime {
             ));
         }
         ixs.push(if values.len() > vault::DIRECT_VALUES {
-            vault.commit_check_values(created, &vault::staging_id(&values))
+            vault.commit_check_values(created, version, &vault::staging_id(&values))
         } else {
-            vault.set_check_values(created, &values)
+            vault.set_check_values(created, version, &values)
         });
         Ok(ixs)
     }
@@ -1410,12 +1466,21 @@ impl Runtime {
         // creation that its write names: an update never pairs the version of a vault that its
         // owner closed with the creation of the vault that is there now.
         let created = held.created_slot;
-        if self.check_state_of(config, created)?.is_none() {
+        let Some((live, _)) = self.check_state_of(config, created)? else {
             return Err(Error::usage(
                 "The wallet's creation is not complete: the owner has not written its values to the ledger yet",
             ));
+        };
+        // The update replaces every value: the ones that it does not change are the
+        // installation's. Where the ledger holds other values, such as a lower limit that a
+        // later update wrote, an installation that did not see that update would write its
+        // own earlier values back. The owner reads the wallet again before the update.
+        if live != config.check_values()? {
+            return Err(Error::usage(
+                "The wallet's values on the ledger are not the ones that this installation holds: another update changed them. Read the wallet again before this update; nothing was signed",
+            ));
         }
-        let mut ixs = self.check_values_write_of(updated, &vault, created)?;
+        let mut ixs = self.check_values_write_of(updated, &vault, created, next)?;
         // Values that do not fit one transaction are staged first. A staged part changes
         // nothing that a payment reads, so its transaction leaves the vault's version. The
         // last transaction moves the version and commits the staged values together.
