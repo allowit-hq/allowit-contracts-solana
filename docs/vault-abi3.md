@@ -72,13 +72,13 @@ Owner instructions never call the check program. Agent and server never act alon
   with it. Its funder is the agent, whose key holds no lamports: a missing account is not opened, the payment
   fails.
 - A deposit is an SPL Token transfer into the vault's token account, which the program does not see. The
-  rail's deposit therefore carries, before the transfer, `Recover { amount: 0 }` to the owner's token
-  account: the program loads the state of this owner and instance, takes the owner's signature and moves
-  nothing. The deposit fails with it when the state is closed. The check binds the vault's address, which is
-  of the owner and the instance, and no version: a vault that its owner closed and created again, or whose
-  roles its owner changed, takes the deposit. Each of those steps is the owner's own, and the owner can take
-  the deposit back. A creation's first deposit follows Initialize
-  in the same transaction and needs no second check.
+  rail's deposit therefore carries, before the transfer, `SetPause` with the vault's own pause at the version
+  after the one that the owner reviewed: the program loads the state of this owner and instance, takes the
+  owner's signature and moves the version. The deposit fails with it when the state is closed, and when another
+  step moved the version first: a change of the values, a pause, a close. So the funds land only under the
+  values that the owner reviewed for the deposit. Like every move of the version, the deposit refuses a payment
+  that was prepared before it. A creation's first deposit follows Initialize in the same transaction and needs
+  no second check.
 
 ## Account order
 
@@ -194,7 +194,11 @@ kept state.
 A program is not called in the slot of its deployment. So the creation of a Custom wallet is two or more
 transactions of the owner: the first deploys the check program and creates the vault with its first deposit, and
 the next writes the values. Between them the wallet pays nothing: the check program refuses a check without the
-values of its wallet, and the rail prepares no payment and reads the wallet as not present. An update of the
+values of its wallet, and the rail prepares no payment and reads the wallet as not present. The transaction that
+writes the values, or commits them, moves the vault to its next version before the write (`SetPause` with the
+vault's own pause), as an update does: the check program takes a write over values of the same life of the wallet,
+so of two writes that the owner signed for one vault, the one that lands second fails instead of replacing the
+first. No payment exists yet that the move could refuse. An update of the
 values moves the vault to its next version (UpdatePolicy) in the transaction that writes or commits them, so a
 payment that was prepared with the earlier values does not run with the new ones. Larger values take
 transactions before that one, which stage them (below).

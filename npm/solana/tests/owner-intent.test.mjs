@@ -35,6 +35,11 @@ test('the translator of the package reads a source as the crate reads it', async
   assert.ok('error' in none.standard && 'error' in none.custom, JSON.stringify(none));
   const own = await translate(sample.intent.reviewed.source.replace('    Ok(())', '    let _unused = 1 + 1;\n    Ok(())'), ledger([]));
   assert.ok('refusal' in own.custom && own.custom.kept === 4, JSON.stringify(own));
+  // The room of the state that a policy keeps on chain is the crate's, for a source that keeps none and for sources
+  // that keep some: a translator that counted less would let a creation through whose values the check state cannot
+  // hold beside that state.
+  assert.ok(fixture.kept.length >= 3 && fixture.kept.filter(item => item.kept > 4).length >= 2, JSON.stringify(fixture.kept.map(item => item.kept)));
+  for (const {source, kept} of fixture.kept) assert.equal((await translate(source, ledger([]))).custom.kept, kept, source);
 });
 
 test('every honest step of the crate passes the check for its intent, with the reads that the fixture states', async () => {
@@ -642,6 +647,34 @@ test('a staged part of a change of values is named stage_params, and the change 
   assert.match(completed.message, /The step is named update_params\. You asked to change the values/);
 });
 
+test('a Custom creation of a source that keeps state is refused for values that the check state does not hold beside that state', async () => {
+  // The sample of a check program of its own keeps two keys on chain: the translator gives their room, as the crate.
+  const created = honest('custom create_wallet'), reading = readStep(network, stepMessage(created.step), ownerIntentOf(created.intent)).custom;
+  const source = fixture.kept[1].source, kept = fixture.kept[1].kept;
+  assert.ok(kept > 100, String(kept));
+  const {checkProgramOf, storedValues} = await import('../dist/custom.js');
+  const instance = Uint8Array.from(Buffer.from(created.intent.installation, 'hex'));
+  const ids = {program: reading.program, wallet: reading.wallet, owner: reading.owner, mint: reading.mint, checkProgram: checkProgramOf(reading.owner, instance)};
+  const step = {kind: 'create_wallet', instance: created.intent.installation, agent: reading.step.agent, server: reading.step.server,
+    sourceHash: hex(sha256(utf8(source))), deposit: reading.step.deposit, deployment: null};
+  const bytes = messageBytes(customStepMessage(ids, step, `allowit:owner:${'ef'.repeat(32)}`, v.blockhash));
+  const owned = {action: 'create_wallet', payload: base64(bytes), hash: messageHash(bytes), expiresAt: now + 240};
+  // Values of exactly the room that the check state has beside the kept state, and of one byte more.
+  const sized = extra => {
+    const params = {daily_spending_limit: {Int: '1'}, daily_volume_limit: {Int: '1'}, payment_cap: {Int: '1'}, day_payments: {Int: '1'}};
+    const base = storedValues({...params, x: {Int: '1'}}).length;
+    return {...params, [`x${'y'.repeat(2_048 - 43 - kept - base + extra)}`]: {Int: '1'}};
+  };
+  assert.equal(storedValues(sized(0)).length, 2_048 - 43 - kept);
+  const intent = params => ({...created.intent, codeHash: 'ab'.repeat(32), reviewed: {...created.intent.reviewed, source, params}});
+  const over = await refusal(() => ownerStepCheck(network, owned, {intent: intent(sized(1))}, ledger(created.reads), now));
+  assert.equal(over.code, 'owner_step_differs', over.message);
+  assert.match(over.message, /^The step creates a wallet that the values that you reviewed do not fit\./);
+  // At the room itself the values fit: the check goes on to the network, which holds no check program at that address.
+  const fits = await refusal(() => ownerStepCheck(network, owned, {intent: intent(sized(0))}, ledger(created.reads), now));
+  assert.doesNotMatch(fits.message, /do not fit/);
+});
+
 test('a Custom creation is refused for values that the check state does not hold beside the state that the policy keeps', async () => {
   const {customStepHolds} = await import('../dist/custom.js');
   const created = honest('custom create_wallet'), reading = readStep(network, stepMessage(created.step), ownerIntentOf(created.intent));
@@ -654,4 +687,30 @@ test('a Custom creation is refused for values that the check state does not hold
   const length = 2 + fixture.plan.length / 2 + storedValues(created.intent.reviewed.params).length;
   assert.equal(customStepHolds(reading.custom, 'create_wallet', installation, {...expected, kept: 2_048 - 43 - length}), true);
   assert.equal(customStepHolds(reading.custom, 'create_wallet', installation, {...expected, kept: 2_048 - 43 - length + 1}), false);
+});
+
+test('a deposit and the write of a creation are signed for the version of the wallet that the owner reviewed', async () => {
+  // A change of values that settled while the owner reviewed the step moved the vault's version: the step, made for
+  // the version before, would fail on the network, and it is not signed. The honest step passes at its own version.
+  const moved = (entry, wallet) => withAccount(entry.reads, wallet, data => {data.writeUInt32LE(data.readUInt32LE(4) + 1, 4); return data;});
+  for (const name of ['simple fund', 'standard fund', 'custom fund', 'custom create_wallet values']) {
+    const entry = honest(name), wallet = readStep(network, stepMessage(entry.step), ownerIntentOf(entry.intent)).wallet;
+    const error = await refusal(() => ownerStepCheck(network, entry.step, {intent: entry.intent}, ledger(moved(entry, wallet)), now));
+    assert.equal(error.code, 'wallet_mismatch', `${name}: ${error.message}`);
+    assert.match(error.message, /prepared for another state of the wallet/, name);
+    // The step moves the version itself, before its deposit or its write, and says so.
+    const lines = stepLines(network, readStep(network, stepMessage(entry.step), ownerIntentOf(entry.intent)));
+    assert.ok(lines.some(line => /next version|lands only while the wallet holds the values that you reviewed/.test(line)), `${name}: ${lines.join(' ')}`);
+    // A paused wallet keeps its pause: a step made for an active one is not signed for it.
+    const paused = withAccount(entry.reads, wallet, data => {data[3] = 1; return data;});
+    const resumes = await refusal(() => ownerStepCheck(network, entry.step, {intent: entry.intent}, ledger(paused), now));
+    assert.equal(resumes.code, 'wallet_mismatch', `${name}: ${resumes.message}`);
+  }
+  // A write of the creation without the move of the version, as the rail made it before, is no step of the wallet.
+  const written = honest('custom create_wallet values'), parsed = stepMessage(written.step).parsed;
+  const vaultProgram = instructionsOf(parsed).find(ix => ix.data[0] === 2 && ix.data.length === 6).program;
+  const {compile} = await import('../dist/message.js');
+  const unbound = messageBytes(compile(instructionsOf(parsed).filter(ix => ix.program !== vaultProgram), parsed.keys[0], parsed.blockhash));
+  const error = await refusal(() => ownerStepCheck(network, {...written.step, payload: base64(unbound), hash: messageHash(unbound)}, {intent: written.intent}, ledger(written.reads), now));
+  assert.match(error.message, /is no step of the wallet of this policy that this page can read/);
 });

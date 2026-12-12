@@ -49,6 +49,24 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     Ok(())
 }
 ";
+/// Sources whose check state the browser package sizes as this crate does: the fixture's own,
+/// which keeps no state, the sample of a check program of its own, which keeps two keys, and one
+/// that keeps a key of a long name.
+const KEPT_SOURCES: [&str; 3] = [
+    SOURCE,
+    include_str!("../../../programs/check/policy/policy.rs"),
+    "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let count: i128 = allowit::get_state(ctx, \"payments_of_this_wallet_so_far\")?.unwrap_or(0);
+    let most: i128 = ctx.params[\"most_payments\"].ok();
+    if count >= most {
+        return Err(AllowitError::CallLimitExceeded);
+    }
+    allowit::set_state(ctx, \"payments_of_this_wallet_so_far\", count + 1)?;
+    Ok(())
+}
+",
+];
 /// The wallet of the fixture's owner: a function that registers a wallet with the page through
 /// the Wallet Standard. A host's test calls it with `{owner, sign}` before the page loads.
 const WALLET: &str = r#"({owner, sign}) => {
@@ -406,7 +424,8 @@ fn fixture() -> Value {
         };
         let pause = || vec![held.set_pause(true, 2)];
         let to_owner = || vec![held.recover(7_000_000, &held.owner_token_account())];
-        let fund = |units: u64| vec![held.holds_state(), held.deposit(units)];
+        // A deposit moves the active wallet (version 1) to its next version and keeps its pause.
+        let fund = |units: u64| vec![held.holds_version(false, 2), held.deposit(units)];
         add(
             "",
             "create_wallet",
@@ -620,9 +639,12 @@ fn fixture() -> Value {
                 // The owner writes the plan and the values after the creation, and an update writes
                 // the values of the change with the same plan.
                 let length = 43 + blob(8_000_000).len() + 4;
+                // The write of the creation moves the wallet to its next version first, so that a
+                // write that lands after another one fails.
                 let write = |units: i128| {
                     vec![
                         allowit_solana::loader::transfer(&owner_at, &held.check_state(), RENT),
+                        held.holds_version(false, 2),
                         held.set_check_values(CREATED, &blob(units)),
                     ]
                 };
@@ -938,6 +960,12 @@ fn fixture() -> Value {
         "accounts": {"owner": 1, "agent": 2, "server": 3, "other": 4},
         "codeHash": code_hash,
         "plan": hex(&custom_plan::encode(&plan).unwrap()),
+        // The bytes of a check state after the owner's values, as this crate sizes it, for sources
+        // that keep no state and that keep some: the package's translator must give the same.
+        "kept": KEPT_SOURCES.iter().map(|source| json!({
+            "source": source,
+            "kept": vault::check_state_len(source, 0).unwrap() - vault::CHECK_STATE_HEAD,
+        })).collect::<Vec<_>>(),
         "wallet": {"install": WALLET},
         "cases": written,
     })

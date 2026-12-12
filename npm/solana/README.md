@@ -123,14 +123,20 @@ states them). Right before the wallet signs, the wallet must name the delegate o
 the network (`approvalCheck`). An approval without an intent is not signed: `data.expected` binds neither the rules
 nor the tier nor the fee ceiling of the message.
 
+An intent whose reviewed policy names no `asset` is a policy in SOL, the asset of the network itself, as Core reads
+it: every step of it is refused, since a wallet of this rail holds a listed token.
+
 What the check does not establish:
 
 - The intent is the host's statement. The check compares the step with it and cannot tell where the host took a
   value from. A host that takes the policy, the agent's key, the installation or the code hash from a service's reply
   gives that service the same word in the comparison.
-- A vault's intent that names no `asset` leaves the token to the step: the listed token that the step names, or the
-  first listed token for a step that names none. Devnet lists one.
 - The amount of a return and the server's key at a creation are the step's. The check reads no balance.
+- A Native wallet names its server on the network only by its delegate. The rail's payments leave the last base unit
+  of the allowance, so that SPL Token keeps the delegate; a pause approves nothing to it and the element signs no
+  revocation. A wallet whose delegate is gone all the same (a payment that a server made outside the rail, or a
+  revocation that the owner signed elsewhere) takes a setup with any server that the owner set it up with before:
+  the network keeps the multisig of each.
 - The deposits that a step pays are bounded as `customStepRefusal` bounds them, and are not in the intent.
 - `recover_shares` has no action in Core's intent: the element signs no such step. The close of a wallet recovers
   its shares.
@@ -240,16 +246,19 @@ list below, `data.expected` is that derived value. A step holds only when all of
 - a withdrawal goes to `data.expected.recipient` and moves `data.expected.amount` when the host states them;
 - the step is in the token `data.expected.mint` when the host states one.
 
-A funding step is two instructions: the vault program's return of nothing to the owner's token account, then the
-SPL Token transfer into the vault's token account. The first one loads the vault's state at the address of this owner
-and instance and fails when no such state exists, so the network refuses the whole deposit for a vault that closed
-after the owner reviewed it. A token transfer alone is not read as a funding step.
+A funding step is two instructions: the vault program's `SetPause` that keeps the vault's pause and moves it to the
+version after the one that the owner reviewed, then the SPL Token transfer into the vault's token account. The first
+one loads the vault's state at the address of this owner and instance and fails when no such state exists or when
+another step moved its version first, such as a change of its values: the network refuses the whole deposit for a
+vault that closed, or whose values changed, after the owner reviewed it. Like every move of the version, the deposit
+refuses a payment that was prepared before it. A token transfer alone is not read as a funding step.
 
 Right before the wallet signs a step on an existing vault, the element reads the vault's state from the finalized bank
 (`vaultStepRefusal`). It refuses with `wallet_mismatch` unless the vault program holds an ABI 3 state there of the
 step's owner and token, of the Simple or Standard kind, whose agent and server are the ones shown (an update writes
-them and is not held to the stored ones). A step that names a version must be for the vault's next version, a pause
-finds the vault active and a resume finds it paused, a Simple vault takes no rules, and the vault is of the kind
+them and is not held to the stored ones). A step that names a version, a deposit among them, must be for the vault's
+next version, a pause finds the vault active and a resume finds it paused, a deposit keeps the vault's pause, a
+Simple vault takes no rules, and the vault is of the kind
 `data.expected.kind` when the host states one. A node that cannot be read is an error, and nothing is signed.
 A funding step needs this most: it names only the vault's token account, which anyone can open while no vault exists.
 
@@ -268,7 +277,10 @@ The creation is two or more steps with the action `create_wallet`. The first cre
 network does not hold the check program yet, deploys it from the buffer that the server wrote: the program account
 at the address of the owner and the instance, the deployment, the removal of the upgrade authority and the return of
 the buffer's lamports to the server. The next write the owner's values to the wallet's check state: one write for
-values of at most 600 stored bytes, or staged parts and a commit for larger ones. An update is the step
+values of at most 600 stored bytes, or staged parts and a commit for larger ones. The write and the commit follow the
+vault's `SetPause` that keeps its pause at the next version: of two writes that the owner signed for one wallet, the
+one that lands second fails, since the check program takes a write over values of the same life of the wallet. A
+write without it is not read as a step. An update is the step
 `update_params`, which moves the vault's version and writes the values in one transaction, after steps with the
 action `stage_params` where the values are staged first.
 

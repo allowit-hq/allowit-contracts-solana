@@ -150,10 +150,11 @@ export type VaultStep =
   /** Create the vault and its token account, then move `deposit` in from the owner's token account when it is positive. */
   | {kind: 'create_wallet'; walletKind: VaultKind; instance: string; agent: string; server: string; policy: StoredPolicy; deposit: bigint}
   /**
-   * Move `amount` from the owner's token account into the vault. The transaction first has the vault's program read
-   * the vault's state (a return of nothing to the owner), so the deposit fails when the vault is closed.
+   * Move `amount` from the owner's token account into the vault. The transaction first moves the vault to `version`,
+   * the version after the reviewed one, and keeps its pause `paused`: the deposit fails when the vault is closed or
+   * another step moved its version first, such as a change of its values.
    */
-  | {kind: 'fund'; amount: bigint}
+  | {kind: 'fund'; amount: bigint; version: number; paused: boolean}
   | {kind: 'pause' | 'resume'; version: number}
   /** Move `amount` from the vault to the token account `to`, which the vault requires the owner to own. */
   | {kind: 'withdraw'; amount: bigint; to: string}
@@ -308,9 +309,9 @@ function stepInstructions(ids: VaultIds, step: VaultStep): Instruction[] {
         [w(ids.wallet), ws(ids.owner), r(ids.mint), w(tokenAccount), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM), r(ASSOCIATED_TOKEN_PROGRAM)]);
       return step.deposit === 0n ? [create] : [create, depositInstruction(ids, step.deposit)];
     }
-    // The vault's program sees no token transfer. Its return of nothing to the owner's token account loads the state
-    // of this owner and instance and moves nothing: with it the deposit fails when the vault closed before it runs.
-    case 'fund': return [vault(concat([4], u64(0n)), ownerTransfer(ownerTokenAccount)), depositInstruction(ids, step.amount)];
+    // The vault's program sees no token transfer. Its move to the next version with its own pause loads the state of
+    // this owner and instance: with it the deposit fails when the vault closed, or moved its version, before it runs.
+    case 'fund': return [vault(concat([2], [step.paused ? 1 : 0], version(step.version)), [w(ids.wallet), rs(ids.owner)]), depositInstruction(ids, step.amount)];
     case 'pause': case 'resume': return [vault(concat([2], [step.kind === 'pause' ? 1 : 0], version(step.version)), [w(ids.wallet), rs(ids.owner)])];
     case 'withdraw':
       if (step.amount <= 0n) throw new Error('A withdrawal moves a positive amount.');
@@ -386,10 +387,13 @@ function readStep(body: Instruction[], program: string): {step: VaultStep; mint:
   const isDeposit = (ix: Instruction | undefined) => !!ix && ix.program === TOKEN_PROGRAM && ix.data.length === 10 && ix.data[0] === 12
     && ix.data[9] === VAULT_DECIMALS && ix.accounts.length === 4;
   const amountOf = (ix: Instruction) => BigInt.asUintN(64, readSigned(ix.data.subarray(1, 9)));
-  // A deposit alone is no step: it would land in the token account of a vault that closed. A funding step is the
-  // vault's return of nothing, then the deposit.
-  if (body.length === 2 && first.program === program && first.data.length === 9 && first.data[0] === 4 && first.data.subarray(1).every(byte => byte === 0)
-    && first.accounts.length === 6 && isDeposit(second)) return {step: {kind: 'fund', amount: amountOf(second)}, mint: second.accounts[1].address};
+  // A deposit alone is no step: it would land in the token account of a vault that closed, or under values that the
+  // owner did not review. A funding step is the vault's move to its next version with its own pause, then the deposit.
+  if (body.length === 2 && first.program === program && first.data.length === 6 && first.data[0] === 2 && first.data[1] <= 1
+    && first.accounts.length === 2 && isDeposit(second)) {
+    return {step: {kind: 'fund', amount: amountOf(second), version: Number(BigInt.asUintN(32, readSigned(first.data.subarray(2, 6)))), paused: first.data[1] === 1},
+      mint: second.accounts[1].address};
+  }
   // A share recovery: RecoverShares last, after the opening of the owner's share account or alone.
   const last = body.at(-1)!;
   if (last.program === program && last.data[0] === 8 && last.data.length === 9 && last.accounts.length === 6 && body.length <= 2) {
@@ -600,7 +604,7 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
   // A step that names a version is for the vault as it is now: the vault takes it at its next version only, and a
   // step for a later version could run after other steps changed the wallet's agent, server or rules.
   const step = facts.step;
-  if (step.kind === 'pause' || step.kind === 'resume' || step.kind === 'close' || step.kind === 'update_params') {
+  if (step.kind === 'pause' || step.kind === 'resume' || step.kind === 'close' || step.kind === 'update_params' || step.kind === 'fund') {
     const stored = new DataView(state.data.buffer, state.data.byteOffset, state.data.byteLength).getUint32(4, true);
     // A close that pauses the wallet first moves two versions: the pause's and its own.
     const moves = step.kind === 'close' && step.check?.pause ? 2 : 1;
@@ -621,6 +625,8 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
   // paused, and only such a wallet.
   if (step.kind === 'close' && step.check && !step.check.pause && !paused) return 'This close does not pause the wallet first: the rules state of a wallet that is not paused does not close.';
   if (step.kind === 'close' && step.check?.pause && paused) return 'This wallet is paused already.';
+  // A deposit keeps the pause of the wallet: one that pauses or resumes it is another step.
+  if (step.kind === 'fund' && step.paused !== paused) return paused ? 'This deposit resumes the paused wallet.' : 'This deposit pauses the wallet.';
   if (step.kind === 'pause' && paused) return 'This wallet is paused already.';
   if (step.kind === 'resume' && !paused) return 'This wallet is not paused.';
   return null;
@@ -668,7 +674,9 @@ export function describeVaultStep(facts: VaultStepFacts, network: string): strin
       ...stored(step.policy),
       ...(step.deposit > 0n ? [`Move ${tokens(step.deposit)} ${symbol} from your token account ${facts.ownerTokenAccount} into the wallet.`] : []),
     ];
-    case 'fund': return [`Move ${tokens(step.amount)} ${symbol} from your token account ${facts.ownerTokenAccount} into the wallet ${facts.wallet}.`];
+    case 'fund': return [`Move ${tokens(step.amount)} ${symbol} from your token account ${facts.ownerTokenAccount} into the wallet ${facts.wallet}.`,
+      `The deposit lands only while the wallet holds the values that you reviewed: it fails if they changed. The wallet stays ${step.paused ? 'paused' : 'as it is, not paused'}.`,
+      'A payment that was prepared before this step is refused by the wallet.'];
     case 'pause': return [`Pause the wallet ${facts.wallet}: the agent and the server can pay nothing until you resume it.`,
       'A payment that was prepared before this step is refused by the wallet.'];
     case 'resume': return [`Resume the wallet ${facts.wallet}: the agent and the server can pay again.`,

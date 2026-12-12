@@ -129,6 +129,43 @@ fn a_payment_to_an_account_that_cannot_receive_the_token_is_refused_before_signi
     );
 }
 
+/// SPL Token clears the delegate of an account whose allowance a transfer spends whole: the
+/// wallet would then name no server, and nothing on the ledger would tell its server from an
+/// earlier one. A payment leaves the last base unit of the allowance.
+#[test]
+fn a_payment_leaves_the_last_base_unit_of_the_allowance() {
+    let f = fixture(5 * TOKEN, 10 * TOKEN);
+    let i = f.installed();
+    let accounting = Accounting::default();
+    let prepared = |seed: u8, units: u64| {
+        let request = f
+            .runtime
+            .request(&i, [seed; 32], f.transfer(units), Some(&accounting))
+            .unwrap();
+        f.runtime
+            .prepare(
+                &i,
+                &request,
+                &Terms::default(),
+                Some(&accounting),
+                f.validity(),
+            )
+            .unwrap()
+    };
+    let whole = f
+        .runtime
+        .revalidate(&i, &prepared(41, 5 * TOKEN), NOW)
+        .unwrap_err();
+    assert!(
+        whole.message.contains("leaves one base unit"),
+        "{}",
+        whole.message
+    );
+    f.runtime
+        .revalidate(&i, &prepared(42, 5 * TOKEN - 1), NOW)
+        .unwrap();
+}
+
 #[test]
 fn no_payment_is_prepared_admitted_or_signed_in_the_last_two_minutes_of_a_utc_day() {
     let f = fixture(5 * TOKEN, 10 * TOKEN);

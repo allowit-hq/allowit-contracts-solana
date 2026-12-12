@@ -46,12 +46,17 @@ export type CustomStep =
     deposit: bigint;
     deployment: Deployment | null;
 }
-/** Write the owner's values to the check state with one instruction. */
+/**
+ * Write the owner's values to the check state with one instruction, after the vault's move to `version`, the version
+ * after the reviewed one, that keeps its pause `paused`: a write that lands after another one fails.
+ */
  | {
     kind: 'write_values';
     funding: bigint;
     created: bigint;
     values: Uint8Array;
+    version: number;
+    paused: boolean;
 }
 /** Stage a part of the values in the staging account. */
  | {
@@ -63,12 +68,14 @@ export type CustomStep =
     offset: number;
     part: Uint8Array;
 }
-/** Commit the staged values of `id` to the check state. */
+/** Commit the staged values of `id` to the check state, after the vault's move to `version` as a write makes it. */
  | {
     kind: 'commit_values';
     funding: bigint;
     created: bigint;
     id: string;
+    version: number;
+    paused: boolean;
 }
 /** Move the vault to `version` and write the values in the same transaction. */
  | {
@@ -163,10 +170,10 @@ export declare function customStepHolds(facts: CustomStepFacts, action: string, 
  * the creation is also held to the vault's state: a Custom vault of this owner and token that pins that program,
  * with the agent and the server of the installation, at the version before an update's. A transaction of the
  * creation that writes or stages values (`action` is `create_wallet`) is signed only while the check state holds no
- * values: with values there it would replace them without moving the vault's version, so a payment that was
- * prepared with the earlier values would run with the new ones. This is the network before the wallet signs, not a
- * lock: two such writes that the owner signs for one wallet before either lands both pass it, and only the check
- * program can refuse the later one. A part under `stage_params` and an update need those values. Every step after the creation names the slot of the vault's creation, and is signed only for the vault that
+ * values. That is the network before the wallet signs, not a lock: the lock is the write's own move of the vault's
+ * version, from the version that the step names, which the network holds when the owner signs. Of two writes that the
+ * owner signs for one wallet before either lands, the second to land fails: the first moved the version. A part under
+ * `stage_params` and an update need those values. Every step after the creation names the slot of the vault's creation, and is signed only for the vault that
  * the network holds now: the check state and the staging account of a vault that its owner closed are not its own. A
  * part that continues a staging, and a commit, are signed only for the staging account as the network holds it: of
  * this creation and of the step's id, written up to the part's place, or whole for a commit, with exactly the

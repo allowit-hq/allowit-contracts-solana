@@ -102,12 +102,15 @@ export type VaultStep =
     deposit: bigint;
 }
 /**
- * Move `amount` from the owner's token account into the vault. The transaction first has the vault's program read
- * the vault's state (a return of nothing to the owner), so the deposit fails when the vault is closed.
+ * Move `amount` from the owner's token account into the vault. The transaction first moves the vault to `version`,
+ * the version after the reviewed one, and keeps its pause `paused`: the deposit fails when the vault is closed or
+ * another step moved its version first, such as a change of its values.
  */
  | {
     kind: 'fund';
     amount: bigint;
+    version: number;
+    paused: boolean;
 } | {
     kind: 'pause' | 'resume';
     version: number;

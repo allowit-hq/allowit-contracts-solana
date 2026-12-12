@@ -216,7 +216,10 @@ fn vectors() -> Value {
             ],
         ),
         step("create_wallet", vec![create(WalletKind::Simple, &simple)]),
-        step("fund", vec![held.holds_state(), held.deposit(1_500_000)]),
+        step(
+            "fund",
+            vec![held.holds_version(false, 2), held.deposit(1_500_000)],
+        ),
         step("pause", vec![held.set_pause(true, 2)]),
         step("resume", vec![held.set_pause(false, 3)]),
         step("withdraw", vec![held.recover(2_500_000, &recipient)]),
@@ -331,6 +334,7 @@ fn vectors() -> Value {
             "create_wallet",
             vec![
                 lamports(&held.owner, &held.check_state(), 1_500_000),
+                held.holds_version(false, 5),
                 held.set_check_values(CREATED, &stored),
             ],
         ),
@@ -349,6 +353,7 @@ fn vectors() -> Value {
             "create_wallet",
             vec![
                 lamports(&held.owner, &held.check_state(), 1_500_000),
+                held.holds_version(false, 5),
                 held.commit_check_values(CREATED, &id),
             ],
         ),
@@ -432,6 +437,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             "create_wallet",
             vec![
                 lamports(&shared.owner, &shared.check_state(), 1_500_000),
+                shared.holds_version(false, 1),
                 shared.set_check_values(CREATED, &blob),
             ],
         ),
@@ -459,6 +465,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                     &shared_earlier.check_state(),
                     1_500_000,
                 ),
+                shared_earlier.holds_version(false, 1),
                 shared_earlier.set_check_values(CREATED, &blob),
             ],
         ),

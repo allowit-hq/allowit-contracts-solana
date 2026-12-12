@@ -63,6 +63,13 @@ test('every step of a Custom wallet is read back and made again byte for byte', 
   assert.equal(facts(5).step.id, custom.stagingId);
   // A step is read for the wallet of the request only.
   assert.equal(read(custom.steps[2].message, v.tokenAccount), null);
+  // The write and the commit of a creation follow the vault's move of its version: without it, the bytes are no step.
+  assert.deepEqual([facts(2).step.version, facts(2).step.paused, facts(5).step.version, facts(5).step.paused], [5, false, 5, false]);
+  for (const at of [2, 5]) {
+    const parsed = readMessage(unbase64(custom.steps[at].message)), ixs = instructionsOf(parsed);
+    const unbound = messageBytes(compile(ixs.filter(ix => ix.program !== vault.program), parsed.keys[0], parsed.blockhash));
+    assert.equal(customStepOf(unbound, readMessage(unbound), v.network, vault.wallet), null, `step ${at}`);
+  }
   // A step of another vault kind is no step of this module.
   for (const other of vault.steps) assert.equal(read(other.message), null, other.action);
 });
@@ -110,7 +117,7 @@ test('values that do not fit one instruction are held part by part and by the id
   assert.equal(made(part(0, 760), 'create_wallet'), true);
   assert.equal(made(part(760, long.length), 'create_wallet'), true);
   assert.equal(made(part(760, long.length), 'stage_params'), true);
-  assert.equal(made({kind: 'commit_values', funding: 1n, created: 77n, id}, 'create_wallet'), true);
+  assert.equal(made({kind: 'commit_values', funding: 1n, created: 77n, id, version: 1, paused: false}, 'create_wallet'), true);
   assert.equal(made({kind: 'update_params', version: 5, agent: v.agent, server: v.server, sourceHash: vault.sourceHash, funding: 0n, created: 77n, write: {commit: id}}, 'update_params'), true);
   // A part under another id, a part of other bytes, a part at another place, a part that is too long.
   assert.equal(made(part(0, 760, 'cd'.repeat(32)), 'create_wallet'), false);
@@ -118,8 +125,8 @@ test('values that do not fit one instruction are held part by part and by the id
   assert.equal(made({...part(760, long.length), offset: 759}, 'create_wallet'), false);
   assert.equal(made(part(0, 761), 'create_wallet'), false);
   // The commit of another id, and the one write of values that must be staged.
-  assert.equal(made({kind: 'commit_values', funding: 0n, created: 77n, id: 'cd'.repeat(32)}, 'create_wallet'), false);
-  assert.equal(made({kind: 'write_values', funding: 0n, created: 77n, values: long.subarray(0, 100)}, 'create_wallet'), false);
+  assert.equal(made({kind: 'commit_values', funding: 0n, created: 77n, id: 'cd'.repeat(32), version: 1, paused: false}, 'create_wallet'), false);
+  assert.equal(made({kind: 'write_values', funding: 0n, created: 77n, values: long.subarray(0, 100), version: 1, paused: false}, 'create_wallet'), false);
   // Values that no check state holds: the creation is not signed.
   const huge = {...custom.params, ...notes(8, 256)};
   assert.equal(made(facts(0).step, 'create_wallet', {...expected, params: huge}), false);
@@ -137,7 +144,7 @@ test('values that do not fit one instruction are held part by part and by the id
   assert.equal(made(facts(0).step, 'create_wallet', expected), true);
   // The reviewed values are others.
   assert.equal(made(part(0, 760), 'create_wallet', reviewed), false);
-  assert.equal(made({kind: 'commit_values', funding: 0n, created: 77n, id}, 'create_wallet', reviewed), false);
+  assert.equal(made({kind: 'commit_values', funding: 0n, created: 77n, id, version: 1, paused: false}, 'create_wallet', reviewed), false);
 });
 
 test('a step is signed only for the code and the wallet that the network holds', async () => {
@@ -279,6 +286,16 @@ test('a step is signed only for the code and the wallet that the network holds',
   assert.match(await refusal(2, whole({[vault.wallet]: state({owner: v.recipient})})), /another owner/);
   assert.match(await refusal(2, whole({[vault.wallet]: state({agent: v.recipient})})), /agent or the server/);
   assert.match(await refusal(6, whole({[vault.wallet]: state({version: 5})})), /another state of the wallet/);
+  // The write and the commit of a creation move the vault from the version that the owner reviewed: a write that
+  // another write overtook is not signed, and on the network it fails. Each keeps the vault's pause.
+  for (const at of [2, 5]) {
+    assert.match(await refusal(at, whole({[vault.wallet]: state({version: 5}), ...(at === 5 ? full : {})})), /another state of the wallet/, `step ${at}`);
+    const pausedState = state();
+    const data = Buffer.from(pausedState.value.data[0], 'base64');
+    data[3] = 1;
+    assert.match(await refusal(at, whole({[vault.wallet]: {value: {...pausedState.value, data: [data.toString('base64'), 'base64']}}, ...(at === 5 ? full : {})})),
+      /resumes the paused wallet/, `step ${at}`);
+  }
   // The lamports that a step sends are at most the account's deposit.
   const rich = customStepRefusal(v.network, facts(2), installation, reviewed, 'create_wallet', node({
     getAccountInfo: ([at]) => whole()[at] ?? {value: null}, getMinimumBalanceForRentExemption: 1_499_999}));

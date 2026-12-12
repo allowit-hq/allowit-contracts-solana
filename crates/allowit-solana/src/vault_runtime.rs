@@ -1080,10 +1080,16 @@ impl Runtime {
         };
         let (action, ixs) = match a {
             // The deposit is a token transfer, which the vault's program does not see. The
-            // check before it fails when the vault closed after this preparation.
+            // check before it moves the vault to its next version and keeps its pause: it fails
+            // when the vault closed after this preparation, or when another step moved the
+            // version first, such as a change of its values. The funds land only under the
+            // values that the owner reviewed for this deposit.
             OwnerAction::Fund { units } => (
                 "fund",
-                vec![vault.holds_state(), vault.deposit(positive(units)?)],
+                vec![
+                    vault.holds_version(held.state.paused, next),
+                    vault.deposit(positive(units)?),
+                ],
             ),
             OwnerAction::SetPause { paused } => {
                 if held.state.paused == paused {
@@ -1228,12 +1234,38 @@ impl Runtime {
         config: &WalletConfig,
         vault: &vault::Vault,
     ) -> Result<Vec<Instruction>> {
-        let created = self
+        let held = self
             .vault_held(config)?
             .ok_or_else(|| Error::usage("The wallet is not on the ledger yet"))?
-            .state
-            .created_slot;
-        self.check_values_write_of(config, vault, created)
+            .state;
+        Self::bound_to_version(
+            self.check_values_write_of(config, vault, held.created_slot)?,
+            vault,
+            &held,
+        )
+    }
+
+    /// The instructions `ixs` of a creation's transaction that writes or stages the values,
+    /// with the write or the commit bound to the vault's state that `held` is: before it, the
+    /// vault's move to its next version that keeps its pause (`Vault::holds_version`). A
+    /// write that the owner signed for one review of the values and that lands late fails
+    /// when another write landed first, since that one moved the version: the check program
+    /// alone takes a write over values of the same life of the wallet. A staged part changes
+    /// nothing that a check reads and is left as it is.
+    fn bound_to_version(
+        mut ixs: Vec<Instruction>,
+        vault: &vault::Vault,
+        held: &VaultState,
+    ) -> Result<Vec<Instruction>> {
+        if Self::stages_a_part(&ixs, &vault.check_program()) {
+            return Ok(ixs);
+        }
+        let next = held
+            .version
+            .checked_add(1)
+            .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
+        ixs.insert(ixs.len() - 1, vault.holds_version(held.paused, next));
+        Ok(ixs)
     }
 
     /// The owner's instructions of the creation's next transaction that writes the values of
@@ -1246,15 +1278,19 @@ impl Runtime {
         config: &WalletConfig,
         vault: &vault::Vault,
     ) -> Result<Option<Vec<Instruction>>> {
-        let created = self
+        let held = self
             .vault_held(config)?
             .ok_or_else(|| Error::usage("The wallet is not on the ledger yet"))?
-            .state
-            .created_slot;
-        if self.check_state_of(config, created)?.is_some() {
+            .state;
+        if self.check_state_of(config, held.created_slot)?.is_some() {
             return Ok(None);
         }
-        self.check_values_write_of(config, vault, created).map(Some)
+        Self::bound_to_version(
+            self.check_values_write_of(config, vault, held.created_slot)?,
+            vault,
+            &held,
+        )
+        .map(Some)
     }
 
     /// [`Self::check_values_write`] for the vault that was created in the slot `created`.

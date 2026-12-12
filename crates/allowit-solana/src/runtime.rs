@@ -1072,6 +1072,16 @@ impl RuntimeProvider for Runtime {
                 "The wallet changed before signing: its delegate, allowance or balance no longer covers the payment",
             ));
         }
+        // SPL Token clears the delegate of an account whose allowance a transfer spends whole.
+        // The wallet would then name no server on the ledger, and the owner could tell its
+        // server from an earlier one, whose multisig SPL Token keeps, by nothing there: no
+        // refill would be held to the server, and a setup again could hand the wallet to that
+        // earlier server. A payment therefore leaves the last base unit of the allowance.
+        if held.allowance == doc.request.units {
+            return Err(Error::usage(
+                "A payment leaves one base unit of the wallet's allowance, so that the wallet keeps naming its server: the owner refills it",
+            ));
+        }
         Ok(p.clone())
     }
 

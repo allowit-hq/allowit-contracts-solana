@@ -423,10 +423,9 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
     if (refusal) throw mismatch(refusal);
     // A deposit and a resume let the wallet pay under the policy that it holds: that policy is the one that the owner
     // reviewed. A record that the page holds of an earlier policy of the wallet funds nothing that pays under another.
-    // This compares the wallet as the network holds it when the owner signs. A values change that settles before the
-    // deposit lands is a step that the owner signed too: it governs the funds already in the wallet, and the same
-    // funds after a deposit that lands before it, so its order with the deposit changes nothing that the owner did
-    // not sign.
+    // This compares the wallet as the network holds it when the owner signs, at the version that the step moves from
+    // (`vaultStepRefusal`): a change of values that settles before the step lands moves the version first, and the
+    // step then fails on the network.
     if (one.kind === 'fund' || one.kind === 'resume') {
       const stored = storedPolicyOf(held.data);
       const other = (what: string) => mismatch(`This wallet on the network ${what} than the policy that you reviewed. Load the policy of the wallet again before you ${intent.action === 'fund' ? 'fund' : 'resume'} it.`);

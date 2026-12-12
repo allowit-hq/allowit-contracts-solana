@@ -174,6 +174,13 @@ function stepInstructions(ids, step) {
     const checkState = checkStateOf(ids.wallet, ids.checkProgram), staging = checkStagingOf(ids.wallet, ids.checkProgram);
     const check = (data, accounts) => ({ program: ids.checkProgram, accounts, data });
     const funded = (to, lamports, ixs) => lamports === 0n ? ixs : [transfer(ids.owner, to, lamports), ...ixs];
+    // The vault's `SetPause` that keeps its pause at the next version: it binds a write of the creation to the state of
+    // the vault that the owner reviewed, as an update's own move of the version binds the update.
+    const holds = (step) => {
+        if (!Number.isInteger(step.version) || step.version < 1 || step.version > 0xffff_ffff)
+            throw new Error('The version is out of range.');
+        return { program: ids.program, accounts: [w(ids.wallet), rs(ids.owner)], data: concat([2], [step.paused ? 1 : 0], u32(step.version)) };
+    };
     const write = (created, how) => 'values' in how
         ? check(concat([0], u64(created), how.values), [r(ids.wallet), ws(ids.owner), w(checkState), r(SYSTEM_PROGRAM)])
         : check(concat([2], u64(created), hash32(how.commit)), [r(ids.wallet), ws(ids.owner), w(checkState), r(SYSTEM_PROGRAM), w(staging)]);
@@ -211,11 +218,11 @@ function stepInstructions(ids, step) {
             }
             return ixs;
         }
-        case 'write_values': return funded(checkState, step.funding, [write(step.created, { values: step.values })]);
+        case 'write_values': return funded(checkState, step.funding, [holds(step), write(step.created, { values: step.values })]);
         case 'stage_values': return funded(staging, step.funding, [
             check(concat([1], u64(step.created), hash32(step.id), u16(step.total), u16(step.offset), step.part), [r(ids.wallet), ws(ids.owner), w(staging), r(SYSTEM_PROGRAM)])
         ]);
-        case 'commit_values': return funded(checkState, step.funding, [write(step.created, { commit: step.id })]);
+        case 'commit_values': return funded(checkState, step.funding, [holds(step), write(step.created, { commit: step.id })]);
         case 'update_params': {
             if (!Number.isInteger(step.version) || step.version < 0 || step.version > 0xffff_ffff)
                 throw new Error('The version is out of range.');
@@ -285,6 +292,16 @@ function readStep(body, program) {
         return policy && named && rest[1].program === policy.checkProgram
             ? { step: { kind: 'update_params', version, agent, server, sourceHash: policy.sourceHash, funding, created: named.created, write: named.write }, checkProgram: policy.checkProgram, mint: null } : null;
     }
+    // A write or a commit of the creation follows the vault's move to its next version (`SetPause`, 6 bytes).
+    if (rest.length === 2 && rest[0].program === program && rest[0].data.length === 6 && rest[0].data[0] === 2 && rest[0].data[1] <= 1 && rest[1].program !== program) {
+        const named = writeOf(rest[1]);
+        if (!named)
+            return null;
+        const { created, write } = named, version = readU32(rest[0].data, 2), paused = rest[0].data[1] === 1;
+        return { step: 'values' in write ? { kind: 'write_values', funding, created, values: write.values, version, paused }
+                : { kind: 'commit_values', funding, created, id: write.commit, version, paused }, checkProgram: rest[1].program, mint: null };
+    }
+    // A staged part changes nothing that a check reads: it names no version.
     if (rest.length !== 1 || rest[0].program === program)
         return null;
     const [ix] = rest;
@@ -292,11 +309,7 @@ function readStep(body, program) {
         const total = ix.data[41] | ix.data[42] << 8, offset = ix.data[43] | ix.data[44] << 8;
         return { step: { kind: 'stage_values', funding, created: readU64(ix.data, 1), id: hex(ix.data.subarray(9, 41)), total, offset, part: ix.data.subarray(45) }, checkProgram: ix.program, mint: null };
     }
-    const named = writeOf(ix);
-    if (!named)
-        return null;
-    const { created, write } = named;
-    return { step: 'values' in write ? { kind: 'write_values', funding, created, values: write.values } : { kind: 'commit_values', funding, created, id: write.commit }, checkProgram: ix.program, mint: null };
+    return null;
 }
 /**
  * Reads the step of the Custom wallet `wallet` on `network`. The fee payer is the owner. A step that names no mint
@@ -547,10 +560,10 @@ async function wholeAccount(network, at, send) {
  * the creation is also held to the vault's state: a Custom vault of this owner and token that pins that program,
  * with the agent and the server of the installation, at the version before an update's. A transaction of the
  * creation that writes or stages values (`action` is `create_wallet`) is signed only while the check state holds no
- * values: with values there it would replace them without moving the vault's version, so a payment that was
- * prepared with the earlier values would run with the new ones. This is the network before the wallet signs, not a
- * lock: two such writes that the owner signs for one wallet before either lands both pass it, and only the check
- * program can refuse the later one. A part under `stage_params` and an update need those values. Every step after the creation names the slot of the vault's creation, and is signed only for the vault that
+ * values. That is the network before the wallet signs, not a lock: the lock is the write's own move of the vault's
+ * version, from the version that the step names, which the network holds when the owner signs. Of two writes that the
+ * owner signs for one wallet before either lands, the second to land fails: the first moved the version. A part under
+ * `stage_params` and an update need those values. Every step after the creation names the slot of the vault's creation, and is signed only for the vault that
  * the network holds now: the check state and the staging account of a vault that its owner closed are not its own. A
  * part that continues a staging, and a commit, are signed only for the staging account as the network holds it: of
  * this creation and of the step's id, written up to the part's place, or whole for a commit, with exactly the
@@ -592,9 +605,9 @@ export async function customStepRefusal(network, facts, installation, expected, 
     }
     // The vault's state: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
     const state = await wholeAccount(network, facts.wallet, send);
-    // An update names the vault's program, which must own the state. A write, a part and a commit name only the check
+    // An update, a write and a commit name the vault's program, which must own the state. A part names only the check
     // program and the wallet: the same bytes serve a wallet of either program of the network.
-    const owners = step.kind === 'update_params' ? [facts.program] : vaultPrograms(network);
+    const owners = step.kind === 'stage_values' ? vaultPrograms(network) : [facts.program];
     if (!state || !owners.includes(state.owner) || state.data.length < 240 || state.data[0] !== 3)
         return 'This wallet does not exist on the network.';
     const at = (offset) => base58(state.data.subarray(offset, offset + 32));
@@ -611,8 +624,13 @@ export async function customStepRefusal(network, facts, installation, expected, 
         return 'This wallet holds another token than this step names.';
     if (at(40) !== installation.agent || at(72) !== installation.server)
         return 'The agent or the server of this wallet on the network differs from the ones shown.';
-    if (step.kind === 'update_params' && step.version !== readU32(state.data, 4) + 1)
+    // An update, a write and a commit move the vault from the version of the state that was reviewed: a step that
+    // another step overtook fails on the network, and a write of the creation that lands after another write with it.
+    if (step.kind !== 'stage_values' && step.version !== readU32(state.data, 4) + 1)
         return 'This step was prepared for another state of the wallet than the network holds now.';
+    // A write and a commit keep the pause of the wallet: one that pauses or resumes it is another step.
+    if ((step.kind === 'write_values' || step.kind === 'commit_values') && step.paused !== (state.data[3] === 1))
+        return state.data[3] === 1 ? 'This step resumes the paused wallet.' : 'This step pauses the wallet.';
     // The check program takes the step only for the vault of the creation that the step names.
     if (step.created !== readU64(state.data, 168))
         return 'This step was prepared for another creation of this wallet than the network holds now.';
@@ -738,6 +756,7 @@ export function describeCustomStep(facts, network) {
     const symbol = assets(network).find(asset => asset.id === facts.mint)?.symbol ?? `base units of the token ${facts.mint}`;
     const step = facts.step, sent = (lamports) => lamports > 0n ? [`Pay ${sol(lamports)} of deposit for the account that holds your values.`] : [];
     const checked = `The wallet enforces your policy on every payment through its check program ${facts.checkProgram}, which nobody can change.`;
+    const bound = 'The write moves the wallet to its next version, so it lands only on the wallet as you reviewed it: another write that landed first makes it fail.';
     switch (step.kind) {
         case 'create_wallet': return [
             `Create the Custom wallet ${facts.wallet} for your agent ${step.agent}. It pays only when the agent and the server ${step.server} sign together.`,
@@ -747,9 +766,9 @@ export function describeCustomStep(facts, network) {
             'The wallet pays nothing until a next step writes your values.',
             ...(step.deposit > 0n ? [`Move ${step.deposit} base units of ${symbol} from your token account into the wallet.`] : []),
         ];
-        case 'write_values': return [`Write your policy's values to the wallet ${facts.wallet}: ${step.values.length} bytes, exactly the values that you reviewed.`, ...sent(step.funding)];
+        case 'write_values': return [`Write your policy's values to the wallet ${facts.wallet}: ${step.values.length} bytes, exactly the values that you reviewed.`, bound, ...sent(step.funding)];
         case 'stage_values': return [`Prepare bytes ${step.offset} to ${step.offset + step.part.length} of the ${step.total} bytes of your policy's values for the wallet ${facts.wallet}. Nothing that the wallet enforces changes yet.`, ...sent(step.funding)];
-        case 'commit_values': return [`Write the prepared values of your policy to the wallet ${facts.wallet}: exactly the values that you reviewed.`, ...sent(step.funding)];
+        case 'commit_values': return [`Write the prepared values of your policy to the wallet ${facts.wallet}: exactly the values that you reviewed.`, bound, ...sent(step.funding)];
         case 'update_params': return [
             `Replace the values of the wallet ${facts.wallet} with exactly the values that you reviewed. After this step its agent is ${step.agent} and its server is ${step.server}; what it recorded of earlier payments stays.`,
             'A payment that was prepared before this step is refused by the wallet.', ...sent(step.funding)
