@@ -223,6 +223,9 @@ test('an approval holds only for exactly the reviewed policy, wallet and token',
   refused({tier: 'simple'});
   refused({maxFeeLamports: 20_001});
   refused({maxFeeLamports: 0});
+  // The rail takes no ceiling below the network's fee of one signature: an approval of one is not signed.
+  for (const fee of [1, 4_999]) refused({maxFeeLamports: fee});
+  for (const fee of [5_000, 20_000]) assert.equal(approvalHolds(policyApproval(approvalOf({maxFeeLamports: fee}).message, v.network), v.tokenAccount, reviewed, installation), true, String(fee));
   refused({agent: v.server});
   refused({agent: v.tokenAccount});
   refused({language: 'Portable V1'});

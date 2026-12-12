@@ -114,14 +114,22 @@ The server's key is the one value of an installation that the owner does not rev
   owner sets such a wallet up again; at that setup, as at a creation, the server is the step's, and an existing
   wallet takes only a server whose delegate account the owner's account opened before (`delegateIsSetUp`). A return
   and a close of such a wallet name no server that they use.
+- SPL Token sets a Native wallet's delegate and allowance anew with each approval, whatever the wallet held: of a
+  refill, a pause and a setup, the one that lands last decides. A refill that landed after a pause would let the
+  wallet pay again, and one that landed after a setup with another server would give the wallet back to the earlier
+  server. The element therefore signs no setup, refill or pause of a wallet while another one of the same wallet that
+  it signed in this browser can still land (`approvals.ts`): until the network holds it finalized, or its blockhash
+  lapsed at the finalized bank and the network holds no transaction of it. Such a step is refused with
+  `wallet_mismatch`; `prepareSetup` keeps the setups that it completes in the same way.
 
 An approval of a Native policy (`approve_policy`) signs a message. With `data.intent` it is compared with the intent
 (`readApproval`): the intent is the creation of a Native wallet or a change of its values, the approval is for the
 wallet of the owner, the token and the agent of the intent, and every field that the wallet signs is the reviewed one
 (`approvalHolds`: source, values, token, agent, no tier; the rules and the tier of the reviewed policy when the intent
 states them). Right before the wallet signs, the wallet must name the delegate of the approval's agent and server on
-the network (`approvalCheck`). An approval without an intent is not signed: `data.expected` binds neither the rules
-nor the tier nor the fee ceiling of the message.
+the network (`approvalCheck`). The fee ceiling is within the rail's bounds: at least the network's fee of one
+signature, 5,000 lamports, and at most 20,000. An approval without an intent is not signed: `data.expected` binds
+neither the rules nor the tier nor the fee ceiling of the message.
 
 An intent whose reviewed policy names no `asset` is a policy in SOL, the asset of the network itself, as Core reads
 it: every step of it is refused, since a wallet of this rail holds a listed token.
@@ -145,6 +153,8 @@ What the check does not establish:
   of the vault in an owner's step: a vault that the owner closes and creates again at the same address within the
   minute that a signed deposit can still run starts at that version again and takes the deposit under its new
   values (`docs/vault-abi3.md`).
+- A setup, a refill or a pause of a Native wallet that the owner signed in another browser, or with another tool, is
+  not known to the element: of two such approvals, the network still applies the one that lands last.
 - The deposits that a step pays are bounded as `customStepRefusal` bounds them, and are not in the intent.
 - `recover_shares` has no action in Core's intent: the element signs no such step. The close of a wallet recovers
   its shares.
@@ -307,7 +317,8 @@ The code of a check program and the lamports of a step are not in what the bytes
 signs, `customStepRefusal` reads the finalized bank and refuses with `wallet_mismatch` unless: a creation that
 deploys finds the buffer in the owner's hands with exactly the reviewed code, returns exactly the buffer's lamports
 and pays the program account's deposit as the network asks; every other step finds the program at the wallet's own
-address, without an upgrade authority and with exactly the reviewed code; a step after the creation finds a Custom
+address, deployed (the network runs it: `executable`), without an upgrade authority and with exactly the reviewed
+code; a step after the creation finds a Custom
 vault of this owner and token that pins that program, with the agent and the server shown, at the version before
 an update's; a transaction of the creation that writes or stages values finds no values in the check state (with
 values there it would replace them without moving the vault's version), and a part under `stage_params` finds

@@ -18,10 +18,11 @@
  * rail's own translator (`policy-translator.ts`).
  */
 import type {OwnerIntent, OwnerIntentAction, OwnerStep, ReviewedPolicy, WalletKindId} from '@allowit/core';
+import {earlierApproval} from './approvals.js';
 import {base58, hex, readU32, readU64, sha256, unbase64, utf8} from './bytes.js';
 import {checkCodeRefusal, customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram, type CustomExpected, type CustomStepFacts} from './custom.js';
 import {canSign, readMessage, type Message} from './message.js';
-import {APPROVE_POLICY, MAX_FEE_LAMPORTS, SET_UP_WALLET, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, canonical, delegateIsSetUp, messageHash, ownerStepsOf, plainDecimal, policyApproval,
+import {APPROVE_POLICY, MAX_FEE_LAMPORTS, MIN_FEE_LAMPORTS, SET_UP_WALLET, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, canonical, delegateIsSetUp, messageHash, ownerStepsOf, plainDecimal, policyApproval,
   sameFound, setupFound, setupOf, units, walletAddressOf, walletOnChain, type OwnerStepsFacts, type PolicyApproval, type SetupFacts} from './native-wallet.js';
 import {SOL_MINT, assets, canonicalNetwork, type AssetInfo} from './networks.js';
 import {translate, type Translated} from './policy-translator.js';
@@ -154,6 +155,13 @@ export type StepReading =
   | {kind: 'native'; wallet: string; steps: OwnerStepsFacts}
   | {kind: 'vault'; wallet: string; vault: VaultStepFacts}
   | {kind: 'custom'; wallet: string; custom: CustomStepFacts};
+
+/**
+ * Whether a step approves the delegate of a Native wallet: a setup, a refill or a pause. SPL Token sets the delegate and
+ * the allowance anew with each approval, so the approval that lands last decides (`approvals.ts`).
+ */
+export const approvesDelegate = (reading: StepReading | null): reading is Extract<StepReading, {kind: 'setup' | 'native'}> =>
+  reading?.kind === 'setup' || (reading?.kind === 'native' && reading.steps.steps.some(one => one.kind === 'approve'));
 
 /**
  * The step of `tx`, read for the wallet of `intent`: a Native wallet's setup or owner steps, or the step of a vault
@@ -545,7 +553,14 @@ export async function ownerStepCheck(network: string, step: OwnerStep, data: {in
   try {
     await compare(id, step, tx, intent, send, now);
     // The bytes are the owner's request. The name of the step is the service's word for it, and must fit them.
-    if (!labelsOf(intent, readStep(id, tx, intent)).includes(step.action)) throw new OwnerStepRefused(`The step is named ${step.action}. ${request}`);
+    const reading = readStep(id, tx, intent);
+    if (!labelsOf(intent, reading).includes(step.action)) throw new OwnerStepRefused(`The step is named ${step.action}. ${request}`);
+    // An approval of a Native wallet is held to the wallet as the network holds it now: no other approval of the wallet
+    // that this browser signed may land after it.
+    if (approvesDelegate(reading)) {
+      const open = await earlierApproval(id, reading.wallet, step.hash, send);
+      if (open) throw mismatch(open);
+    }
   } catch (error) {
     if (error instanceof OwnerStepRefused) throw error;
     // Anything else is a read that failed: the step was compared with nothing.
@@ -641,6 +656,9 @@ function approvalDifference(approval: PolicyApproval, intent: OwnerIntent, mint:
   // A whole number of lamports above the ceiling names the ceiling, however large it is.
   if (!Number.isInteger(fee) || (fee as number) <= 0) return `The approval allows a network fee of ${named} lamports: the fee is a whole number of lamports above 0.`;
   if ((fee as number) > MAX_FEE_LAMPORTS) return `The approval allows a network fee of ${named} lamports, above the rail's ceiling of ${MAX_FEE_LAMPORTS}.`;
+  // The rail takes no installation whose ceiling is below the network's fee of one signature: no payment fits under it.
+  if ((fee as number) < MIN_FEE_LAMPORTS)
+    return `The approval allows a network fee of ${named} lamports, below the rail's floor of ${MIN_FEE_LAMPORTS}: no payment of the wallet costs less, and the rail takes no such approval.`;
   return 'The approval holds a field or a value that no approval of this wallet holds: a field that the wallet does not sign, a field that it lacks, or a language or a key that is not well formed.';
 }
 

@@ -67,6 +67,13 @@ export type StepReading = {
     custom: CustomStepFacts;
 };
 /**
+ * Whether a step approves the delegate of a Native wallet: a setup, a refill or a pause. SPL Token sets the delegate and
+ * the allowance anew with each approval, so the approval that lands last decides (`approvals.ts`).
+ */
+export declare const approvesDelegate: (reading: StepReading | null) => reading is Extract<StepReading, {
+    kind: "setup" | "native";
+}>;
+/**
  * The step of `tx`, read for the wallet of `intent`: a Native wallet's setup or owner steps, or the step of a vault
  * at one of the intent's state addresses. Null for bytes that are none of them. It compares nothing with the intent
  * beyond the wallet's address for a vault: `ownerStepCheck` does.

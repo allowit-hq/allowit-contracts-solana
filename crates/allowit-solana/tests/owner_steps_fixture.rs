@@ -107,6 +107,12 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Whether the network runs an account as a program, as the upgradeable loader marks it: a
+/// program account (state 2) that it deployed. Its data account and a buffer are not.
+fn executable(owner: &str, data: &[u8]) -> bool {
+    owner == LOADER && data.get(..4) == Some(&2u32.to_le_bytes()[..])
+}
+
 /// What the finalized bank holds: each address with its account, or `None` for no account.
 #[derive(Clone, Default)]
 struct Bank(BTreeMap<String, Option<(u64, String, Vec<u8>)>>);
@@ -136,7 +142,7 @@ impl Bank {
             .map(|(at, held)| {
                 let value = held.as_ref().map(|(lamports, owner, data)| {
                     json!({"lamports": lamports, "owner": owner, "data": [STANDARD.encode(data), "base64"],
-                        "executable": false, "rentEpoch": 0, "space": data.len()})
+                        "executable": executable(owner, data), "rentEpoch": 0, "space": data.len()})
                 });
                 call(
                     "getAccountInfo",
@@ -988,5 +994,37 @@ fn the_browser_package_ships_the_owner_steps_that_this_crate_makes() {
     assert!(
         committed.replace("\r\n", "\n") == text,
         "npm/solana/tests/fixtures/owner-steps.json differs from what the crate makes"
+    );
+}
+
+#[test]
+fn the_bank_of_the_fixture_runs_the_rules_program_that_a_custom_step_invokes() {
+    // The bank answers as the network does: the rules program that a Custom wallet's steps
+    // invoke is an account that the network runs as a program, and its data account is not.
+    let fixture = fixture();
+    let rules = vault::RULES_DEVNET.to_string();
+    let mut held = 0;
+    for case in fixture["cases"].as_array().unwrap() {
+        if !case["name"].as_str().unwrap().starts_with("custom ") || case.get("refusal").is_some() {
+            continue;
+        }
+        for read in case["reads"].as_array().unwrap() {
+            let value = &read["reply"]["result"]["value"];
+            if read["body"]["method"] != "getAccountInfo"
+                || value.is_null()
+                || value["owner"] != LOADER
+            {
+                continue;
+            }
+            let data = STANDARD.decode(value["data"][0].as_str().unwrap()).unwrap();
+            let program = read["body"]["params"][0] == rules.as_str();
+            assert_eq!(program, data[..4] == 2u32.to_le_bytes(), "{}", case["name"]);
+            assert_eq!(value["executable"], program, "{}", case["name"]);
+            held += usize::from(program);
+        }
+    }
+    assert!(
+        held >= 6,
+        "{held} honest Custom steps read the rules program"
     );
 }

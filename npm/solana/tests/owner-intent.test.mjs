@@ -5,7 +5,8 @@ import util from 'node:util';
 import test from 'node:test';
 import {base64, hex, sha256, utf8} from '../dist/bytes.js';
 import {customStepMessage} from '../dist/custom.js';
-import {address, instructionsOf, messageBytes} from '../dist/message.js';
+import {approving} from '../dist/approvals.js';
+import {address, instructionsOf, messageBytes, readWire} from '../dist/message.js';
 import {SYSTEM_PROGRAM, approvalMessage, approvalStep, canonical, messageHash, ownerStepsMessage, prepareSetup, setupMessage, walletAddressOf, walletOf} from '../dist/native-wallet.js';
 import {OwnerStepRefused, approvalCheck, asked, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage} from '../dist/owner-intent.js';
 import {translate} from '../dist/policy-translator.js';
@@ -97,6 +98,18 @@ const FIELDS = [
 ];
 /** One instruction as the network runs it: its program, its accounts with their roles, and its data. */
 const instructionText = ix => JSON.stringify([ix.program, ix.accounts, Buffer.from(ix.data).toString('hex')]);
+/**
+ * What a message signs besides its instructions and the roles of their accounts: its signers, its fee payer and its
+ * blockhash. A changed step keeps each of them: a second change there, such as of the blockhash, is no one-field case.
+ * The count of read-only accounts follows from the instructions: an operation of other accounts changes it.
+ */
+function sameFrame(entry, of) {
+  const [mine, theirs] = [entry, of].map(c => {
+    const {signers, readonlySigners, keys, blockhash} = stepMessage(c.step).parsed;
+    return {signers, readonlySigners, payer: keys[0], blockhash};
+  });
+  assert.deepEqual(mine, theirs, `${entry.name}: the frame of the message changed`);
+}
 
 test('every changed step changes one signed field, replaces one operation, or is an honest step under another request', () => {
   const instructions = entry => instructionsOf(stepMessage(entry.step).parsed);
@@ -120,6 +133,7 @@ test('every changed step changes one signed field, replaces one operation, or is
     // the honest step's, byte for byte.
     assert.notEqual(entry.step.payload, of.step.payload, entry.name);
     assert.deepEqual(entry.intent, of.intent, entry.name);
+    sameFrame(entry, of);
     const [mine, theirs] = [entry, of].map(c => instructions(c).map(instructionText));
     assert.equal(mine.length, theirs.length, entry.name);
     assert.equal(mine.filter((ix, i) => ix !== theirs[i]).length, 1, entry.name);
@@ -162,6 +176,18 @@ test('every changed step changes one signed field, replaces one operation, or is
   assert.deepEqual([...fields].sort(), FIELDS);
   assert.deepEqual([...unread], ['TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA:.accounts.1.address']);
   assert.ok(operations >= 3 && requests >= 15, `${operations} operations, ${requests} requests`);
+  // The check of the frame fails for a changed step whose blockhash changed too, and for its honest step with only its
+  // blockhash changed.
+  const changed = fixture.cases.find(c => c.change === 'field'), of = honest(changed.of);
+  const rehashed = (entry, blockhash) => {
+    const bytes = messageBytes({...stepMessage(entry.step).parsed, blockhash});
+    return {...entry, step: {...entry.step, payload: base64(bytes), hash: messageHash(bytes)}};
+  };
+  const other = v.recipient;
+  assert.notEqual(stepMessage(of.step).parsed.blockhash, other);
+  sameFrame(rehashed(changed, stepMessage(of.step).parsed.blockhash), of);
+  assert.throws(() => sameFrame(rehashed(changed, other), of), /the frame of the message changed/);
+  assert.throws(() => sameFrame(rehashed(of, other), of), /the frame of the message changed/);
 });
 
 test('a step without an intent, for another owner or on another wallet than the intent\'s is refused', async () => {
@@ -492,6 +518,12 @@ test('the approval of a Native policy is compared with the reviewed policy of th
     assert.throws(() => readApproval(network, approvalOf({maxFeeLamports: fee}), intent),
       error => error.code === 'owner_step_differs' && error.message.startsWith(`The approval allows a network fee of ${fee} lamports: the fee is a whole number of lamports above 0.`), String(fee));
   }
+  // A whole fee below the rail's floor, the network's fee of one signature, is refused before the wallet opens: the rail
+  // would take no such approval.
+  for (const fee of [1, 4_999]) {
+    assert.throws(() => readApproval(network, approvalOf({maxFeeLamports: fee}), intent),
+      error => error.code === 'owner_step_differs' && error.message.startsWith(`The approval allows a network fee of ${fee} lamports, below the rail's floor of 5000:`), String(fee));
+  }
   // A tier that only the approval names, and an approval whose server is its agent, name that cause.
   assert.throws(() => readApproval(network, approvalOf({tier: 'verified'}), intent),
     error => error.code === 'owner_step_differs' && error.message.startsWith('The approval names the tier "verified". A Native wallet has no tier'));
@@ -726,4 +758,54 @@ test('a deposit and the write of a creation are signed for the version of the wa
   const unbound = messageBytes(compile(instructionsOf(parsed).filter(ix => ix.program !== vaultProgram), parsed.keys[0], parsed.blockhash));
   const error = await refusal(() => ownerStepCheck(network, {...written.step, payload: base64(unbound), hash: messageHash(unbound)}, {intent: written.intent}, ledger(written.reads), now));
   assert.match(error.message, /is no step of the wallet of this policy that this page can read/);
+});
+
+test('an approval of a Native wallet is not signed while another approval of it that this browser signed can still land', async () => {
+  // SPL Token sets the delegate and the allowance anew with each approval: a refill that lands after a pause lets the
+  // wallet pay again, and one that lands after a setup with another server hands the wallet back to the earlier one.
+  const fund = honest('native fund USDC'), pause = honest('native pause USDC'), back = honest('native return USDC');
+  const wallet = fund.intent.wallet;
+  assert.equal(pause.intent.wallet, wallet);
+  const signature = readWire(Buffer.from(fund.signed, 'base64')).signatures[0];
+  const signatureText = fund.settled[0].body.params[0][0];
+  const blockhash = stepMessage(fund.step).parsed.blockhash;
+  /** The fixture's network of `entry`, with the node's answers for the earlier refill's signature and blockhash. */
+  const network_ = (entry, {held = null, valid = true, statusAt = 5_000, bankAt = 5_000} = {}, asked = []) => async (url, init) => {
+    const {method, params} = JSON.parse(init.body);
+    const answer = method === 'getSignatureStatuses' && params[0][0] === signatureText
+      ? {context: {slot: statusAt}, value: [held && {slot: 4_900, confirmations: null, err: null, confirmationStatus: held}]}
+      : method === 'isBlockhashValid' && params[0] === blockhash ? {context: {slot: bankAt}, value: valid} : undefined;
+    if (answer === undefined) return ledger(entry.reads)(url, init);
+    asked.push(method);
+    return {ok: true, json: async () => ({jsonrpc: '2.0', id: 1, result: answer})};
+  };
+  const pending = async (entry, answers) => {
+    const error = await refusal(() => ownerStepCheck(network, entry.step, {intent: entry.intent, owner: fixture.owner}, network_(entry, answers), now));
+    assert.equal(error.code, 'wallet_mismatch', error.message);
+    assert.match(error.message, /^You signed another step of this wallet that can still reach the network .*Wait until that step is final, or until it lapses/);
+  };
+  approving(network, wallet, fund.step.hash, blockhash, signature);
+  // The refill is not on the network yet and its blockhash is valid; the network holds it, not finalized; its
+  // blockhash lapsed at a bank that the node that read the signature has not reached.
+  await pending(pause, {});
+  await pending(pause, {held: 'confirmed'});
+  await pending(pause, {valid: false, statusAt: 4_999});
+  // A return and a close approve nothing: they are signed meanwhile. The refill itself may be signed again.
+  const asked = [];
+  assert.equal(await ownerStepCheck(network, back.step, {intent: back.intent}, network_(back, {}, asked), now), fixture.owner);
+  assert.equal(await ownerStepCheck(network, fund.step, {intent: fund.intent}, network_(fund, {}, asked), now), fixture.owner);
+  assert.deepEqual(asked, []);
+  // Once the refill is final, or can no longer land, the pause is signed, and the refill is forgotten.
+  for (const answers of [{held: 'finalized'}, {valid: false}]) {
+    approving(network, wallet, fund.step.hash, blockhash, signature);
+    const seen = [];
+    assert.equal(await ownerStepCheck(network, pause.step, {intent: pause.intent}, network_(pause, answers, seen), now), fixture.owner);
+    assert.ok(seen.length > 0, JSON.stringify(answers));
+    const again = [];
+    assert.equal(await ownerStepCheck(network, pause.step, {intent: pause.intent}, network_(pause, {}, again), now), fixture.owner);
+    assert.deepEqual(again, [], 'the refill is forgotten');
+  }
+  // An approval of another wallet is no approval of this one.
+  approving(network, v.tokenAccount === wallet ? v.delegate : v.tokenAccount, fund.step.hash, blockhash, signature);
+  assert.equal(await ownerStepCheck(network, pause.step, {intent: pause.intent}, network_(pause, {}), now), fixture.owner);
 });

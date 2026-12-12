@@ -16,6 +16,7 @@ import {base58, base64, concat, equal, hex, readU64, sha256, u32, u64, unbase64,
 import {address, canSign, compile, instructionsOf, messageBytes, readMessage, readWire, verify, withSeed, type Instruction, type Message} from './message.js';
 import {assets, canonicalNetwork} from './networks.js';
 import {account, deposit, recentBlockhash, sendRaw, status, type Send} from './rpc.js';
+import {approving} from './approvals.js';
 import {remember} from './signatures.js';
 
 /** The action of the owner step that sets up the agent's wallet. */
@@ -34,6 +35,11 @@ export const TOKEN_ACCOUNT_LEN = 165;
 export const MULTISIG_LEN = 355;
 /** The most that the network takes for a payment of the wallet, in lamports: the ceiling that an approval may state. */
 export const MAX_FEE_LAMPORTS = 20_000;
+/**
+ * The least fee ceiling that an approval may state, in lamports: the network's fee of one signature. The rail takes no
+ * installation whose ceiling is lower (`MIN_FEE_LAMPORTS` of the crate's `config.rs`), since no payment fits under it.
+ */
+export const MIN_FEE_LAMPORTS = 5_000;
 /** How long a prepared setup asks to be sent again, in seconds: about the life of its blockhash. */
 const SETUP_WINDOW_SECS = 90;
 /** The most that one setup approves, in base units of the wallet's token. */
@@ -408,6 +414,9 @@ export async function prepareSetup({network, owner, agent, server, amount, asset
       if (!verify(owner, message, signed.signatures[0]))
         throw new Error('The wallet signed with another account than the owner. Nothing was saved or sent; sign with the owner account.');
       remember(hash, signed.signatures[0]);
+      // A setup approves the wallet's delegate: no other approval of the wallet is signed in this browser until it is
+      // final or lapsed (`approvals.ts`).
+      approving(id, own.tokenAccount, hash, blockhash, signed.signatures[0]);
       return ownerSigned;
     },
   };
@@ -668,7 +677,7 @@ const SERVER_FIELDS = new Set(['irHash', 'moduleDigest', 'policyInstance']);
  * Whether a policy approval of `wallet` is exactly what the owner reviewed. Every field that the wallet signs is
  * checked. The policy and its revision come from the service. The source, rules, values and tier must be the reviewed
  * ones, and a Native wallet has no tier. The network, wallet and route must be the wallet's own, the token must be the
- * token of the reviewed policy, and the fee ceiling is at most the rail's. The agent and the server must be the ones of
+ * token of the reviewed policy, and the fee ceiling is within the rail's bounds. The agent and the server must be the ones of
  * `installation`, the installation of `wallet` that the host states: the wallet address binds the agent and leaves
  * the server out, so an approval's own agent and server prove nothing. Without the installation, no approval holds.
  * Any other field, or any other value, is refused.
@@ -694,7 +703,7 @@ export function approvalHolds(approval: PolicyApproval, wallet: string, reviewed
   return keys.length === Object.keys(expected).length && keys.every(key => Object.hasOwn(expected, key) && canonical(f[key]) === canonical(expected[key]))
     && (reviewed.tier === undefined || reviewed.tier === null)
     && typeof f.language === 'string' && /^[a-z0-9-]{1,64}$/.test(f.language) && canSign(f.agent) && canSign(f.server) && f.agent !== f.server
-    && Number.isSafeInteger(f.maxFeeLamports) && (f.maxFeeLamports as number) > 0 && (f.maxFeeLamports as number) <= MAX_FEE_LAMPORTS;
+    && Number.isSafeInteger(f.maxFeeLamports) && (f.maxFeeLamports as number) >= MIN_FEE_LAMPORTS && (f.maxFeeLamports as number) <= MAX_FEE_LAMPORTS;
 }
 
 /** The messages of the approval steps of this page, by their hash: a signature is checked over the message itself. */

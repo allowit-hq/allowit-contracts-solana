@@ -535,7 +535,10 @@ export function customStepHolds(facts, action, installation, expected) {
                 && typeof expected.sourceHash === 'string' && expected.sourceHash === step.sourceHash && !!stored && writes(step.write, stored);
     }
 }
-/** The account at `at` in the finalized bank, whole: a buffer and a program's code are far larger than a wallet's accounts. */
+/**
+ * The account at `at` in the finalized bank, whole: a buffer and a program's code are far larger than a wallet's
+ * accounts. With whether the network runs it as a program: the loader marks a program account so when it deploys it.
+ */
 async function wholeAccount(network, at, send) {
     const result = await call(network, 'getAccountInfo', [at, { encoding: 'base64', commitment: 'finalized' }], send, 30_000);
     if (!result || typeof result !== 'object' || !('value' in result))
@@ -547,7 +550,7 @@ async function wholeAccount(network, at, send) {
     if (typeof value.lamports !== 'number' || !Number.isSafeInteger(value.lamports) || value.lamports < 0 || !address(value.owner) || !data) {
         throw new Error('The Solana RPC node gave an unreadable account.');
     }
-    return { lamports: BigInt(value.lamports), owner: value.owner, data };
+    return { lamports: BigInt(value.lamports), owner: value.owner, data, executable: value.executable === true };
 }
 /**
  * Why a step of a Custom wallet must not be signed, or null: read from the finalized bank right before the wallet
@@ -701,13 +704,13 @@ export async function customStepRefusal(network, facts, installation, expected, 
 }
 /**
  * Why the check program `program` on the network does not run the code of the hash `code`, or null: a program of the
- * upgradeable loader with no upgrade authority, whose code hashes to `code`. With `code` null, only that the program
- * is there and cannot change. An unreadable node throws.
+ * upgradeable loader that the network runs, with no upgrade authority, whose code hashes to `code`. With `code` null,
+ * only that the program is there and cannot change. An unreadable node throws.
  */
 export async function checkCodeRefusal(network, program, code, send) {
     const absent = 'The check program of this wallet is not on the network.';
     const held = await wholeAccount(network, program, send);
-    if (!held || held.owner !== UPGRADEABLE_LOADER || held.data.length !== PROGRAM_LEN || readU32(held.data, 0) !== 2)
+    if (!held || held.owner !== UPGRADEABLE_LOADER || held.data.length !== PROGRAM_LEN || readU32(held.data, 0) !== 2 || !held.executable)
         return absent;
     const dataAt = base58(held.data.subarray(4));
     if (dataAt !== programDataOf(program))

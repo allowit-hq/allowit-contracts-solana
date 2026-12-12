@@ -530,17 +530,20 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
   }
 }
 
-/** The account at `at` in the finalized bank, whole: a buffer and a program's code are far larger than a wallet's accounts. */
-async function wholeAccount(network: string, at: string, send?: Send): Promise<Account | null> {
+/**
+ * The account at `at` in the finalized bank, whole: a buffer and a program's code are far larger than a wallet's
+ * accounts. With whether the network runs it as a program: the loader marks a program account so when it deploys it.
+ */
+async function wholeAccount(network: string, at: string, send?: Send): Promise<(Account & {executable: boolean}) | null> {
   const result = await call(network, 'getAccountInfo', [at, {encoding: 'base64', commitment: 'finalized'}], send, 30_000) as {value?: unknown} | null;
   if (!result || typeof result !== 'object' || !('value' in result)) throw new Error('The Solana RPC node gave no account answer.');
   if (result.value === null) return null;
-  const value = result.value as {lamports?: unknown; owner?: unknown; data?: unknown};
+  const value = result.value as {lamports?: unknown; owner?: unknown; data?: unknown; executable?: unknown};
   const data = Array.isArray(value.data) && value.data[1] === 'base64' ? unbase64(value.data[0], 4 * (PROGRAM_DATA_HEAD + MAX_CODE)) : null;
   if (typeof value.lamports !== 'number' || !Number.isSafeInteger(value.lamports) || value.lamports < 0 || !address(value.owner) || !data) {
     throw new Error('The Solana RPC node gave an unreadable account.');
   }
-  return {lamports: BigInt(value.lamports), owner: value.owner as string, data};
+  return {lamports: BigInt(value.lamports), owner: value.owner as string, data, executable: value.executable === true};
 }
 
 /**
@@ -673,13 +676,13 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
 
 /**
  * Why the check program `program` on the network does not run the code of the hash `code`, or null: a program of the
- * upgradeable loader with no upgrade authority, whose code hashes to `code`. With `code` null, only that the program
- * is there and cannot change. An unreadable node throws.
+ * upgradeable loader that the network runs, with no upgrade authority, whose code hashes to `code`. With `code` null,
+ * only that the program is there and cannot change. An unreadable node throws.
  */
 export async function checkCodeRefusal(network: string, program: string, code: string | null, send?: Send): Promise<string | null> {
   const absent = 'The check program of this wallet is not on the network.';
   const held = await wholeAccount(network, program, send);
-  if (!held || held.owner !== UPGRADEABLE_LOADER || held.data.length !== PROGRAM_LEN || readU32(held.data, 0) !== 2) return absent;
+  if (!held || held.owner !== UPGRADEABLE_LOADER || held.data.length !== PROGRAM_LEN || readU32(held.data, 0) !== 2 || !held.executable) return absent;
   const dataAt = base58(held.data.subarray(4));
   if (dataAt !== programDataOf(program)) return absent;
   const data = await wholeAccount(network, dataAt, send);

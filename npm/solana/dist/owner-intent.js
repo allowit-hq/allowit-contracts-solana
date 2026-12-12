@@ -1,7 +1,8 @@
+import { earlierApproval } from './approvals.js';
 import { base58, hex, readU32, readU64, sha256, unbase64, utf8 } from './bytes.js';
 import { checkCodeRefusal, customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram } from './custom.js';
 import { canSign, readMessage } from './message.js';
-import { APPROVE_POLICY, MAX_FEE_LAMPORTS, SET_UP_WALLET, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, canonical, delegateIsSetUp, messageHash, ownerStepsOf, plainDecimal, policyApproval, sameFound, setupFound, setupOf, units, walletAddressOf, walletOnChain } from './native-wallet.js';
+import { APPROVE_POLICY, MAX_FEE_LAMPORTS, MIN_FEE_LAMPORTS, SET_UP_WALLET, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, canonical, delegateIsSetUp, messageHash, ownerStepsOf, plainDecimal, policyApproval, sameFound, setupFound, setupOf, units, walletAddressOf, walletOnChain } from './native-wallet.js';
 import { SOL_MINT, assets, canonicalNetwork } from './networks.js';
 import { translate } from './policy-translator.js';
 import { account } from './rpc.js';
@@ -122,6 +123,11 @@ function walletsOf(network, intent, token) {
     const programs = intent.action === 'create_wallet' && intent.wallet === undefined ? [vaultProgram(network)].filter((p) => p !== null) : vaultPrograms(network);
     return programs.map(program => ({ program, wallet: vaultState(program, intent.owner, instance) }));
 }
+/**
+ * Whether a step approves the delegate of a Native wallet: a setup, a refill or a pause. SPL Token sets the delegate and
+ * the allowance anew with each approval, so the approval that lands last decides (`approvals.ts`).
+ */
+export const approvesDelegate = (reading) => reading?.kind === 'setup' || (reading?.kind === 'native' && reading.steps.steps.some(one => one.kind === 'approve'));
 /**
  * The step of `tx`, read for the wallet of `intent`: a Native wallet's setup or owner steps, or the step of a vault
  * at one of the intent's state addresses. Null for bytes that are none of them. It compares nothing with the intent
@@ -569,8 +575,16 @@ export async function ownerStepCheck(network, step, data, send, now = Math.floor
     try {
         await compare(id, step, tx, intent, send, now);
         // The bytes are the owner's request. The name of the step is the service's word for it, and must fit them.
-        if (!labelsOf(intent, readStep(id, tx, intent)).includes(step.action))
+        const reading = readStep(id, tx, intent);
+        if (!labelsOf(intent, reading).includes(step.action))
             throw new OwnerStepRefused(`The step is named ${step.action}. ${request}`);
+        // An approval of a Native wallet is held to the wallet as the network holds it now: no other approval of the wallet
+        // that this browser signed may land after it.
+        if (approvesDelegate(reading)) {
+            const open = await earlierApproval(id, reading.wallet, step.hash, send);
+            if (open)
+                throw mismatch(open);
+        }
     }
     catch (error) {
         if (error instanceof OwnerStepRefused)
@@ -692,6 +706,9 @@ function approvalDifference(approval, intent, mint, feeLiteral) {
         return `The approval allows a network fee of ${named} lamports: the fee is a whole number of lamports above 0.`;
     if (fee > MAX_FEE_LAMPORTS)
         return `The approval allows a network fee of ${named} lamports, above the rail's ceiling of ${MAX_FEE_LAMPORTS}.`;
+    // The rail takes no installation whose ceiling is below the network's fee of one signature: no payment fits under it.
+    if (fee < MIN_FEE_LAMPORTS)
+        return `The approval allows a network fee of ${named} lamports, below the rail's floor of ${MIN_FEE_LAMPORTS}: no payment of the wallet costs less, and the rail takes no such approval.`;
     return 'The approval holds a field or a value that no approval of this wallet holds: a field that the wallet does not sign, a field that it lacks, or a language or a key that is not well formed.';
 }
 /**

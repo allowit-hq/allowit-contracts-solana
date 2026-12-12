@@ -153,7 +153,8 @@ test('a step is signed only for the code and the wallet that the network holds',
   // The loader's accounts: a buffer that the owner holds, a program account and its data without an authority.
   const buffer = ({holder = v.owner, held = code, tag = 1, lamports = 752_147_520} = {}) =>
     account(UPGRADEABLE_LOADER, concat(u32(tag), holder ? [1] : [0], address(holder ?? v.owner), held), lamports);
-  const program = account(UPGRADEABLE_LOADER, concat(u32(2), address(dataAt)));
+  // The network runs a deployed program account: the loader marks it executable.
+  const program = {value: {...account(UPGRADEABLE_LOADER, concat(u32(2), address(dataAt))).value, executable: true}};
   const programData = ({held = code, authority = false} = {}) =>
     account(UPGRADEABLE_LOADER, concat(u32(3), new Uint8Array(8), authority ? [1] : [0], authority ? address(v.server) : new Uint8Array(32), held));
   // The slot of the vault's creation that the steps of the vectors name, and a slot as eight bytes.
@@ -276,6 +277,8 @@ test('a step is signed only for the code and the wallet that the network holds',
   // Lamports that someone sent to the check state's address are no values.
   assert.equal(await refusal(2, whole({[custom.checkState]: account('11111111111111111111111111111111', new Uint8Array(0))})), null);
   assert.match(await refusal(2, whole({[custom.checkProgram]: undefined})), /not on the network/);
+  // A program account that the network does not run as a program runs no check.
+  assert.match(await refusal(2, whole({[custom.checkProgram]: {value: {...program.value, executable: false}}})), /not on the network/);
   assert.match(await refusal(2, whole({[dataAt]: programData({authority: true})})), /upgrade authority/);
   assert.match(await refusal(2, whole({[dataAt]: programData({held: code.subarray(1)})})), /not the code that was reviewed/);
   assert.match(await refusal(1, whole({[dataAt]: programData({held: code.subarray(1)})})), /not the code that was reviewed/);
@@ -470,7 +473,7 @@ test('a wallet of the shared rules program is created without a deployment, writ
   const size = 43 + rules.stored.length / 2 + 4;
   const shared = (held = {}) => node({
     getAccountInfo: ([at]) => ({
-      [rules.program]: account(UPGRADEABLE_LOADER, concat(u32(2), address(dataAt))),
+      [rules.program]: {value: {...account(UPGRADEABLE_LOADER, concat(u32(2), address(dataAt))).value, executable: true}},
       [dataAt]: account(UPGRADEABLE_LOADER, concat(u32(3), new Uint8Array(8), [0], new Uint8Array(32), code)),
       [vault.wallet]: account(vault.program, vaultState),
       ...held,
@@ -563,7 +566,7 @@ test('a Custom wallet of the earlier program keeps its steps with that program, 
   // The check program on the network, immutable, with the reviewed code.
   const loaderAccount = data => ({value: {lamports: 2_000_000, owner: UPGRADEABLE_LOADER, data: [base64(data), 'base64']}});
   const dataAt = programAddress([address(custom.checkProgram)], UPGRADEABLE_LOADER).address;
-  const held = {[custom.checkProgram]: loaderAccount(concat(u32(2), address(dataAt))),
+  const held = {[custom.checkProgram]: {value: {...loaderAccount(concat(u32(2), address(dataAt))).value, executable: true}},
     [dataAt]: loaderAccount(concat(u32(3), new Uint8Array(8), [0], new Uint8Array(32), code))};
   const ledger = owner => node({getAccountInfo: ([at]) => at === earlier.wallet ? stateOf(owner) : held[at] ?? {value: null}});
   assert.match(await customStepRefusal(v.network, forged, installation, reviewed, 'update_params', ledger(program)), /does not exist/);

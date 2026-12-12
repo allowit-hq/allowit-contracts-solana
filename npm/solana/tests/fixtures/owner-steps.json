@@ -2872,7 +2872,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -3037,7 +3037,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -3246,7 +3246,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -3455,7 +3455,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -3664,7 +3664,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -3873,7 +3873,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -4083,7 +4083,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -4258,7 +4258,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -4388,7 +4388,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -4519,7 +4519,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -4694,7 +4694,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -4869,7 +4869,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -5044,7 +5044,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -5219,7 +5219,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -5394,7 +5394,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -5569,7 +5569,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -5745,7 +5745,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -5920,7 +5920,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -6049,7 +6049,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -6268,7 +6268,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -6451,7 +6451,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,
@@ -6680,7 +6680,7 @@
                   "AgAAAJcv5/Pf0aXUuW4r6U8QL/MyeD9kCzezajwt8JLgJ9WS",
                   "base64"
                 ],
-                "executable": false,
+                "executable": true,
                 "lamports": 1500000,
                 "owner": "BPFLoaderUpgradeab1e11111111111111111111111",
                 "rentEpoch": 0,

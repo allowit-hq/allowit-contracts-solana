@@ -189,8 +189,8 @@ export declare function customStepRefusal(network: string, facts: CustomStepFact
 }, expected: CustomExpected, action: string, send?: Send): Promise<string | null>;
 /**
  * Why the check program `program` on the network does not run the code of the hash `code`, or null: a program of the
- * upgradeable loader with no upgrade authority, whose code hashes to `code`. With `code` null, only that the program
- * is there and cannot change. An unreadable node throws.
+ * upgradeable loader that the network runs, with no upgrade authority, whose code hashes to `code`. With `code` null,
+ * only that the program is there and cannot change. An unreadable node throws.
  */
 export declare function checkCodeRefusal(network: string, program: string, code: string | null, send?: Send): Promise<string | null>;
 /**

@@ -30,6 +30,11 @@ export declare const TOKEN_ACCOUNT_LEN = 165;
 export declare const MULTISIG_LEN = 355;
 /** The most that the network takes for a payment of the wallet, in lamports: the ceiling that an approval may state. */
 export declare const MAX_FEE_LAMPORTS = 20000;
+/**
+ * The least fee ceiling that an approval may state, in lamports: the network's fee of one signature. The rail takes no
+ * installation whose ceiling is lower (`MIN_FEE_LAMPORTS` of the crate's `config.rs`), since no payment fits under it.
+ */
+export declare const MIN_FEE_LAMPORTS = 5000;
 /** The roles of one wallet: the owner's account of `mint` for `agent`, with the delegate of `agent` and `server`. */
 export interface Roles {
     owner: string;
@@ -328,7 +333,7 @@ export declare function policyApproval(message: unknown, network: string): Polic
  * Whether a policy approval of `wallet` is exactly what the owner reviewed. Every field that the wallet signs is
  * checked. The policy and its revision come from the service. The source, rules, values and tier must be the reviewed
  * ones, and a Native wallet has no tier. The network, wallet and route must be the wallet's own, the token must be the
- * token of the reviewed policy, and the fee ceiling is at most the rail's. The agent and the server must be the ones of
+ * token of the reviewed policy, and the fee ceiling is within the rail's bounds. The agent and the server must be the ones of
  * `installation`, the installation of `wallet` that the host states: the wallet address binds the agent and leaves
  * the server out, so an approval's own agent and server prove nothing. Without the installation, no approval holds.
  * Any other field, or any other value, is refused.

@@ -66,7 +66,7 @@ const click = async (node, label) => {
 const secret = Uint8Array.from({length: 32}, (_, i) => 200 - i);
 const owner = base58(ed25519.getPublicKey(secret));
 /** A wallet of the page. `tamper` changes what it returns for a transaction. */
-function wallet({chains = ['solana:devnet'], key = secret, tamper = null, onConnect = null, onSign = null} = {}) {
+function wallet({chains = ['solana:devnet'], key = secret, tamper = null, onConnect = null, onSign = null, onTransaction = null} = {}) {
   const publicKey = ed25519.getPublicKey(key);
   const account = {address: base58(publicKey), publicKey, chains, features: []};
   const asked = [], connects = [];
@@ -77,6 +77,7 @@ function wallet({chains = ['solana:devnet'], key = secret, tamper = null, onConn
       'solana:signMessage': {signMessage: async input => (asked.push(['message', input]), onSign?.(), [{signedMessage: input.message, signature: ed25519.sign(input.message, key)}])},
       'solana:signTransaction': {signTransaction: async input => {
         asked.push(['transaction', input]);
+        onTransaction?.();
         const {message} = readWire(input.transaction);
         const signed = wire([ed25519.sign(message, key)], message);
         return [{signedTransaction: tamper ? tamper(signed, key) : signed}];
@@ -372,10 +373,14 @@ function fixtureWallet({onConnect = null, onSign = null} = {}) {
   window.addEventListener('wallet-standard:app-ready', announce);
   return {asked, remove: () => window.removeEventListener('wallet-standard:app-ready', announce)};
 }
-/** Runs `run` at the time of the fixture, with the network of `entry`. */
+/**
+ * Runs `run` at the time of the fixture, with the network of `entry`. The network also holds each honest step of the
+ * fixture as settled, as a host's ledger does once the step that it signed settled: an approval of a Native wallet that
+ * an earlier test signed is final there.
+ */
 async function atFixture(reads, run, wallet = {}) {
   const [fetchBefore, nowBefore] = [globalThis.fetch, Date.now];
-  globalThis.fetch = fixtureLedger(reads);
+  globalThis.fetch = fixtureLedger([...reads, ...fixture.cases.flatMap(c => c.settled ?? [])]);
   Date.now = () => fixture.now * 1000;
   const page = fixtureWallet(wallet);
   try {
@@ -524,6 +529,44 @@ test('owner-sign signs for the intent that it showed, and only while it shows it
   }
 });
 
+test('owner-sign signs no approval of a Native wallet while a refill that it signed can still land', async () => {
+  const fund = honest('native fund USDC'), pause = honest('native pause USDC');
+  const settled = fund.settled[0], blockhash = stepMessage(fund.step).parsed.blockhash;
+  // The network of both steps; the refill's signature is answered as `held`, its blockhash as still valid.
+  const run = async (entry, held) => {
+    const [fetchBefore, nowBefore] = [globalThis.fetch, Date.now];
+    // An approval that an earlier test signed is final, as in `atFixture`.
+    const reads = fixtureLedger([...fund.reads, ...pause.reads, ...fixture.cases.flatMap(c => c.settled ?? [])]);
+    globalThis.fetch = async (url, init) => {
+      const {method, params} = JSON.parse(init.body);
+      if (method === 'getSignatureStatuses' && params[0][0] === settled.body.params[0][0])
+        return {ok: true, json: async () => ({jsonrpc: '2.0', id: 1, result: held ? settled.reply.result : {context: {slot: 5_000}, value: [null]}})};
+      if (method === 'isBlockhashValid' && params[0] === blockhash) return {ok: true, json: async () => ({jsonrpc: '2.0', id: 1, result: {context: {slot: 5_000}, value: true}})};
+      return reads(url, init);
+    };
+    Date.now = () => fixture.now * 1000;
+    const page = fixtureWallet();
+    try {
+      const made = ownerSign(entry);
+      const seen = events(made, 'allowit-signed', 'allowit-error');
+      await click(made, 'Sign in wallet');
+      return {seen: seen.map(([type, detail]) => [type, detail.code ?? detail.hash, detail.message]), asked: page.asked};
+    } finally {
+      page.remove();
+      globalThis.fetch = fetchBefore;
+      Date.now = nowBefore;
+    }
+  };
+  // The owner signs a refill; the host has it, and it has not reached the network yet. A pause is not signed then.
+  assert.deepEqual((await run(fund, false)).seen, [['allowit-signed', fund.step.hash, undefined]]);
+  const refused = await run(pause, false);
+  assert.deepEqual(refused.seen.map(([type, code]) => [type, code]), [['allowit-error', 'wallet_mismatch']], JSON.stringify(refused.seen));
+  assert.match(refused.seen[0][2], /can still reach the network.*This step was not signed\.$/);
+  assert.deepEqual(refused.asked, []);
+  // Once the refill is final, the pause is signed after it.
+  assert.deepEqual((await run(pause, true)).seen, [['allowit-signed', pause.step.hash, undefined]]);
+});
+
 test('owner-sign signs the setup of a Native wallet for the intent of its creation, and no other setup', async () => {
   const prepared = await setup();
   const intent = {action: 'create_wallet', owner, walletKind: 'native', reviewed: {source: 'pub fn execute() {}', params: {}, asset: USDC}, agent: v.agent, amount: '5'};
@@ -624,6 +667,36 @@ test('owner-sign signs the approval of a Native policy for the intent, and refus
   } finally {
     prompt.remove();
     globalThis.fetch = fetchBefore;
+  }
+});
+
+test('the wallet opens its prompt in the turn of the check that the review is still shown', async () => {
+  // A host replaces the review, or the step's time ends, in any turn after the check: nothing that the page awaits may
+  // come between the check and the prompt, or the prompt would show a review that is no longer the page's.
+  const {signWalletTransaction} = await import('../dist/wallet.js');
+  const message = messageBytes(compile([{program: 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr', accounts: [{address: owner, signer: true, writable: true}], data: utf8('allowit')}], owner, owner));
+  let replaced = false, atPrompt = null, checks = 0;
+  const page = wallet({onTransaction: () => {atPrompt = replaced;}});
+  try {
+    const shown = () => {
+      checks++;
+      if (replaced) return false;
+      // The host replaces the review in the next turn.
+      queueMicrotask(() => {replaced = true;});
+      setImmediate(() => {replaced = true;});
+      return true;
+    };
+    const signed = await signWalletTransaction(message, owner, network, shown);
+    assert.equal(checks, 1);
+    assert.equal(atPrompt, false, 'the prompt opened after the review was replaced');
+    assert.ok(readWire(unbase64(signed)).signatures[0].some(byte => byte !== 0));
+    // A review that is no longer shown at the check opens no prompt.
+    replaced = true;
+    atPrompt = null;
+    await assert.rejects(signWalletTransaction(message, owner, network, shown), error => error.code === 'review_replaced');
+    assert.equal(atPrompt, null);
+  } finally {
+    page.remove();
   }
 });
 

@@ -4,7 +4,7 @@
  * message and the signature of one transaction. It checks each answer against the bytes that it asked to sign.
  */
 import { base58, base64, equal, unbase64, utf8 } from './bytes.js';
-import { readWire, verify } from './message.js';
+import { readWire, verify, wire } from './message.js';
 import { cluster } from './networks.js';
 const NEEDS = ['standard:connect', 'solana:signMessage', 'solana:signTransaction'];
 /** Every wallet that has registered with this page. Wallets that load later announce themselves the same way. */
@@ -90,10 +90,12 @@ export async function signWalletMessage(message, address, network, shown = () =>
  */
 export async function signWalletTransaction(message, owner, network, shown = () => true) {
     const wallet = await accountOf(owner, network);
+    // The wallet is asked in the same turn as the check: nothing is awaited in between, so a review that the host replaces
+    // or a step that expires meanwhile opens no prompt.
+    const unsigned = wire([new Uint8Array(64)], message);
     if (!shown())
         throw ended();
-    const { wire } = await import('./message.js');
-    const signed = readWire(await wallet.signTransaction(wire([new Uint8Array(64)], message)));
+    const signed = readWire(await wallet.signTransaction(unsigned));
     if (!signed || signed.signatures.length !== 1 || !equal(signed.message, message))
         throw Object.assign(new Error('The wallet returned another transaction than the reviewed one. Nothing was sent. Some wallets add their own instructions; turn that off or use another wallet.'), { code: 'wallet_signed_other_transaction' });
     if (!verify(owner, message, signed.signatures[0]))

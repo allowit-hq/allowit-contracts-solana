@@ -3,7 +3,8 @@ import {base64, unbase64} from '../bytes.js';
 import {address, canSign, readWire} from '../message.js';
 import {canonicalNetwork} from '../networks.js';
 import {APPROVE_POLICY} from '../native-wallet.js';
-import {OwnerStepRefused, approvalCheck, describe, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage, type ApprovalReading} from '../owner-intent.js';
+import {approving} from '../approvals.js';
+import {OwnerStepRefused, approvalCheck, approvesDelegate, describe, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage, type ApprovalReading} from '../owner-intent.js';
 import {reviewAnswer} from '../review-answer.js';
 import {signInAccount} from '../sign-in.js';
 import {remember} from '../signatures.js';
@@ -124,7 +125,7 @@ export function ownerSignElement() {
        * wallet's prompt can stay open while the host replaces the review: a signature that the owner gives there after
        * is of a review that the element no longer shows, and it is reported nowhere.
        */
-      const signer = (label: string, sign: () => Promise<string | null>) => {
+      const signer = (label: string, sign: () => Promise<string | null>, delivered?: (signedPayload: string) => void) => {
         const node = button(label, async () => {
           node.disabled = true; status.textContent = 'Checking the step…';
           try {
@@ -134,6 +135,7 @@ export function ownerSignElement() {
             // A signature that the wallet returns after the step's time is of no step that the host can still use.
             if (lapsed()) throw expired();
             status.textContent = 'Signed.';
+            delivered?.(signedPayload);
             emit(this, 'allowit-signed', {signedPayload, hash: step.hash});
           } catch (error) {
             // A review that the host replaced reports nothing: its failure is not one of the step that is shown now.
@@ -225,6 +227,11 @@ export function ownerSignElement() {
         const signed = readWire(unbase64(signedPayload) ?? new Uint8Array());
         if (signed) remember(step.hash, signed.signatures[0]);
         return signedPayload;
+      }, signedPayload => {
+        // The host gets an approval of a Native wallet: no other approval of that wallet is signed here until this one
+        // is final or lapsed.
+        const signed = readWire(unbase64(signedPayload) ?? new Uint8Array());
+        if (signed && reading && approvesDelegate(reading)) approving(id, reading.wallet, step.hash, tx.parsed.blockhash, signed.signatures[0]);
       });
       this.replaceChildren(h('dl', {class: 'owner-step'}, ...rows), h('div', {class: 'actions'}, sign, cancel), status);
     }
