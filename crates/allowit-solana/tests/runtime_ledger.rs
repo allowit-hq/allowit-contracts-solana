@@ -164,6 +164,37 @@ fn a_payment_leaves_the_last_base_unit_of_the_allowance() {
     f.runtime
         .revalidate(&i, &prepared(42, 5 * TOKEN - 1), NOW)
         .unwrap();
+
+    // Two payments that each leave a unit pass the check before either lands, and together
+    // spend the whole allowance. The ledger holds the rule too: the second fails and moves
+    // nothing, and the wallet keeps its delegate.
+    let (first, second) = (prepared(43, 5 * TOKEN / 2), prepared(44, 5 * TOKEN / 2));
+    let signed = |p: &_| {
+        f.runtime.revalidate(&i, p, NOW).unwrap();
+        let signatures = [
+            f.runtime.sign(&i, p, &f.agent, NOW).unwrap(),
+            f.runtime.sign(&i, p, &f.server, NOW).unwrap(),
+        ];
+        f.runtime.authorize(&i, p, &signatures, NOW).unwrap()
+    };
+    let (first, second) = (signed(&first), signed(&second));
+    for (payment, status) in [(&first, Status::Confirmed), (&second, Status::Failed)] {
+        f.runtime.broadcast(payment, NOW).unwrap();
+        assert_eq!(f.runtime.status(payment).unwrap(), status);
+    }
+    assert_eq!(f.balance(&f.payee), 5 * TOKEN / 2);
+    let state = f.chain.0.lock().unwrap();
+    let data = state
+        .svm
+        .get_account(&f.wallet.token_account())
+        .unwrap()
+        .data;
+    assert_eq!(data[72..76], [1, 0, 0, 0], "the wallet names its delegate");
+    assert_eq!(data[76..108], f.wallet.delegate().to_bytes());
+    assert_eq!(
+        u64::from_le_bytes(data[121..129].try_into().unwrap()),
+        5 * TOKEN / 2
+    );
 }
 
 #[test]

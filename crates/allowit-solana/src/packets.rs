@@ -396,11 +396,12 @@ pub fn message_hash(message: &[u8]) -> [u8; 32] {
     Sha256::digest(message).into()
 }
 
-/// The compute budget of a payment of this module: its transfer and its 72-byte memo, which
+/// The compute budget of a payment of this module: its transfer, the transfer of nothing that
+/// keeps the wallet's delegate ([`Wallet::payment_keeping_delegate`]) and its 72-byte memo, which
 /// the deployed Memo program takes about 27,000 units for ([`payment::memo_units`]). The priority
 /// fee stays one lamport, so the fee of a payment is the same as with a smaller limit.
 pub const PAYMENT_BUDGET: Budget = Budget {
-    units: 40_000,
+    units: 46_000,
     micro_lamports_per_unit: 1,
 };
 
@@ -516,7 +517,9 @@ pub fn payment_message(
             "A Native wallet of the Solana rail makes transfers only: a deposit or a redeem needs a Simple or Standard wallet",
         ));
     }
-    wallet.payment(
+    // SPL Token clears the delegate of an account whose allowance a transfer spends whole: the
+    // payment fails instead, so the wallet keeps naming its server on the ledger.
+    wallet.payment_keeping_delegate(
         &recipient,
         request.units,
         config.decimals,
@@ -1196,7 +1199,8 @@ pub(crate) mod tests {
     fn the_payment_budget_covers_the_memo_that_the_deployed_program_meters() {
         let memo = memo(&request(&sample(), 1));
         assert_eq!(memo.len(), 72);
-        assert!(PAYMENT_BUDGET.units >= payment::min_units(memo.len()));
+        // The payment's transfer, the transfer of nothing that keeps the delegate, and the memo.
+        assert!(PAYMENT_BUDGET.units >= payment::min_units(memo.len()) + payment::TRANSFER_UNITS);
         // The measured costs on Devnet stay under the bound for each measured length.
         for (len, measured) in [
             (8, 4_273),

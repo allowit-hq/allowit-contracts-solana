@@ -1076,7 +1076,9 @@ impl RuntimeProvider for Runtime {
         // The wallet would then name no server on the ledger, and the owner could tell its
         // server from an earlier one, whose multisig SPL Token keeps, by nothing there: no
         // refill would be held to the server, and a setup again could hand the wallet to that
-        // earlier server. A payment therefore leaves the last base unit of the allowance.
+        // earlier server. A payment therefore leaves the last base unit of the allowance. Its
+        // transaction holds it on the ledger too (`Wallet::payment_keeping_delegate`): of two
+        // payments that each leave a unit here and together spend the rest, the second fails.
         if held.allowance == doc.request.units {
             return Err(Error::usage(
                 "A payment leaves one base unit of the wallet's allowance, so that the wallet keeps naming its server: the owner refills it",

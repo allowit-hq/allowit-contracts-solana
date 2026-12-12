@@ -133,10 +133,13 @@ What the check does not establish:
   gives that service the same word in the comparison.
 - The amount of a return and the server's key at a creation are the step's. The check reads no balance.
 - A Native wallet names its server on the network only by its delegate. The rail's payments leave the last base unit
-  of the allowance, so that SPL Token keeps the delegate; a pause approves nothing to it and the element signs no
-  revocation. A wallet whose delegate is gone all the same (a payment that a server made outside the rail, or a
-  revocation that the owner signed elsewhere) takes a setup with any server that the owner set it up with before:
-  the network keeps the multisig of each.
+  of the allowance, so that SPL Token keeps the delegate: each one carries, after its transfer, a transfer of nothing
+  from the wallet to itself by the delegate, which fails, and the payment with it, when the wallet no longer names the delegate, also
+  when two payments signed at the same time spend the rest together. A pause approves nothing to the delegate and the
+  element signs no revocation. A wallet whose delegate is gone all the same (an x402 payment, whose `exact` scheme
+  takes no such transfer, a payment that a server made outside the rail, or a revocation that the owner signed
+  elsewhere) takes a setup with any server that the owner set it up with before: the network keeps the multisig of
+  each.
 - The deposits that a step pays are bounded as `customStepRefusal` bounds them, and are not in the intent.
 - `recover_shares` has no action in Core's intent: the element signs no such step. The close of a wallet recovers
   its shares.
