@@ -34,14 +34,6 @@ export declare function shareMint(state: string): string;
  * the crate's, and a test holds this one to it.
  */
 export declare const RULES_PROGRAMS: Readonly<Record<string, string>>;
-/** Whether `program` is the shared rules program of a network. */
-export declare const isRulesProgram: (program: string) => boolean;
-/**
- * Whether the shared rules program `rules` takes a Custom wallet of the vault program `program`: its code names the
- * vault programs whose states it reads, which are the vault programs of its network (`vault::rules_vault_programs` of
- * the crate). It refuses every instruction for a state of another program, so such a wallet would never get its values.
- */
-export declare const rulesServe: (rules: string, program: string) => boolean;
 /**
  * A shared rules program as its code names it: its address, the SHA-256 of its code, the vault programs whose states
  * it takes, and whether it takes the writes of the values that this package makes (`vault::RulesProgram` of the crate).
@@ -59,6 +51,10 @@ export interface RulesCode {
  * is the earlier build's (the placeholder of `RULES_PROGRAMS`). `tests/vectors.json` holds the crate's table.
  */
 export declare const RULES_CODES: Readonly<Record<string, readonly RulesCode[]>>;
+/** Whether `program` is a known shared rules program, including a deployment for existing wallets. */
+export declare const isRulesProgram: (program: string) => boolean;
+/** Whether a known shared rules deployment at `rules` supports wallets of the vault program `program`. */
+export declare const rulesServe: (rules: string, program: string) => boolean;
 /** The shared rules program at `program` whose code is `codeHash` (hexadecimal SHA-256), or null for any other code. */
 export declare const rulesCodeOf: (program: string, codeHash: unknown) => RulesCode | null;
 /** The decimals of every mint that a vault holds. */

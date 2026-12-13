@@ -68,16 +68,6 @@ const MAX_BODY = 4 + 3 * Math.max(0, ...Object.values(SHARE_RECOVERY).map(states
 export const RULES_PROGRAMS: Readonly<Record<string, string>> = Object.freeze({
   [DEVNET]: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx',
 });
-/** Whether `program` is the shared rules program of a network. */
-export const isRulesProgram = (program: string): boolean => Object.values(RULES_PROGRAMS).includes(program);
-/**
- * Whether the shared rules program `rules` takes a Custom wallet of the vault program `program`: its code names the
- * vault programs whose states it reads, which are the vault programs of its network (`vault::rules_vault_programs` of
- * the crate). It refuses every instruction for a state of another program, so such a wallet would never get its values.
- */
-export const rulesServe = (rules: string, program: string): boolean =>
-  Object.entries(RULES_PROGRAMS).some(([network, named]) => named === rules && vaultPrograms(network).includes(program))
-  || Object.values(RULES_CODES).some(codes => codes.some(code => code.program === rules && code.vaults.includes(program)));
 /**
  * A shared rules program as its code names it: its address, the SHA-256 of its code, the vault programs whose states
  * it takes, and whether it takes the writes of the values that this package makes (`vault::RulesProgram` of the crate).
@@ -97,6 +87,12 @@ export const RULES_CODES: Readonly<Record<string, readonly RulesCode[]>> = Objec
       vaults: Object.freeze(['4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: false}),
   ]),
 });
+/** Whether `program` is a known shared rules program, including a deployment for existing wallets. */
+export const isRulesProgram = (program: string): boolean =>
+  Object.values(RULES_CODES).some(codes => codes.some(code => code.program === program));
+/** Whether a known shared rules deployment at `rules` supports wallets of the vault program `program`. */
+export const rulesServe = (rules: string, program: string): boolean =>
+  Object.values(RULES_CODES).some(codes => codes.some(code => code.program === rules && code.vaults.includes(program)));
 /** The shared rules program at `program` whose code is `codeHash` (hexadecimal SHA-256), or null for any other code. */
 export const rulesCodeOf = (program: string, codeHash: unknown): RulesCode | null =>
   Object.values(RULES_CODES).flatMap(codes => codes).find(code => code.program === program && code.codeHash === codeHash) ?? null;

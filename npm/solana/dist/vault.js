@@ -67,15 +67,6 @@ const MAX_BODY = 4 + 3 * Math.max(0, ...Object.values(SHARE_RECOVERY).map(states
 export const RULES_PROGRAMS = Object.freeze({
     [DEVNET]: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx',
 });
-/** Whether `program` is the shared rules program of a network. */
-export const isRulesProgram = (program) => Object.values(RULES_PROGRAMS).includes(program);
-/**
- * Whether the shared rules program `rules` takes a Custom wallet of the vault program `program`: its code names the
- * vault programs whose states it reads, which are the vault programs of its network (`vault::rules_vault_programs` of
- * the crate). It refuses every instruction for a state of another program, so such a wallet would never get its values.
- */
-export const rulesServe = (rules, program) => Object.entries(RULES_PROGRAMS).some(([network, named]) => named === rules && vaultPrograms(network).includes(program))
-    || Object.values(RULES_CODES).some(codes => codes.some(code => code.program === rules && code.vaults.includes(program)));
 /**
  * The shared rules programs of each network that this package knows by their code: the program of new wallets, whose
  * code is this revision's, and an earlier build, whose wallets keep working and take no write of the values that this
@@ -90,6 +81,10 @@ export const RULES_CODES = Object.freeze({
             vaults: Object.freeze(['4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: false }),
     ]),
 });
+/** Whether `program` is a known shared rules program, including a deployment for existing wallets. */
+export const isRulesProgram = (program) => Object.values(RULES_CODES).some(codes => codes.some(code => code.program === program));
+/** Whether a known shared rules deployment at `rules` supports wallets of the vault program `program`. */
+export const rulesServe = (rules, program) => Object.values(RULES_CODES).some(codes => codes.some(code => code.program === rules && code.vaults.includes(program)));
 /** The shared rules program at `program` whose code is `codeHash` (hexadecimal SHA-256), or null for any other code. */
 export const rulesCodeOf = (program, codeHash) => Object.values(RULES_CODES).flatMap(codes => codes).find(code => code.program === program && code.codeHash === codeHash) ?? null;
 /** The first seed of a state address. */

@@ -384,6 +384,8 @@ test('a wallet of the shared rules program is created without a deployment, writ
   assert.equal(rulesCodeOf(rules.program, rules.codeHash).writes, true);
   const earlierCode = rules.codes.find(code => !code.writes);
   assert.ok(earlierCode && !earlierCode.vaults.includes(vault.program));
+  assert.equal(isRulesProgram(earlierCode.program), true);
+  assert.equal(rulesServe(earlierCode.program, earlierCode.vaults[0]), true);
   for (const codeHash of [earlierCode.codeHash, hex(sha256(code)), undefined]) {
     assert.equal(customStepHolds(create, 'create_wallet', installation, {...planned, codeHash}), false, `${codeHash}`);
     assert.equal(customStepHolds(write, 'create_wallet', installation, {...planned, codeHash}), false, `${codeHash}`);
