@@ -201,7 +201,7 @@ fn a_native_wallet_pays_a_seller_that_takes_a_settled_transfer_and_presents_the_
     assert_eq!(outcome.document["settlement"]["fee"]["units"], "10001");
     assert!(outcome.document.get("paymentAuthorization").is_none());
     let proof = x402::proof(&challenge, &outcome.document).unwrap();
-    seller.takes_settled(&w.f.chain, &proof).unwrap();
+    seller.takes_settled(&w.f.chain, &proof, NOW).unwrap();
     let presented: serde_json::Value =
         serde_json::from_slice(&STANDARD.decode(&proof.value).unwrap()).unwrap();
     assert_eq!(
@@ -250,9 +250,34 @@ fn a_native_wallet_pays_a_seller_that_takes_a_settled_transfer_and_presents_the_
         units: PRICE + 1,
         ..w.seller("northwind.0.1800000000.a1b2c3", true, true)
     };
-    assert!(dear.takes_settled(&w.f.chain, &proof).is_err());
+    assert!(dear.takes_settled(&w.f.chain, &proof, NOW).is_err());
     let renewed = w.seller("northwind.0.1800000999.d4e5f6", true, true);
-    assert!(renewed.takes_settled(&w.f.chain, &proof).is_err());
+    assert!(renewed.takes_settled(&w.f.chain, &proof, NOW).is_err());
+}
+
+#[test]
+fn new_purchase_requires_cached_offer_for_legacy_id() {
+    let w = world();
+    let server = w.server();
+    let seller = w.seller("northwind.0.1800000000.8eaa12", false, true);
+    let mut old_offer = seller.challenge().unwrap();
+    old_offer.id = Some(seller.challenge_id.into());
+    old_offer.expires_at = Some(NOW - 1);
+    old_offer.terms["accepted"]["extra"]["expiresAt"] = json!(NOW - 1);
+    let refused = w
+        .client(&server, false)
+        .pay_seller(
+            "call-1701",
+            &old_offer.context(),
+            None,
+            None,
+            Duration::ZERO,
+        )
+        .err()
+        .expect("an uncached offer must be refused");
+    assert!(refused.message.contains("offer"), "{}", refused.message);
+    assert!(server.phases().is_empty());
+    assert_eq!(w.submissions(), 0);
 }
 
 #[test]
@@ -1661,6 +1686,130 @@ fn history_block(
 }
 
 #[test]
+fn lapse_recovers_after_ten_minutes_at_normal_block_rate() {
+    let w = world();
+    let server = w.server();
+    let request = "call-1702";
+    authorize(&w, &server, "quickfx.1.1800000000.8eaa13", request, false);
+    assert!(journal_record(&w, request).get("validAt").is_none());
+    let hash = prepared_blockhash(&server.prepared.borrow()[request]);
+    let rpc = history_rpc(move |method, params| match method {
+        "isBlockhashValid" => Ok(json!({"context":{"slot":4400},"value":false})),
+        "getEpochInfo" => Ok(json!({"absoluteSlot":4400,"blockHeight":2200})),
+        "getSignaturesForAddress" => Ok(json!([])),
+        "getBlocksWithLimit" => {
+            let start = params[0].as_u64().unwrap().max(2000);
+            Ok(json!([start.next_multiple_of(2)]))
+        }
+        "getBlock" => {
+            let slot = params[0].as_u64().unwrap();
+            assert_eq!(slot % 2, 0);
+            let height = slot / 2;
+            let mut block = history_block(height, &hash, json!([]));
+            block["parentSlot"] = json!(slot - 2);
+            Ok(block)
+        }
+        "getBlockTime" if params[0] == 4400 => Ok(json!(NOW + 600)),
+        "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
+        _ => panic!("unexpected RPC request {method}"),
+    });
+    server.claims_lapse.set(true);
+    let mut client = w.client(&server, false);
+    client.chain = Some(&rpc);
+    let outcome = client.status(request, Duration::ZERO).unwrap();
+    assert_eq!(outcome.status, Status::Failed);
+    assert_eq!(outcome.document["lapsed"], true);
+}
+
+#[test]
+fn observe_returns_the_carrier_found_by_status() {
+    let w = world();
+    let server = w.server();
+    let request = "call-1703";
+    let (seller, challenge, outcome, signed) =
+        authorize(&w, &server, "quickfx.1.1800000000.8eaa14", request, false);
+    w.f.chain.0.lock().unwrap().height = 1_020;
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    let carrier = seller.settles(&w.f.chain, &w.facilitator, &proof);
+    let finalized = w.f.chain.0.lock().unwrap().finalized[&carrier].clone();
+    let hash = prepared_blockhash(&server.prepared.borrow()[request]);
+    let account = w.f.wallet.token_account().to_string();
+    let signature = bs58::encode(carrier).into_string();
+    let balances = |after| {
+        finalized
+            .balances
+            .iter()
+            .map(|balance| {
+                let amount = if after { balance.after } else { balance.before };
+                json!({"accountIndex":balance.index,"mint":balance.mint.to_string(),
+                    "uiTokenAmount":{"amount":amount.to_string()}})
+            })
+            .collect::<Vec<_>>()
+    };
+    let transaction = json!({
+        "slot":1020,"blockTime":finalized.block_time,
+        "transaction":[STANDARD.encode(&finalized.wire),"base64"],
+        "meta":{"err":null,"fee":finalized.fee,
+            "preTokenBalances":balances(false),"postTokenBalances":balances(true)}
+    });
+    let rpc = history_rpc(move |method, params| match method {
+        "getEpochInfo" => Ok(json!({"absoluteSlot":1151,"blockHeight":1151})),
+        "getSignaturesForAddress" => Ok(json!([])),
+        "getTransaction" if params[0] == signature => Ok(transaction.clone()),
+        "getBlockTime" if params[0] == 1151 => Ok(json!(NOW + 80)),
+        "getBlock" => {
+            let height = params[0].as_u64().unwrap();
+            let rows = if height == 1_020 {
+                json!([{"transaction":{
+                    "accountKeys":[{"pubkey":account}],
+                    "signatures":[signature]
+                }}])
+            } else {
+                json!([])
+            };
+            Ok(history_block(height, &hash, rows))
+        }
+        "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
+        _ => panic!("unexpected RPC request {method}"),
+    });
+    assert_eq!(rpc.status(&signed).unwrap(), Status::Confirmed);
+    let checked = rpc.observe(&signed).unwrap();
+    let unchecked = rpc.observe_transaction(&signed).unwrap();
+    let expected = rpc.observe_carrier(&signed, &carrier).unwrap().unwrap();
+    assert_eq!(checked.unwrap().bytes(), expected.bytes());
+    assert_eq!(unchecked.unwrap().bytes(), expected.bytes());
+}
+
+#[test]
+fn lapse_does_not_require_an_address_index() {
+    let w = world();
+    let server = w.server();
+    let request = "call-1704";
+    authorize(&w, &server, "quickfx.1.1800000000.8eaa15", request, true);
+    assert_eq!(journal_record(&w, request)["validAt"], 1_000);
+    let hash = prepared_blockhash(&server.prepared.borrow()[request]);
+    let rpc = history_rpc(move |method, params| match method {
+        "isBlockhashValid" => Ok(json!({"context":{"slot":1151},"value":false})),
+        "getEpochInfo" => Ok(json!({"absoluteSlot":1151,"blockHeight":1151})),
+        "getSignaturesForAddress" => Err(Error::uncertain("address index unavailable")),
+        "getBlock" => Ok(history_block(params[0].as_u64().unwrap(), &hash, json!([]))),
+        "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
+        _ => panic!("unexpected RPC request {method}"),
+    });
+    server.claims_lapse.set(true);
+    let mut client = w.client(&server, false);
+    client.chain = Some(&rpc);
+    let outcome = client.status(request, Duration::ZERO).unwrap();
+    assert_eq!(outcome.status, Status::Failed);
+    assert_eq!(outcome.document["lapsed"], true);
+    assert_eq!(
+        rpc.status(&server.signed.borrow()[request]).unwrap(),
+        Status::Failed
+    );
+    assert!(rpc.lapsed(&server.prepared.borrow()[request]).unwrap());
+}
+
+#[test]
 fn retention_from_another_replica_cannot_prove_lapse() {
     let w = world();
     let server = w.server();
@@ -1711,10 +1860,10 @@ fn agent_proves_lapse_despite_wrong_server_height() {
     let prepared = server.prepared.borrow()[request].clone();
     let hash = prepared_blockhash(&prepared);
     let rpc = history_rpc(move |method, params| match method {
-        "isBlockhashValid" => Ok(json!({"context":{"slot":1151},"value":false})),
-        "getEpochInfo" => Ok(json!({"absoluteSlot":1151,"blockHeight":1151})),
+        "isBlockhashValid" => Ok(json!({"context":{"slot":1500},"value":false})),
+        "getEpochInfo" => Ok(json!({"absoluteSlot":1500,"blockHeight":1500})),
         "getSignaturesForAddress" => Ok(json!([])),
-        "minimumLedgerSlot" => Ok(json!(900)),
+        "getBlocksWithLimit" => Ok(json!([params[0].as_u64().unwrap()])),
         "getBlock" => Ok(history_block(params[0].as_u64().unwrap(), &hash, json!([]))),
         "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
         _ => Err(Error::uncertain("RPC does not have that block")),
@@ -1875,8 +2024,42 @@ fn the_settled_proof_fixture_rejects_a_transfer_older_than_the_challenge() {
             .get_mut(&signature)
             .unwrap()
             .block_time = block_time;
-        assert_eq!(seller.takes_settled(&w.f.chain, &proof).is_ok(), accepted);
+        assert_eq!(
+            seller.takes_settled(&w.f.chain, &proof, NOW).is_ok(),
+            accepted
+        );
     }
+}
+
+#[test]
+fn settled_proof_fixture_rejects_expired_challenge() {
+    let w = world();
+    let server = w.server();
+    let seller = Seller {
+        expires_at: NOW + 600,
+        ..w.seller("northwind.0.1800000000.8eaa16", false, true)
+    };
+    let challenge = seller.challenge().unwrap();
+    w.f.chain.0.lock().unwrap().clock = NOW + 594;
+    let outcome = w
+        .client(&server, false)
+        .pay_seller(
+            "call-1705",
+            &challenge.context(),
+            None,
+            None,
+            Duration::ZERO,
+        )
+        .unwrap();
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    assert_eq!(w.f.balance(&w.seller_account), PRICE);
+    seller.takes_settled(&w.f.chain, &proof, NOW + 600).unwrap();
+    assert_eq!(
+        seller
+            .takes_settled(&w.f.chain, &proof, NOW + 601)
+            .unwrap_err(),
+        "challenge expired"
+    );
 }
 
 #[test]
@@ -1903,13 +2086,13 @@ fn settled_proof_uses_the_owner_at_finalization() {
         .unwrap();
     let proof = x402::proof(&challenge, &outcome.document).unwrap();
     assert_eq!(w.f.balance(&other_account), PRICE);
-    other.takes_settled(&w.f.chain, &proof).unwrap();
+    other.takes_settled(&w.f.chain, &proof, NOW).unwrap();
 
     // The later owner of the credited account was not credited by the transaction.
     hand_over(&w.f.chain, &other_account, &w.seller);
     assert_eq!(
-        seller.takes_settled(&w.f.chain, &proof).unwrap_err(),
+        seller.takes_settled(&w.f.chain, &proof, NOW).unwrap_err(),
         "credited 0 of 20000"
     );
-    other.takes_settled(&w.f.chain, &proof).unwrap();
+    other.takes_settled(&w.f.chain, &proof, NOW).unwrap();
 }

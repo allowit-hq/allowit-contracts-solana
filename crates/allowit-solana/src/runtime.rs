@@ -93,6 +93,17 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     /// A read can stop at its own bound before reaching `start`: it then
     /// keeps what it read and says that the history is not complete, which proves no absence.
     fn history(&self, address: &Address, start: HistoryStart, min_slot: u64) -> Result<History>;
+    /// Read a blockhash's validity window. The prepared height is an optional search hint for
+    /// the ledger's implementation. Completeness must come from the finalized blocks.
+    fn authorization_history(
+        &self,
+        address: &Address,
+        hash: Hash,
+        _last_valid_hint: u64,
+        min_slot: u64,
+    ) -> Result<History> {
+        self.history(address, HistoryStart::Blockhash(hash), min_slot)
+    }
     /// Whether the finalized bank of a node at the slot `min_slot` or past it still takes a
     /// transaction with `blockhash`, and the slot of that bank.
     fn blockhash_valid(&self, blockhash: &Hash, min_slot: u64) -> Result<BlockhashRead>;
@@ -508,39 +519,55 @@ impl Runtime {
     }
 
     /// The finalized transaction that carried the message of the prepared payment `doc`,
-    /// whoever paid its fee, from the finalized address index of the wallet's token account.
-    /// A payment moves that account, so its transaction names it.
-    /// `None` when that index lists no such transaction. A history longer than the read takes
-    /// is searched as far as it was read: a transaction there is found, and its absence there is
-    /// an uncertain error, since an older row could hold it.
+    /// whoever paid its fee. A payment moves the wallet's token account, so its transaction
+    /// names it. An incomplete search returns an uncertain error unless it finds the carrier.
     fn carried(&self, doc: &PreparedDoc) -> Result<Option<Finalized>> {
-        let read = self.carried_at(doc, 0)?;
+        let read = self.carried_at(doc, 0, None)?;
         if read.finalized.is_none() && !read.history.complete {
             return Err(incomplete());
         }
         Ok(read.finalized)
     }
 
-    /// [`Self::carried`] from a node whose finalized bank is at the slot `min_slot` or past
-    /// it, with the address index results. A read that stopped partway through the index
-    /// still returns any carrier it found.
-    fn carried_at(&self, doc: &PreparedDoc, min_slot: u64) -> Result<Carried> {
+    /// Search the address index for a carrier, then read finalized blocks when the hash
+    /// expired or the index refused the read. The block scan can both find a carrier and
+    /// prove its absence. The client supplies its own validity read. Other callers use the
+    /// prepared height to decide when a scan is needed.
+    fn carried_at(
+        &self,
+        doc: &PreparedDoc,
+        min_slot: u64,
+        expired: Option<bool>,
+    ) -> Result<Carried> {
         let message = STANDARD
             .decode(&doc.message)
             .map_err(|_| Error::config("Invalid prepared payment"))?;
-        self.carried_in(doc, &message, HistoryStart::Time(0), min_slot)
+        let account = doc.config.token_account()?;
+        let index = self
+            .chain
+            .history(&account, HistoryStart::Time(0), min_slot)
+            .map(|history| self.find_carrier(&message, history));
+        let scan_from = match &index {
+            Ok(read)
+                if read.finalized.is_some()
+                    || !expired.unwrap_or(read.history.height > doc.last_valid_block_height) =>
+            {
+                return index;
+            }
+            Ok(read) => read.history.slot,
+            Err(_) if expired == Some(false) => return index,
+            Err(_) => min_slot,
+        };
+        let window = self.chain.authorization_history(
+            &account,
+            payment::blockhash(&message)?,
+            doc.last_valid_block_height,
+            scan_from,
+        )?;
+        Ok(self.find_carrier(&message, window))
     }
 
-    fn carried_in(
-        &self,
-        doc: &PreparedDoc,
-        message: &[u8],
-        start: HistoryStart,
-        min_slot: u64,
-    ) -> Result<Carried> {
-        let mut history = self
-            .chain
-            .history(&doc.config.token_account()?, start, min_slot)?;
+    fn find_carrier(&self, message: &[u8], mut history: History) -> Carried {
         for signature in &history.signatures {
             let finalized = match self.chain.transaction(signature) {
                 Ok(Some(finalized)) => finalized,
@@ -569,16 +596,16 @@ impl Runtime {
                 continue;
             }
             if carried_message == message {
-                return Ok(Carried {
+                return Carried {
                     finalized: Some(finalized),
                     history,
-                });
+                };
             }
         }
-        Ok(Carried {
+        Carried {
             finalized: None,
             history,
-        })
+        }
     }
 
     /// The receipt of the transaction `signature` when it carried the message of the payment
@@ -629,9 +656,8 @@ impl Runtime {
     /// bank that the history is of: a node that did not finalize the transaction yet is also
     /// before that height, and proves no lapse.
     fn authorization_status(&self, doc: &PreparedDoc) -> Result<Status> {
-        let read = self.carried_at(doc, 0)?;
+        let read = self.carried_at(doc, 0, None)?;
         let past = read.history.height > doc.last_valid_block_height;
-        let read = self.authorization_window(doc, read, past)?;
         Ok(match read.finalized {
             Some(finalized) if finalized.failed => Status::Failed,
             Some(_) => Status::Confirmed,
@@ -645,31 +671,8 @@ impl Runtime {
         })
     }
 
-    /// The address index can find a carrier quickly. Only a scan of the finalized validity
-    /// window can establish its absence.
-    fn authorization_window(
-        &self,
-        doc: &PreparedDoc,
-        read: Carried,
-        expired: bool,
-    ) -> Result<Carried> {
-        if read.finalized.is_some() || !expired {
-            return Ok(read);
-        }
-        let message = STANDARD
-            .decode(&doc.message)
-            .map_err(|_| Error::config("Invalid prepared payment"))?;
-        let hash = payment::blockhash(&message)?;
-        self.carried_in(
-            doc,
-            &message,
-            HistoryStart::Blockhash(hash),
-            read.history.slot,
-        )
-    }
-
-    /// The agent's own read of the payment authorization `p`, which takes no block height and
-    /// no time from the server. The transaction that carried it is read by its signature when
+    /// The agent's own read of the payment authorization `p`, which proves the authorization's
+    /// validity window from finalized ledger blocks. The carrier is read by its signature when
     /// the agent's journal names one (`known.carrier`, as [`Self::observe_carrier`]). Then the
     /// blockhash is read, and, when `search` is set, the wallet's history since the ledger
     /// issued that hash. The history checks the issuing block's hash before using it as a
@@ -726,8 +729,7 @@ impl Runtime {
                 ..Default::default()
             });
         }
-        let read = self.carried_at(&doc.prepared, bank.slot)?;
-        let read = self.authorization_window(&doc.prepared, read, !bank.valid)?;
+        let read = self.carried_at(&doc.prepared, bank.slot, Some(!bank.valid))?;
         if let Some(finalized) = read.finalized {
             let carrier: [u8; 64] = finalized
                 .wire
@@ -1780,12 +1782,8 @@ impl RuntimeProvider for Runtime {
         }
         // The height is that of the bank that the history is of: a node that did not finalize
         // a transaction of the payment yet is also before it.
-        let read = self.carried_at(&doc, 0)?;
+        let read = self.carried_at(&doc, 0, None)?;
         if read.history.height <= doc.last_valid_block_height || read.finalized.is_some() {
-            return Ok(false);
-        }
-        let read = self.authorization_window(&doc, read, true)?;
-        if read.finalized.is_some() {
             return Ok(false);
         }
         if !read.history.complete {

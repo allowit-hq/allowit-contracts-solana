@@ -124,18 +124,54 @@ impl Rpc {
         Ok(self.call("getBlockTime", json!([slot]))?.as_u64())
     }
 
+    /// Locate a finalized block by height even when intervening slots were skipped. The slot
+    /// index only guides the search. The block itself must report the requested height.
+    fn finalized_slot_at_height(&self, height: u64, bank: &History) -> Result<Option<u64>> {
+        let mut low = height;
+        // A block height advances by at most one per slot.
+        let mut high = bank.slot.saturating_sub(bank.height - height);
+        while low <= high {
+            let probe = low + (high - low) / 2;
+            let reply = self.call(
+                "getBlocksWithLimit",
+                json!([probe, 1, {"commitment":"finalized","minContextSlot":bank.slot}]),
+            )?;
+            let Some(slot) = reply[0].as_u64().filter(|slot| *slot >= probe) else {
+                return Ok(None);
+            };
+            if slot <= high {
+                let block = self.call(
+                    "getBlock",
+                    json!([slot, {"commitment":"finalized","transactionDetails":"none",
+                        "rewards":false,"maxSupportedTransactionVersion":1}]),
+                )?;
+                match block["blockHeight"].as_u64() {
+                    Some(found) if found == height => return Ok(Some(slot)),
+                    Some(found) if found < height => {
+                        low = slot + 1;
+                        continue;
+                    }
+                    Some(_) => {}
+                    None => return Ok(None),
+                }
+            }
+            high = probe - 1;
+        }
+        Ok(None)
+    }
+
     /// Read finalized blocks by parent slot and hash. Each reply must carry the accounts
     /// of all its transactions. An address index or a separate retention reply cannot
     /// establish that every block was covered.
-    fn authorization_history(
+    fn authorization_block_scan(
         &self,
         address: &Address,
         hash: Hash,
+        (mut slot, mut height): (u64, u64),
         mut history: History,
     ) -> History {
         let bad = || malformed("getBlock");
-        let bank_height = history.height;
-        let (mut slot, mut height) = (history.slot, bank_height);
+        let scan_height = height;
         let mut expected_hash = None;
         let address = address.to_string();
         let hash = hash.to_string();
@@ -173,7 +209,7 @@ impl Rpc {
                     }
                 }
                 if blockhash == hash {
-                    return Ok(bank_height - height > BLOCKHASH_LIFE_BLOCKS);
+                    return Ok(scan_height - height > BLOCKHASH_LIFE_BLOCKS);
                 }
                 let (Some(parent), Some(parent_hash), Some(parent_height)) = (
                     block["parentSlot"].as_u64().filter(|&parent| parent < slot),
@@ -189,6 +225,29 @@ impl Rpc {
         })();
         history.complete = scan.unwrap_or(false);
         history
+    }
+
+    /// A finalized bank that can date a history read.
+    fn history_bank(&self, min_slot: u64) -> Result<History> {
+        let bank = self.call(
+            "getEpochInfo",
+            json!([{"commitment":"finalized","minContextSlot":min_slot}]),
+        )?;
+        let (Some(slot), Some(height)) =
+            (bank["absoluteSlot"].as_u64(), bank["blockHeight"].as_u64())
+        else {
+            return Err(malformed("getEpochInfo"));
+        };
+        if slot < min_slot {
+            return Err(Error::uncertain(
+                "The Solana RPC answered from a bank before the one that the read needs; read again",
+            ));
+        }
+        Ok(History {
+            slot,
+            height,
+            ..History::default()
+        })
     }
 }
 
@@ -578,30 +637,17 @@ impl Chain for Rpc {
     /// a page whose rows are not newest first.
     fn history(&self, address: &Address, start: HistoryStart, min_slot: u64) -> Result<History> {
         let bad = || malformed("getSignaturesForAddress");
-        let bank = self.call(
-            "getEpochInfo",
-            json!([{"commitment":"finalized","minContextSlot":min_slot}]),
-        )?;
-        let (Some(slot), Some(height)) =
-            (bank["absoluteSlot"].as_u64(), bank["blockHeight"].as_u64())
-        else {
-            return Err(malformed("getEpochInfo"));
-        };
-        if slot < min_slot {
-            return Err(Error::uncertain(
-                "The Solana RPC answered from a bank before the one that the read needs; read again",
-            ));
-        }
-        let history = |signatures: Vec<[u8; 64]>, complete: bool| History {
-            signatures,
-            complete,
-            slot,
-            height,
-        };
+        let mut history = self.history_bank(min_slot)?;
+        let slot = history.slot;
         let since = match start {
             HistoryStart::Time(since) => since,
             HistoryStart::Blockhash(hash) => {
-                return Ok(self.authorization_history(address, hash, history(Vec::new(), false)));
+                return Ok(self.authorization_block_scan(
+                    address,
+                    hash,
+                    (slot, history.height),
+                    history,
+                ));
             }
         };
         let mut found: Vec<[u8; 64]> = Vec::new();
@@ -653,12 +699,46 @@ impl Chain for Rpc {
             }
             Ok(false)
         })();
-        let complete = match scanned {
+        history.complete = match scanned {
             Err(error) if before.is_none() => return Err(error),
             Ok(true) => true,
             _ => false,
         };
-        Ok(history(found, complete))
+        history.signatures = found;
+        Ok(history)
+    }
+
+    fn authorization_history(
+        &self,
+        address: &Address,
+        hash: Hash,
+        last_valid_hint: u64,
+        min_slot: u64,
+    ) -> Result<History> {
+        let bank = self.history_bank(min_slot)?;
+        let tip = (bank.slot, bank.height);
+        let end_hint = last_valid_hint.saturating_add(1);
+        // An old hash needs archived blocks around its validity window. Start near the hint
+        // if a scan from the tip would be too short. The scan must still reach the signed hash
+        // and cover its entire lifetime. Try the tip when the hint cannot establish that.
+        if bank.height.saturating_sub(end_hint) >= HISTORY_BLOCKS - BLOCKHASH_LIFE_BLOCKS - 1
+            && let Ok(Some(slot)) = self.finalized_slot_at_height(end_hint, &bank)
+        {
+            let mut archived =
+                self.authorization_block_scan(address, hash, (slot, end_hint), bank.clone());
+            if archived.complete {
+                return Ok(archived);
+            }
+            let mut recent = self.authorization_block_scan(address, hash, tip, bank);
+            if !recent.complete {
+                let mut seen: std::collections::HashSet<_> =
+                    recent.signatures.iter().copied().collect();
+                archived.signatures.retain(|id| seen.insert(*id));
+                recent.signatures.extend(archived.signatures);
+            }
+            return Ok(recent);
+        }
+        Ok(self.authorization_block_scan(address, hash, tip, bank))
     }
 
     /// `isBlockhashValid` at the finalized bank of a node at `min_slot` or past it, and the
@@ -688,7 +768,7 @@ impl Chain for Rpc {
 const HISTORY_PAGE: usize = 1_000;
 const HISTORY_PAGES: usize = 4;
 /// Bound the RPC work of one authorization history proof.
-const HISTORY_BLOCKS: usize = 512;
+const HISTORY_BLOCKS: u64 = 512;
 fn decode_signature(text: &str) -> Option<[u8; 64]> {
     if text.len() > 88 {
         return None;

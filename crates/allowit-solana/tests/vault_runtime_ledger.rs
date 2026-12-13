@@ -4736,7 +4736,7 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
         );
         let proof = allowit_solana::x402::proof(&challenge, &outcome.document).unwrap();
         assert_eq!(proof.header, "X-PAYMENT");
-        seller.takes_settled(&f.chain, &proof).unwrap();
+        seller.takes_settled(&f.chain, &proof, NOW).unwrap();
         // The same request ID reads the payment and pays nothing more.
         let again = client
             .pay_seller("call-0001", &context, None, None, Duration::ZERO)

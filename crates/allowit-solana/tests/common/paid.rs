@@ -108,10 +108,15 @@ impl Seller {
         )
     }
     /// The seller's check of the proof of a settled transfer, as the project's test sellers
-    /// make it: the header names the challenge and a finalized transaction of that purchase.
-    /// The transaction has a block time, succeeded, and credited at least the asked amount of
-    /// the mint to the token accounts that the pay-to address owns.
-    pub fn takes_settled(&self, chain: &Svm, proof: &Proof) -> std::result::Result<(), String> {
+    /// make it: the header names a challenge still valid at presentation time `now` and a
+    /// finalized transaction of that purchase. The transaction has a block time, succeeded,
+    /// and credited at least the asked amount of the mint to the seller's token accounts.
+    pub fn takes_settled(
+        &self,
+        chain: &Svm,
+        proof: &Proof,
+        now: u64,
+    ) -> std::result::Result<(), String> {
         if proof.header != "X-PAYMENT" {
             return Err(format!("header {}", proof.header));
         }
@@ -126,6 +131,9 @@ impl Seller {
         }
         if document["payload"]["challengeId"] != self.challenge_id {
             return Err("unknown challenge".into());
+        }
+        if now > self.expires_at {
+            return Err("challenge expired".into());
         }
         let signature: [u8; 64] =
             bs58::decode(document["payload"]["transaction"].as_str().unwrap())

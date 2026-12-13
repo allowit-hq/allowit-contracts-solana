@@ -71,11 +71,12 @@ the authorization: its receipt settles the operation, and the facilitator paid i
 valid height, by the bank that its history read is of, with no such transaction, the authorization failed and moved
 nothing. A receipt of an authorization holds the facilitator's signature of its message and, in the other places,
 the agent's and the server's signatures. A client reads a named carrier by signature. A status read may also
-search the wallet's finalized address index for a carrier. For a lapse, the rail follows finalized parent
-slots and hashes back to the block that issued the signed blockhash, checking the transactions in each block.
-The issuing height comes from this chain of blocks. A missing block, unreadable transaction, or a search that
-reaches its limit leaves the lapse unresolved. A fresh authorization goes to the seller
-after a blockhash read, without searching history.
+search the wallet's finalized address index for a carrier. Status and receipt reads can also find a carrier
+in finalized blocks. To prove lapse, the rail follows finalized parent slots and hashes through the signed
+blockhash's validity window, even if the address index is unavailable. For an older authorization, the
+reported height guides the search for the archived window. The linked blocks must still identify the signed
+hash and cover its full lifetime. Missing coverage or an unreadable transaction leaves lapse unresolved.
+A fresh authorization goes to the seller after a blockhash read, without searching history.
 
 The client independently checks that a finalized bank no longer accepts the hash and is later than a bank that
 accepted it. Without a validity observation, it uses a bank whose block time is at least ten minutes after the

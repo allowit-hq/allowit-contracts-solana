@@ -987,46 +987,6 @@ const MAX_REMEMBERED: usize = 64;
 const EXACT_CONTEXT_PREFIX: &str = "exact:";
 const SETTLED_CONTEXT_PREFIX: &str = "settled:";
 
-pub(crate) fn settled_offer(
-    context: &allowit_core::vendor::paid_service::PaidService,
-) -> Result<Option<Challenge>> {
-    if context.settled_by != SettledBy::Payer
-        || !context.challenge_id.as_deref().is_some_and(|id| {
-            id.strip_prefix(SETTLED_CONTEXT_PREFIX)
-                .is_some_and(|digest| {
-                    digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit())
-                })
-        })
-    {
-        return Ok(None);
-    }
-    remembered(context)?
-        .map(Some)
-        .ok_or_else(|| Error::usage("The seller's settled-transfer offer is no longer at hand. Read the seller's offer again."))
-}
-
-/// A new exact purchase looks up the offer named by its local context. Older contexts
-/// carried only the seller's id and cannot use this lookup.
-pub(crate) fn exact_offer(
-    context: &allowit_core::vendor::paid_service::PaidService,
-) -> Result<Option<Challenge>> {
-    if context.settled_by != SettledBy::Seller
-        || !context.challenge_id.as_deref().is_some_and(|id| {
-            id.strip_prefix(EXACT_CONTEXT_PREFIX).is_some_and(|digest| {
-                digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit())
-            })
-        })
-    {
-        return Ok(None);
-    }
-    let challenge = remembered(context)?.ok_or_else(|| {
-        Error::usage(
-            "The seller's exact offer is no longer at hand. Read the seller's offer again.",
-        )
-    })?;
-    Ok(Some(challenge))
-}
-
 /// The server deduplicates purchases by the seller's own challenge id, when present.
 pub(crate) fn server_context(
     challenge: &Challenge,
@@ -1303,7 +1263,7 @@ fn check_payment_wire(
     wire: &[u8],
     accepted: &Value,
     max_fee: u64,
-    enforce_deadline: bool,
+    require_purchase_guards: bool,
 ) -> Result<PaymentCheck> {
     if accepted["scheme"] != SCHEME || accepted["network"] != DEVNET {
         return Err(unsupported(
@@ -1452,8 +1412,13 @@ fn check_payment_wire(
         }
     }
     let deadline = named_expiry(&accepted["extra"])?;
-    if enforce_deadline && deadline.is_some() && expiry_guard.is_none() {
+    if require_purchase_guards && deadline.is_some() && expiry_guard.is_none() {
         return Err(invalid("it omits the requirement's deadline assertion"));
+    }
+    if require_purchase_guards && legacy_guard.is_none() && owner_guard.is_none() {
+        return Err(invalid(
+            "it omits the check of the recipient's account owner",
+        ));
     }
     if let Some(guard) = expiry_guard {
         let expected = crate::native::seller_expiry_guard(
@@ -1906,6 +1871,37 @@ mod tests {
                 .contains("deadline")
         );
         assert!(proof(&c, &receipt(&c, &signed(&c))).is_ok());
+    }
+
+    #[test]
+    fn exact_proof_requires_a_seller_ownership_check() {
+        let challenge = parse_challenge(&document(vec![accepted()])).unwrap();
+        let t = terms(&challenge).unwrap();
+        let wallet = wallet();
+        let destination = associated_token_account(&t.pay_to, &wallet.mint);
+        let memo = purchase_memo(&challenge, REQUEST).unwrap();
+        let payment = wallet
+            .payment(
+                &destination,
+                t.units,
+                t.decimals,
+                Budget::PAYMENT,
+                Some(&memo),
+                &t.fee_payer,
+                recent().blockhash,
+            )
+            .unwrap();
+        let wire = payment
+            .wire(&[
+                payment.sign(&signer(2)).unwrap(),
+                payment.sign(&signer(3)).unwrap(),
+            ])
+            .unwrap();
+        assert!(check_payment(&wire, &challenge.terms["accepted"], MAX_FEE).is_ok());
+        let refused = proof(&challenge, &receipt(&challenge, &wire)).unwrap_err();
+        assert!(refused.message.contains("owner"), "{}", refused.message);
+        let guarded = signed(&challenge);
+        assert!(proof(&challenge, &receipt(&challenge, &guarded)).is_ok());
     }
 
     #[test]

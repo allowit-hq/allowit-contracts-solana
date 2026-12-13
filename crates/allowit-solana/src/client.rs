@@ -620,9 +620,9 @@ impl Client<'_> {
     /// a Native wallet signs a payment authorization with `facilitator`, the seller's
     /// facilitator as the challenge names it; the outcome is `submitted` with that
     /// authorization, and this call does not wait for the settlement. A contract wallet is
-    /// refused such an offer before anything is signed. `offer_expires_at` is the Unix time at
-    /// which the seller's offer ends, when its challenge states one: a payment that could
-    /// settle at it or later is not signed.
+    /// refused such an offer before anything is signed. A new payment needs the cached offer.
+    /// If supplied, `offer_expires_at` must agree with the offer's Unix deadline. A retained
+    /// payment uses the offer terms and deadline in its journal.
     pub fn pay_seller(
         &self,
         request_id: &str,
@@ -633,12 +633,15 @@ impl Client<'_> {
     ) -> Result<Outcome> {
         self.check()?;
         let retained = self.retained_purchase(request_id, context)?;
-        let offer = if retained.is_some() {
-            None
-        } else if context.settled_by == SettledBy::Payer {
-            crate::x402::settled_offer(context)?
-        } else if self.profile.config.route == crate::config::Route::Native {
-            crate::x402::exact_offer(context)?
+        let offer = if retained.is_none()
+            && (context.settled_by == SettledBy::Payer
+                || self.profile.config.route == crate::config::Route::Native)
+        {
+            Some(crate::x402::remembered(context)?.ok_or_else(|| {
+                Error::usage(
+                    "The seller's offer is no longer at hand. Read the seller's offer again.",
+                )
+            })?)
         } else {
             None
         };
@@ -650,7 +653,7 @@ impl Client<'_> {
             }
             offer.expires_at
         } else {
-            offer_expires_at
+            retained.as_ref().and_then(|record| record.offer_expires_at)
         };
         let guard = match &retained {
             Some(record) => record
