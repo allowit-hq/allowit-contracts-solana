@@ -36,7 +36,7 @@ use syn::ext::IdentExt as _;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 use syn::{
-    Arm, BinOp, Block, Expr, ExprCall, ExprIndex, ExprMatch, Item, Lit, Pat, Stmt, Token,
+    BinOp, Block, Expr, ExprCall, ExprIndex, ExprMatch, Item, Lit, Pat, Stmt, Token,
     Type as SynType, UnOp,
 };
 
@@ -761,30 +761,8 @@ impl Reader {
         if !is_name(&matched.expr, operation) {
             return refuse("a `match` on another value than the operation");
         }
-        // The arm that Rust takes for a transfer: the first whose pattern matches it. Every
-        // arm before it must be texts that are not the transfer, and no arm up to it may have a
-        // guard: anything else could take the transfer, or refuse it, where a plan would not.
-        let mut taken = None;
-        for arm in &matched.arms {
-            if arm.guard.is_some() {
-                return refuse("an arm of the operation's `match` has a guard");
-            }
-            let Some(names) = pattern_texts(&arm.pat) else {
-                return refuse("an arm of the operation's `match` is not a list of texts");
-            };
-            if names.iter().any(|name| name == TRANSFER) {
-                taken = Some(arm);
-                break;
-            }
-        }
-        let Some(Arm { body, .. }) = taken else {
-            return refuse("the policy has no rules for a transfer");
-        };
-        // Rust compiles a `match` on a text only when an arm takes every text: the source has
-        // a program only with `_ =>`. Every arm is texts or `_`, without a guard, and its value
-        // is `()` or never comes, as a `match` that stands as a statement needs: a plan of a
-        // source that does not compile would allow what no program of it runs.
-        let mut every = false;
+        let mut exhaustive = false;
+        let mut transfer = None;
         for arm in &matched.arms {
             if !arm.attrs.is_empty() {
                 return refuse("an arm of the operation's `match` has attributes");
@@ -792,22 +770,34 @@ impl Reader {
             if arm.guard.is_some() {
                 return refuse("an arm of the operation's `match` has a guard");
             }
-            match &arm.pat {
-                Pat::Wild(_) => every = true,
-                pattern if pattern_texts(pattern).is_some() => {}
-                _ => return refuse("an arm of the operation's `match` is not texts or `_`"),
-            }
+            let takes_transfer = match &arm.pat {
+                Pat::Wild(_) => {
+                    exhaustive = true;
+                    false
+                }
+                pattern => {
+                    let Some(names) = pattern_texts(pattern) else {
+                        return refuse("an arm of the operation's `match` is not texts or `_`");
+                    };
+                    !exhaustive && transfer.is_none() && names.iter().any(|name| name == TRANSFER)
+                }
+            };
             if !unit_or_never(&arm.body) {
-                return refuse("an arm of the operation's `match` has a value");
+                return refuse("an arm of the operation's `match` has an unsupported result");
+            }
+            if takes_transfer {
+                transfer = Some(&*arm.body);
             }
         }
-        if !every {
+        if !exhaustive {
             return refuse("the operation's `match` has no arm `_`, so it does not compile");
         }
-        let Expr::Block(block) = &**body else {
+        let Some(body) = transfer else {
+            return refuse("the policy has no rules for a transfer");
+        };
+        let Expr::Block(block) = body else {
             return refuse("the transfer arm is not a block");
         };
-        // The arm's names end with it.
         let (reads, operation) = (self.reads.clone(), self.operation.clone());
         self.block(&block.block, false)?;
         self.reads = reads;
@@ -816,9 +806,8 @@ impl Reader {
     }
 }
 
-/// Whether `expr` is `()` or never ends, as an arm of a `match` that stands as a statement must
-/// be: a block that ends with a statement or with such an expression, a `return`, or a macro
-/// that stops.
+/// Check the result of an arm of a `match` that stands as a statement. A return leaves the
+/// entire policy, so its operand must have the policy's result type.
 fn unit_or_never(expr: &Expr) -> bool {
     let stops = |mac: &syn::Macro| {
         ["panic", "unreachable", "todo", "unimplemented"]
@@ -826,16 +815,41 @@ fn unit_or_never(expr: &Expr) -> bool {
             .any(|name| mac.path.is_ident(name))
     };
     match expr {
-        Expr::Return(_) => true,
+        Expr::Return(ret) => ret.expr.as_deref().is_some_and(fixed_operation_result),
         Expr::Macro(mac) => stops(&mac.mac),
         Expr::Block(block) if block.label.is_none() => match block.block.stmts.last() {
             None => true,
-            Some(Stmt::Expr(last, None)) => unit_or_never(last),
+            Some(Stmt::Expr(last, None)) | Some(Stmt::Expr(last @ Expr::Return(_), Some(_))) => {
+                unit_or_never(last)
+            }
             Some(Stmt::Macro(mac)) => mac.semi_token.is_some() || stops(&mac.mac),
             Some(_) => true,
         },
         _ => false,
     }
+}
+
+/// The fixed results recognized in operation arms that return from the policy.
+fn fixed_operation_result(result: &Expr) -> bool {
+    if is_ok_unit(result) {
+        return true;
+    }
+    let Expr::Call(call) = result else {
+        return false;
+    };
+    if !is_name(&call.func, "Err") || call.args.len() != 1 {
+        return false;
+    }
+    let Expr::Path(error) = &call.args[0] else {
+        return false;
+    };
+    let path = &error.path;
+    error.qself.is_none()
+        && path.leading_colon.is_none()
+        && path.segments.len() == 2
+        && path.segments[0].ident == "AllowitError"
+        && path.segments[1].ident == "OperationNotAllowed"
+        && path.segments.iter().all(|part| part.arguments.is_none())
 }
 
 /// The integer type that a typed read names.
@@ -1332,6 +1346,10 @@ mod tests {
     match op { \"transfer\" => {} _ => Ok(()) }",
             "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
     match op { \"transfer\" => {} \"swap\" => { 5 } _ => {} }",
+            "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
+    match op { \"transfer\" => {} _ => return 5 }",
+            "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
+    match op { \"transfer\" => {} _ => { return; } }",
             // A read shadowed by a rule's result, and a literal with a suffix or out of its type.
             "    let cap: i128 = ctx.params[\"cap\"].ok();
     let cap = allowit::payment_limit(ctx, &ctx.params[\"limit\"])?;
@@ -1368,9 +1386,10 @@ mod tests {
         }
         // An alternative that holds the transfer is its arm.
         let steps = plan_of_part(&source(
-            "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;\n    match op { \"transfer\" | \"swap\" => { allowit::tokens(ctx, &ctx.params[allowit::TOKENS])?; } _ => return Err(AllowitError::OperationNotAllowed) }",
+            "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;\n    match op { \"vote\" => { allowit::call_limit(ctx, &ctx.params[allowit::CALL_LIMIT])?; } \"transfer\" | \"swap\" => { allowit::tokens(ctx, &ctx.params[allowit::TOKENS])?; } _ => { return Err(AllowitError::OperationNotAllowed); } }",
         ))
         .unwrap();
+        assert_eq!(steps.len(), 2);
         assert_eq!(steps[1], rule("tokens", "tokens"));
     }
 
