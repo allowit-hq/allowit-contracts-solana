@@ -23,6 +23,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use solana_address::Address;
 use solana_hash::Hash;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 /// The largest account that the rail reads: a multisig is 355 bytes, a token account 165, and
@@ -169,10 +170,11 @@ impl Rpc {
         hash: Hash,
         (mut slot, mut height): (u64, u64),
         mut history: History,
-    ) -> History {
+    ) -> (History, bool) {
         let bad = || malformed("getBlock");
         let scan_height = height;
         let mut expected_hash = None;
+        let mut found_hash = false;
         let address = address.to_string();
         let hash = hash.to_string();
         let scan = (|| -> Result<bool> {
@@ -198,9 +200,6 @@ impl Rpc {
                         names_address |= key["pubkey"].as_str().ok_or_else(bad)? == address;
                     }
                     if names_address {
-                        if history.signatures.len() == HISTORY_PAGE * HISTORY_PAGES {
-                            return Ok(false);
-                        }
                         let signature = transaction["signatures"][0]
                             .as_str()
                             .and_then(decode_signature)
@@ -209,6 +208,7 @@ impl Rpc {
                     }
                 }
                 if blockhash == hash {
+                    found_hash = true;
                     return Ok(scan_height - height > BLOCKHASH_LIFE_BLOCKS);
                 }
                 let (Some(parent), Some(parent_hash), Some(parent_height)) = (
@@ -224,7 +224,52 @@ impl Rpc {
             Ok(false)
         })();
         history.complete = scan.unwrap_or(false);
-        history
+        (history, found_hash)
+    }
+
+    /// Find the signed hash in finalized headers, retaining just the slots needed to cover
+    /// its lifetime. The ancestry must be continuous even if the archive serves skipped slots.
+    fn archived_authorization_start(
+        &self,
+        hash: Hash,
+        bank: &History,
+    ) -> Result<Option<(u64, u64)>> {
+        let bad = || malformed("getBlock");
+        let hash = hash.to_string();
+        let (mut slot, mut height) = (bank.slot, bank.height);
+        let mut expected_hash = None;
+        let mut window = VecDeque::new();
+        loop {
+            let block = self.call(
+                "getBlock",
+                json!([slot, {"commitment":"finalized","transactionDetails":"none",
+                    "rewards":false,"maxSupportedTransactionVersion":1}]),
+            )?;
+            let blockhash = block["blockhash"].as_str().ok_or_else(bad)?;
+            if block["blockHeight"].as_u64() != Some(height)
+                || expected_hash
+                    .as_deref()
+                    .is_some_and(|expected| expected != blockhash)
+            {
+                return Ok(None);
+            }
+            window.push_back((slot, height));
+            if window.len() as u64 > BLOCKHASH_LIFE_BLOCKS + 2 {
+                window.pop_front();
+            }
+            if blockhash == hash {
+                return Ok(window.front().copied());
+            }
+            let (Some(parent), Some(parent_hash), Some(parent_height)) = (
+                block["parentSlot"].as_u64().filter(|&parent| parent < slot),
+                block["previousBlockhash"].as_str(),
+                height.checked_sub(1),
+            ) else {
+                return Ok(None);
+            };
+            (slot, height) = (parent, parent_height);
+            expected_hash = Some(parent_hash.to_owned());
+        }
     }
 
     /// A finalized bank that can date a history read.
@@ -642,19 +687,16 @@ impl Chain for Rpc {
         let since = match start {
             HistoryStart::Time(since) => since,
             HistoryStart::Blockhash(hash) => {
-                return Ok(self.authorization_block_scan(
-                    address,
-                    hash,
-                    (slot, history.height),
-                    history,
-                ));
+                return Ok(self
+                    .authorization_block_scan(address, hash, (slot, history.height), history)
+                    .0);
             }
         };
         let mut found: Vec<[u8; 64]> = Vec::new();
-        let mut listed = std::collections::HashSet::new();
+        let mut listed = HashSet::new();
         let mut before: Option<(String, u64)> = None;
         let scanned = (|| -> Result<bool> {
-            for _ in 0..HISTORY_PAGES {
+            loop {
                 let mut config =
                     json!({"limit":HISTORY_PAGE,"commitment":"finalized","minContextSlot":slot});
                 if let Some((cursor, _)) = &before {
@@ -695,9 +737,11 @@ impl Chain for Rpc {
                 let Some(cursor) = page.iter().rev().find(|(_, at)| *at > oldest).cloned() else {
                     return Ok(false);
                 };
+                if before.as_ref().is_some_and(|(_, at)| cursor.1 >= *at) {
+                    return Ok(false);
+                }
                 before = Some(cursor);
             }
-            Ok(false)
         })();
         history.complete = match scanned {
             Err(error) if before.is_none() => return Err(error),
@@ -718,27 +762,37 @@ impl Chain for Rpc {
         let bank = self.history_bank(min_slot)?;
         let tip = (bank.slot, bank.height);
         let end_hint = last_valid_hint.saturating_add(1);
-        // An old hash needs archived blocks around its validity window. Start near the hint
-        // if a scan from the tip would be too short. The scan must still reach the signed hash
-        // and cover its entire lifetime. Try the tip when the hint cannot establish that.
+        let mut partial = Vec::new();
+        // A usable height hint locates the end of an archived window in a few requests.
         if bank.height.saturating_sub(end_hint) >= HISTORY_BLOCKS - BLOCKHASH_LIFE_BLOCKS - 1
             && let Ok(Some(slot)) = self.finalized_slot_at_height(end_hint, &bank)
         {
-            let mut archived =
+            let (archived, _) =
                 self.authorization_block_scan(address, hash, (slot, end_hint), bank.clone());
             if archived.complete {
                 return Ok(archived);
             }
-            let mut recent = self.authorization_block_scan(address, hash, tip, bank);
-            if !recent.complete {
-                let mut seen: std::collections::HashSet<_> =
-                    recent.signatures.iter().copied().collect();
-                archived.signatures.retain(|id| seen.insert(*id));
-                recent.signatures.extend(archived.signatures);
-            }
+            partial = archived.signatures;
+        }
+        let (mut recent, found_hash) =
+            self.authorization_block_scan(address, hash, tip, bank.clone());
+        if recent.complete {
             return Ok(recent);
         }
-        Ok(self.authorization_block_scan(address, hash, tip, bank))
+        // When neither scan reached the issuing block with full coverage, use archived headers
+        // to locate the actual window. Only its linked transaction blocks can prove absence.
+        if !found_hash && let Ok(Some(start)) = self.archived_authorization_start(hash, &bank) {
+            let (archived, _) = self.authorization_block_scan(address, hash, start, bank);
+            if archived.complete {
+                return Ok(archived);
+            }
+            partial.extend(archived.signatures);
+        }
+        let mut seen: HashSet<_> = recent.signatures.iter().copied().collect();
+        recent
+            .signatures
+            .extend(partial.into_iter().filter(|id| seen.insert(*id)));
+        Ok(recent)
     }
 
     /// `isBlockhashValid` at the finalized bank of a node at `min_slot` or past it, and the
@@ -764,10 +818,9 @@ impl Chain for Rpc {
     }
 }
 
-/// The rows of one page of an address's history, and the most pages that one read takes.
+/// The RPC limit on the rows of one page of an address's history.
 const HISTORY_PAGE: usize = 1_000;
-const HISTORY_PAGES: usize = 4;
-/// Bound the RPC work of one authorization history proof.
+/// How far to read transaction blocks directly before locating an archived window by headers.
 const HISTORY_BLOCKS: u64 = 512;
 fn decode_signature(text: &str) -> Option<[u8; 64]> {
     if text.len() > 88 {
@@ -1263,7 +1316,7 @@ mod tests {
             json!({"signature":bs58::encode(signature).into_string(),"slot":slot,"err":null,
                 "blockTime":2_000})
         };
-        let pages: Vec<Value> = (0..HISTORY_PAGES)
+        let pages: Vec<Value> = (0..4)
             .map(|page| {
                 let top = 1_000 - 10 * page as u64;
                 json!(
@@ -1277,7 +1330,7 @@ mod tests {
             .history(&address, HistoryStart::Time(1_000), 0)
             .unwrap();
         assert!(!partial.complete);
-        assert_eq!(partial.signatures.len(), HISTORY_PAGE * HISTORY_PAGES);
+        assert_eq!(partial.signatures.len(), HISTORY_PAGE * 4);
         for bad in [
             json!(null),
             json!([{"slot":1}]),

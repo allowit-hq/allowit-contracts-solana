@@ -74,9 +74,10 @@ the agent's and the server's signatures. A client reads a named carrier by signa
 search the wallet's finalized address index for a carrier. Status and receipt reads can also find a carrier
 in finalized blocks. To prove lapse, the rail follows finalized parent slots and hashes through the signed
 blockhash's validity window, even if the address index is unavailable. For an older authorization, the
-reported height guides the search for the archived window. The linked blocks must still identify the signed
-hash and cover its full lifetime. Missing coverage or an unreadable transaction leaves lapse unresolved.
-A fresh authorization goes to the seller after a blockhash read, without searching history.
+reported height can locate the archived window. If the hint misses it, the rail follows finalized headers
+to find the signed hash and then reads the transaction blocks of its window. Missing coverage or an unreadable
+transaction leaves lapse unresolved. A receipt can establish settlement when the blockhash validity RPC is
+unavailable. A fresh authorization goes to the seller after a blockhash read, without searching history.
 
 The client independently checks that a finalized bank no longer accepts the hash and is later than a bank that
 accepted it. Without a validity observation, it uses a bank whose block time is at least ten minutes after the

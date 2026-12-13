@@ -530,9 +530,9 @@ impl Runtime {
     }
 
     /// Search the address index for a carrier, then read finalized blocks when the hash
-    /// expired or the index refused the read. The block scan can both find a carrier and
-    /// prove its absence. The client supplies its own validity read. Other callers use the
-    /// prepared height to decide when a scan is needed.
+    /// expired or the index was incomplete. The block scan can both find a carrier and
+    /// prove its absence. The client uses its own validity read when available. Other callers
+    /// use the prepared height to decide when a scan is needed.
     fn carried_at(
         &self,
         doc: &PreparedDoc,
@@ -550,12 +550,13 @@ impl Runtime {
         let scan_from = match &index {
             Ok(read)
                 if read.finalized.is_some()
-                    || !expired.unwrap_or(read.history.height > doc.last_valid_block_height) =>
+                    || read.history.complete
+                        && !expired
+                            .unwrap_or(read.history.height > doc.last_valid_block_height) =>
             {
                 return index;
             }
             Ok(read) => read.history.slot,
-            Err(_) if expired == Some(false) => return index,
             Err(_) => min_slot,
         };
         let window = self.chain.authorization_history(
@@ -721,15 +722,17 @@ impl Runtime {
         let blockhash = payment::blockhash(message)?;
         let bank = self
             .chain
-            .blockhash_valid(&blockhash, known.valid_at.unwrap_or(0))?;
-        let valid_at = bank.valid.then_some(bank.slot);
+            .blockhash_valid(&blockhash, known.valid_at.unwrap_or(0))
+            .ok();
+        let valid_at = bank.filter(|bank| bank.valid).map(|bank| bank.slot);
         if !search {
             return Ok(AuthorizationRead {
                 valid_at,
                 ..Default::default()
             });
         }
-        let read = self.carried_at(&doc.prepared, bank.slot, Some(!bank.valid))?;
+        let min_slot = bank.map_or(known.valid_at.unwrap_or(0), |bank| bank.slot);
+        let read = self.carried_at(&doc.prepared, min_slot, bank.map(|bank| !bank.valid))?;
         if let Some(finalized) = read.finalized {
             let carrier: [u8; 64] = finalized
                 .wire
@@ -748,12 +751,12 @@ impl Runtime {
                 ..Default::default()
             });
         }
-        if bank.valid {
+        let Some(bank) = bank.filter(|bank| !bank.valid) else {
             return Ok(AuthorizationRead {
                 valid_at,
                 ..Default::default()
             });
-        }
+        };
         let lapsed = read.history.complete
             && match (known.valid_at, known.signed_at.or(known.legacy_read_at)) {
                 (Some(valid_at), _) => bank.slot > valid_at,

@@ -4685,7 +4685,7 @@ fn the_shared_rules_program_runs_the_plans_assertion_on_chain() {
 #[test]
 fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
     use allowit_core::vendor::paid_service::SettledBy;
-    use common::paid::{Kept as Journal, OFFER_EXPIRY, Seller, Server};
+    use common::paid::{Kept as Journal, Seller, Server};
     use std::time::Duration;
     const PRICE: u64 = 20_000;
     for tier in [Tier::Simple, Tier::Standard] {
@@ -4708,7 +4708,7 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
             units: PRICE,
             challenge_id: "northwind.0.1800000000.a1b2c3",
             issued_at: NOW,
-            expires_at: OFFER_EXPIRY,
+            expires_at: NOW + 30,
             facilitator: Some(address(&signer(40))),
             settled: true,
             timeout: 600,
@@ -4727,7 +4727,14 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
         let calls = server.calls.borrow().clone();
         assert_eq!(server.phases(), ["prepare", "submit"]);
         assert_eq!(calls[0]["request"]["recipient"], f.payee_owner.to_string());
-        assert!(calls[0]["request"].get("purchase").is_none());
+        assert_eq!(
+            calls[0]["request"]["purchase"]["guard"]["expiresAt"],
+            NOW + 30
+        );
+        assert_eq!(
+            serde_json::to_value(&server.prepared.borrow()["call-0001"]).unwrap()["vault"]["expiresAt"],
+            NOW + 30
+        );
         assert_eq!(calls[0]["paidService"]["challengeId"], seller.challenge_id);
         assert_eq!(outcome.document["paidService"], serde_json::json!(context));
         assert_eq!(
@@ -4780,9 +4787,7 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
         assert_eq!(server.calls.borrow().len(), asked, "nothing was asked");
         assert_eq!(f.balance(&f.payee), PRICE);
 
-        // The vault program refuses the payment at its expiry, 60 seconds after its
-        // preparation by the ledger's clock. An offer that ends in 70 seconds is paid, though
-        // the payment's blockhash could outlive it; one that ends before the expiry is not.
+        // A long offer still uses the server's shorter preparation lifetime.
         let late_offer = Seller {
             expires_at: NOW + 70,
             ..seller
@@ -4799,30 +4804,46 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
             )
             .unwrap();
         assert_eq!(late.status, Status::Confirmed, "{tier:?}");
-        assert_eq!(f.balance(&f.payee), 2 * PRICE);
-        let early_offer = Seller {
-            expires_at: NOW + 59,
-            ..seller
-        }
-        .challenge()
-        .unwrap();
-        let refused = client
-            .pay_seller(
-                "call-0004",
-                &early_offer.context(),
-                None,
-                None,
-                Duration::ZERO,
-            )
-            .err()
-            .unwrap();
-        assert!(
-            refused
-                .message
-                .contains("could still settle until 1800000059"),
-            "{}",
-            refused.message
+        assert_eq!(
+            server.prepared.borrow()["call-0003"]
+                .metadata()
+                .unwrap()
+                .expires_at,
+            NOW + 60
         );
+        assert_eq!(f.balance(&f.payee), 2 * PRICE);
+
+        // Hold a separately signed transfer until the short offer ends on the ledger's clock.
+        let rt = &f.runtime;
+        let i = f.installed();
+        let mut request: allowit_solana::packets::Request =
+            serde_json::from_value(calls[0]["request"].clone()).unwrap();
+        request.nonce = [42; 32];
+        let request = rt
+            .read_request(&i, &serde_json::to_vec(&request).unwrap())
+            .unwrap();
+        let prepared = rt
+            .prepare(
+                &i,
+                &request,
+                &Terms::default(),
+                Some(&Accounting::default()),
+                f.validity(),
+            )
+            .unwrap();
+        let signatures = [
+            rt.sign(&i, &prepared, &f.agent, NOW).unwrap(),
+            rt.sign(&i, &prepared, &f.server, NOW).unwrap(),
+        ];
+        let signed = rt.authorize(&i, &prepared, &signatures, NOW).unwrap();
+        {
+            let mut state = f.chain.0.lock().unwrap();
+            let mut clock = state.svm.get_sysvar::<solana_clock::Clock>();
+            clock.unix_timestamp = (NOW + 30) as i64;
+            state.svm.set_sysvar(&clock);
+        }
+        rt.broadcast(&signed, NOW).unwrap();
+        assert_eq!(rt.status(&signed).unwrap(), Status::Failed);
         assert_eq!(f.balance(&f.payee), 2 * PRICE);
     }
 }

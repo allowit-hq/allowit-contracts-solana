@@ -739,7 +739,7 @@ fn rail_request(
     let Some(context) = &request.paid_service else {
         return crate::agent::operation(bundle, request_id, &recipient, units, op);
     };
-    if bundle.config.route == Route::Vault {
+    if bundle.config.route == Route::Vault && context.settled_by == SettledBy::Seller {
         return crate::agent::purchase(bundle, request_id, context, None);
     }
     let purchase = if let Some(kept) = retained(context)? {
@@ -1005,12 +1005,16 @@ impl ExecutionProvider for Execution {
         }
         if let Some(request) = request {
             let asked = rail_request(&record.profile, id, request, &|context| {
-                Ok(record
-                    .request
-                    .purchase
-                    .as_ref()
-                    .filter(|_| record.paid_service.as_ref() == Some(context))
-                    .cloned())
+                Ok((record.paid_service.as_ref() == Some(context)).then(|| {
+                    record
+                        .request
+                        .purchase
+                        .clone()
+                        .unwrap_or(packets::Purchase {
+                            settled_by: None,
+                            guard: None,
+                        })
+                }))
             })?;
             if asked != record.request || request.paid_service != record.paid_service {
                 return Err(Error::usage(

@@ -76,13 +76,16 @@ impl Request {
     pub fn facilitator(&self) -> Option<&Facilitator> {
         self.purchase.as_ref()?.settled_by.as_ref()
     }
+
+    /// The seller's deadline, when the request binds one.
+    pub(crate) fn purchase_deadline(&self) -> Option<u64> {
+        self.purchase.as_ref()?.guard?.expires_at
+    }
 }
 
-/// What a Native wallet's request adds when it pays a seller's challenge. The request's
-/// `recipient` is then the seller's wallet address, as the challenge names it and as the policy
-/// evaluates it, and the payment credits that address's associated token account of the
-/// wallet's mint. A contract wallet's transfer names the payee's wallet address already: it
-/// adds nothing.
+/// What a request adds when it pays a seller's challenge. The request's `recipient` is the
+/// seller's wallet address, and the payment credits that address's associated token account.
+/// A contract wallet uses its usual transfer and binds the seller's deadline in its expiry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Purchase {
@@ -520,15 +523,20 @@ pub fn payment_message(
         .parse()
         .map_err(|_| bad("the recipient is not an address"))?;
     if let Some(vault) = config.vault()? {
-        if let Some(purchase) = &request.purchase {
-            return Err(match purchase.settled_by {
-                Some(_) => Error::unsupported(EXACT_NEEDS_NATIVE),
-                None => Error::usage(
-                    "A contract wallet's transfer names the payee's wallet address: its request adds nothing for a purchase",
-                ),
-            });
-        }
         let binding = binding.ok_or_else(|| bad("a vault payment names what it binds"))?;
+        if request.facilitator().is_some() {
+            return Err(Error::unsupported(EXACT_NEEDS_NATIVE));
+        }
+        if request.purchase.is_some()
+            && (request.operation.is_some()
+                || request
+                    .purchase_deadline()
+                    .is_none_or(|deadline| binding.expires_at > deadline))
+        {
+            return Err(bad(
+                "a vault purchase must be a transfer that expires by the seller's deadline",
+            ));
+        }
         if let Some(operation) = &request.operation {
             return vault_op_message(
                 wallet, config, &vault, request, operation, &recipient, binding, blockhash,

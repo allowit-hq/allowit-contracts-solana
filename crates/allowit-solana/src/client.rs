@@ -834,7 +834,7 @@ fn within_offer(doc: &PreparedDoc, expires_at: u64, now: u64) -> Result<()> {
         .vault
         .as_ref()
         .map(|binding| binding.expires_at)
-        .or_else(|| doc.request.purchase.as_ref()?.guard?.expires_at);
+        .or_else(|| doc.request.purchase_deadline());
     let Some(deadline) = deadline else {
         return Err(Error::usage(
             "The payment does not enforce the seller's offer expiry. Request the resource again for a new offer.",

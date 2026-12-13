@@ -82,7 +82,12 @@ pub(crate) fn purchase_with_guard(
         (Route::Vault, SettledBy::Seller, _) => {
             return Err(Error::unsupported(EXACT_NEEDS_NATIVE));
         }
-        (Route::Vault, SettledBy::Payer, None) => None,
+        (Route::Vault, SettledBy::Payer, None) => guard
+            .filter(|guard| guard.expires_at.is_some())
+            .map(|guard| Purchase {
+                settled_by: None,
+                guard: Some(guard),
+            }),
         (Route::Native, SettledBy::Payer, None) => Some(Purchase {
             settled_by: None,
             guard,
