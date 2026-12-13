@@ -203,6 +203,7 @@ impl Ledger for Svm {
         }
         let height = state.height;
         state.heights.insert(id, height);
+        let block_time = state.clock + 5;
         state.finalized.insert(
             id,
             Finalized {
@@ -210,7 +211,7 @@ impl Ledger for Svm {
                 failed,
                 fee,
                 slot: 42,
-                block_time: Some(state.clock + 5),
+                block_time: Some(block_time),
                 balances,
             },
         );

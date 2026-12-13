@@ -588,9 +588,7 @@ impl Chain for Rpc {
     }
 
     fn block_time(&self, slot: u64) -> Option<u64> {
-        self.call("getBlockTime", json!([slot]))
-            .ok()
-            .and_then(|time| time.as_u64())
+        Rpc::block_time(self, slot).ok().flatten()
     }
 }
 
@@ -1211,10 +1209,10 @@ mod tests {
         assert!(ledger.blockhash_valid(&hash, 0).is_err());
         // The block time of the bank that answered, by its slot.
         let (ledger, node) = rpc(vec![("getBlockTime", json!(1_800_000_700u64))]);
-        assert_eq!(ledger.block_time(320), Some(1_800_000_700));
+        assert_eq!(Chain::block_time(&ledger, 320), Some(1_800_000_700));
         assert_eq!(node.asked.lock().unwrap()[0].1, json!([320]));
         let (ledger, _) = rpc(vec![("getBlockTime", Value::Null)]);
-        assert_eq!(ledger.block_time(320), None);
+        assert_eq!(Chain::block_time(&ledger, 320), None);
     }
 
     /// A lapsed transaction is proven absent only by a history that reaches a transaction no

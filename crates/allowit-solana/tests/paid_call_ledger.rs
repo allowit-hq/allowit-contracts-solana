@@ -950,10 +950,8 @@ fn a_settlement_in_the_newest_part_of_a_long_history_is_read_before_anyone_names
 fn the_offer_check_takes_no_block_height_from_the_server() {
     let w = world();
     let server = w.server();
-    // The server reports that the payment's blockhash has no block left, so that a payment
-    // signed now would seem to land at once. A blockhash that is valid now can live 150 more
-    // blocks, 150 seconds at the bound's block time: an offer that ends in 20 seconds is not
-    // paid, whatever the server says.
+    // Even a blockhash reported to have no blocks left can stay valid while the ledger
+    // stalls. The server's reported height cannot make a dated Native offer payable.
     server.reports_height.set(Some(1_150));
     let seller = w.seller("northwind.0.1800000000.3a3a3a", false, true);
     let refused = w
@@ -970,7 +968,7 @@ fn the_offer_check_takes_no_block_height_from_the_server() {
     assert!(
         refused
             .message
-            .contains("could still settle until 1800000150"),
+            .contains("cannot enforce the seller's offer expiry"),
         "{}",
         refused.message
     );
