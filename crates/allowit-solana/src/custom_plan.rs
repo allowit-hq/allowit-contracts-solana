@@ -755,6 +755,9 @@ impl Reader {
         let Some(operation) = &self.operation else {
             return refuse("a `match` before the operation is known");
         };
+        if !matched.attrs.is_empty() {
+            return refuse("the operation's `match` has attributes");
+        }
         if !is_name(&matched.expr, operation) {
             return refuse("a `match` on another value than the operation");
         }
@@ -783,6 +786,9 @@ impl Reader {
         // source that does not compile would allow what no program of it runs.
         let mut every = false;
         for arm in &matched.arms {
+            if !arm.attrs.is_empty() {
+                return refuse("an arm of the operation's `match` has attributes");
+            }
             if arm.guard.is_some() {
                 return refuse("an arm of the operation's `match` has a guard");
             }
@@ -1314,6 +1320,10 @@ mod tests {
             // texts or `_`, or whose value is not `()`.
             "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
     match op { \"transfer\" => {} }",
+            "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
+    match op { \"transfer\" => {} #[cfg(any())] _ => {} }",
+            "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
+    match op { #[cfg(any())] \"transfer\" => {} _ => return Err(AllowitError::OperationNotAllowed) }",
             "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
     match op { \"transfer\" => {} other => {} }",
             "    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
