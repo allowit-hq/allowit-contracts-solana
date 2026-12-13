@@ -193,6 +193,8 @@ action `stage_params` where the values are staged first.
 - a step that writes values writes exactly `params`, the policy's params as Core states them (`{Int}`, `{Bool}`,
   `{Str}`, `{Addr}`, `{List}`), in the rail's stored form (`storedValues`): the one write holds those bytes, a staged
   part is those bytes at its offset under the id of the whole values, and a commit names that id;
+- an update and each `stage_params` step require `currentParams`, the values from the wallet installation before
+  the change, in the same format as `params`;
 - an authored check program's `stateKeys` lists the keys that its policy keeps on chain, including an empty list
   for a policy with no kept state. The browser reserves space for each key when checking the account size and rent.
 
@@ -204,8 +206,10 @@ address, without an upgrade authority and with exactly the reviewed code. After 
 live vault's owner, token, agent, server, check program, reviewed source hash and creation slot. The first write or
 commit names the current vault version. An update advances that version by one and writes the values at the new
 version. Creation writes and stages require an empty check state for that creation. An update or `stage_params`
-requires existing values. A step that funds the check state or starts staging pays the exact rent shortfall of the
-account it writes. The read of a buffer or a program is the whole account, up to 390,000 bytes of code.
+requires existing values that match `currentParams`. A staged part resumes at the end of a matching prefix, or
+starts at zero when there is no matching prefix. A complete matching staging is ready to commit. A step that funds
+the check state or starts staging pays the exact rent shortfall of the account it writes. The read of a buffer or a
+program is the whole account, up to 390,000 bytes of code.
 
 ### Custom wallet of the shared rules program
 

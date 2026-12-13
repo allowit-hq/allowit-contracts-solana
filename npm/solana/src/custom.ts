@@ -365,6 +365,8 @@ export interface CustomExpected {
   codeHash?: unknown;
   /** The reviewed params, as Core states them (`storedValues`). */
   params?: unknown;
+  /** The installation's params before the update, in the same form as `params`. Required for an update and its staged parts. */
+  currentParams?: unknown;
   /**
    * For a wallet of the shared rules program: the stored form of the rules plan of the reviewed source, as hexadecimal
    * text (`custom_plan::encode` of the crate). The owner writes it before the values, which must hold every param that it
@@ -486,7 +488,8 @@ const writes = (write: ValuesWrite, stored: Uint8Array): boolean => 'values' in 
  *   them at its place, or the commit of their id;
  * - `stage_params` is a staged part of exactly the reviewed params at its place;
  * - `update_params` moves the vault's version with the same roles and source hash and writes exactly the reviewed
- *   params, by the one write or by the commit of their id.
+ *   params, by the one write or by the commit of their id. The update and its staged parts also require the
+ *   installation's current params.
  *
  * The code of the check program is not in the bytes: `customStepRefusal` compares it on the network.
  */
@@ -505,6 +508,7 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
   }
   if (expected.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint) return false;
   if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash)) return false;
+  if ((action === 'update_params' || action === 'stage_params') && !reviewedValues({...expected, params: expected.currentParams})) return false;
   const step = facts.step, reviewed = reviewedValues(expected), kept = keptBytes(expected, planned);
   // Values that no check state of the rail holds are no review, for any step that writes or stages them: the check
   // state holds the head, the values and the room of the policy's kept state.
@@ -549,11 +553,10 @@ const wholeAccount = (network: string, at: string, send?: Send) => account(netwo
  * creation that writes or stages values (`action` is `create_wallet`) is signed only while the check state holds no
  * values: with values there it would replace them without moving the vault's version, so a payment that was
  * prepared with the earlier values would run with the new ones. A part under `stage_params` and an update need those
- * values. Every step after the creation names the slot of the vault's creation, and is signed only for the vault that
- * the network holds now: the check state and the staging account of a vault that its owner closed are not its own. A
- * part that continues a staging, and a commit, are signed only for the staging account as the network holds it: of
- * this creation and of the step's id, written up to the part's place, or whole for a commit, with exactly the
- * reviewed values in what is written. A creation is not
+ * values to equal the installation's current params. Every step after the creation names the slot of the vault's
+ * creation, and is signed only for the vault that the network holds now: the check state and the staging account of
+ * a vault that its owner closed are not its own. A staged part starts at the end of the matching staged prefix, and
+ * a commit requires the complete reviewed blob. A creation is not
  * signed where a check program of an earlier build left a check state in another layout. The
  * lamports that a step sends to the staging account or to the check state are exactly what its deposit lacks for
  * its size: the staged values, or the head, the values and the room of the state keys that the review states.
@@ -608,12 +611,12 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
   if (typeof source !== 'string' || hex(state.data.subarray(176, 208)) !== source) return 'This wallet runs another policy than the one that was reviewed.';
   // The check program takes the step only for the vault of the creation that the step names.
   if (step.created !== readU64(state.data, 168)) return 'This step was prepared for another creation of this wallet than the network holds now.';
+  const values = await wholeAccount(network, checkStateOf(facts.wallet, facts.checkProgram), send);
   {
     // The check state is an account of the check program once the owner's values are written.
     // It names the vault and the slot of the vault's creation (layout 4: the layout byte, the
     // vault's address, the slot). The check state of a vault at this address that its owner
     // closed names another slot: it is not this wallet's, and the check program refuses it.
-    const values = await wholeAccount(network, checkStateOf(facts.wallet, facts.checkProgram), send);
     const written = !!values && values.owner === facts.checkProgram && values.data.length >= CHECK_STATE_HEAD
       && values.data[0] === CHECK_STATE_LAYOUT && base58(values.data.subarray(1, 33)) === facts.wallet
       && equal(values.data.subarray(33, 41), state.data.subarray(168, 176));
@@ -626,37 +629,43 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
       const held = values.data.length >= at ? values.data.subarray(at, at + (values.data[CHECK_STATE_HEAD] | values.data[CHECK_STATE_HEAD + 1] << 8)) : null;
       if (!plan || !held || !equal(held, plan)) return 'This wallet holds another rules plan than the one that was reviewed: a plan does not change.';
     }
+    if (written && (step.kind === 'update_params' || action === 'stage_params')) {
+      const current = reviewedValues({...expected, params: expected.currentParams});
+      const end = CHECK_STATE_HEAD + (values.data[CHECK_STATE_HEAD - 2] | values.data[CHECK_STATE_HEAD - 1] << 8);
+      if (!current || end + KEPT_MIN > values.data.length || !equal(values.data.subarray(CHECK_STATE_HEAD, end), current)) {
+        return "The wallet's values on the network differ from the installation's current values. Read the wallet again before updating it.";
+      }
+    }
   }
-  // A part that continues a staging, and a commit, act on the staging account as the network holds it: of this
-  // creation of the vault, of the id that the step names, written up to where the part starts, or whole for a
-  // commit. The check program refuses any other, and the owner would pay the fee of a transaction that fails.
+  // Only a prefix of the reviewed blob, for this creation and id, counts as progress.
   const commit = step.kind === 'commit_values' ? step.id : step.kind === 'update_params' && 'commit' in step.write ? step.write.commit : null;
-  if (commit !== null || (step.kind === 'stage_values' && step.offset > 0)) {
-    const staged = await wholeAccount(network, checkStagingOf(facts.wallet, facts.checkProgram), send);
+  const reviewed = reviewedValues(expected), kept = keptBytes(expected, isRulesProgram(facts.checkProgram));
+  const staged = commit !== null || step.kind === 'stage_values'
+    ? await wholeAccount(network, checkStagingOf(facts.wallet, facts.checkProgram), send) : null;
+  if (commit !== null || step.kind === 'stage_values') {
     const head = staged && staged.owner === facts.checkProgram && staged.data.length >= STAGING_HEAD ? staged.data : null;
     const total = head ? head[40] | head[41] << 8 : -1, written = head ? head[42] | head[43] << 8 : -1;
-    // The bytes written so far are exactly the reviewed values up to there: the program does not compute the id.
-    const reviewed = reviewedValues(expected);
-    const holds = !!head && !!reviewed && readU64(head, 0) === step.created && head.length === STAGING_HEAD + total
-      && total === reviewed.length && equal(head.subarray(STAGING_HEAD, STAGING_HEAD + written), reviewed.subarray(0, written))
-      && (step.kind === 'stage_values'
-        ? hex(head.subarray(8, 40)) === step.id && total === step.total && written === step.offset
-        : hex(head.subarray(8, 40)) === commit && written === total);
+    const id = step.kind === 'stage_values' ? step.id : commit;
+    const matches = !!head && !!reviewed && readU64(head, 0) === step.created && head.length === STAGING_HEAD + total
+      && total === reviewed.length && written <= total && hex(head.subarray(8, 40)) === id
+      && equal(head.subarray(STAGING_HEAD, STAGING_HEAD + written), reviewed.subarray(0, written));
+    const holds = step.kind === 'stage_values'
+      ? step.offset === (matches ? written : 0) && step.offset < step.total
+      : matches && written === total;
     if (!holds) return 'The values that are prepared on the network are not the ones that this step goes on with.';
   }
   // The owner's lamports stay in the account that the step writes: exactly what its deposit lacks, for its size. The
   // size of a check state is the head, the values and the room of the state keys that the review states.
-  const shortfall = async (at: string, len: number) => {
-    const deposit = await rentOf(network, len, send), held = (await wholeAccount(network, at, send))?.lamports ?? 0n;
+  const shortfall = async (held: bigint, len: number) => {
+    const deposit = await rentOf(network, len, send);
     return deposit > held ? deposit - held : 0n;
   };
-  const reviewed = reviewedValues(expected), kept = keptBytes(expected, isRulesProgram(facts.checkProgram));
   if (step.kind === 'stage_values') {
-    const need = step.offset === 0 ? await shortfall(checkStagingOf(facts.wallet, facts.checkProgram), STAGING_HEAD + step.total) : 0n;
+    const need = step.offset === 0 ? await shortfall(staged?.lamports ?? 0n, STAGING_HEAD + step.total) : 0n;
     if (step.funding !== need) return 'This step sends other lamports to the wallet than its deposit lacks.';
   } else {
     if (!reviewed || kept === null) return 'The values that were reviewed are unreadable.';
-    const need = await shortfall(checkStateOf(facts.wallet, facts.checkProgram), CHECK_STATE_HEAD + reviewed.length + kept);
+    const need = await shortfall(values?.lamports ?? 0n, CHECK_STATE_HEAD + reviewed.length + kept);
     if (step.funding !== need) return 'This step sends other lamports to the wallet than its deposit lacks.';
   }
   return null;

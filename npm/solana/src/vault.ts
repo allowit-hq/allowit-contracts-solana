@@ -10,11 +10,11 @@
  */
 import {canonicalFunctions, type CanonicalFunctionName} from '@allowit/core';
 import {ed25519} from '@noble/curves/ed25519';
-import {Reader, base58, concat, equal, hex, readU32, sha256, u32, u64, utf8} from './bytes.js';
+import {Reader, base58, concat, equal, hex, readU32, readU64, sha256, u32, u64, utf8} from './bytes.js';
 import {address, compile, instructionsOf, messageBytes, type AccountMeta, type Instruction, type Message} from './message.js';
 import {DEVNET, assets, canonicalNetwork} from './networks.js';
 import {account, type Send} from './rpc.js';
-import {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} from './native-wallet.js';
+import {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM} from './native-wallet.js';
 
 export const ASSOCIATED_TOKEN_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
 export const UPGRADEABLE_LOADER = 'BPFLoaderUpgradeab1e11111111111111111111111';
@@ -651,11 +651,25 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
   // paused, and only such a wallet.
   if (step.kind === 'close' && step.check && !step.check.pause && !paused) return 'This close does not pause the wallet first: the rules state of a wallet that is not paused does not close.';
   if (step.kind === 'close' && step.check?.pause && paused) return 'This wallet is paused already.';
-  if (step.kind === 'close' && step.conditionalRecovery) {
+  if (step.kind === 'close' && closeRecovers(facts.program).length > 0) {
     const helper = RULES_CODES[canonicalNetwork(network) ?? '']?.[0];
-    if (!helper || await programRefusal(network, helper.program, helper.codeHash, send)) {
+    const available = !!helper && await programRefusal(network, helper.program, helper.codeHash, send) === null;
+    if (step.conditionalRecovery && !available) {
       return 'The immutable share recovery program is unavailable on this network.';
     }
+    if (!step.conditionalRecovery && available) {
+      return 'This close must use conditional share recovery: the immutable share recovery program is available.';
+    }
+  }
+  if (step.kind === 'recover_shares') {
+    const shares = await account(network, associatedTokenAccount(facts.wallet, step.shareMint), send);
+    if (!shares || shares.owner !== TOKEN_PROGRAM || shares.data.length !== TOKEN_ACCOUNT_LEN
+      || base58(shares.data.subarray(0, 32)) !== step.shareMint || base58(shares.data.subarray(32, 64)) !== facts.wallet) {
+      return 'The wallet has no valid share account for this recovery.';
+    }
+    const positive = readU64(shares.data, 64) > 0n;
+    if (step.opens && !positive) return 'The wallet holds no shares: this recovery would open an empty account at your cost.';
+    if (!step.opens && positive) return 'The wallet holds shares: prepare the recovery again with the owner share account opening.';
   }
   if (step.kind === 'pause' && paused) return 'This wallet is paused already.';
   if (step.kind === 'resume' && !paused) return 'This wallet is not paused.';

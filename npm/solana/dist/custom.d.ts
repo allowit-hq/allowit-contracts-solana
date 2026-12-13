@@ -113,6 +113,8 @@ export interface CustomExpected {
     codeHash?: unknown;
     /** The reviewed params, as Core states them (`storedValues`). */
     params?: unknown;
+    /** The installation's params before the update, in the same form as `params`. Required for an update and its staged parts. */
+    currentParams?: unknown;
     /**
      * For a wallet of the shared rules program: the stored form of the rules plan of the reviewed source, as hexadecimal
      * text (`custom_plan::encode` of the crate). The owner writes it before the values, which must hold every param that it
@@ -145,7 +147,8 @@ export declare function planKeys(plan: Uint8Array): string[] | null;
  *   them at its place, or the commit of their id;
  * - `stage_params` is a staged part of exactly the reviewed params at its place;
  * - `update_params` moves the vault's version with the same roles and source hash and writes exactly the reviewed
- *   params, by the one write or by the commit of their id.
+ *   params, by the one write or by the commit of their id. The update and its staged parts also require the
+ *   installation's current params.
  *
  * The code of the check program is not in the bytes: `customStepRefusal` compares it on the network.
  */
@@ -169,11 +172,10 @@ export declare function customStepHolds(facts: CustomStepFacts, action: string, 
  * creation that writes or stages values (`action` is `create_wallet`) is signed only while the check state holds no
  * values: with values there it would replace them without moving the vault's version, so a payment that was
  * prepared with the earlier values would run with the new ones. A part under `stage_params` and an update need those
- * values. Every step after the creation names the slot of the vault's creation, and is signed only for the vault that
- * the network holds now: the check state and the staging account of a vault that its owner closed are not its own. A
- * part that continues a staging, and a commit, are signed only for the staging account as the network holds it: of
- * this creation and of the step's id, written up to the part's place, or whole for a commit, with exactly the
- * reviewed values in what is written. A creation is not
+ * values to equal the installation's current params. Every step after the creation names the slot of the vault's
+ * creation, and is signed only for the vault that the network holds now: the check state and the staging account of
+ * a vault that its owner closed are not its own. A staged part starts at the end of the matching staged prefix, and
+ * a commit requires the complete reviewed blob. A creation is not
  * signed where a check program of an earlier build left a check state in another layout. The
  * lamports that a step sends to the staging account or to the check state are exactly what its deposit lacks for
  * its size: the staged values, or the head, the values and the room of the state keys that the review states.

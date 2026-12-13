@@ -10,6 +10,7 @@ const {programAddress} = await import('../dist/vault.js');
 
 const vault = v.vault, custom = v.custom;
 const hexBytes = text => Uint8Array.from(text.match(/../g), byte => parseInt(byte, 16));
+const u16 = value => Uint8Array.of(value & 0xff, value >> 8);
 const instance = hexBytes(vault.instance), stored = hexBytes(custom.stored);
 const installation = {wallet: vault.wallet, agent: v.agent, server: v.server};
 // A reviewed code hash: the hash of the code that the fake node holds.
@@ -17,7 +18,7 @@ const code = Uint8Array.from({length: 300}, (_, i) => i % 251);
 /** `count` texts of `length` bytes each, under the keys `note_0` and on: Core's texts are at most 256 bytes. */
 const notes = (count, length) => Object.fromEntries(Array.from({length: count}, (_, i) => [`note_${i}`, {Str: 'n'.repeat(length)}]));
 // A wallet of its own program states the state keys that its policy keeps: none here.
-const reviewed = {kind: 'custom', sourceHash: vault.sourceHash, codeHash: hex(sha256(code)), params: custom.params, stateKeys: [], amount: '200000'};
+const reviewed = {kind: 'custom', sourceHash: vault.sourceHash, codeHash: hex(sha256(code)), params: custom.params, currentParams: custom.params, stateKeys: [], amount: '200000'};
 const read = (message, wallet = vault.wallet) => {
   const bytes = unbase64(message);
   return customStepOf(bytes, readMessage(bytes), v.network, wallet);
@@ -153,7 +154,7 @@ test('values that do not fit one instruction are held part by part and by the id
   assert.equal(made({kind: 'commit_values', funding: 0n, created: 77n, version: 4, id}, 'create_wallet', reviewed), false);
 });
 
-test('a step is signed only for the code and the wallet that the network holds', async () => {
+test('a step is signed only for the code and the wallet that the network holds', async t => {
   const account = (owner, data, lamports = 2_000_000) => ({value: {lamports, owner, data: [base64(data), 'base64']}});
   const dataAt = programAddress([address(custom.checkProgram)], UPGRADEABLE_LOADER).address;
   // The loader's accounts: a buffer that the owner holds, a program account and its data without an authority.
@@ -204,11 +205,12 @@ test('a step is signed only for the code and the wallet that the network holds',
   // Every other step: the program at the wallet's own address, immutable, with the reviewed code.
   // The check state with the owner's values: an account of the check program.
   // A check state as the check program writes it: its layout, the vault and the slot of the vault's creation.
-  const checkState = ({slot = CREATED, layout = 4, wallet = vault.wallet, lamports = 2_000_000} = {}) => {
-    const data = new Uint8Array(300);
+  const checkState = ({slot = CREATED, layout = 4, wallet = vault.wallet, lamports = 2_000_000, bytes = stored} = {}) => {
+    const data = new Uint8Array(47 + bytes.length + 4);
     data[0] = layout;
     data.set(address(wallet), 1);
     data.set(slotBytes(slot), 33);
+    data.set(concat(u16(bytes.length), bytes, u16(2)), 45);
     return account(custom.checkProgram, data, lamports);
   };
   const values = {[custom.checkState]: checkState()};
@@ -222,6 +224,37 @@ test('a step is signed only for the code and the wallet that the network holds',
     return {[custom.staging]: account(custom.checkProgram, data)};
   };
   const half = staging(), full = staging({written: stored.length});
+  await t.test('refuses_custom_update_from_stale_values', async () => {
+    const currentParams = {cap: {Int: '3'}, note: {Str: 'before'}};
+    const expected = {...reviewed, currentParams, params: {...currentParams, note: {Str: 'after'}}};
+    const write = {...facts(6).step, funding: 0n, write: {values: storedValues(expected.params)}};
+    const ids = {program: vault.program, wallet: vault.wallet, owner: v.owner, mint: v.mint, checkProgram: custom.checkProgram};
+    const update = read(base64(messageBytes(customStepMessage(ids, write, vault.tag, v.blockhash))));
+    assert.ok(customStepHolds(update, 'update_params', installation, expected));
+    assert.equal(customStepHolds(update, 'update_params', installation, {...expected, currentParams: undefined}), false);
+    const send = cap => ledger(whole({[custom.checkState]: checkState({
+      bytes: storedValues({...currentParams, cap: {Int: cap}}), lamports: 20_000_000,
+    })}));
+    assert.match(await customStepRefusal(v.network, update, installation, expected, 'update_params', send('1')), /values on the network differ/);
+    assert.equal(await customStepRefusal(v.network, update, installation, expected, 'update_params', send('3')), null);
+  });
+  await t.test('refuses_restarting_complete_staging', async () => {
+    const expected = {...reviewed, params: notes(3, 256)};
+    const blob = storedValues(expected.params);
+    assert.equal(blob.length, 800);
+    const id = hex(sha256(blob));
+    const ids = {program: vault.program, wallet: vault.wallet, owner: v.owner, mint: v.mint, checkProgram: custom.checkProgram};
+    const part = {...facts(3).step, total: blob.length, id, part: blob.subarray(0, 760), funding: 0n};
+    const first = read(base64(messageBytes(customStepMessage(ids, part, vault.tag, v.blockhash))));
+    assert.ok(customStepHolds(first, 'create_wallet', installation, expected));
+    const send = (written, slot = CREATED) => node({
+      getAccountInfo: ([at]) => whole(staging({id, slot, total: blob.length, written, bytes: blob}))[at] ?? {value: null},
+      getMinimumBalanceForRentExemption: 2_000_000,
+    });
+    assert.match(await customStepRefusal(v.network, first, installation, expected, 'create_wallet', send(800)), /not the ones that this step goes on with/);
+    assert.match(await customStepRefusal(v.network, first, installation, expected, 'create_wallet', send(760)), /not the ones that this step goes on with/);
+    assert.equal(await customStepRefusal(v.network, first, installation, expected, 'create_wallet', send(800, 9n)), null);
+  });
   for (const at of [1, 2, 3]) assert.equal(await refusal(at, whole()), null, `step ${at}`);
   assert.equal(await refusal(4, whole(half)), null);
   assert.equal(await refusal(5, whole(full)), null);

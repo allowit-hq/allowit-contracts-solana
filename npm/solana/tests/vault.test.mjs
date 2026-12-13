@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import {existsSync, readFileSync} from 'node:fs';
+import {join} from 'node:path';
 import test from 'node:test';
 import {node, v} from './helpers.mjs';
 
@@ -342,6 +344,27 @@ test('the browser refuses a conditional close without the pinned recovery code',
   }
 });
 
+const rulesBinary = process.env.SBF_OUT_DIR ? join(process.env.SBF_OUT_DIR, 'allowit_rules.so')
+  : new URL('../../../target/deploy/allowit_rules.so', import.meta.url);
+test('refuses_fallback_close_when_pinned_helper_is_available', {skip: !existsSync(rulesBinary)}, async () => {
+  const state = new Uint8Array(240);
+  state.set([3, vault.bump, 1, 0, 3]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
+  const held = (owner, data) => ({value: {owner, lamports: 2_000_000, data: [base64(data), 'base64']}});
+  const helper = RULES_PROGRAMS[v.network], dataAt = programDataOf(helper);
+  const accounts = {
+    [vault.wallet]: held(vault.program, state),
+    [helper]: held(UPGRADEABLE_LOADER, concat([2, 0, 0, 0], address(dataAt))),
+    [dataAt]: held(UPGRADEABLE_LOADER, concat([3], new Uint8Array(44), readFileSync(rulesBinary))),
+  };
+  const send = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}});
+  const fallback = read(step('close').message), conditional = read(vault.conditionalClose.message);
+  assert.equal(await vaultStepRefusal(v.network, conditional, installation, send), null);
+  assert.match(await vaultStepRefusal(v.network, fallback, installation, send), /must use conditional share recovery/);
+  delete accounts[dataAt];
+  assert.equal(await vaultStepRefusal(v.network, fallback, installation, send), null);
+});
+
 test('a wallet of the earlier program keeps its steps, and its close recovers no shares', () => {
   const earlier = vault.earlier;
   assert.deepEqual(vaultPrograms(v.network), [vault.program, earlier.program]);
@@ -431,6 +454,24 @@ test('the recovery of the shares of one vault is read back only as the rail make
     [v.owner, v.agent, v.server, v.mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
     return node({getAccountInfo: {value: {lamports: 2_000_000, owner: program, data: [base64(data), 'base64']}}});
   };
-  assert.equal(await vaultStepRefusal(v.network, read(opening.message), installation, state()), null);
   assert.match(await vaultStepRefusal(v.network, read(opening.message), installation, state(vault.earlier.program)), /does not exist/);
+});
+
+test('refuses_share_account_opening_for_zero_balance', async () => {
+  const [opening, alone] = vault.recoverShares.map(made => read(made.message));
+  const mint = opening.step.shareMint;
+  const state = new Uint8Array(240);
+  state.set([3, vault.bump, 1, 0, 1]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
+  const held = (owner, data) => ({value: {owner, lamports: 2_000_000, data: [base64(data), 'base64']}});
+  const sharesAt = associatedTokenAccount(vault.wallet, mint);
+  const shares = amount => concat(address(mint), address(vault.wallet), u64(amount), new Uint8Array(93));
+  const send = (amount, owner = TOKEN_PROGRAM) => node({getAccountInfo: ([at]) => at === vault.wallet
+    ? held(vault.program, state) : at === sharesAt && amount !== null ? held(owner, shares(amount)) : {value: null}});
+  assert.match(await vaultStepRefusal(v.network, opening, installation, send(0n)), /holds no shares/);
+  assert.equal(await vaultStepRefusal(v.network, alone, installation, send(0n)), null);
+  assert.equal(await vaultStepRefusal(v.network, opening, installation, send(1n)), null);
+  assert.match(await vaultStepRefusal(v.network, alone, installation, send(1n)), /prepare the recovery again/);
+  assert.match(await vaultStepRefusal(v.network, opening, installation, send(null)), /share account/);
+  assert.match(await vaultStepRefusal(v.network, opening, installation, send(1n, vault.program)), /share account/);
 });

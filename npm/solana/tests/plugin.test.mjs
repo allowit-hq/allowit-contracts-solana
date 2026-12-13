@@ -862,7 +862,8 @@ test('every step of a Custom wallet is signed through the element, only for the 
   assert.ok(stored.length > half && stored.length < 2 * half);
   const code = Uint8Array.from({length: 300}, (_, i) => i % 251);
   const ids = {program, wallet: held, owner, mint: v.mint, checkProgram};
-  const stated = {wallet: held, agent: v.agent, server: v.server, kind: 'custom', sourceHash: v.vault.sourceHash, codeHash: hex(sha256(code)), params, stateKeys: [], amount: '1000000'};
+  const currentParams = {daily_spending_limit: {Int: '4000000'}};
+  const stated = {wallet: held, agent: v.agent, server: v.server, kind: 'custom', sourceHash: v.vault.sourceHash, codeHash: hex(sha256(code)), params, currentParams, stateKeys: [], amount: '1000000'};
   const later = Math.floor(Date.now() / 1000) + 60;
   const RENT = 20_000_000;
 
@@ -884,11 +885,13 @@ test('every step of a Custom wallet is signed through the element, only for the 
     state.set(Uint8Array.from(v.vault.sourceHash.match(/../g), byte => parseInt(byte, 16)), 176);
     return {[held]: account(program, state)};
   };
-  const valuesWritten = () => {
-    const values = new Uint8Array(47 + stored.length + 4);
+  const valuesWritten = (params = currentParams) => {
+    const bytes = storedValues(params);
+    const values = new Uint8Array(47 + bytes.length + 4);
     values[0] = 4;
     values.set(address(held), 1);
     values[33] = 7;
+    values.set(concat([bytes.length & 0xff, bytes.length >> 8], bytes, [2, 0]), 45);
     return {[checkStateOf(held, checkProgram)]: account(checkProgram, values)};
   };
   const staged = (written, of = id) => {
@@ -976,6 +979,7 @@ test('every step of a Custom wallet is signed through the element, only for the 
   await signs(part(0, half), 'stage_params', live);
   await signs(part(half, stored.length), 'stage_params', {...live, ...staged(half)});
   await refused(part(0, half), 'stage_params', created, /no values to update yet/);
+  await refused(part(0, half), 'stage_params', {...created, ...valuesWritten(params)}, /values on the network differ/);
   const update = {kind: 'update_params', version: 2, agent: v.agent, server: v.server, sourceHash: v.vault.sourceHash, funding: 0n, created: 7n, write: {commit: id}};
   await signs(update, 'update_params', {...live, ...staged(stored.length)});
   await refused(update, 'update_params', {...live, ...vaultAt(2), ...staged(stored.length)}, /another state of the wallet/);
