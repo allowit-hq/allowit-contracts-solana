@@ -46,11 +46,16 @@ export async function deposit(network, length, send) {
 }
 /** A blockhash of the finalized bank. */
 export async function recentBlockhash(network, send) {
+    return (await recentBlockhashContext(network, send)).blockhash;
+}
+/** A finalized blockhash and the slot of the bank that supplied it. */
+export async function recentBlockhashContext(network, send) {
     const result = await call(network, 'getLatestBlockhash', [FINALIZED], send);
     const value = object(result) ? result.value : null;
-    if (!object(value) || !address(value.blockhash))
+    const at = object(result) && object(result.context) ? result.context.slot : null;
+    if (!object(value) || !address(value.blockhash) || !count(at))
         throw new Error('The Solana RPC node gave no blockhash.');
-    return value.blockhash;
+    return { blockhash: value.blockhash, at };
 }
 /** The status of `signature` with the node's whole history, and the slot of the bank that answered. */
 export async function status(network, signature, send) {

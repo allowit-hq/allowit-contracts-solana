@@ -18,17 +18,20 @@ use allowit_core::policy::PolicyValue;
 use allowit_core::vendor::kinds::WalletKind;
 use allowit_core::vendor::{KeyProvider, runtime::Signer};
 use allowit_solana::{
-    DEVNET, KEYS, KeySigner, USDC_DEVNET, custom_build, custom_plan,
+    DEVNET, KEYS, KeySigner, USDC_DEVNET, custom_plan,
     native::{Address, MEMO_PROGRAM, OwnerStep, Prepared, TOKEN_PROGRAM, Wallet},
     packets::message_hash,
     vault::{self, Figures, StoredPolicy, Vault, VaultState},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use litesvm::LiteSVM;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
+use solana_account::Account;
 use solana_hash::Hash;
 use solana_instruction::{AccountMeta, Instruction};
-use std::collections::BTreeMap;
+use solana_transaction::Transaction;
+use std::{collections::BTreeMap, path::PathBuf};
 
 /// The time of the fixture, in Unix seconds: its steps are prepared for it.
 const NOW: u64 = 1_800_000_000;
@@ -40,6 +43,11 @@ const CREATED: u64 = 0x0102_0304_0506;
 const RPC: &str = "https://api.devnet.solana.com/";
 /// The upgradeable loader, which owns a program and its data account.
 const LOADER: &str = "BPFLoaderUpgradeab1e11111111111111111111111";
+const PROGRAM_DATA_HEAD: usize = 45;
+const FIXTURE_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../npm/solana/tests/fixtures/owner-steps.json"
+);
 /// The deposit that the fixture's bank asks for every account.
 const RENT: u64 = 1_500_000;
 /// One policy source for every kind: one canonical check on the owner's param of its name.
@@ -238,7 +246,7 @@ struct Case {
     refusal: Option<&'static str>,
 }
 
-fn fixture() -> Value {
+fn fixture(code: &[u8]) -> Value {
     let (owner, agent, server, other) = (key(1), key(2), key(3), key(4));
     let (owner_at, agent_at, server_at, other_at) =
         (at(&owner), at(&agent), at(&server), at(&other));
@@ -260,8 +268,9 @@ fn fixture() -> Value {
     let rules = vault::standard_rules(SOURCE).unwrap();
     assert_eq!(rules, ["payment_limit"]);
     let plan = custom_plan::plan(SOURCE).unwrap().unwrap();
-    let code = custom_build::fixture_wallet_code();
-    let code_hash = hex(&Sha256::digest(&code));
+    let digest: [u8; 32] = Sha256::digest(code).into();
+    assert_eq!(digest, vault::RULES_DEVNET_SHA256, "fixture rules code");
+    let code_hash = hex(&digest);
     let rules_program = vault::RULES_DEVNET;
     let loader: Address = LOADER.parse().unwrap();
     let program_data = Address::find_program_address(&[rules_program.as_ref()], &loader).0;
@@ -330,14 +339,15 @@ fn fixture() -> Value {
             }
             intent
         };
-        // The rules program as the bank holds it for a Custom wallet: immutable, with the code of
-        // the owner's build. The fixture's code is the smallest that the rail hashes.
+        // The rules program as the bank holds it for a Custom wallet: immutable, with the bytes
+        // of the rules program built in the pinned image.
         let mut program = 2u32.to_le_bytes().to_vec();
         program.extend_from_slice(program_data.as_ref());
         let mut program_code = 3u32.to_le_bytes().to_vec();
         program_code.extend_from_slice(&SLOT.to_le_bytes());
         program_code.extend_from_slice(&[0; 33]);
-        program_code.extend_from_slice(&code);
+        assert_eq!(program_code.len(), PROGRAM_DATA_HEAD);
+        program_code.extend_from_slice(code);
         let none = Bank::default();
         let coded = || {
             Bank::default()
@@ -936,7 +946,19 @@ fn fixture() -> Value {
             }
             entry.insert("step".into(), json!({"action": case.action, "payload": STANDARD.encode(prepared.message_bytes()), "hash": hash, "expiresAt": NOW + 240}));
             entry.insert("intent".into(), case.intent);
-            entry.insert("reads".into(), case.bank.reads(&case.lengths));
+            let mut reads = case.bank.reads(&case.lengths);
+            if case.refusal.is_none()
+                && entry["intent"]["walletKind"] == "native"
+                && matches!(case.action, "fund" | "pause" | "set_up_wallet")
+            {
+                reads.as_array_mut().unwrap().push(json!({
+                    "url": RPC,
+                    "body": {"jsonrpc": "2.0", "id": 1, "method": "isBlockhashValid",
+                        "params": [blockhash.to_string(), {"commitment": "finalized"}]},
+                    "reply": {"jsonrpc": "2.0", "id": 1, "result": {"context": {"slot": SLOT}, "value": true}},
+                }));
+            }
+            entry.insert("reads".into(), reads);
             match case.refusal {
                 Some(refusal) => {
                     entry.insert("refusal".into(), json!(refusal));
@@ -979,16 +1001,25 @@ fn fixture() -> Value {
 
 #[test]
 fn the_browser_package_ships_the_owner_steps_that_this_crate_makes() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../npm/solana/tests/fixtures/owner-steps.json"
+    let write = std::env::var_os("ALLOWIT_WRITE_VECTORS").is_some();
+    let code = if write {
+        let path = sbf_file("allowit_rules.so");
+        std::fs::read(&path).unwrap_or_else(|err| {
+            panic!("{}: {err}; build with scripts/build-sbf.sh", path.display())
+        })
+    } else {
+        // Preserve the fixture's program snapshot when comparing the steps the crate makes.
+        // The execution test below checks those exact bytes independently.
+        rules_code(custom_write(&committed_fixture()))
+    };
+    let text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&fixture(&code)).unwrap()
     );
-    let text = format!("{}\n", serde_json::to_string_pretty(&fixture()).unwrap());
-    if std::env::var_os("ALLOWIT_WRITE_VECTORS").is_some() {
-        std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-        std::fs::write(path, &text).unwrap();
+    if write {
+        std::fs::write(FIXTURE_PATH, &text).unwrap();
     }
-    let committed = std::fs::read_to_string(path).expect(
+    let committed = std::fs::read_to_string(FIXTURE_PATH).expect(
         "npm/solana/tests/fixtures/owner-steps.json; write it with ALLOWIT_WRITE_VECTORS=1",
     );
     assert!(
@@ -1001,7 +1032,7 @@ fn the_browser_package_ships_the_owner_steps_that_this_crate_makes() {
 fn the_bank_of_the_fixture_runs_the_rules_program_that_a_custom_step_invokes() {
     // The bank answers as the network does: the rules program that a Custom wallet's steps
     // invoke is an account that the network runs as a program, and its data account is not.
-    let fixture = fixture();
+    let fixture = committed_fixture();
     let rules = vault::RULES_DEVNET.to_string();
     let mut held = 0;
     for case in fixture["cases"].as_array().unwrap() {
@@ -1027,4 +1058,90 @@ fn the_bank_of_the_fixture_runs_the_rules_program_that_a_custom_step_invokes() {
         held >= 6,
         "{held} honest Custom steps read the rules program"
     );
+}
+
+fn sbf_file(name: &str) -> PathBuf {
+    let dir = std::env::var_os("SBF_OUT_DIR").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/deploy"),
+        PathBuf::from,
+    );
+    dir.join(name)
+}
+
+fn committed_fixture() -> Value {
+    serde_json::from_slice(&std::fs::read(FIXTURE_PATH).unwrap()).unwrap()
+}
+
+fn custom_write(fixture: &Value) -> &Value {
+    fixture["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "custom create_wallet values")
+        .unwrap()
+}
+
+fn rules_code(entry: &Value) -> Vec<u8> {
+    let loader: Address = LOADER.parse().unwrap();
+    let data_at = Address::find_program_address(&[vault::RULES_DEVNET.as_ref()], &loader).0;
+    let read = entry["reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|read| read["body"]["params"][0] == data_at.to_string())
+        .unwrap();
+    let value = &read["reply"]["result"]["value"];
+    let data = STANDARD.decode(value["data"][0].as_str().unwrap()).unwrap();
+    data[PROGRAM_DATA_HEAD..].to_vec()
+}
+
+#[test]
+fn honest_custom_write_executes_on_fixture_bank() {
+    let fixture = committed_fixture();
+    let entry = custom_write(&fixture);
+    let settled = &entry["settled"][0]["reply"]["result"]["value"][0];
+    assert_eq!(settled["confirmationStatus"], "finalized");
+    assert!(settled["err"].is_null());
+
+    // Keep the fixture's exact signature and message. The fixture uses a fixed blockhash.
+    let mut svm = LiteSVM::new().with_blockhash_check(false);
+    let owner = fixture["owner"].as_str().unwrap().parse().unwrap();
+    svm.airdrop(&owner, 100_000_000).unwrap();
+    svm.add_program_from_file(vault::DEVNET_PROGRAM, sbf_file("allowit_vault.so"))
+        .expect("build the vault with scripts/build-sbf.sh or set SBF_OUT_DIR");
+    let rules = vault::RULES_DEVNET;
+    svm.add_program(rules, &rules_code(entry))
+        .expect("the program-data account must hold runnable rules code");
+    let mut check_state = None;
+    for read in entry["reads"].as_array().unwrap() {
+        if read["body"]["method"] != "getAccountInfo" {
+            continue;
+        }
+        let at: Address = read["body"]["params"][0].as_str().unwrap().parse().unwrap();
+        let value = &read["reply"]["result"]["value"];
+        if value.is_null() {
+            check_state = Some(at);
+            continue;
+        }
+        if value["owner"] != LOADER {
+            let data = STANDARD.decode(value["data"][0].as_str().unwrap()).unwrap();
+            svm.set_account(
+                at,
+                Account {
+                    lamports: value["lamports"].as_u64().unwrap(),
+                    owner: value["owner"].as_str().unwrap().parse().unwrap(),
+                    data,
+                    executable: value["executable"].as_bool().unwrap(),
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        }
+    }
+    let wire = STANDARD.decode(entry["signed"].as_str().unwrap()).unwrap();
+    let tx: Transaction = wincode::deserialize(&wire).unwrap();
+    svm.send_transaction(tx).unwrap();
+    let written = svm.get_account(&check_state.unwrap()).unwrap();
+    assert_eq!(written.owner, rules);
+    assert_eq!(written.data[0], vault::CHECK_STATE_LAYOUT);
 }

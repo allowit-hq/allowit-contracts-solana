@@ -23,7 +23,7 @@ import {base58, hex, readU32, readU64, sha256, unbase64, utf8} from './bytes.js'
 import {checkCodeRefusal, customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram, type CustomExpected, type CustomStepFacts} from './custom.js';
 import {canSign, readMessage, type Message} from './message.js';
 import {APPROVE_POLICY, MAX_FEE_LAMPORTS, MIN_FEE_LAMPORTS, SET_UP_WALLET, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, canonical, delegateIsSetUp, messageHash, ownerStepsOf, plainDecimal, policyApproval,
-  sameFound, setupFound, setupOf, units, walletAddressOf, walletOnChain, type OwnerStepsFacts, type PolicyApproval, type SetupFacts} from './native-wallet.js';
+  nativePolicyInstance, sameFound, setupFound, setupOf, units, walletAddressOf, walletOnChain, type OwnerStepsFacts, type PolicyApproval, type SetupFacts} from './native-wallet.js';
 import {SOL_MINT, assets, canonicalNetwork, type AssetInfo} from './networks.js';
 import {translate, type Translated} from './policy-translator.js';
 import {account, type Account, type Send} from './rpc.js';
@@ -254,6 +254,11 @@ async function checkEarlierApproval(network: string, wallet: string, hash: strin
 async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: OwnerIntent, send: Send | undefined, now: number): Promise<void> {
   const request = asked(intent, id);
   const differs = (what: string) => new OwnerStepRefused(`${what} ${request}`);
+  const checkVaultRoles = (agent: string, server: string): void => {
+    if (!canSign(server)) throw differs(`The step names ${server} as server: its server must be an Ed25519 signing key.`);
+    if (!canSign(agent)) throw differs(`The step names ${agent} as agent: its agent must be an Ed25519 signing key.`);
+    if (new Set([intent.owner, agent, server]).size !== 3) throw differs('The owner, the agent and the server of this wallet must be three different keys.');
+  };
   const stated = tokenOf(id, intent);
   if (stated === 'unlisted') throw differs('The policy that you reviewed pays in a token that this network does not list, so no step of it can be compared.');
   // Core reads a policy that names no asset as one in the asset of the network itself.
@@ -399,6 +404,7 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
     if (one.kind === 'create_wallet') {
       if (one.walletKind !== kind) throw differs(`The step creates a ${KIND_NAMES[one.walletKind]} wallet.`);
       if (!intent.agent || one.agent !== intent.agent) throw differs(`The step creates a wallet for the agent ${one.agent}: its agent key is not the agent key of this policy.`);
+      checkVaultRoles(one.agent, one.server);
       expected.amount = amount(VAULT_DECIMALS, 'the funding');
       if (one.deposit !== expected.amount) throw differs(`The step moves ${plainDecimal(one.deposit, VAULT_DECIMALS)} of the token into the wallet: its funding is not the amount of your request.`);
       // The server's key is the service's own value at a creation.
@@ -484,6 +490,7 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
   let installation: {wallet: string; agent: string; server: string};
   if (one.kind === 'create_wallet') {
     if (!intent.agent || one.agent !== intent.agent) throw differs(`The step creates a wallet for the agent ${one.agent}: its agent key is not the agent key of this policy.`);
+    checkVaultRoles(one.agent, one.server);
     expected.amount = amount(VAULT_DECIMALS, 'the funding');
     if (one.deposit !== expected.amount) throw differs(`The step moves ${plainDecimal(one.deposit, VAULT_DECIMALS)} of the token into the wallet: its funding is not the amount of your request.`);
     if (one.sourceHash !== expected.sourceHash) throw differs('The step writes the hash of another policy source than the one that you reviewed.');
@@ -653,6 +660,7 @@ function approvalDifference(approval: PolicyApproval, intent: OwnerIntent, mint:
   if (canonical(f.params) !== canonical(reviewed.params) || f.paramsHash !== hex(sha256(utf8(canonical(reviewed.params))))) return 'The approval names other values than the ones that you reviewed.';
   if (f.mint !== mint) return `The approval names the token ${String(f.mint)}, which is not the token of the policy that you reviewed.`;
   if (f.agent !== intent.agent) return `The approval names the agent ${String(f.agent)}, which is not the agent key of this policy.`;
+  if (f.policyInstance !== nativePolicyInstance(approval.network, approval.wallet)) return 'The approval must name the policy instance of this wallet.';
   if (f.server === f.agent) return 'The approval names the agent as its server: the agent alone could then pay.';
   const fee = f.maxFeeLamports, named = feeLiteral ?? canonical(fee);
   // A whole number of lamports above the ceiling names the ceiling, however large it is.

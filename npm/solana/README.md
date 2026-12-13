@@ -119,17 +119,20 @@ The server's key is the one value of an installation that the owner does not rev
   wallet pay again, and one that landed after a setup with another server would give the wallet back to the earlier
   server. The element allows one setup, refill or pause of a wallet at a time from the first ledger check through
   signing. Tabs on the same origin share that reservation when the browser provides Web Locks. Before the next approval,
-  the element waits until the earlier signature is finalized, or its blockhash lapsed at the finalized bank and
-  the network holds no transaction of it (`approvals.ts`). It reports a conflict with `wallet_mismatch`.
+  the element waits until the earlier signature is finalized, or until a finalized bank past one that accepted the
+  blockhash reports it invalid and a signature read at or past that bank finds no transaction (`approvals.ts`).
+  The element records the slot at signing. A record from an earlier package version can learn that slot on a later
+  read that finds the hash still valid. While the slot is unknown, the browser needs the earlier signature to finalize
+  before it can clear that record. It reports a conflict with `wallet_mismatch`.
   Signature records use the site's browser storage, with an in-page fallback. `prepareSetup` records the setups
   that it completes.
 
 An approval of a Native policy (`approve_policy`) signs a message. With `data.intent` it is compared with the intent
 (`readApproval`): the intent is the creation of a Native wallet or a change of its values, the approval is for the
 wallet of the owner, the token and the agent of the intent, and every field that the wallet signs is the reviewed one
-(`approvalHolds`: source, values, token, agent, no tier; the rules and the tier of the reviewed policy when the intent
-states them). Right before the wallet signs, the wallet must name the delegate of the approval's agent and server on
-the network (`approvalCheck`). The fee ceiling is within the rail's bounds: at least the network's fee of one
+(`approvalHolds`: source, values, token, agent, and the policy instance derived from the wallet and network, with the
+rules of the reviewed policy when the intent states them and no tier). Right before the wallet signs, the wallet must
+name the delegate of the approval's agent and server on the network (`approvalCheck`). The fee ceiling is within the rail's bounds: at least the network's fee of one
 signature, 5,000 lamports, and at most 20,000. An approval without an intent is not signed: `data.expected` binds
 neither the rules nor the tier nor the fee ceiling of the message.
 

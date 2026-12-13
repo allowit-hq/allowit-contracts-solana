@@ -5,9 +5,9 @@
  * refill that lands after a confirmed pause lets the wallet pay again; one that lands after a setup with another
  * server hands the wallet back to the earlier server. SPL Token has no approval that holds only on a state, so the
  * element keeps the order: it signs no approval of a wallet while another approval of it that this browser signed can
- * still land. An approval can no longer land once the network holds it finalized, or once its blockhash lapsed at the
- * finalized bank and the network holds no transaction of it. An approval that the owner signed in another browser is
- * not known here.
+ * still land. An approval can no longer land once the network holds it finalized, or once a finalized bank past one
+ * that held its blockhash no longer accepts it and the network holds no transaction of it. An approval that the owner
+ * signed in another browser is not known here.
  */
 import { base58, unbase58 } from './bytes.js';
 import { blockhashValid, status } from './rpc.js';
@@ -28,7 +28,8 @@ const keyOf = (network, wallet) => `${PREFIX}${network}:${wallet}`;
 const wellFormed = (item) => !!item && typeof item === 'object'
     && typeof item.hash === 'string' && /^[0-9a-f]{64}$/.test(item.hash)
     && typeof item.signature === 'string' && unbase58(item.signature, 64) !== null
-    && typeof item.blockhash === 'string' && unbase58(item.blockhash, 32) !== null;
+    && typeof item.blockhash === 'string' && unbase58(item.blockhash, 32) !== null
+    && (item.validAt === undefined || (Number.isSafeInteger(item.validAt) && item.validAt >= 0));
 function load(key) {
     const saved = seen.get(key);
     if (saved)
@@ -79,9 +80,9 @@ export async function withApprovalPrompt(network, wallet, prompt) {
         prompting.delete(key);
     }
 }
-/** Keep the approval of `wallet` with `hash`, its owner's `signature` and its `blockhash`, which the owner signed. */
-export function approving(network, wallet, hash, blockhash, signature) {
-    const item = { hash, signature: base58(signature), blockhash };
+/** Keep the approval of `wallet` and the finalized slot that accepted its blockhash before signing. */
+export function approving(network, wallet, hash, blockhash, signature, validAt) {
+    const item = { hash, signature: base58(signature), blockhash, validAt };
     if (!wellFormed(item) || signature.every(byte => byte === 0))
         return;
     const key = keyOf(network, wallet);
@@ -95,32 +96,37 @@ export function approving(network, wallet, hash, blockhash, signature) {
 export async function earlierApproval(network, wallet, hash, send) {
     const key = keyOf(network, wallet), gone = new Set();
     let open = null;
+    let observed = false;
     for (const item of load(key)) {
         if (item.hash === hash)
             continue;
-        if (await mayLand(network, item, send)) {
-            open = item;
+        open = await pendingApproval(network, item, send);
+        if (open) {
+            observed = open !== item;
             break;
         }
         gone.add(item.hash);
     }
     // Re-read storage so that a signature recorded during these RPC calls is kept.
-    if (gone.size > 0)
-        save(key, load(key).filter(item => !gone.has(item.hash)));
-    return open && `You signed another step of this wallet that can still reach the network (step ${open.hash.slice(0, 16)}…). The network applies the allowance and the server of the step that lands last, whatever the order in which you signed them. Wait until that step is final, or until it lapses about two minutes after it was prepared, and sign this step then.`;
+    if (gone.size > 0 || observed) {
+        save(key, load(key).filter(item => !gone.has(item.hash)).map(item => observed && open && item.signature === open.signature ? open : item));
+    }
+    return open && `You signed another step of this wallet that can still reach the network (step ${open.hash.slice(0, 16)}…). The network applies the allowance and the server of the step that lands last, whatever the order in which you signed them. Wait until that step is final, or until the network can confirm its blockhash lapsed, and sign this step then.`;
 }
-/** Whether `item` can still land: the network holds it but not finalized, or its blockhash is still valid. */
-async function mayLand(network, item, send) {
+/** The approval if it can still land, with any newly learned slot for an older record. */
+async function pendingApproval(network, item, send) {
     const first = await status(network, item.signature, send);
     if (first.status)
-        return !first.status.finalized;
-    // Once the blockhash is invalid at a finalized bank, no later block can hold the transaction: the signature is read
-    // again after it, at that bank or past it.
+        return first.status.finalized ? null : item;
     const lapsed = await blockhashValid(network, item.blockhash, send);
     if (lapsed.valid)
-        return true;
+        return item.validAt === undefined ? { ...item, validAt: lapsed.at } : item;
+    // An older bank may never have seen the blockhash. Only a bank past one that accepted it can prove it lapsed.
+    if (item.validAt === undefined || lapsed.at <= item.validAt)
+        return item;
+    // A transaction might have landed before expiry. Read the signature again at the expiry bank or past it.
     const after = await status(network, item.signature, send);
     if (after.status)
-        return !after.status.finalized;
-    return after.at < lapsed.at;
+        return after.status.finalized ? null : item;
+    return after.at < lapsed.at ? item : null;
 }

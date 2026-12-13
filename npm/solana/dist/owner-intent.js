@@ -2,7 +2,7 @@ import { earlierApproval } from './approvals.js';
 import { base58, hex, readU32, readU64, sha256, unbase64, utf8 } from './bytes.js';
 import { checkCodeRefusal, customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram } from './custom.js';
 import { canSign, readMessage } from './message.js';
-import { APPROVE_POLICY, MAX_FEE_LAMPORTS, MIN_FEE_LAMPORTS, SET_UP_WALLET, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, canonical, delegateIsSetUp, messageHash, ownerStepsOf, plainDecimal, policyApproval, sameFound, setupFound, setupOf, units, walletAddressOf, walletOnChain } from './native-wallet.js';
+import { APPROVE_POLICY, MAX_FEE_LAMPORTS, MIN_FEE_LAMPORTS, SET_UP_WALLET, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, canonical, delegateIsSetUp, messageHash, ownerStepsOf, plainDecimal, policyApproval, nativePolicyInstance, sameFound, setupFound, setupOf, units, walletAddressOf, walletOnChain } from './native-wallet.js';
 import { SOL_MINT, assets, canonicalNetwork } from './networks.js';
 import { translate } from './policy-translator.js';
 import { account } from './rpc.js';
@@ -216,6 +216,14 @@ async function checkEarlierApproval(network, wallet, hash, send) {
 async function compare(id, step, tx, intent, send, now) {
     const request = asked(intent, id);
     const differs = (what) => new OwnerStepRefused(`${what} ${request}`);
+    const checkVaultRoles = (agent, server) => {
+        if (!canSign(server))
+            throw differs(`The step names ${server} as server: its server must be an Ed25519 signing key.`);
+        if (!canSign(agent))
+            throw differs(`The step names ${agent} as agent: its agent must be an Ed25519 signing key.`);
+        if (new Set([intent.owner, agent, server]).size !== 3)
+            throw differs('The owner, the agent and the server of this wallet must be three different keys.');
+    };
     const stated = tokenOf(id, intent);
     if (stated === 'unlisted')
         throw differs('The policy that you reviewed pays in a token that this network does not list, so no step of it can be compared.');
@@ -392,6 +400,7 @@ async function compare(id, step, tx, intent, send, now) {
                 throw differs(`The step creates a ${KIND_NAMES[one.walletKind]} wallet.`);
             if (!intent.agent || one.agent !== intent.agent)
                 throw differs(`The step creates a wallet for the agent ${one.agent}: its agent key is not the agent key of this policy.`);
+            checkVaultRoles(one.agent, one.server);
             expected.amount = amount(VAULT_DECIMALS, 'the funding');
             if (one.deposit !== expected.amount)
                 throw differs(`The step moves ${plainDecimal(one.deposit, VAULT_DECIMALS)} of the token into the wallet: its funding is not the amount of your request.`);
@@ -495,6 +504,7 @@ async function compare(id, step, tx, intent, send, now) {
     if (one.kind === 'create_wallet') {
         if (!intent.agent || one.agent !== intent.agent)
             throw differs(`The step creates a wallet for the agent ${one.agent}: its agent key is not the agent key of this policy.`);
+        checkVaultRoles(one.agent, one.server);
         expected.amount = amount(VAULT_DECIMALS, 'the funding');
         if (one.deposit !== expected.amount)
             throw differs(`The step moves ${plainDecimal(one.deposit, VAULT_DECIMALS)} of the token into the wallet: its funding is not the amount of your request.`);
@@ -700,6 +710,8 @@ function approvalDifference(approval, intent, mint, feeLiteral) {
         return `The approval names the token ${String(f.mint)}, which is not the token of the policy that you reviewed.`;
     if (f.agent !== intent.agent)
         return `The approval names the agent ${String(f.agent)}, which is not the agent key of this policy.`;
+    if (f.policyInstance !== nativePolicyInstance(approval.network, approval.wallet))
+        return 'The approval must name the policy instance of this wallet.';
     if (f.server === f.agent)
         return 'The approval names the agent as its server: the agent alone could then pay.';
     const fee = f.maxFeeLamports, named = feeLiteral ?? canonical(fee);

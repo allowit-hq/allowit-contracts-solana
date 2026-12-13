@@ -264,6 +264,7 @@ const setupNode = node({
   getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 1_488_440 : 2_810_840,
   getAccountInfo: {context: {slot: 10}, value: null},
   getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 400}},
+  isBlockhashValid: {context: {slot: 10}, value: true},
 });
 /** A setup of `owner` as the workflow prepares it. */
 async function setup(now = Date.now()) {
@@ -632,16 +633,16 @@ test('Native approval prompts share a reservation and signature records across t
     },
   }}});
   const {wallet} = installation;
-  const read = () => secondTab.earlierApproval(network, wallet, pause.step.hash, node({
-    getSignatureStatuses: {context: {slot: 5_000}, value: [null]},
-    isBlockhashValid: {context: {slot: 5_000}, value: true},
+  const read = (valid = true, slot = 5_000) => secondTab.earlierApproval(network, wallet, pause.step.hash, node({
+    getSignatureStatuses: {context: {slot}, value: [null]},
+    isBlockhashValid: {context: {slot}, value: valid},
   }));
   let signing;
   try {
     signing = firstTab.withApprovalPrompt(network, wallet, async () => {
       enter.resolve();
       await finish.promise;
-      firstTab.approving(network, wallet, fund.step.hash, blockhash, signature);
+      firstTab.approving(network, wallet, fund.step.hash, blockhash, signature, 5_000);
     });
     // The other tab has already read this wallet and must see records written since then.
     assert.equal(await read(), null);
@@ -650,7 +651,17 @@ test('Native approval prompts share a reservation and signature records across t
       {code: 'wallet_mismatch'});
     finish.resolve();
     await signing;
-    assert.match(await secondTab.withApprovalPrompt(network, wallet, read), /can still reach the network/);
+    assert.match(await secondTab.withApprovalPrompt(network, wallet, () => read(false, 4_999)), /can still reach the network/);
+    assert.equal(await secondTab.withApprovalPrompt(network, wallet, () => read(false, 5_200)), null);
+
+    // A record made by the previous package version needs a positive observation before it can prove expiry.
+    storage.set(`allowit-solana:approving:${network}:${wallet}`, JSON.stringify([
+      {hash: fund.step.hash, signature: base58(signature), blockhash},
+    ]));
+    assert.match(await read(false, 4_999), /can still reach the network/);
+    assert.match(await read(), /can still reach the network/);
+    assert.match(await read(false, 4_999), /can still reach the network/);
+    assert.equal(await read(false, 5_200), null);
   } finally {
     finish.resolve();
     try {

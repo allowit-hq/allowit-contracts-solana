@@ -6,7 +6,7 @@ import test from 'node:test';
 import {base64, hex, sha256, utf8} from '../dist/bytes.js';
 import {customStepMessage} from '../dist/custom.js';
 import {approving} from '../dist/approvals.js';
-import {address, instructionsOf, messageBytes, readWire} from '../dist/message.js';
+import {address, compile, instructionsOf, messageBytes, readWire} from '../dist/message.js';
 import {SYSTEM_PROGRAM, approvalMessage, approvalStep, canonical, messageHash, ownerStepsMessage, prepareSetup, setupMessage, walletAddressOf, walletOf} from '../dist/native-wallet.js';
 import {OwnerStepRefused, approvalCheck, asked, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage} from '../dist/owner-intent.js';
 import {translate} from '../dist/policy-translator.js';
@@ -105,7 +105,10 @@ const instructionText = ix => JSON.stringify([ix.program, ix.accounts, Buffer.fr
  */
 function sameFrame(entry, of) {
   const [mine, theirs] = [entry, of].map(c => {
-    const {signers, readonlySigners, keys, blockhash} = stepMessage(c.step).parsed;
+    const {bytes, parsed} = stepMessage(c.step);
+    const {signers, readonlySigners, keys, blockhash} = parsed;
+    const canonical = messageBytes(compile(instructionsOf(parsed), keys[0], blockhash));
+    assert.deepEqual(bytes, canonical, `${c.name}: the signed account-key table must match the instructions`);
     return {signers, readonlySigners, payer: keys[0], blockhash};
   });
   assert.deepEqual(mine, theirs, `${entry.name}: the frame of the message changed`);
@@ -221,6 +224,22 @@ test('a step without an intent, for another owner or on another wallet than the 
       assert.equal(error.code, 'owner_step_differs', `${name}: ${error.message}`);
       assert.match(error.message, /^The policy that you reviewed pays in SOL, the asset of this network itself\./, name);
     }
+  }
+});
+
+test('vault_creation_rejects_off_curve_server', async () => {
+  for (const kind of ['standard', 'simple', 'custom']) {
+    const entry = honest(`${kind} create_wallet`);
+    const parsed = stepMessage(entry.step).parsed;
+    const initialize = parsed.instructions[0];
+    const vault = parsed.keys[initialize.accounts[0]];
+    initialize.data = Uint8Array.from(initialize.data);
+    initialize.data.set(address(vault), 66); // Server follows the opcode, instance, kind and agent.
+    const bytes = messageBytes(parsed);
+    const step = {...entry.step, payload: base64(bytes), hash: messageHash(bytes)};
+    const error = await refusal(() => check({...entry, step}));
+    assert.equal(error.code, 'owner_step_differs');
+    assert.match(error.message, /its server must be an Ed25519 signing key/);
   }
 });
 
@@ -459,6 +478,20 @@ test('the setup of a Native wallet is the setup of the owner\'s request', async 
   const foreign = await refusal(() => ownerStepCheck(network, seeded.step, {intent}, node(taken), now));
   assert.equal(foreign.code, 'wallet_mismatch');
   assert.match(foreign.message, /holds an account that is not this wallet's token account/);
+});
+
+test('native_approval_requires_policy_instance', () => {
+  const source = 'pub fn execute() {}', params = {};
+  const fields = {...JSON.parse(v.consent.message.split('\n')[1]), source, sourceHash: hex(sha256(utf8(source))),
+    params, paramsHash: hex(sha256(utf8(canonical(params))))};
+  const intent = {action: 'create_wallet', owner: v.owner, walletKind: 'native', agent: v.agent, wallet: v.tokenAccount,
+    reviewed: {source, params, asset: {symbol: 'USDC', issuer: v.mint}}};
+  const step = body => approvalStep(`Allowit: I approve this policy source for my wallet.\n${JSON.stringify(body)}`);
+  assert.equal(readApproval(network, step(fields), intent).wallet, v.tokenAccount);
+  const {policyInstance, ...missing} = fields;
+  for (const body of [missing, {...fields, policyInstance: 'ab'.repeat(32)}]) {
+    assert.throws(() => readApproval(network, step(body), intent), /must name the policy instance of this wallet/);
+  }
 });
 
 test('the approval of a Native policy is compared with the reviewed policy of the intent', async () => {
@@ -770,7 +803,7 @@ test('an approval of a Native wallet is not signed while another approval of it 
   const signatureText = fund.settled[0].body.params[0][0];
   const blockhash = stepMessage(fund.step).parsed.blockhash;
   /** The fixture's network of `entry`, with the node's answers for the earlier refill's signature and blockhash. */
-  const network_ = (entry, {held = null, valid = true, statusAt = 5_000, bankAt = 5_000} = {}, asked = []) => async (url, init) => {
+  const network_ = (entry, {held = null, valid = true, statusAt = 5_200, bankAt = 5_200} = {}, asked = []) => async (url, init) => {
     const {method, params} = JSON.parse(init.body);
     const answer = method === 'getSignatureStatuses' && params[0][0] === signatureText
       ? {context: {slot: statusAt}, value: [held && {slot: 4_900, confirmations: null, err: null, confirmationStatus: held}]}
@@ -782,9 +815,9 @@ test('an approval of a Native wallet is not signed while another approval of it 
   const pending = async (entry, answers) => {
     const error = await refusal(() => ownerStepCheck(network, entry.step, {intent: entry.intent, owner: fixture.owner}, network_(entry, answers), now));
     assert.equal(error.code, 'wallet_mismatch', error.message);
-    assert.match(error.message, /^You signed another step of this wallet that can still reach the network .*Wait until that step is final, or until it lapses/);
+    assert.match(error.message, /^You signed another step of this wallet that can still reach the network .*Wait until that step is final/);
   };
-  approving(network, wallet, fund.step.hash, blockhash, signature);
+  approving(network, wallet, fund.step.hash, blockhash, signature, 5_000);
   // The refill is not on the network yet and its blockhash is valid; the network holds it, not finalized; its
   // blockhash lapsed at a bank that the node that read the signature has not reached.
   await pending(pause, {});
@@ -797,7 +830,7 @@ test('an approval of a Native wallet is not signed while another approval of it 
   assert.deepEqual(asked, []);
   // Once the refill is final, or can no longer land, the pause is signed, and the refill is forgotten.
   for (const answers of [{held: 'finalized'}, {valid: false}]) {
-    approving(network, wallet, fund.step.hash, blockhash, signature);
+    approving(network, wallet, fund.step.hash, blockhash, signature, 5_000);
     const seen = [];
     assert.equal(await ownerStepCheck(network, pause.step, {intent: pause.intent}, network_(pause, answers, seen), now), fixture.owner);
     assert.ok(seen.length > 0, JSON.stringify(answers));
@@ -806,6 +839,33 @@ test('an approval of a Native wallet is not signed while another approval of it 
     assert.deepEqual(again, [], 'the refill is forgotten');
   }
   // An approval of another wallet is no approval of this one.
-  approving(network, v.tokenAccount === wallet ? v.delegate : v.tokenAccount, fund.step.hash, blockhash, signature);
+  approving(network, v.tokenAccount === wallet ? v.delegate : v.tokenAccount, fund.step.hash, blockhash, signature, 5_000);
   assert.equal(await ownerStepCheck(network, pause.step, {intent: pause.intent}, network_(pause, {}), now), fixture.owner);
+});
+
+test('native_pause_waits_when_rpc_has_not_seen_refill_blockhash', async () => {
+  const fund = honest('native fund USDC'), pause = honest('native pause USDC');
+  const signature = readWire(Buffer.from(fund.signed, 'base64')).signatures[0];
+  const blockhash = stepMessage(fund.step).parsed.blockhash;
+  const read = (bankAt, statusAt) => async (url, init) => {
+    const {method} = JSON.parse(init.body);
+    if (method === 'getSignatureStatuses') return {ok: true, json: async () => ({result: {context: {slot: statusAt}, value: [null]}})};
+    if (method === 'isBlockhashValid') return {ok: true, json: async () => ({result: {context: {slot: bankAt}, value: false}})};
+    return ledger(pause.reads)(url, init);
+  };
+  const checkPause = send => ownerStepCheck(network, pause.step, {intent: pause.intent}, send, now);
+  approving(network, fund.intent.wallet, fund.step.hash, blockhash, signature, 5_000);
+  const error = await refusal(() => checkPause(read(4_999, 5_001)));
+  assert.equal(error.code, 'wallet_mismatch');
+  assert.match(error.message, /can still reach the network/);
+  assert.equal(await checkPause(read(5_200, 5_201)), fixture.owner);
+});
+
+test('a changed fixture step cannot also carry an unused signed key', () => {
+  const entry = fixture.cases.find(c => c.name === 'native close USDC: another destination');
+  const parsed = stepMessage(entry.step).parsed;
+  assert.ok(!parsed.keys.includes(v.agent));
+  const bytes = messageBytes({...parsed, keys: [...parsed.keys, v.agent], readonlyOthers: parsed.readonlyOthers + 1});
+  const step = {...entry.step, payload: base64(bytes), hash: messageHash(bytes)};
+  assert.throws(() => sameFrame({...entry, step}, honest(entry.of)), /account-key table/);
 });

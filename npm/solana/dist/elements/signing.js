@@ -5,6 +5,7 @@ import { APPROVE_POLICY } from '../native-wallet.js';
 import { approving, withApprovalPrompt } from '../approvals.js';
 import { OwnerStepRefused, approvalCheck, approvesDelegate, describe, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage } from '../owner-intent.js';
 import { reviewAnswer } from '../review-answer.js';
+import { blockhashValid } from '../rpc.js';
 import { signInAccount } from '../sign-in.js';
 import { remember } from '../signatures.js';
 import { base, emit, expiry, h } from './base.js';
@@ -239,6 +240,15 @@ export function ownerSignElement() {
                 // The step is compared with what the owner asked for before the wallet opens. The owner's account of that
                 // request signs: the wallet must hold it.
                 const owner = await ownerStepCheck(id, step, stated);
+                let validAt;
+                if (nativeApproval) {
+                    const bank = await blockhashValid(id, tx.parsed.blockhash).catch(() => {
+                        throw new OwnerStepRefused('The network could not check the blockhash of this step. Try again.', 'network_unavailable');
+                    });
+                    if (!bank.valid)
+                        throw new OwnerStepRefused('The finalized bank does not accept the blockhash of this step. Try again or prepare a fresh step.', 'wallet_mismatch');
+                    validAt = bank.at;
+                }
                 // The read of the network took time: the step is not signed past its expiry, and an element that its host
                 // removed or gave other data in between opens no wallet.
                 if (!open())
@@ -251,8 +261,8 @@ export function ownerSignElement() {
                 const signed = readWire(unbase64(signedPayload) ?? new Uint8Array());
                 if (signed) {
                     remember(step.hash, signed.signatures[0]);
-                    if (nativeApproval)
-                        approving(id, nativeApproval.wallet, step.hash, tx.parsed.blockhash, signed.signatures[0]);
+                    if (nativeApproval && validAt !== undefined)
+                        approving(id, nativeApproval.wallet, step.hash, tx.parsed.blockhash, signed.signatures[0], validAt);
                 }
                 return signedPayload;
             };

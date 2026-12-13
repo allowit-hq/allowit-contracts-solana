@@ -308,6 +308,8 @@ export declare function sendSetup(network: string, signedPayload: string, hash: 
  * match.
  */
 export declare function walletConfiguration(network: string, wallet: string, owner: string, agent: string, server: string, asset?: WalletAsset | null): Record<string, unknown>;
+/** The name of a wallet's installation: of its network and its address, so a second setup of the wallet names the same one. */
+export declare const nativePolicyInstance: (network: string, wallet: string) => string;
 /** Canonical text of a JSON value: object keys in code-unit order at every level. */
 export declare function canonical(value: unknown): string;
 /** What a policy approval message approves: the policy and its revision, the wallet, the source and the values. */

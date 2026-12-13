@@ -17,6 +17,11 @@ export declare function account(network: string, at: string, send?: Send): Promi
 export declare function deposit(network: string, length: number, send?: Send): Promise<bigint>;
 /** A blockhash of the finalized bank. */
 export declare function recentBlockhash(network: string, send?: Send): Promise<string>;
+/** A finalized blockhash and the slot of the bank that supplied it. */
+export declare function recentBlockhashContext(network: string, send?: Send): Promise<{
+    blockhash: string;
+    at: number;
+}>;
 /** What the node holds for a signature: nothing, or its slot, whether it is finalized and whether it failed. */
 export interface Status {
     slot: number;

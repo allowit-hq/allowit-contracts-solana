@@ -1,7 +1,7 @@
 import { base58, base64, concat, equal, hex, readU64, sha256, u32, u64, unbase64, utf8 } from './bytes.js';
 import { address, canSign, compile, instructionsOf, messageBytes, readMessage, readWire, verify, withSeed } from './message.js';
 import { assets, canonicalNetwork } from './networks.js';
-import { account, deposit, recentBlockhash, sendRaw, status } from './rpc.js';
+import { account, deposit, recentBlockhashContext, sendRaw, status } from './rpc.js';
 import { approving } from './approvals.js';
 import { remember } from './signatures.js';
 /** The action of the owner step that sets up the agent's wallet. */
@@ -332,7 +332,7 @@ export async function prepareSetup({ network, owner, agent, server, amount, asse
     const own = walletOf(roles);
     const tokenFound = await find(id, own.tokenAccount, TOKEN_ACCOUNT_LEN, data => isTokenAccount(data, held.mint, owner), 'wallet', send);
     const delegateFound = await find(id, own.delegate, MULTISIG_LEN, data => isDelegate(data, agent, server), 'delegate', send);
-    const blockhash = await recentBlockhash(id, send);
+    const { blockhash, at: validAt } = await recentBlockhashContext(id, send);
     const validUntil = Math.floor(now() / 1000) + SETUP_WINDOW_SECS;
     const message = messageBytes(setupMessage({ ...roles, allowance, decimals: held.decimals, token: tokenFound, delegate: delegateFound, tag: setupTag(agent, server, validUntil), blockhash }));
     const hash = messageHash(message);
@@ -348,7 +348,7 @@ export async function prepareSetup({ network, owner, agent, server, amount, asse
             remember(hash, signed.signatures[0]);
             // A setup approves the wallet's delegate: no other approval of the wallet is signed in this browser until it is
             // final or lapsed (`approvals.ts`).
-            approving(id, own.tokenAccount, hash, blockhash, signed.signatures[0]);
+            approving(id, own.tokenAccount, hash, blockhash, signed.signatures[0], validAt);
             return ownerSigned;
         },
     };
@@ -544,13 +544,13 @@ export function walletConfiguration(network, wallet, owner, agent, server, asset
     if (walletOf({ owner, mint: held.mint, agent, server }).tokenAccount !== wallet)
         throw new Error('The wallet is not the token account of these roles.');
     return {
-        network: id, policyInstance: hex(policyInstance(id, wallet)), wallet, owner, agent, server, route: 'native',
+        network: id, policyInstance: nativePolicyInstance(id, wallet), wallet, owner, agent, server, route: 'native',
         mint: held.mint, assetSymbol: held.symbol, decimals: held.decimals, policySource: '', sourceHash: hex(sha256(new Uint8Array())),
         moduleDigest: hex(new Uint8Array(32)), params: {}, maxFeeLamports: MAX_FEE_LAMPORTS,
     };
 }
 /** The name of a wallet's installation: of its network and its address, so a second setup of the wallet names the same one. */
-const policyInstance = (network, wallet) => sha256(concat(utf8('allowit-solana-installation-v1\0'), utf8(network), [0], address(wallet)));
+export const nativePolicyInstance = (network, wallet) => hex(sha256(concat(utf8('allowit-solana-installation-v1\0'), utf8(network), [0], address(wallet))));
 /** Canonical text of a JSON value: object keys in code-unit order at every level. */
 export function canonical(value) {
     if (Array.isArray(value))
@@ -592,10 +592,9 @@ export function policyApproval(message, network) {
     return { policyId, revision: revision, network: id, wallet, source, sourceHash, paramsHash, params, fields: value };
 }
 /**
- * The fields of an approval that the server derives for its own records: its digests of the source and the name of
- * its installation. A Native wallet enforces none of them.
+ * The source digests that the server derives for its own records.
  */
-const SERVER_FIELDS = new Set(['irHash', 'moduleDigest', 'policyInstance']);
+const SERVER_FIELDS = new Set(['irHash', 'moduleDigest']);
 /**
  * Whether a policy approval of `wallet` is exactly what the owner reviewed. Every field that the wallet signs is
  * checked. The policy and its revision come from the service. The source, rules, values and tier must be the reviewed
@@ -619,6 +618,7 @@ export function approvalHolds(approval, wallet, reviewed, installation) {
     const f = approval.fields;
     const expected = {
         policyId: approval.policyId, revision: approval.revision, network: approval.network, wallet, route: 'native', mint: held.mint,
+        policyInstance: nativePolicyInstance(approval.network, wallet),
         source: reviewed.source, sourceHash: hex(sha256(utf8(reviewed.source))), params: reviewed.params,
         paramsHash: hex(sha256(utf8(canonical(reviewed.params)))), rules: reviewed.rules === undefined ? f.rules : reviewed.rules,
         tier: null, language: f.language, agent: stated.agent, server: stated.server, maxFeeLamports: f.maxFeeLamports,
