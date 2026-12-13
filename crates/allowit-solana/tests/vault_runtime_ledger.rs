@@ -134,14 +134,21 @@ fn hold_values(chain: &Svm, vault: &Vault, config: &WalletConfig) {
     let mut data = vec![vault::CHECK_STATE_LAYOUT];
     data.extend_from_slice(vault.state().as_ref());
     // The slot of the vault's creation, as its state holds it: the check state is this vault's.
-    let created = chain
+    // Then the vault's version, at which the values were written.
+    let (created, version) = chain
         .0
         .lock()
         .unwrap()
         .svm
         .get_account(&vault.state())
-        .map_or([0; 8], |state| state.data[168..176].try_into().unwrap());
+        .map_or(([0; 8], [0; 4]), |state| {
+            (
+                state.data[168..176].try_into().unwrap(),
+                state.data[4..8].try_into().unwrap(),
+            )
+        });
     data.extend_from_slice(&created);
+    data.extend_from_slice(&version);
     data.extend_from_slice(&(values.len() as u16).to_le_bytes());
     data.extend_from_slice(&values);
     // No kept state yet: its length, then the form of no entries, in the policy's room.
@@ -3998,28 +4005,30 @@ fn a_rules_wallet_is_created_pays_refuses_and_closes() -> VaultFixture {
     // The code that the build gives such a source is its rules plan: the code hooks take it, and
     // upload nothing, also on a runtime with no sending account; another plan is refused.
     {
-        let built = allowit_solana::custom_build::plan_code(PLAN_SOURCE)
-            .unwrap()
+        use allowit_core::vendor::custom_build::CustomWalletBuild as _;
+        let built = allowit_solana::custom_build::CUSTOM_BUILD
+            .build(DEVNET, PLAN_SOURCE, std::path::Path::new("."))
             .unwrap();
+        assert_eq!(built.code_hash, f.config.module_digest);
         assert!(
             f.runtime
-                .check_buffer_upload(&f.config, &built)
+                .check_buffer_upload(&f.config, &built.code)
                 .unwrap()
                 .is_empty()
         );
         assert!(
             f.runtime
-                .prepare_code_within(&i, &built, 5_000, NOW)
+                .prepare_code_within(&i, &built.code, 5_000, NOW)
                 .unwrap()
                 .is_none()
         );
         assert!(
             f.runtime
-                .prepare_code_until(&i, &built, 5_000, f.validity())
+                .prepare_code_until(&i, &built.code, 5_000, f.validity())
                 .unwrap()
                 .is_none()
         );
-        let other = allowit_solana::custom_build::plan_code(&repeated_allowlist(2))
+        let other = allowit_solana::custom_build::plan_code(repeated_allowlist(2))
             .unwrap()
             .unwrap();
         for code in [other.as_slice(), b"not a plan"] {
