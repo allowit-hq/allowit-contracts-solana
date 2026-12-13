@@ -3871,6 +3871,96 @@ fn a_rules_wallet_of_the_earlier_vault_program_pays_refuses_and_closes() {
     assert_eq!(f.vault.program, vault::DEVNET_EARLIER_PROGRAM);
 }
 
+/// Run with `EARLIER_RULES_SO` pointing to the deployed rules program's earlier bytes.
+#[test]
+fn a_wallet_of_the_earlier_rules_deployment_still_pays_withdraws_and_closes() {
+    let Some(rules_file) = std::env::var_os("EARLIER_RULES_SO") else {
+        eprintln!("Set EARLIER_RULES_SO to exercise the earlier rules deployment");
+        return;
+    };
+    let vault_file = earlier_program().expect("the earlier rules program needs the earlier vault");
+    let code = std::fs::read(rules_file).unwrap();
+    let digest: [u8; 32] = Sha256::digest(&code).into();
+    assert_eq!(digest, vault::RULES_DEVNET_EARLIER_SHA256);
+    EARLIER.set(Some(vault_file));
+    SOURCE.set(PLAN_SOURCE);
+    let mut f = fixture_of(Tier::Custom, 0, false);
+    f.vault.rules = Some(vault::RULES_DEVNET_EARLIER);
+    f.config.module_digest = digest;
+    f.config.params = plan_params(AllowitValue::Int(3_000), &f.payee_owner);
+    let check = f.vault.check_program();
+    {
+        let mut ledger = f.chain.0.lock().unwrap();
+        ledger.svm.add_program(check, &code).unwrap();
+        ledger.programs.insert(
+            check,
+            Some(Program {
+                immutable: true,
+                digest,
+            }),
+        );
+    }
+    // Set up a wallet as it was created by the earlier deployment. Its write carried the
+    // creation slot followed by values, without a vault version.
+    let roles = f.config.roles().unwrap();
+    let policy = StoredPolicy {
+        check_program: check.to_bytes(),
+        ..f.config.stored_policy().unwrap()
+    };
+    let create = f
+        .vault
+        .initialize(WalletKind::Custom, &roles.agent, &roles.server, &policy)
+        .unwrap();
+    send(
+        &f.chain,
+        &[create, f.vault.open_owner_token_account()],
+        &f.owner,
+    );
+    mint_to_vault(&f.chain, &f.vault, &f.owner, 10 * TOKEN);
+    let values = f.config.check_values().unwrap();
+    let mut write = f.vault.set_check_values(f.state().created_slot, 0, &values);
+    write.data.drain(9..13);
+    let check_state = f.vault.check_state();
+    let rent = f
+        .chain
+        .deposit((vault::EARLIER_CHECK_STATE_HEAD + values.len() + 4) as u64)
+        .unwrap();
+    let fund = allowit_solana::loader::transfer(&roles.owner, &check_state, rent);
+    send(&f.chain, &[fund, write], &f.owner);
+    let stored = account_on_the_ledger(&f, &check_state).unwrap();
+    assert_eq!(stored.data[0], vault::EARLIER_CHECK_STATE_LAYOUT);
+
+    let installation = f.installed();
+    assert!(f.runtime.resources(&installation).unwrap().wallet_present);
+    let (_, payment) = f.signed(&installation, 1, TOKEN);
+    f.runtime.broadcast(&payment, NOW).unwrap();
+    assert_eq!(f.runtime.status(&payment).unwrap(), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), TOKEN);
+
+    let owner_token = vault::associated_token_account(&roles.owner, &roles.mint);
+    let withdrawal = f
+        .runtime
+        .prepare_owner(
+            &installation,
+            OwnerAction::Recover {
+                units: Some(i128::from(TOKEN)),
+                recipient: Some(owner_token.to_string()),
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(owner_step(&f, &withdrawal), Status::Confirmed);
+    assert_eq!(f.balance(&owner_token), TOKEN);
+
+    f.chain.0.lock().unwrap().svm.warp_to_slot(510);
+    let close = f.runtime.prepare_close(&installation, 10_000, NOW).unwrap();
+    assert_eq!(owner_step(&f, &close), Status::Confirmed);
+    assert_eq!(f.balance(&owner_token), 9 * TOKEN);
+    assert!(f.runtime.wallet_closed(&installation, 0).unwrap().is_some());
+    assert!(account_on_the_ledger(&f, &check_state).is_none());
+}
+
 /// The shared rules program takes no vault state of a program that its code does not name: a
 /// Custom vault of the vault program's code at another address, which pins the rules program,
 /// gets no values, and the rail names no such wallet.
