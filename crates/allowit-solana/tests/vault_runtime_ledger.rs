@@ -4706,6 +4706,7 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
             pay_to: f.payee_owner,
             units: PRICE,
             challenge_id: "northwind.0.1800000000.a1b2c3",
+            issued_at: NOW,
             facilitator: Some(address(&signer(40))),
             settled: true,
             timeout: 600,

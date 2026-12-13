@@ -63,17 +63,20 @@ its deadline. A Native purchase adds a Lighthouse assertion on the Clock sysvar.
 the deadline with its vault. A transaction at or past the deadline fails even when the blockhash is valid.
 
 An `exact` request also names the facilitator's key, the purchase memo and the seller's settlement time. The
-server signs on the newest finalized blockhash. The agent requires at least 75 seconds, the estimated life of a
-fresh blockhash at 500 ms per block, even when the server reports fewer blocks left. The outcome is `submitted`
+offer's local context uses a digest of the accepted terms as its challenge ID. Server accounting uses the
+seller's original ID when present, and the proof carries the original requirement. The rail selects the
+first live Devnet `exact` requirement that allows at least 75 seconds, the
+estimated life of a fresh blockhash at 500 ms per block. The server signs on the newest finalized blockhash.
+The agent requires the same minimum even when the server reports fewer blocks left. The outcome is `submitted`
 with the authorization. The server then reads the wallet's history for the transaction that carried
 the authorization: its receipt settles the operation, and the facilitator paid its fee. Past the blockhash's last
 valid height, by the bank that its history read is of, with no such transaction, the authorization failed and moved
 nothing. A receipt of an authorization holds the facilitator's signature of its message and, in the other places,
 the agent's and the server's signatures. A client reads a named carrier by signature. A status read may also
 search the wallet's finalized history, starting at the block that issued the signed blockhash. The RPC must
-verify the hash at that block before using its slot as a cutoff. This also works for journals without a signing
-time. A failed or missing transaction lookup leaves the search incomplete, and the rail still checks the other
-listed signatures for a carrier. An incomplete search proves no lapse. A fresh authorization goes to the seller
+verify the hash at that block before using its slot as a cutoff. For a lapse, the endpoint must retain history
+through that slot. The rail checks the signatures already listed if a later page or an individual transaction
+lookup fails. An incomplete search proves no lapse. A fresh authorization goes to the seller
 after a blockhash read, without searching history.
 
 The client independently checks that a finalized bank no longer accepts the hash and is later than a bank that

@@ -34,6 +34,8 @@ const _: () = assert!(
 );
 /// The most bytes of a program's data account that the rail reads to hash its code.
 const MAX_PROGRAM_BYTES: usize = 400_000;
+/// The maximum wire size of a version 1 transaction, before base64 encoding.
+const MAX_V1_TRANSACTION_BYTES: usize = 4_096;
 const _: () = assert!(
     loader::MAX_CODE_LEN as usize + loader::PROGRAM_DATA_HEAD <= MAX_PROGRAM_BYTES,
     "the rail reads every program that it deploys"
@@ -144,7 +146,7 @@ impl Rpc {
             let block = self.call(
                 "getBlock",
                 json!([at, {"commitment":"finalized","transactionDetails":"none",
-                    "rewards":false,"maxSupportedTransactionVersion":0}]),
+                    "rewards":false,"maxSupportedTransactionVersion":1}]),
             )?;
             let Some(found) = block["blockHeight"].as_u64() else {
                 return Ok(None);
@@ -442,16 +444,26 @@ impl Receipts for Rpc {
         let reply = self.call(
             "getTransaction",
             json!([bs58::encode(signature).into_string(), {"encoding":"base64",
-                "commitment":"finalized","maxSupportedTransactionVersion":0}]),
+                "commitment":"finalized","maxSupportedTransactionVersion":1}]),
         )?;
         if reply.is_null() {
             return Ok(None);
         }
         let meta = reply["meta"].as_object().ok_or_else(bad)?;
+        let max_wire = if reply["version"] == 1 {
+            MAX_V1_TRANSACTION_BYTES
+        } else {
+            crate::native::MAX_TRANSACTION_BYTES
+        };
         let wire = reply["transaction"][0]
             .as_str()
-            .filter(|text| text.len() <= 1_644 && reply["transaction"][1] == "base64")
+            .filter(|text| {
+                text.len() <= max_wire.div_ceil(3) * 4 && reply["transaction"][1] == "base64"
+            })
             .and_then(|text| STANDARD.decode(text).ok())
+            .filter(|bytes| {
+                bytes.len() <= max_wire && (bytes.first() == Some(&0x81)) == (reply["version"] == 1)
+            })
             .ok_or_else(bad)?;
         Ok(Some(Finalized {
             wire,
@@ -523,7 +535,7 @@ impl Chain for Rpc {
             .call(
                 "getBlock",
                 json!([slot, {"commitment":"finalized","transactionDetails":"none",
-                    "rewards":false,"maxSupportedTransactionVersion":0}]),
+                    "rewards":false,"maxSupportedTransactionVersion":1}]),
             )
             .map_err(uncertain)?;
         let height = block["blockHeight"]
@@ -534,9 +546,10 @@ impl Chain for Rpc {
 
     /// Pages of `getSignaturesForAddress`, newest first, from a node that has finalized the slot
     /// of the bank read just before, which is at `min_slot` or past it. That bank is the one
-    /// that the history states. The read ends at the first row older than `start`, or at a
-    /// short page: the history is complete. After `HISTORY_PAGES` full pages it ends with the
-    /// rows read so far, and the history is not complete.
+    /// that the history states. The scan ends at the first row older than `start`, or at a
+    /// short page. For a blockhash, this establishes completeness only if the endpoint
+    /// retained the ledger back to the issuing slot. A failed continuation or a page limit
+    /// leaves the history incomplete and preserves the signatures already read.
     ///
     /// A page after the first may come from another node, which may order the rows of one slot
     /// otherwise: a cursor in that slot could pass over a row that the first node listed after
@@ -570,74 +583,95 @@ impl Chain for Rpc {
         let mut found: Vec<[u8; 64]> = Vec::new();
         let mut listed = std::collections::HashSet::new();
         let mut before: Option<(String, u64)> = None;
-        let mut floor = None;
-        let mut looked_up_floor = false;
-        for _ in 0..HISTORY_PAGES {
-            let mut config =
-                json!({"limit":HISTORY_PAGE,"commitment":"finalized","minContextSlot":slot});
-            if let Some((cursor, _)) = &before {
-                config["before"] = json!(cursor);
-            }
-            let reply = self.call(
-                "getSignaturesForAddress",
-                json!([address.to_string(), config]),
-            )?;
-            let rows = reply.as_array().ok_or_else(bad)?;
-            // The rows of the page with their slots: newest first, and none newer than the
-            // cursor's slot.
-            let mut page: Vec<(String, u64)> = Vec::with_capacity(rows.len());
-            let mut newest = before.as_ref().map_or(u64::MAX, |(_, at)| *at);
-            for row in rows {
-                let text = row["signature"].as_str().ok_or_else(bad)?;
-                let at = row["slot"].as_u64().ok_or_else(bad)?;
-                if at > newest {
-                    return Err(bad());
+        let floor = std::cell::OnceCell::new();
+        let issuing_slot = |hash, issued_at| {
+            *floor.get_or_init(|| {
+                self.blockhash_slot(hash, issued_at, (slot, height))
+                    .ok()
+                    .flatten()
+            })
+        };
+        let scanned = (|| -> Result<bool> {
+            for _ in 0..HISTORY_PAGES {
+                let mut config =
+                    json!({"limit":HISTORY_PAGE,"commitment":"finalized","minContextSlot":slot});
+                if let Some((cursor, _)) = &before {
+                    config["before"] = json!(cursor);
                 }
-                newest = at;
-                let older = match start {
-                    HistoryStart::Time(since) => {
-                        row["blockTime"].as_u64().is_some_and(|time| time < since)
-                    }
-                    HistoryStart::Blockhash {
-                        hash,
-                        height: issued_at,
-                    } => {
-                        // Rows at or above this slot cannot predate the issuing block.
-                        if !looked_up_floor
-                            && at < issued_at.saturating_add(slot.saturating_sub(height))
-                        {
-                            floor = self
-                                .blockhash_slot(hash, issued_at, (slot, height))
-                                .ok()
-                                .flatten();
-                            looked_up_floor = true;
-                        }
-                        floor.is_some_and(|floor| at < floor)
-                    }
-                };
-                if older {
-                    return Ok(history(found, true));
-                }
-                let signature: [u8; 64] = Some(text)
-                    .filter(|text| text.len() <= 88)
-                    .and_then(|text| bs58::decode(text).into_vec().ok())
-                    .and_then(|bytes| bytes.try_into().ok())
+                let reply = self.call(
+                    "getSignaturesForAddress",
+                    json!([address.to_string(), config]),
+                )?;
+                let rows = reply
+                    .as_array()
+                    .filter(|rows| rows.len() <= HISTORY_PAGE)
                     .ok_or_else(bad)?;
-                if listed.insert(signature) {
-                    found.push(signature);
+                // The rows of the page with their slots: newest first, and none newer than the
+                // cursor's slot.
+                let mut page: Vec<(String, u64)> = Vec::with_capacity(rows.len());
+                let mut newest = before.as_ref().map_or(u64::MAX, |(_, at)| *at);
+                for row in rows {
+                    let text = row["signature"].as_str().ok_or_else(bad)?;
+                    let at = row["slot"].as_u64().ok_or_else(bad)?;
+                    if at > newest {
+                        return Err(bad());
+                    }
+                    newest = at;
+                    let older = match start {
+                        HistoryStart::Time(since) => {
+                            row["blockTime"].as_u64().is_some_and(|time| time < since)
+                        }
+                        HistoryStart::Blockhash {
+                            hash,
+                            height: issued_at,
+                        } => {
+                            // Rows at or above this slot cannot predate the issuing block.
+                            at < issued_at.saturating_add(slot.saturating_sub(height))
+                                && issuing_slot(hash, issued_at).is_some_and(|floor| at < floor)
+                        }
+                    };
+                    if older {
+                        return Ok(true);
+                    }
+                    let signature: [u8; 64] = Some(text)
+                        .filter(|text| text.len() <= 88)
+                        .and_then(|text| bs58::decode(text).into_vec().ok())
+                        .and_then(|bytes| bytes.try_into().ok())
+                        .ok_or_else(bad)?;
+                    if listed.insert(signature) {
+                        found.push(signature);
+                    }
+                    page.push((text.into(), at));
                 }
-                page.push((text.into(), at));
+                if rows.len() < HISTORY_PAGE {
+                    return Ok(true);
+                }
+                let oldest = page.last().map_or(0, |(_, at)| *at);
+                let Some(cursor) = page.iter().rev().find(|(_, at)| *at > oldest).cloned() else {
+                    return Ok(false);
+                };
+                before = Some(cursor);
             }
-            if rows.len() < HISTORY_PAGE {
-                return Ok(history(found, true));
-            }
-            let oldest = page.last().map_or(0, |(_, at)| *at);
-            let Some(cursor) = page.iter().rev().find(|(_, at)| *at > oldest).cloned() else {
-                return Ok(history(found, false));
-            };
-            before = Some(cursor);
-        }
-        Ok(history(found, false))
+            Ok(false)
+        })();
+        let complete = match scanned {
+            Err(error) if before.is_none() => return Err(error),
+            Ok(true) => match start {
+                HistoryStart::Time(_) => true,
+                HistoryStart::Blockhash { hash, height } => self
+                    .call("minimumLedgerSlot", json!([]))
+                    .ok()
+                    .and_then(|retained| retained.as_u64())
+                    .is_some_and(|retained| {
+                        // A zero floor retains the whole ledger. Otherwise confirm the issuing
+                        // slot by hash. The retention boundary itself may be a partial slot.
+                        retained == 0
+                            || issuing_slot(hash, height).is_some_and(|issued| retained < issued)
+                    }),
+            },
+            _ => false,
+        };
+        Ok(history(found, complete))
     }
 
     /// `isBlockhashValid` at the finalized bank of a node at `min_slot` or past it, and the
@@ -1209,6 +1243,7 @@ mod tests {
                     "getBlock",
                     json!({"blockHeight":170,"blockhash":reported.to_string()}),
                 ),
+                ("minimumLedgerSlot", json!(190)),
             ]);
             let read = ledger
                 .history(&address, HistoryStart::Blockhash { hash, height: 170 }, 330)
@@ -1217,7 +1252,7 @@ mod tests {
             assert_eq!(asked[2].1[0], 200);
             assert_eq!(asked[2].1[2]["minContextSlot"], 330);
             assert_eq!(asked[3].1[0], 200);
-            assert!(read.complete);
+            assert_eq!(read.complete, authentic);
             if authentic {
                 assert_eq!(read.signatures, [[1; 64]]);
             } else {

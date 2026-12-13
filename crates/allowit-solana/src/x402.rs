@@ -24,9 +24,8 @@
 //! signature of the settled transaction and the seller's challenge id.
 //!
 //! An operation gets only the context of its challenge ([`Challenge::context`]), which does not
-//! name the facilitator or the end of the offer. The payment of an `exact` offer names the
-//! facilitator as fee payer, and no payment is signed that could settle after the offer ends,
-//! so the hook keeps the challenges that this process read ([`remembered`]).
+//! carry all the terms. The context of an `exact` offer carries a digest of its terms as its
+//! id, and the hook keeps the full challenges that this process read ([`remembered`]).
 //!
 //! A payment names its purchase and expires at a block height. Its memo binds the challenge and
 //! the request ID of the operation that pays it, which a retry of the operation keeps: two
@@ -395,7 +394,7 @@ fn requirement(resource: &str, document: &Value, accepted: &Value) -> Result<Opt
             "The seller's payment challenge names an account of the payment as the fee payer.",
         ));
     }
-    let id = named_id(extra)?;
+    named_id(extra)?;
     let expires_at = named_expiry(extra)?;
     // The seller's bound on the time from the payment to its settlement: the payment's blockhash
     // expires within it (see the module documentation).
@@ -405,8 +404,11 @@ fn requirement(resource: &str, document: &Value, accepted: &Value) -> Result<Opt
         terms["resource"] = document["resource"].clone();
     }
     presentable(&terms)?;
+    let mut encoded = Vec::new();
+    canonical(&terms, &mut encoded)?;
+    let id = format!("{EXACT_CONTEXT_PREFIX}{}", digest(&[b"offer", &encoded]));
     Ok(Some(Challenge {
-        id,
+        id: Some(id),
         resource: resource.to_owned(),
         network: DEVNET.to_owned(),
         scheme: SCHEME.to_owned(),
@@ -517,9 +519,12 @@ fn settled_requirement(resource: &str, accepted: &Value) -> Result<Option<Challe
 
 /// The seller's challenge for `resource` on `network`. An offer that takes the proof of a
 /// settled transfer on Solana Devnet comes first: a wallet of every kind pays it. Without one,
-/// the first `exact` requirement of Solana Devnet that this rail can pay.
+/// the first `exact` requirement of Solana Devnet that this rail can pay. Keep the selected
+/// offer for the operation that pays it.
 pub fn challenge(network: &str, resource: &str, reply: &SellerReply<'_>) -> Result<Challenge> {
-    challenge_at(network, resource, reply, unix_now()?)
+    let read = challenge_at(network, resource, reply, unix_now()?)?;
+    remember(&read);
+    Ok(read)
 }
 
 /// The Unix time now, in seconds.
@@ -563,7 +568,17 @@ fn challenge_at(
         other => other,
     };
     let exact = offer(reply, CHALLENGE_HEADER, 2, now, &|document, accepted| {
-        requirement(resource, document, accepted)
+        let candidate = requirement(resource, document, accepted)?;
+        if candidate
+            .as_ref()
+            .and_then(|challenge| challenge.settle_within)
+            .is_some_and(|seconds| seconds < MIN_SETTLE_WITHIN)
+        {
+            return Err(unsupported(format!(
+                "A seller's facilitator is paid only when the seller allows at least {MIN_SETTLE_WITHIN} seconds, the whole life of a blockhash."
+            )));
+        }
+        Ok(candidate)
     })?;
     match (exact, settled) {
         (Some(challenge), _) => Ok(challenge),
@@ -635,12 +650,22 @@ fn reread(challenge: &Challenge) -> Result<()> {
         Some(1) => settled_requirement(&challenge.resource, accepted)?,
         _ => None,
     };
-    if read.as_ref() != Some(challenge) {
-        return Err(Error::usage(
-            "The payment challenge is not what its terms say.",
-        ));
+    if let Some(mut read) = read {
+        if &read == challenge {
+            return Ok(());
+        }
+        if read.settled_by == SettledBy::Seller {
+            // Older records used the seller's optional id. Their signed purchase memo and
+            // receipt still bind that context to the full terms.
+            read.id = named_id(&accepted["extra"])?;
+            if &read == challenge {
+                return Ok(());
+            }
+        }
     }
-    Ok(())
+    Err(Error::usage(
+        "The payment challenge is not what its terms say.",
+    ))
 }
 
 fn terms(challenge: &Challenge) -> Result<Terms> {
@@ -958,6 +983,38 @@ pub fn facilitated(challenge: &Challenge, request_id: &str) -> Result<(Address, 
 
 /// The most challenges that the hook keeps whole.
 const MAX_REMEMBERED: usize = 64;
+const EXACT_CONTEXT_PREFIX: &str = "exact:";
+
+/// A new exact purchase looks up the offer named by its local context. Older contexts
+/// carried only the seller's id and cannot use this lookup.
+pub(crate) fn exact_offer(
+    context: &allowit_core::vendor::paid_service::PaidService,
+) -> Result<Option<Challenge>> {
+    if context.settled_by != SettledBy::Seller
+        || !context.challenge_id.as_deref().is_some_and(|id| {
+            id.strip_prefix(EXACT_CONTEXT_PREFIX).is_some_and(|digest| {
+                digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        })
+    {
+        return Ok(None);
+    }
+    let challenge = remembered(context)?.ok_or_else(|| {
+        Error::usage(
+            "The seller's exact offer is no longer at hand. Read the seller's offer again.",
+        )
+    })?;
+    Ok(Some(challenge))
+}
+
+/// The server deduplicates purchases by the seller's own challenge id, when present.
+pub(crate) fn server_context(
+    challenge: &Challenge,
+) -> Result<allowit_core::vendor::paid_service::PaidService> {
+    let mut server = challenge.context();
+    server.challenge_id = named_id(&challenge.terms["accepted"]["extra"])?;
+    Ok(server)
+}
 
 /// The newest challenge for a context, with any ambiguity seen while it is cached.
 struct Remembered {
@@ -1007,9 +1064,9 @@ fn keep(memory: &mut Vec<Remembered>, challenge: &Challenge) {
 /// challenge, or whose memory of it gave way to 64 later ones: the payment of such a context
 /// needs the request that the journal retains for it.
 ///
-/// Two offers with one context can differ. While the context is cached, a seller-settled
-/// offer is refused if its terms changed. For payer settlement the earliest cached end
-/// applies. The journal binds a request to its original offer across cache eviction.
+/// An exact offer's context binds its terms. For payer settlement the earliest cached end
+/// applies when offers share a context. The journal binds a request to its original offer
+/// across cache eviction.
 pub fn remembered(
     context: &allowit_core::vendor::paid_service::PaidService,
 ) -> Result<Option<Challenge>> {
@@ -1242,10 +1299,20 @@ fn read_u64(bytes: &[u8]) -> u64 {
 /// the requirement that the seller accepted: a legacy message of the compute-unit limit, the
 /// compute-unit price, one `TransferChecked` of exactly the required amount of the required mint
 /// to the recipient's associated token account, an optional check that the recipient owns that
-/// account ([`crate::native::owner_guard`]), and an optional UTF-8 memo; the fee payer is the
+/// account ([`crate::native::owner_guard`]), an optional Clock assertion of the requirement's
+/// deadline, and an optional UTF-8 memo; the fee payer is the
 /// one that the requirement names and appears in no instruction; every other required signature
 /// is present and valid; the network fee is at most `max_fee` lamports.
 pub fn check_payment(wire: &[u8], accepted: &Value, max_fee: u64) -> Result<PaymentCheck> {
+    check_payment_wire(wire, accepted, max_fee, false)
+}
+
+fn check_payment_wire(
+    wire: &[u8],
+    accepted: &Value,
+    max_fee: u64,
+    enforce_deadline: bool,
+) -> Result<PaymentCheck> {
     if accepted["scheme"] != SCHEME || accepted["network"] != DEVNET {
         return Err(unsupported(
             "The payment is not an exact payment on Solana Devnet.",
@@ -1393,6 +1460,9 @@ pub fn check_payment(wire: &[u8], accepted: &Value, max_fee: u64) -> Result<Paym
         }
     }
     let deadline = named_expiry(&accepted["extra"])?;
+    if enforce_deadline && deadline.is_some() && expiry_guard.is_none() {
+        return Err(invalid("it omits the requirement's deadline assertion"));
+    }
     if let Some(guard) = expiry_guard {
         let expected = crate::native::seller_expiry_guard(
             deadline.ok_or_else(|| invalid("its deadline is not in the requirement"))?,
@@ -1546,12 +1616,13 @@ pub fn proof(challenge: &Challenge, receipt: &Value) -> Result<Proof> {
         .then(|| STANDARD.decode(transaction).ok())
         .flatten()
         .ok_or_else(|| Error::config("The payment receipt holds no signed payment."))?;
-    let checked = check_payment(&bytes, &challenge.terms["accepted"], MAX_FEE).map_err(|e| {
-        Error::config(format!(
-            "The payment receipt holds no signed payment of this challenge: {}",
-            e.message
-        ))
-    })?;
+    let checked =
+        check_payment_wire(&bytes, &challenge.terms["accepted"], MAX_FEE, true).map_err(|e| {
+            Error::config(format!(
+                "The payment receipt holds no signed payment of this challenge: {}",
+                e.message
+            ))
+        })?;
     if checked.memo != Some(purchase_memo(challenge, request_id)?) {
         return Err(Error::config(
             "The payment receipt holds a payment of another purchase.",
@@ -1675,9 +1746,7 @@ impl PaidServiceProvider for PaidService {
         resource: &str,
         reply: &SellerReply<'_>,
     ) -> Result<Challenge> {
-        let challenge = challenge(network, resource, reply)?;
-        remember(&challenge);
-        Ok(challenge)
+        challenge(network, resource, reply)
     }
     fn proof(&self, challenge: &Challenge, receipt: &Value) -> Result<Proof> {
         proof(challenge, receipt)
@@ -1708,7 +1777,7 @@ mod tests {
             "amount": "2500000",
             "asset": USDC_DEVNET,
             "payTo": key(20),
-            "maxTimeoutSeconds": 60,
+            "maxTimeoutSeconds": 75,
             "extra": {"feePayer": key(21)},
         })
     }
@@ -1721,7 +1790,7 @@ mod tests {
     }
     fn parse_challenge(document: &Value) -> Result<Challenge> {
         let (headers, body) = reply_of(document);
-        challenge(
+        challenge_at(
             DEVNET,
             RESOURCE,
             &SellerReply {
@@ -1729,6 +1798,7 @@ mod tests {
                 headers: &headers,
                 body: &body,
             },
+            unix_now()?,
         )
     }
     fn document(accepts: Vec<Value>) -> Value {
@@ -1745,7 +1815,7 @@ mod tests {
     }
     const REQUEST: &str = "pay-0001";
     type Restore = fn(&mut Challenge);
-    /// A blockhash with 120 blocks to go: what a seller's 60 seconds admit.
+    /// A blockhash with 120 blocks to go.
     fn recent() -> Recent {
         Recent {
             blockhash: Hash::default(),
@@ -1788,18 +1858,99 @@ mod tests {
         assert_eq!(c.amount.units, "2500000");
         assert_eq!(c.amount.asset.decimals, 6);
         assert_eq!(c.settled_by, SettledBy::Seller);
-        assert_eq!(c.settle_within, Some(60));
+        assert_eq!(c.settle_within, Some(75));
         assert_eq!(c.terms["accepted"], accepted());
         // A null challenge id is absent: the seller's nonce names the challenge.
         let mut a = accepted();
         a["extra"]["challengeId"] = json!(null);
         a["extra"]["nonce"] = json!("n-7");
-        let c = parse_challenge(&document(vec![a])).unwrap();
-        assert_eq!(c.id.as_deref(), Some("n-7"));
+        let with_nonce = parse_challenge(&document(vec![a])).unwrap();
+        assert_eq!(with_nonce.terms["accepted"]["extra"]["nonce"], "n-7");
+        assert_ne!(with_nonce.context(), c.context());
         let mut a = accepted();
         a["maxTimeoutSeconds"] = json!(null);
-        let c = parse_challenge(&document(vec![a])).unwrap();
-        assert_eq!(c.settle_within, Some(DEFAULT_SETTLE_WITHIN));
+        assert_eq!(settle_within(&a).unwrap(), DEFAULT_SETTLE_WITHIN);
+        assert!(parse_challenge(&document(vec![a])).is_err());
+    }
+
+    #[test]
+    fn exact_selection_skips_a_requirement_below_seventy_five_seconds() {
+        let mut short = accepted();
+        short["maxTimeoutSeconds"] = json!(74);
+        let mut payable = accepted();
+        payable["maxTimeoutSeconds"] = json!(75);
+        let offer = parse_challenge(&document(vec![short, payable.clone()])).unwrap();
+        assert_eq!(offer.terms["accepted"], payable);
+    }
+
+    #[test]
+    fn a_dated_exact_offer_requires_a_clock_assertion() {
+        let mut dated = accepted();
+        dated["maxTimeoutSeconds"] = json!(75);
+        dated["extra"]["expiresAt"] = json!(4_000_000_000u64);
+        let c = parse_challenge(&document(vec![dated])).unwrap();
+        let memo = purchase_memo(&c, REQUEST).unwrap();
+        let t = terms(&c).unwrap();
+        let p = transfer(
+            &wallet(),
+            &t.pay_to,
+            t.units,
+            t.decimals,
+            &Facilitated {
+                fee_payer: t.fee_payer,
+                memo: &memo,
+                budget: Budget::PAYMENT,
+            },
+            recent().blockhash,
+        )
+        .unwrap();
+        let unguarded = p
+            .wire(&[p.sign(&signer(2)).unwrap(), p.sign(&signer(3)).unwrap()])
+            .unwrap();
+        assert!(
+            proof(&c, &receipt(&c, &unguarded))
+                .unwrap_err()
+                .message
+                .contains("deadline")
+        );
+        assert!(proof(&c, &receipt(&c, &signed(&c))).is_ok());
+    }
+
+    #[test]
+    fn an_evicted_exact_offer_cannot_bind_a_replacement_facilitator() {
+        let first = accepted();
+        let mut second = first.clone();
+        second["extra"]["feePayer"] = json!(key(22));
+        let read = |offer| parse_challenge(&document(vec![offer])).unwrap();
+        let original = read(first.clone());
+        let mut memory = Vec::new();
+        keep(&mut memory, &original);
+        for n in 0..MAX_REMEMBERED {
+            let mut other = first.clone();
+            other["extra"]["challengeId"] = json!(format!("offer-{n}"));
+            keep(&mut memory, &read(other));
+        }
+        let replacement = read(second);
+        keep(&mut memory, &replacement);
+        assert!(
+            !memory.iter().any(|seen| seen.context == original.context()),
+            "the lookup used before signing must refuse the evicted offer"
+        );
+        assert!(
+            memory
+                .iter()
+                .any(|seen| seen.context == replacement.context())
+        );
+    }
+
+    #[test]
+    fn a_restored_exact_challenge_can_still_present_a_legacy_receipt() {
+        let mut a = accepted();
+        a["extra"]["challengeId"] = json!("order-9");
+        let mut old = parse_challenge(&document(vec![a])).unwrap();
+        old.id = Some("order-9".into());
+        let wire = signed(&old);
+        assert!(proof(&old, &receipt(&old, &wire)).is_ok());
     }
 
     #[test]
@@ -2119,10 +2270,18 @@ mod tests {
             last_valid_block_height: block_height + remaining,
             block_height,
         };
-        // 60 seconds admit 120 blocks of 500 ms: a fresh blockhash's 150 blocks are too many.
+        // 75 seconds cover the 150 blocks of a fresh blockhash.
         let p = payment(&w, &c, REQUEST, Budget::PAYMENT, at(120, 1_000)).unwrap();
         assert_eq!(p.expires_height, 1_120);
-        let refused = payment(&w, &c, REQUEST, Budget::PAYMENT, at(150, 1_000)).unwrap_err();
+        assert!(payment(&w, &c, REQUEST, Budget::PAYMENT, at(150, 1_000)).is_ok());
+        // Older offers may have allowed less, since the proof checker also handles payments
+        // authorized with an older blockhash.
+        let mut a = accepted();
+        a["maxTimeoutSeconds"] = json!(60);
+        let short = requirement(RESOURCE, &document(vec![a.clone()]), &a)
+            .unwrap()
+            .unwrap();
+        let refused = payment(&w, &short, REQUEST, Budget::PAYMENT, at(150, 1_000)).unwrap_err();
         assert!(
             refused.message.contains("older blockhash"),
             "{}",
@@ -2138,7 +2297,9 @@ mod tests {
         assert!(payment(&w, &c, REQUEST, Budget::PAYMENT, expired).is_err());
         let mut a = accepted();
         a["maxTimeoutSeconds"] = json!(10);
-        let short = parse_challenge(&document(vec![a])).unwrap();
+        let short = requirement(RESOURCE, &document(vec![a.clone()]), &a)
+            .unwrap()
+            .unwrap();
         assert!(payment(&w, &short, REQUEST, Budget::PAYMENT, at(20, 1_000)).is_ok());
         assert!(payment(&w, &short, REQUEST, Budget::PAYMENT, at(21, 1_000)).is_err());
         // A budget whose fee a proof would refuse is never signed.
@@ -2515,7 +2676,7 @@ mod tests {
         }
         // The recorded block heights must bound the blockhash within the seller's time.
         for (key, value) in [
-            ("lastValidBlockHeight", json!(1_150)),
+            ("lastValidBlockHeight", json!(1_151)),
             ("lastValidBlockHeight", json!(null)),
             ("blockHeight", json!(1_121)),
         ] {
@@ -2787,7 +2948,7 @@ mod tests {
         let (fee_payer, memo, within) = facilitated(&c, REQUEST).unwrap();
         assert_eq!(fee_payer.to_string(), key(21));
         assert_eq!(memo, purchase_memo(&c, REQUEST).unwrap());
-        assert_eq!(within, 60);
+        assert_eq!(within, MIN_SETTLE_WITHIN);
         let from_challenge = payment(&wallet(), &c, REQUEST, Budget::PAYMENT, recent())
             .unwrap()
             .prepared;
@@ -2823,15 +2984,14 @@ mod tests {
                 },
             )
             .unwrap();
-        // Two offers with one context that the seller settles: the payment of the one is no
-        // payment of the other, and the context does not say which one is paid.
-        assert_eq!(again.context(), c.context());
-        assert!(
-            remembered(&c.context())
-                .unwrap_err()
-                .message
-                .contains("more than one offer")
-        );
+        // Each context still selects the terms that were read, and the server treats both
+        // offers as id-less purchases.
+        assert_ne!(again.context(), c.context());
+        assert_eq!(remembered(&c.context()).unwrap(), Some(c.clone()));
+        assert_eq!(remembered(&again.context()).unwrap(), Some(again.clone()));
+        for offer in [c, again] {
+            assert_eq!(server_context(&offer).unwrap().challenge_id, None);
+        }
     }
 
     #[test]
@@ -2876,8 +3036,7 @@ mod tests {
                 "{at}"
             );
         }
-        // An offer of a seller that settles, read again with another facilitator, is refused,
-        // also once the first one ended.
+        // The two exact contexts keep their own terms and deadlines.
         let exact = |resource: &str, seed: u8, expires_at: u64| {
             let mut accepted = accepted();
             accepted["extra"]["feePayer"] = json!(key(seed));
@@ -2895,16 +3054,21 @@ mod tests {
         let rotating = "https://seller.example/rotating-memory";
         let first = exact(rotating, 21, 1_500);
         let second = exact(rotating, 22, 3_000);
-        assert_eq!(first.context(), second.context());
-        for at in [1_000, 2_000] {
-            assert!(
-                remembered_at(&first.context(), at)
-                    .unwrap_err()
-                    .message
-                    .contains("more than one offer"),
-                "{at}"
-            );
-        }
+        assert_ne!(first.context(), second.context());
+        assert_eq!(
+            remembered_at(&first.context(), 1_000).unwrap(),
+            Some(first.clone())
+        );
+        assert!(
+            remembered_at(&first.context(), 2_000)
+                .unwrap_err()
+                .message
+                .contains("expired")
+        );
+        assert_eq!(
+            remembered_at(&second.context(), 2_000).unwrap(),
+            Some(second)
+        );
     }
 
     #[test]

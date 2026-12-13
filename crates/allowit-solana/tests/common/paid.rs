@@ -34,6 +34,8 @@ pub struct Seller {
     pub pay_to: Address,
     pub units: u64,
     pub challenge_id: &'static str,
+    /// The seller's Unix time when it issued this challenge.
+    pub issued_at: u64,
     /// The key of the seller's facilitator, when the seller offers x402 `exact`.
     pub facilitator: Option<Address>,
     /// Whether the seller also takes the proof of a settled transfer.
@@ -105,9 +107,9 @@ impl Seller {
         )
     }
     /// The seller's check of the proof of a settled transfer, as the project's test sellers
-    /// make it: the header names the challenge and a finalized transaction that succeeded and
-    /// credited at least the asked amount of the mint to the token accounts that the pay-to
-    /// address owns.
+    /// make it: the header names the challenge and a finalized transaction of that purchase.
+    /// The transaction has a block time, succeeded, and credited at least the asked amount of
+    /// the mint to the token accounts that the pay-to address owns.
     pub fn takes_settled(&self, chain: &Svm, proof: &Proof) -> std::result::Result<(), String> {
         if proof.header != "X-PAYMENT" {
             return Err(format!("header {}", proof.header));
@@ -136,6 +138,12 @@ impl Seller {
         };
         if finalized.failed {
             return Err("transaction failed".into());
+        }
+        let block_time = finalized
+            .block_time
+            .ok_or("transaction has no block time")?;
+        if block_time < self.issued_at.saturating_sub(5) {
+            return Err("transaction is older than the challenge".into());
         }
         let tx: Transaction = wincode::deserialize(&finalized.wire).unwrap();
         let mint: Address = USDC_DEVNET.parse().unwrap();

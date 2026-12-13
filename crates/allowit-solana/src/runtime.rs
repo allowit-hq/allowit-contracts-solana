@@ -546,9 +546,22 @@ impl Runtime {
                     continue;
                 }
             };
-            let signatures = usize::from(*finalized.wire.first().unwrap_or(&0));
-            let message = finalized.wire.get(1 + 64 * signatures..).unwrap_or(&[]);
-            if message_hash(message) == doc.transaction_hash {
+            // Version 1 starts with a version byte and places signatures at the end. A
+            // payment authorization signs a legacy message, so a v1 transaction cannot carry it.
+            if finalized.wire.first() == Some(&0x81) {
+                continue;
+            }
+            let Some(carried_message) = finalized
+                .wire
+                .first()
+                .filter(|count| (1..128).contains(*count))
+                .and_then(|count| finalized.wire.get(1 + 64 * usize::from(*count)..))
+                .filter(|message| !message.is_empty())
+            else {
+                history.complete = false;
+                continue;
+            };
+            if carried_message == message {
                 return Ok(Carried {
                     finalized: Some(finalized),
                     history,
@@ -580,6 +593,9 @@ impl Runtime {
         let Some(finalized) = self.chain.transaction(signature)? else {
             return Ok(None);
         };
+        if finalized.wire.first() == Some(&0x81) {
+            return Ok(None);
+        }
         let signatures = usize::from(*finalized.wire.first().unwrap_or(&0));
         let message = finalized.wire.get(1 + 64 * signatures..).unwrap_or(&[]);
         if finalized.wire.get(1..65) != Some(&signature[..])

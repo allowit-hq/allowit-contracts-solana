@@ -105,6 +105,10 @@ pub struct Record {
     /// What the payment buys, when it pays a seller's challenge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paid_service: Option<PaidService>,
+    /// The purchase context sent to the server, when its challenge id differs from the local
+    /// context that binds the offer's terms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_paid_service: Option<PaidService>,
     /// The Unix time at which the seller's offer ends, when the challenge states one: no
     /// payment that could settle at it or later is signed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,7 +355,13 @@ impl Client<'_> {
             .paid_service
             .as_ref()
             .filter(|stated| !stated.is_null())
-            && serde_json::from_value::<PaidService>(stated.clone()).ok() != record.paid_service
+            && serde_json::from_value::<PaidService>(stated.clone())
+                .ok()
+                .as_ref()
+                != record
+                    .server_paid_service
+                    .as_ref()
+                    .or(record.paid_service.as_ref())
         {
             return Err(uncertain(
                 "The Allowit server recorded another purchase than the agent's payment buys.",
@@ -622,15 +632,62 @@ impl Client<'_> {
         wait: Duration,
     ) -> Result<Outcome> {
         self.check()?;
-        let guard = match self.retained_purchase(request_id, context)? {
-            Some(record) => record.request.purchase.and_then(|purchase| purchase.guard),
+        let retained = self.retained_purchase(request_id, context)?;
+        let exact =
+            if retained.is_none() && self.profile.config.route == crate::config::Route::Native {
+                crate::x402::exact_offer(context)?
+            } else {
+                None
+            };
+        let offer_expires_at = if let Some(offer) = &exact {
+            if offer_expires_at.is_some() && offer_expires_at != offer.expires_at {
+                return Err(Error::usage(
+                    "The payment names another deadline than the seller's offer.",
+                ));
+            }
+            offer.expires_at
+        } else {
+            offer_expires_at
+        };
+        let guard = match &retained {
+            Some(record) => record
+                .request
+                .purchase
+                .as_ref()
+                .and_then(|purchase| purchase.guard),
             None => Some(packets::PurchaseGuard {
                 expires_at: offer_expires_at,
             }),
         };
         let request =
             agent::purchase_with_guard(self.profile, request_id, context, facilitator, guard)?;
-        self.run(request_id, request, Some(context), offer_expires_at, wait)
+        let server_context = match retained {
+            Some(record) => record.server_paid_service,
+            None => exact
+                .as_ref()
+                .map(|offer| {
+                    let (fee_payer, memo, settle_within) =
+                        crate::x402::facilitated(offer, request_id)?;
+                    if request.facilitator().is_none_or(|named| {
+                        named.fee_payer != fee_payer.to_string()
+                            || named.memo != memo
+                            || named.settle_within != settle_within
+                    }) {
+                        return Err(Error::usage(
+                            "The payment names different settlement terms than the seller's offer.",
+                        ));
+                    }
+                    crate::x402::server_context(offer)
+                })
+                .transpose()?,
+        };
+        self.run(
+            request_id,
+            request,
+            Some((context, server_context)),
+            offer_expires_at,
+            wait,
+        )
     }
 
     /// The facilitator that the retained request of `request_id` names, when that request pays
@@ -663,14 +720,15 @@ impl Client<'_> {
         &self,
         request_id: &str,
         request: Request,
-        paid: Option<&PaidService>,
+        paid: Option<(&PaidService, Option<PaidService>)>,
         offer_expires_at: Option<u64>,
         wait: Duration,
     ) -> Result<Outcome> {
         // A payment authorization waits for the seller, not for this call: its outcome is read
         // once, and waiting would only spend its validity.
         let seller_settles = request.facilitator().is_some();
-        let mut record = match self.retained(Some((&request, paid)), request_id)? {
+        let paid_service = paid.as_ref().map(|(context, _)| *context);
+        let mut record = match self.retained(Some((&request, paid_service)), request_id)? {
             // The agent signed already: this call reads, and signs nothing more. A payment
             // authorization is handed over again at once; [`Self::status`] searches for it.
             Some(record) if record.agent_signature.is_some() => {
@@ -693,7 +751,8 @@ impl Client<'_> {
                 request: request.clone(),
                 prepared: None,
                 agent_signature: None,
-                paid_service: paid.cloned(),
+                paid_service: paid_service.cloned(),
+                server_paid_service: paid.and_then(|(_, server)| server),
                 offer_expires_at,
                 settlement: None,
                 valid_at: None,
@@ -706,7 +765,11 @@ impl Client<'_> {
         let mut body = json!({"policyId": self.profile.policy_id, "requestId": request_id,
             "phase": "prepare", "request": request});
         // Only the payment of a seller's challenge names what it buys.
-        if let Some(context) = paid {
+        if let Some(context) = record
+            .server_paid_service
+            .as_ref()
+            .or(record.paid_service.as_ref())
+        {
             body[PAID_SERVICE_KEY] = serde_json::to_value(context)
                 .map_err(|_| Error::config("Cannot encode the purchase"))?;
         }

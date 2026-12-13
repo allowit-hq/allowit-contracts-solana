@@ -76,6 +76,7 @@ impl World {
             pay_to: self.seller,
             units: PRICE,
             challenge_id: id,
+            issued_at: NOW,
             facilitator: exact.then(|| address(&self.facilitator)),
             settled,
             timeout: 600,
@@ -358,7 +359,9 @@ fn a_native_wallet_pays_an_exact_offer_through_the_sellers_facilitator() {
     assert_eq!(authorization["lastValidBlockHeight"], 1_150);
     assert_eq!(authorization["blockHeight"], 1_000);
     let calls = server.calls.borrow().clone();
-    assert_eq!(calls[0]["paidService"], json!(context));
+    let mut seller_context = context.clone();
+    seller_context.challenge_id = Some(seller.challenge_id.into());
+    assert_eq!(calls[0]["paidService"], json!(seller_context));
     assert_eq!(
         calls[0]["request"]["purchase"],
         json!({"guard": {"expiresAt": challenge.expires_at}, "settledBy": {
@@ -648,20 +651,7 @@ fn a_seller_that_allows_less_than_one_blockhash_gets_no_authorization() {
         timeout: 60,
         ..w.seller("quickfx.1.1800000000.0a0b0c", true, false)
     };
-    let challenge = seller.challenge().unwrap();
-    assert_eq!(challenge.settle_within, Some(60));
-    let named = facilitator_of(&challenge, "call-0001");
-    let refused = w
-        .client(&server, false)
-        .pay_seller(
-            "call-0001",
-            &challenge.context(),
-            Some(named),
-            None,
-            Duration::ZERO,
-        )
-        .err()
-        .unwrap();
+    let refused = seller.challenge().unwrap_err();
     assert!(
         refused.message.contains("at least 75 seconds"),
         "{}",
@@ -675,19 +665,7 @@ fn a_seller_that_allows_less_than_one_blockhash_gets_no_authorization() {
         timeout: 74,
         ..w.seller("quickfx.1.1800000000.0a0b0d", true, false)
     };
-    let challenge = seller.challenge().unwrap();
-    let named = facilitator_of(&challenge, "call-0005");
-    let refused = w
-        .client(&server, true)
-        .pay_seller(
-            "call-0005",
-            &challenge.context(),
-            Some(named),
-            None,
-            Duration::ZERO,
-        )
-        .err()
-        .unwrap();
+    let refused = seller.challenge().unwrap_err();
     assert!(
         refused.message.contains("at least 75 seconds"),
         "{}",
@@ -1605,4 +1583,196 @@ fn a_missing_history_transaction_cannot_hide_the_next_carrier_or_prove_lapse() {
     );
     w.f.chain.0.lock().unwrap().finalized.remove(&carrier);
     assert!(w.f.runtime.lapsed(&prepared).is_err());
+}
+
+fn history_rpc(
+    call: impl Fn(&str, serde_json::Value) -> Result<serde_json::Value> + Send + Sync + 'static,
+) -> Runtime {
+    struct Transport<F>(F);
+    impl<F> allowit_core::vendor::runtime::Transport for Transport<F>
+    where
+        F: Fn(&str, serde_json::Value) -> Result<serde_json::Value> + Send + Sync,
+    {
+        fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+            (self.0)(method, params)
+        }
+    }
+    Runtime::new(
+        DEVNET,
+        Arc::new(allowit_solana::rpc::Rpc(Arc::new(Transport(call)))),
+    )
+    .unwrap()
+}
+
+#[test]
+fn pruned_history_cannot_prove_lapse() {
+    let w = world();
+    let server = w.server();
+    let (seller, challenge, outcome, signed) = authorize(
+        &w,
+        &server,
+        "quickfx.1.1800000000.36ab45",
+        "call-1601",
+        true,
+    );
+    w.f.chain.0.lock().unwrap().height = 1_020;
+    seller.settles(
+        &w.f.chain,
+        &w.facilitator,
+        &x402::proof(&challenge, &outcome.document).unwrap(),
+    );
+    let rpc = history_rpc(|method, _| match method {
+        "isBlockhashValid" => Ok(json!({"context":{"slot":1200},"value":false})),
+        "getEpochInfo" => Ok(json!({"absoluteSlot":1200,"blockHeight":1200})),
+        "getSignaturesForAddress" => Ok(json!([])),
+        "minimumLedgerSlot" => Ok(json!(1151)),
+        "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
+        _ => Err(Error::uncertain("the issuing block was pruned")),
+    });
+    let known = allowit_solana::runtime::AuthorizationKnown {
+        valid_at: Some(1_000),
+        ..Default::default()
+    };
+    let read = rpc.read_authorization(&signed, known, true).unwrap();
+    assert!(read.receipt.is_none());
+    assert!(!read.lapsed);
+}
+
+#[test]
+fn a_refused_second_page_preserves_the_first_page_carrier() {
+    let w = world();
+    let server = w.server();
+    let (seller, challenge, outcome, signed) = authorize(
+        &w,
+        &server,
+        "quickfx.1.1800000000.37ab45",
+        "call-1602",
+        true,
+    );
+    let carrier = seller.settles(
+        &w.f.chain,
+        &w.facilitator,
+        &x402::proof(&challenge, &outcome.document).unwrap(),
+    );
+    let finalized = w.f.chain.0.lock().unwrap().finalized[&carrier].clone();
+    let signature = bs58::encode(carrier).into_string();
+    let rows: Vec<_> = (0..1000u64)
+        .map(|n| {
+            let id = if n == 0 {
+                signature.clone()
+            } else {
+                bs58::encode([n.to_le_bytes(); 8].concat()).into_string()
+            };
+            json!({"signature": id, "slot": if n == 0 { 1101 } else { 1100 }})
+        })
+        .collect();
+    let balances = |after| {
+        finalized
+            .balances
+            .iter()
+            .map(|balance| {
+                let amount = if after { balance.after } else { balance.before };
+                json!({"accountIndex":balance.index,"mint":balance.mint.to_string(),
+                "uiTokenAmount":{"amount":amount.to_string()}})
+            })
+            .collect::<Vec<_>>()
+    };
+    let transaction = json!({
+        "slot":1101,"blockTime":finalized.block_time,
+        "transaction":[STANDARD.encode(&finalized.wire),"base64"],
+        "meta":{"err":null,"fee":finalized.fee,
+            "preTokenBalances":balances(false),"postTokenBalances":balances(true)}
+    });
+    let rpc = history_rpc(move |method, params| match method {
+        "isBlockhashValid" => Ok(json!({"context":{"slot":1200},"value":false})),
+        "getEpochInfo" => Ok(json!({"absoluteSlot":1200,"blockHeight":1200})),
+        "getSignaturesForAddress" if params[1]["before"].is_null() => Ok(json!(rows)),
+        "getSignaturesForAddress" => Err(Error::uncertain(
+            "Minimum context slot has not been reached",
+        )),
+        "getTransaction" if params[0] == signature => Ok(transaction.clone()),
+        "getBlockTime" => Ok(json!(NOW + 80)),
+        _ => panic!("unexpected RPC request {method}"),
+    });
+    let read = rpc
+        .read_authorization(&signed, Default::default(), true)
+        .unwrap();
+    assert_eq!(read.carrier, Some(carrier));
+    assert!(read.receipt.is_some());
+    assert!(!read.lapsed);
+}
+
+#[test]
+fn an_unrelated_v1_credit_does_not_prevent_lapse() {
+    let w = world();
+    let server = w.server();
+    let request = "call-1603";
+    authorize(&w, &server, "quickfx.1.1800000000.38ab45", request, true);
+    let signature = bs58::encode([38; 64]).into_string();
+    let mut wire = vec![0; 2_000];
+    wire[0] = 0x81;
+    wire[1] = 1;
+    wire[1_936..].fill(38);
+    let rpc = history_rpc(move |method, params| match method {
+        "isBlockhashValid" => Ok(json!({"context":{"slot":1200},"value":false})),
+        "getEpochInfo" => Ok(json!({"absoluteSlot":1200,"blockHeight":1200})),
+        "getSignaturesForAddress" => Ok(json!([{"signature": signature,"slot":1100}])),
+        "minimumLedgerSlot" => Ok(json!(0)),
+        "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
+        "getTransaction" if params[1]["maxSupportedTransactionVersion"] == 1 => {
+            assert_eq!(params[0], signature);
+            let mint = USDC_DEVNET;
+            Ok(
+                json!({"slot":1100,"version":1,"transaction":[STANDARD.encode(&wire),"base64"],
+                    "meta":{"err":null,"fee":5000,
+                        "preTokenBalances":[{"accountIndex":1,"mint":mint,"uiTokenAmount":{"amount":"10"}}],
+                        "postTokenBalances":[{"accountIndex":1,"mint":mint,"uiTokenAmount":{"amount":"11"}}]}
+                }),
+            )
+        }
+        "getTransaction" => Err(Error::usage("unsupported transaction version 1")),
+        _ => panic!("unexpected RPC request {method}"),
+    });
+    server.claims_lapse.set(true);
+    let mut client = w.client(&server, false);
+    client.chain = Some(&rpc);
+    let read = client.status(request, Duration::ZERO).unwrap();
+    assert_eq!(read.status, Status::Failed);
+    assert_eq!(read.document["lapsed"], true);
+}
+
+#[test]
+fn the_settled_proof_fixture_rejects_a_transfer_older_than_the_challenge() {
+    let w = world();
+    let server = w.server();
+    let seller = w.seller("northwind.0.1800000000.39ab45", false, true);
+    let challenge = seller.challenge().unwrap();
+    let outcome = w
+        .client(&server, false)
+        .pay_seller(
+            "call-1604",
+            &challenge.context(),
+            None,
+            challenge.expires_at,
+            Duration::ZERO,
+        )
+        .unwrap();
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    assert_eq!(w.f.balance(&w.seller_account), PRICE);
+    let signature: [u8; 64] = bs58::decode(outcome.document["signature"].as_str().unwrap())
+        .into_vec()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    for (block_time, accepted) in [(Some(NOW - 5), true), (Some(NOW - 6), false), (None, false)] {
+        w.f.chain
+            .0
+            .lock()
+            .unwrap()
+            .finalized
+            .get_mut(&signature)
+            .unwrap()
+            .block_time = block_time;
+        assert_eq!(seller.takes_settled(&w.f.chain, &proof).is_ok(), accepted);
+    }
 }

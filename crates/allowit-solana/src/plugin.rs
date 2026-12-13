@@ -1455,7 +1455,7 @@ mod tests {
         });
         let document =
             json!({"x402Version": 2, "resource": {"url": RESOURCE}, "accepts": [accepted]});
-        let exact: PaidService = serde_json::from_value(json!({
+        let mut exact: PaidService = serde_json::from_value(json!({
             "resource": RESOURCE, "challengeId": "c-2", "payTo": seller, "amount": "1000",
             "asset": USDC_DEVNET, "settledBy": "seller", "settleWithin": 600,
         }))
@@ -1479,6 +1479,7 @@ mod tests {
                 },
             )
             .unwrap();
+        exact.challenge_id = challenge.id.clone();
         assert_eq!(challenge.context(), exact);
         let built = build(paid(exact.clone())).unwrap();
         assert_eq!(built["input"]["recipient"], seller);
@@ -1521,13 +1522,12 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_request_keeps_its_facilitator_when_a_later_offer_has_the_same_context() {
+    fn a_repeated_request_keeps_its_facilitator_when_the_seller_reads_another_offer() {
         use allowit_core::vendor::paid_service::SellerReply;
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         const RESOURCE: &str = "https://seller.example/rotating";
         let seller = solana_address::Address::new_from_array([8; 32]).to_string();
-        // Two offers without a challenge id that differ only in the facilitator: their contexts
-        // are the same.
+        // Two offers without a seller challenge id that differ only in the facilitator.
         let offer = |seed: u8| {
             let facilitator = KeySigner(KEYS.derive(&[seed; 32]).unwrap());
             let accepted = json!({
@@ -1564,7 +1564,7 @@ mod tests {
             settle_within: 600,
         };
         let (second, again) = offer(23);
-        assert_eq!(again.context(), context);
+        assert_ne!(again.context(), context);
         assert_ne!(first, second);
         let bundle = fixture_bundle();
         let request = Request {
@@ -1574,14 +1574,9 @@ mod tests {
                 1_000,
             ))
         };
-        // A new request does not say which of the two it pays: it is refused before anything
-        // is signed, and signs for neither facilitator.
-        let fresh = rail_request(&bundle, "call-0002", &request, &|_| Ok(None)).unwrap_err();
-        assert!(
-            fresh.message.contains("more than one offer"),
-            "{}",
-            fresh.message
-        );
+        // A new request for the original context still uses the first facilitator.
+        let fresh = rail_request(&bundle, "call-0002", &request, &|_| Ok(None)).unwrap();
+        assert_eq!(fresh.facilitator().unwrap().fee_payer, first);
         // The request that the journal retains goes on with its own.
         let retained = |_: &PaidService| {
             Ok(Some(packets::Purchase {
