@@ -1153,6 +1153,10 @@ impl PacketProvider for Packets {
                 return Err(other());
             }
             let request = &signed.prepared.request;
+            let wire = STANDARD
+                .decode(&receipt.wire)
+                .map_err(|_| bad("the wire"))?;
+            let signed_wire = STANDARD.decode(&signed.wire).map_err(|_| bad("the wire"))?;
             // An authorization's transaction is the one that its facilitator signed as fee
             // payer: the receipt holds that signature over the payment's message, and in the
             // other places the agent's and the server's signatures that the authorization
@@ -1165,16 +1169,12 @@ impl PacketProvider for Packets {
                     .fee_payer
                     .parse()
                     .map_err(|_| bad("the facilitator is not an address"))?;
-                let wire = STANDARD
-                    .decode(&receipt.wire)
-                    .map_err(|_| bad("the wire"))?;
-                let authorization = STANDARD.decode(&signed.wire).map_err(|_| bad("the wire"))?;
                 // The authorization's own layout, which its validation checked: the count of
                 // signatures, the fee payer's empty place, the other places and the message.
-                let message = &authorization[1 + 64 * crate::x402::MAX_SIGNATURES..];
-                if wire.len() != authorization.len()
-                    || wire[0] != authorization[0]
-                    || wire[65..] != authorization[65..]
+                let message = &signed_wire[1 + 64 * crate::x402::MAX_SIGNATURES..];
+                if wire.len() != signed_wire.len()
+                    || wire[0] != signed_wire[0]
+                    || wire[65..] != signed_wire[65..]
                     || payment::account_keys(message)?.first() != Some(&payer)
                     || payment::verify(&payer, message, &signature).is_err()
                 {
@@ -1182,6 +1182,8 @@ impl PacketProvider for Packets {
                         "the receipt is no transaction of the payment that its facilitator signed",
                     ));
                 }
+            } else if wire != signed_wire {
+                return Err(other());
             }
             // What left the wallet: the transfer's amount, a deposit's assets or a redeem's
             // shares, to the request's recipient; and what a vault operation gave back, at

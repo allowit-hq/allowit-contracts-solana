@@ -745,14 +745,14 @@ fn rail_request(
     let purchase = if let Some(kept) = retained(context)? {
         kept
     } else {
-        let read = crate::x402::remembered(context)?;
+        let offer = crate::x402::remembered(context)?.ok_or_else(not_at_hand)?;
         let settled_by = (context.settled_by == SettledBy::Seller)
-            .then(|| facilitated(read.as_ref().ok_or_else(not_at_hand)?, request_id))
+            .then(|| facilitated(&offer, request_id))
             .transpose()?;
         packets::Purchase {
             settled_by,
             guard: Some(packets::PurchaseGuard {
-                expires_at: read.and_then(|offer| offer.expires_at),
+                expires_at: offer.expires_at,
             }),
         }
     };
@@ -1427,11 +1427,32 @@ mod tests {
             request_id: "call-0001".into(),
             ..ask(units(Asset::Installed, 1_000))
         };
-        let settled: PaidService = serde_json::from_value(json!({
-            "resource": RESOURCE, "challengeId": "c-1", "payTo": seller, "amount": "1000",
-            "asset": USDC_DEVNET,
-        }))
-        .unwrap();
+        let document = json!({
+            "x402Version": 1, "accepts": [{
+                "scheme": "exact", "network": DEVNET, "resource": RESOURCE,
+                "maxAmountRequired": "1000", "payTo": seller, "asset": USDC_DEVNET,
+                "maxTimeoutSeconds": 600,
+                "extra": {"proof": "settled-transaction", "challengeId": "c-1"},
+            }],
+        });
+        let headers = vec![(
+            "X-PAYMENT-REQUIRED".to_owned(),
+            STANDARD.encode(serde_json::to_vec(&document).unwrap()),
+        )];
+        let settled = PLUGIN
+            .paid_service()
+            .unwrap()
+            .challenge(
+                DEVNET,
+                RESOURCE,
+                &SellerReply {
+                    status: 402,
+                    headers: &headers,
+                    body: b"",
+                },
+            )
+            .unwrap()
+            .context();
         // The payer settles: the Native wallet's request names the seller's wallet address and
         // marks the purchase, so that the payment credits its associated token account.
         let built = build(paid(settled.clone())).unwrap();

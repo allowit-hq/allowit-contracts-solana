@@ -298,15 +298,15 @@ impl<'a> Server<'a> {
             .map(|body| body["phase"].as_str().unwrap_or("status").to_owned())
             .collect()
     }
-    fn answer(&self, id: &str, status: Status) -> Result<Value> {
+    fn answer(&self, id: &str, status: Status, observe: bool) -> Result<Value> {
         let prepared = self.prepared.borrow().get(id).cloned().unwrap();
         let signed = self.signed.borrow().get(id).cloned();
         let kept = self.receipts.borrow().get(id).cloned();
         let receipt = match (&signed, kept) {
             (Some(_), _) if self.claims_lapse.get() => None,
             (Some(_), Some(kept)) => Some(kept),
-            (Some(signed), None) => undecided(self.runtime.observe(signed), None)?,
-            (None, _) => None,
+            (Some(signed), None) if observe => undecided(self.runtime.observe(signed), None)?,
+            _ => None,
         };
         if let Some(receipt) = &receipt {
             self.receipts
@@ -336,7 +336,7 @@ impl<'a> Server<'a> {
                 (Some(signed), None) => undecided(rt.status(signed), Status::SubmissionUnknown)?,
                 (None, _) => Status::Prepared,
             };
-            return self.answer(&id, status);
+            return self.answer(&id, status, true);
         }
         assert_eq!(path, EXECUTE_PATH);
         match body["phase"].as_str().unwrap() {
@@ -385,7 +385,7 @@ impl<'a> Server<'a> {
                 if let Some(context) = body.get("paidService") {
                     self.paid.borrow_mut().insert(id.clone(), context.clone());
                 }
-                self.answer(&id, Status::Prepared)
+                self.answer(&id, Status::Prepared, false)
             }
             "submit" => {
                 let prepared = self.prepared.borrow().get(&id).cloned().unwrap();
@@ -396,7 +396,8 @@ impl<'a> Server<'a> {
                 let signed = rt.authorize(i, &prepared, &[agent, server], now)?;
                 self.signed.borrow_mut().insert(id.clone(), signed.clone());
                 let status = rt.broadcast(&signed, now)?;
-                self.answer(&id, status)
+                // The seller receives a fresh authorization before it can settle it.
+                self.answer(&id, status, !prepared.metadata()?.seller_settles)
             }
             other => panic!("unknown phase {other}"),
         }

@@ -696,7 +696,7 @@ impl Runtime {
         search: bool,
     ) -> Result<AuthorizationRead> {
         if let Some(named) = known.carrier
-            && let Some(receipt) = self.observe_carrier(p, named)?
+            && let Ok(Some(receipt)) = self.observe_carrier(p, named)
         {
             return Ok(AuthorizationRead {
                 receipt: Some(receipt),

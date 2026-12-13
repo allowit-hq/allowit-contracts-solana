@@ -281,6 +281,43 @@ fn new_purchase_requires_cached_offer_for_legacy_id() {
 }
 
 #[test]
+fn settled_transfer_receipt_requires_the_agents_signature() {
+    let w = world();
+    let server = w.server();
+    let challenge = w
+        .seller("northwind.0.1800000000.8eaa26", false, true)
+        .challenge()
+        .unwrap();
+    let request = "call-1720";
+    let client = w.client(&server, false);
+    let outcome = client
+        .pay_seller(
+            request,
+            &challenge.context(),
+            None,
+            challenge.expires_at,
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert_eq!(outcome.status, Status::Confirmed);
+    assert!(x402::proof(&challenge, &outcome.document).is_ok());
+    let mut receipts = server.receipts.borrow_mut();
+    let mut doc: allowit_solana::packets::ReceiptDoc =
+        serde_json::from_value(serde_json::to_value(&receipts[request]).unwrap()).unwrap();
+    let mut wire = STANDARD.decode(&doc.wire).unwrap();
+    assert_eq!(wire[0], 2);
+    wire[65..129].fill(0);
+    doc.wire = STANDARD.encode(wire);
+    receipts.insert(
+        request.into(),
+        allowit_solana::packets::receipt(&doc).unwrap(),
+    );
+    drop(receipts);
+
+    assert!(client.status(request, Duration::ZERO).is_err());
+}
+
+#[test]
 fn a_purchase_is_refused_before_signing_when_the_seller_cannot_receive_it() {
     let w = world();
     let server = w.server();
@@ -1405,7 +1442,7 @@ fn journal_record(w: &World, request_id: &str) -> serde_json::Value {
 }
 
 #[test]
-fn a_fresh_authorization_is_handed_over_without_a_search_of_the_history() {
+fn fresh_handoff_reads_no_history_before_or_after_the_reply() {
     let w = world();
     let server = w.server().counting(&w.f.chain);
     let reads = || {
@@ -1422,8 +1459,9 @@ fn a_fresh_authorization_is_handed_over_without_a_search_of_the_history() {
     );
     let proof = x402::proof(&challenge, &outcome.document).unwrap();
     prior.settles(&w.f.chain, &w.facilitator, &proof);
-    // Between the server's reply and the outcome, the agent's own RPC reads the blockhash and
-    // nothing else: no history, and no transaction of one, however long the wallet's history.
+    // The server hands over the authorization and the client checks its blockhash without
+    // searching history or looking up any transaction.
+    let before = reads();
     let (seller, challenge, outcome, _) = authorize(
         &w,
         &server,
@@ -1433,7 +1471,7 @@ fn a_fresh_authorization_is_handed_over_without_a_search_of_the_history() {
     );
     assert_eq!(outcome.status, Status::Submitted);
     assert!(outcome.document["paymentAuthorization"].is_object());
-    assert_eq!(reads(), server.reads_at_reply.get());
+    assert_eq!(reads(), before);
     // The journal keeps the bank at which the blockhash was valid, and the agent's time of
     // signature.
     let record = journal_record(&w, "call-1201");
@@ -1874,9 +1912,18 @@ fn observe_amid_newer_credits(index_available: bool) {
 
 #[test]
 fn status_finds_carrier_when_blockhash_rpc_is_unavailable() {
+    status_finds_carrier(false);
+}
+
+#[test]
+fn status_searches_history_when_the_named_carrier_lookup_fails() {
+    status_finds_carrier(true);
+}
+
+fn status_finds_carrier(named_lookup_fails: bool) {
     use allowit_solana::client::{Backend, STATUS_PATH, Sent};
 
-    struct Pending<'a>(&'a Server<'a>);
+    struct Pending<'a>(&'a Server<'a>, Option<String>);
     impl Backend for Pending<'_> {
         fn origin(&self) -> &str {
             self.0.origin()
@@ -1888,7 +1935,12 @@ fn status_finds_carrier_when_blockhash_rpc_is_unavailable() {
             };
             let mut reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
             reply["operation"]["status"] = json!(Status::Submitted);
-            reply["receipt"] = serde_json::Value::Null;
+            if let Some(named) = &self.1 {
+                assert!(reply["receipt"].is_object());
+                reply["receipt"]["signature"] = json!(named);
+            } else {
+                reply["receipt"] = serde_json::Value::Null;
+            }
             Ok(Sent::Reply(200, serde_json::to_vec(&reply).unwrap()))
         }
     }
@@ -1907,22 +1959,80 @@ fn status_finds_carrier_when_blockhash_rpc_is_unavailable() {
     let transaction = history_transaction(&w.f.chain.0.lock().unwrap().finalized[&carrier]);
     let signature = bs58::encode(carrier).into_string();
     let rpc_signature = signature.clone();
+    let named = named_lookup_fails.then(|| bs58::encode([42; 64]).into_string());
+    let refused = named.clone();
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let named_reads = attempts.clone();
     let rpc = history_rpc(move |method, params| match method {
+        "isBlockhashValid" if named_lookup_fails => {
+            Ok(json!({"context":{"slot":1020},"value":true}))
+        }
         "isBlockhashValid" => Err(Error::uncertain("blockhash validity unavailable")),
         "getEpochInfo" => Ok(json!({"absoluteSlot":1020,"blockHeight":1020})),
         "getSignaturesForAddress" => Ok(json!([{"slot":1020,"signature":rpc_signature}])),
         "getTransaction" if params[0] == rpc_signature => Ok(transaction.clone()),
+        "getTransaction" if refused.as_ref().is_some_and(|named| params[0] == *named) => {
+            named_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(Error::uncertain("named transaction lookup refused"))
+        }
         "getBlockTime" if params[0] == 1020 => Ok(json!(NOW)),
         "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
         _ => panic!("unexpected RPC request {method}"),
     });
-    let backend = Pending(&server);
+    let backend = Pending(&server, named);
     let mut client = w.client(&server, false);
     client.backend = &backend;
     client.chain = Some(&rpc);
     let read = client.status(request, Duration::ZERO).unwrap();
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::Relaxed),
+        usize::from(named_lookup_fails)
+    );
     assert_eq!(read.status, Status::Confirmed);
     assert_eq!(read.document["signature"], signature);
+}
+
+#[test]
+fn post_expiry_credit_does_not_prevent_lapse() {
+    let w = world();
+    let server = w.server();
+    let request = "call-1721";
+    authorize(&w, &server, "quickfx.1.1800000000.8eaa27", request, true);
+    let hash = prepared_blockhash(&server.prepared.borrow()[request]);
+    let account = w.f.wallet.token_account().to_string();
+    let signature = bs58::encode([43; 64]).into_string();
+    server.claims_lapse.set(true);
+    for (credit_height, expected) in [(1151, Status::Failed), (1150, Status::SubmissionUnknown)] {
+        let (hash, account, signature) = (hash.clone(), account.clone(), signature.clone());
+        let rpc = history_rpc(move |method, params| match method {
+            "isBlockhashValid" => Ok(json!({"context":{"slot":1151},"value":false})),
+            "getEpochInfo" => Ok(json!({"absoluteSlot":1151,"blockHeight":1151})),
+            "getSignaturesForAddress" => Ok(json!([{"slot":credit_height,"signature":signature}])),
+            "getBlock" => {
+                let height = params[0].as_u64().unwrap();
+                let transactions = if height == credit_height {
+                    json!([{"transaction": {
+                        "accountKeys": [{"pubkey": account}],
+                        "signatures": [signature],
+                    }}])
+                } else {
+                    json!([])
+                };
+                Ok(history_block(height, &hash, transactions))
+            }
+            "getTransaction" if params[0] == signature => Ok(serde_json::Value::Null),
+            "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
+            _ => panic!("unexpected RPC request {method}"),
+        });
+        let mut client = w.client(&server, false);
+        client.chain = Some(&rpc);
+        let read = client.status(request, Duration::ZERO).unwrap();
+        assert_eq!(read.status, expected, "credit at height {credit_height}");
+        assert_eq!(
+            read.document["lapsed"].as_bool(),
+            (expected == Status::Failed).then_some(true)
+        );
+    }
 }
 
 #[test]

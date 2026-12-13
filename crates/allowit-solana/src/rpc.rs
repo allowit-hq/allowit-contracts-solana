@@ -161,9 +161,9 @@ impl Rpc {
         Ok(None)
     }
 
-    /// Read finalized blocks by parent slot and hash. Each reply must carry the accounts
-    /// of all its transactions. An address index or a separate retention reply cannot
-    /// establish that every block was covered.
+    /// Read finalized blocks by parent slot and hash. Once the issuing hash establishes
+    /// the validity window, only transaction accounts within that window matter for
+    /// coverage. The finalized bank must be past the window to prove absence.
     fn authorization_block_scan(
         &self,
         address: &Address,
@@ -174,10 +174,11 @@ impl Rpc {
         let bad = || malformed("getBlock");
         let scan_height = height;
         let mut expected_hash = None;
-        let mut found_hash = false;
+        let mut candidates = Vec::new();
+        let mut oldest_unreadable = None;
         let address = address.to_string();
         let hash = hash.to_string();
-        let scan = (|| -> Result<bool> {
+        let issuing_height = (|| -> Result<Option<u64>> {
             for _ in 0..HISTORY_BLOCKS {
                 let block = self.call(
                     "getBlock",
@@ -190,41 +191,59 @@ impl Rpc {
                         .as_deref()
                         .is_some_and(|expected| expected != blockhash)
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                for row in block["transactions"].as_array().ok_or_else(bad)? {
-                    let transaction = &row["transaction"];
-                    let keys = transaction["accountKeys"].as_array().ok_or_else(bad)?;
-                    let mut names_address = false;
-                    for key in keys {
-                        names_address |= key["pubkey"].as_str().ok_or_else(bad)? == address;
+                let transactions = (|| -> Result<()> {
+                    for row in block["transactions"].as_array().ok_or_else(bad)? {
+                        let transaction = &row["transaction"];
+                        let keys = transaction["accountKeys"].as_array().ok_or_else(bad)?;
+                        let mut names_address = false;
+                        for key in keys {
+                            names_address |= key["pubkey"].as_str().ok_or_else(bad)? == address;
+                        }
+                        if names_address {
+                            let signature = transaction["signatures"][0]
+                                .as_str()
+                                .and_then(decode_signature)
+                                .ok_or_else(bad)?;
+                            candidates.push((height, signature));
+                        }
                     }
-                    if names_address {
-                        let signature = transaction["signatures"][0]
-                            .as_str()
-                            .and_then(decode_signature)
-                            .ok_or_else(bad)?;
-                        history.signatures.push(signature);
-                    }
+                    Ok(())
+                })();
+                if transactions.is_err() {
+                    oldest_unreadable = Some(height);
                 }
                 if blockhash == hash {
-                    found_hash = true;
-                    return Ok(scan_height - height > BLOCKHASH_LIFE_BLOCKS);
+                    return Ok(Some(height));
                 }
                 let (Some(parent), Some(parent_hash), Some(parent_height)) = (
                     block["parentSlot"].as_u64().filter(|&parent| parent < slot),
                     block["previousBlockhash"].as_str(),
                     height.checked_sub(1),
                 ) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 (slot, height) = (parent, parent_height);
                 expected_hash = Some(parent_hash.to_owned());
             }
-            Ok(false)
-        })();
-        history.complete = scan.unwrap_or(false);
-        (history, found_hash)
+            Ok(None)
+        })()
+        .ok()
+        .flatten();
+        let end = issuing_height.map(|height| height.saturating_add(BLOCKHASH_LIFE_BLOCKS));
+        history.complete = end.is_some_and(|end| {
+            scan_height >= end
+                && history.height > end
+                && oldest_unreadable.is_none_or(|height| height > end)
+        });
+        history.signatures.extend(
+            candidates
+                .into_iter()
+                .filter(|(height, _)| end.is_none_or(|end| *height <= end))
+                .map(|(_, signature)| signature),
+        );
+        (history, issuing_height.is_some())
     }
 
     /// Find the signed hash in finalized headers, retaining just the slots needed to cover
@@ -254,7 +273,7 @@ impl Rpc {
                 return Ok(None);
             }
             window.push_back((slot, height));
-            if window.len() as u64 > BLOCKHASH_LIFE_BLOCKS + 2 {
+            if window.len() as u64 > BLOCKHASH_LIFE_BLOCKS + 1 {
                 window.pop_front();
             }
             if blockhash == hash {
@@ -761,7 +780,7 @@ impl Chain for Rpc {
     ) -> Result<History> {
         let bank = self.history_bank(min_slot)?;
         let tip = (bank.slot, bank.height);
-        let end_hint = last_valid_hint.saturating_add(1);
+        let end_hint = last_valid_hint;
         let mut partial = Vec::new();
         // A usable height hint locates the end of an archived window in a few requests.
         if bank.height.saturating_sub(end_hint) >= HISTORY_BLOCKS - BLOCKHASH_LIFE_BLOCKS - 1
