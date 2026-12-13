@@ -16,7 +16,9 @@ pub use allowit_solana::{
     native::{Address, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, Wallet},
     owner::{self, Journal, Ledger, Observation, Recent, Request, Retained},
     payment::{Finalized, Receipts, TokenBalance},
-    runtime::{Bank, Bundle, Chain, Consent, Runtime, consent_message, consent_payload},
+    runtime::{
+        Bank, Bundle, Chain, Consent, HistoryStart, Runtime, consent_message, consent_payload,
+    },
 };
 pub use base64::{Engine as _, engine::general_purpose::STANDARD};
 pub use litesvm::LiteSVM;
@@ -28,6 +30,7 @@ pub use solana_transaction::Transaction;
 pub use std::collections::BTreeMap;
 pub use std::sync::{Arc, Mutex};
 
+pub mod lighthouse;
 pub mod paid;
 
 pub const DECIMALS: u8 = 6;
@@ -176,6 +179,11 @@ impl Ledger for Svm {
         }
         let id: [u8; 64] = tx.signatures[0].into();
         let keys = tx.message.account_keys.clone();
+        if keys.contains(&allowit_solana::native::LIGHTHOUSE_PROGRAM) {
+            let mut clock = state.svm.get_sysvar::<solana_clock::Clock>();
+            clock.unix_timestamp = i64::try_from(state.clock).unwrap();
+            state.svm.set_sysvar(&clock);
+        }
         let before: Vec<_> = keys.iter().map(|key| amount_of(&state.svm, key)).collect();
         let result = state.svm.send_transaction(tx);
         if state.svm.get_transaction(&Signature::from(id)).is_none() {
@@ -310,7 +318,7 @@ impl Chain for Svm {
     fn history(
         &self,
         address: &Address,
-        since: u64,
+        start: HistoryStart,
         min_slot: u64,
     ) -> Result<allowit_solana::runtime::History> {
         let mut state = self.0.lock().unwrap();
@@ -341,12 +349,18 @@ impl Chain for Svm {
                 ids.iter()
                     .rev()
                     .copied()
-                    .take_while(|id| {
-                        state
+                    .take_while(|id| match start {
+                        HistoryStart::Time(since) => state
                             .finalized
                             .get(id)
                             .and_then(|finalized| finalized.block_time)
-                            .is_none_or(|time| time >= since)
+                            .is_none_or(|time| time >= since),
+                        HistoryStart::Blockhash { hash, height } => {
+                            state.issued.get(&hash.to_bytes()).is_none_or(|last| {
+                                *last != height + owner::BLOCKHASH_LIFE_BLOCKS
+                                    || state.heights[id] >= height
+                            })
+                        }
                     })
                     .collect()
             })

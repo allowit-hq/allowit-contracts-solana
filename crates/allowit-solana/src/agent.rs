@@ -50,6 +50,22 @@ pub fn purchase(
     context: &PaidService,
     facilitator: Option<Facilitator>,
 ) -> Result<Request> {
+    purchase_with_guard(
+        profile,
+        request_id,
+        context,
+        facilitator,
+        Some(crate::packets::PurchaseGuard { expires_at: None }),
+    )
+}
+
+pub(crate) fn purchase_with_guard(
+    profile: &Bundle,
+    request_id: &str,
+    context: &PaidService,
+    facilitator: Option<Facilitator>,
+    guard: Option<crate::packets::PurchaseGuard>,
+) -> Result<Request> {
     context.validate()?;
     let config = &profile.config;
     if context.asset != config.mint {
@@ -67,12 +83,16 @@ pub fn purchase(
             return Err(Error::unsupported(EXACT_NEEDS_NATIVE));
         }
         (Route::Vault, SettledBy::Payer, None) => None,
-        (Route::Native, SettledBy::Payer, None) => Some(Purchase { settled_by: None }),
+        (Route::Native, SettledBy::Payer, None) => Some(Purchase {
+            settled_by: None,
+            guard,
+        }),
         (Route::Native, SettledBy::Seller, Some(facilitator))
             if Some(facilitator.settle_within) == context.settle_within =>
         {
             Some(Purchase {
                 settled_by: Some(facilitator),
+                guard,
             })
         }
         _ => {

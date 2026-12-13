@@ -10,7 +10,7 @@ use crate::owner::{
     Account, BLOCKHASH_LIFE_BLOCKS, Journal, Ledger, Observation, Recent, Retained, Status,
 };
 use crate::payment::{Finalized, Receipts, TokenBalance};
-use crate::runtime::{Bank, BlockhashRead, Chain, History, Program};
+use crate::runtime::{Bank, BlockhashRead, Chain, History, HistoryStart, Program};
 use crate::vault::UPGRADEABLE_LOADER;
 use allowit_core::{
     client::store::Store,
@@ -120,6 +120,54 @@ impl Rpc {
     /// The time of the block of `slot`, when the node has it.
     pub fn block_time(&self, slot: u64) -> Result<Option<u64>> {
         Ok(self.call("getBlockTime", json!([slot]))?.as_u64())
+    }
+
+    /// Find the finalized block at `height` and verify its hash before using its slot.
+    /// A block's height is at most its slot. Each skipped slot increases that difference.
+    fn blockhash_slot(&self, hash: Hash, height: u64, bank: (u64, u64)) -> Result<Option<u64>> {
+        let (slot, bank_height) = bank;
+        let Some(skipped) = slot.checked_sub(bank_height) else {
+            return Ok(None);
+        };
+        if height > bank_height {
+            return Ok(None);
+        }
+        let mut probe = height + skipped;
+        for _ in 0..HISTORY_BLOCK_PROBES {
+            let slots = self.call(
+                "getBlocksWithLimit",
+                json!([probe, 1, {"commitment":"finalized","minContextSlot":slot}]),
+            )?;
+            let Some(at) = slots[0].as_u64().filter(|at| (probe..=slot).contains(at)) else {
+                return Ok(None);
+            };
+            let block = self.call(
+                "getBlock",
+                json!([at, {"commitment":"finalized","transactionDetails":"none",
+                    "rewards":false,"maxSupportedTransactionVersion":0}]),
+            )?;
+            let Some(found) = block["blockHeight"].as_u64() else {
+                return Ok(None);
+            };
+            match found.cmp(&height) {
+                std::cmp::Ordering::Equal => {
+                    return Ok(
+                        (block["blockhash"].as_str() == Some(&hash.to_string())).then_some(at)
+                    );
+                }
+                std::cmp::Ordering::Less => return Ok(None),
+                std::cmp::Ordering::Greater => {
+                    // Use the nearer block to tighten the upper bound. The slots before
+                    // `at` but at or after `probe` were skipped.
+                    let upper = at.saturating_sub(found - height);
+                    if probe <= height || upper < height {
+                        return Ok(None);
+                    }
+                    probe = upper.min(probe - 1);
+                }
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -486,7 +534,7 @@ impl Chain for Rpc {
 
     /// Pages of `getSignaturesForAddress`, newest first, from a node that has finalized the slot
     /// of the bank read just before, which is at `min_slot` or past it. That bank is the one
-    /// that the history states. The read ends at the first row older than `since`, or at a
+    /// that the history states. The read ends at the first row older than `start`, or at a
     /// short page: the history is complete. After `HISTORY_PAGES` full pages it ends with the
     /// rows read so far, and the history is not complete.
     ///
@@ -497,7 +545,7 @@ impl Chain for Rpc {
     /// includes all rows in the cursor's own slot. A row read twice is listed once. A
     /// full page of one slot leaves no such row, and the read ends there, not complete; so does
     /// a page whose rows are not newest first.
-    fn history(&self, address: &Address, since: u64, min_slot: u64) -> Result<History> {
+    fn history(&self, address: &Address, start: HistoryStart, min_slot: u64) -> Result<History> {
         let bad = || malformed("getSignaturesForAddress");
         let bank = self.call(
             "getEpochInfo",
@@ -522,6 +570,8 @@ impl Chain for Rpc {
         let mut found: Vec<[u8; 64]> = Vec::new();
         let mut listed = std::collections::HashSet::new();
         let mut before: Option<(String, u64)> = None;
+        let mut floor = None;
+        let mut looked_up_floor = false;
         for _ in 0..HISTORY_PAGES {
             let mut config =
                 json!({"limit":HISTORY_PAGE,"commitment":"finalized","minContextSlot":slot});
@@ -544,7 +594,28 @@ impl Chain for Rpc {
                     return Err(bad());
                 }
                 newest = at;
-                if row["blockTime"].as_u64().is_some_and(|time| time < since) {
+                let older = match start {
+                    HistoryStart::Time(since) => {
+                        row["blockTime"].as_u64().is_some_and(|time| time < since)
+                    }
+                    HistoryStart::Blockhash {
+                        hash,
+                        height: issued_at,
+                    } => {
+                        // Rows at or above this slot cannot predate the issuing block.
+                        if !looked_up_floor
+                            && at < issued_at.saturating_add(slot.saturating_sub(height))
+                        {
+                            floor = self
+                                .blockhash_slot(hash, issued_at, (slot, height))
+                                .ok()
+                                .flatten();
+                            looked_up_floor = true;
+                        }
+                        floor.is_some_and(|floor| at < floor)
+                    }
+                };
+                if older {
                     return Ok(history(found, true));
                 }
                 let signature: [u8; 64] = Some(text)
@@ -595,6 +666,8 @@ impl Chain for Rpc {
 /// The rows of one page of an address's history, and the most pages that one read takes.
 const HISTORY_PAGE: usize = 1_000;
 const HISTORY_PAGES: usize = 4;
+/// The most finalized blocks one scan uses to locate the verified issuing block.
+const HISTORY_BLOCK_PROBES: usize = 32;
 /// The most blocks that one proof of absence reads to find a row's block height.
 const FLOOR_BLOCKS: usize = 8;
 
@@ -1041,7 +1114,9 @@ mod tests {
         // The read ends at the first row older than the floor; a row without a time is kept.
         // The history states the bank that it is of.
         assert_eq!(
-            ledger.history(&address, 1_000, 310).unwrap(),
+            ledger
+                .history(&address, HistoryStart::Time(1_000), 310)
+                .unwrap(),
             History {
                 signatures: vec![[1u8; 64], [2u8; 64]],
                 complete: true,
@@ -1055,7 +1130,11 @@ mod tests {
         assert_eq!(asked[1].1[1]["minContextSlot"], 320);
         assert_eq!(asked[1].1[1]["commitment"], "finalized");
         // A bank before the slot that the read needs dates nothing.
-        assert!(ledger.history(&address, 1_000, 321).is_err());
+        assert!(
+            ledger
+                .history(&address, HistoryStart::Time(1_000), 321)
+                .is_err()
+        );
         // A full page of one slot leaves no cursor that every node orders alike: the rows read
         // are kept, and the history is not complete.
         let full: Vec<Value> = (0..HISTORY_PAGE).map(|_| row(1, json!(2_000))).collect();
@@ -1063,7 +1142,9 @@ mod tests {
             epoch.clone(),
             ("getSignaturesForAddress", json!(full)),
         ]);
-        let partial = ledger.history(&address, 1_000, 0).unwrap();
+        let partial = ledger
+            .history(&address, HistoryStart::Time(1_000), 0)
+            .unwrap();
         assert!(!partial.complete);
         assert_eq!(partial.signatures, [[1u8; 64]]);
         assert_eq!(node.asked.lock().unwrap().len(), 2);
@@ -1085,7 +1166,7 @@ mod tests {
             })
             .collect();
         let partial = Rpc(Arc::new(Pages::new(epoch.1.clone(), pages)))
-            .history(&address, 1_000, 0)
+            .history(&address, HistoryStart::Time(1_000), 0)
             .unwrap();
         assert!(!partial.complete);
         assert_eq!(partial.signatures.len(), HISTORY_PAGE * HISTORY_PAGES);
@@ -1099,7 +1180,49 @@ mod tests {
                 "slot":11,"err":null,"blockTime":2_000}]),
         ] {
             let (ledger, _) = rpc(vec![epoch.clone(), ("getSignaturesForAddress", bad)]);
-            assert!(ledger.history(&address, 1_000, 0).is_err());
+            assert!(
+                ledger
+                    .history(&address, HistoryStart::Time(1_000), 0)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn authorization_history_uses_the_verified_issuing_slot_and_ignores_block_time() {
+        let address = Address::new_from_array([42; 32]);
+        let hash = Hash::new_from_array([51; 32]);
+        let row = |byte, slot| json!({"signature":bs58::encode([byte; 64]).into_string(),"slot":slot,"blockTime":1});
+        for authentic in [true, false] {
+            let reported = if authentic { hash } else { Hash::default() };
+            let (ledger, node) = rpc(vec![
+                (
+                    "getEpochInfo",
+                    json!({"absoluteSlot":330,"blockHeight":300}),
+                ),
+                (
+                    "getSignaturesForAddress",
+                    json!([row(1, 210), row(2, 199), row(3, 198)]),
+                ),
+                ("getBlocksWithLimit", json!([200])),
+                (
+                    "getBlock",
+                    json!({"blockHeight":170,"blockhash":reported.to_string()}),
+                ),
+            ]);
+            let read = ledger
+                .history(&address, HistoryStart::Blockhash { hash, height: 170 }, 330)
+                .unwrap();
+            let asked = node.asked.lock().unwrap();
+            assert_eq!(asked[2].1[0], 200);
+            assert_eq!(asked[2].1[2]["minContextSlot"], 330);
+            assert_eq!(asked[3].1[0], 200);
+            assert!(read.complete);
+            if authentic {
+                assert_eq!(read.signatures, [[1; 64]]);
+            } else {
+                assert_eq!(read.signatures, [[1; 64], [2; 64], [3; 64]]);
+            }
         }
     }
 
@@ -1169,7 +1292,9 @@ mod tests {
             json!({"blockHeight":300,"absoluteSlot":320}),
             vec![json!(first), second],
         ));
-        let read = Rpc(pages.clone()).history(&address, 1_000, 0).unwrap();
+        let read = Rpc(pages.clone())
+            .history(&address, HistoryStart::Time(1_000), 0)
+            .unwrap();
         assert!(read.complete);
         assert!(read.signatures.contains(&signature(1_002)));
         assert!(read.signatures.contains(&signature(2_000)));

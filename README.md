@@ -54,17 +54,13 @@ The request of a paid call names the seller's wallet address, as the challenge n
 address. A contract wallet's transfer pays that address's associated token account already. A Native wallet's
 request marks the purchase (`purchase`), and its payment then credits the associated token account of the address
 and not the address itself. The rail refuses, before anyone signs, a seller without that account or with an account
-that another owner holds. The seller can still hand the account to another owner before the payment runs, so the
-payment also checks it on the ledger: after its transfer, the Associated Token Account program's `CreateIdempotent`
-of that account, which creates nothing and fails unless the seller still owns it. A payment to a seller that changed
-the owner fails and moves nothing. The facilitator's check of an `exact` payment takes this instruction between the
-transfer and the memo. Every purchase takes it, so a seller whose facilitator's key is its own address is not paid:
-the check names that address, and an `exact` payment names its fee payer in no instruction.
+that another owner holds. Native purchases use a Lighthouse assertion to check the token account's owner on
+the ledger. The reference x402 facilitator accepts this assertion with `maxRequiredSignatures: 3`. The fee payer
+is isolated from the instructions.
 
-A seller's offer may end (`expiresAt`). For such an offer, the agent signs a contract wallet payment only if the
-offer is still open and the signed payment expires by the offer's deadline. The vault enforces the signed expiry
-against the ledger's clock. The agent refuses dated offers for Native wallets because a blockhash expires at a
-block height, which the network may reach after the offer ends.
+A seller's offer may end (`expiresAt`). The agent checks that the offer is open and that the transaction enforces
+its deadline. A Native purchase adds a Lighthouse assertion on the Clock sysvar. A contract wallet enforces
+the deadline with its vault. A transaction at or past the deadline fails even when the blockhash is valid.
 
 An `exact` request also names the facilitator's key, the purchase memo and the seller's settlement time. The
 server signs on the newest finalized blockhash. The agent requires at least 75 seconds, the estimated life of a
@@ -73,28 +69,27 @@ with the authorization. The server then reads the wallet's history for the trans
 the authorization: its receipt settles the operation, and the facilitator paid its fee. Past the blockhash's last
 valid height, by the bank that its history read is of, with no such transaction, the authorization failed and moved
 nothing. A receipt of an authorization holds the facilitator's signature of its message and, in the other places,
-the agent's and the server's signatures. A client with its own RPC takes no height and no time from the server. It
-hands a fresh authorization over after one read of its blockhash, and a repeat of the request does the same; a
-status read also searches the wallet's history, from the time at which the agent signed by its own clock,
-less ten minutes. Older journal entries without a signing time search back as far as the scan allows.
-The client reads the settlement by the signature
-that the server or its journal names, or else in that history. It states a lapse only when a finalized bank no
-longer takes the blockhash, that bank is past the one that gave it (later than a bank at which the agent found the
-blockhash valid, or with a block time ten minutes or more after the agent signed), and the history of that bank
-holds no such transaction. For older entries without a signing time or a validity observation, the first status
-read records a local time by which the agent had already signed. Its journal also keeps the transaction it found,
-a failed one too, the bank at which the blockhash was valid and the time of the signature. A read that fails
-or leaves settlement unresolved still hands the authorization over. For paginated history, the next page starts
-after the last row whose slot is newer than the oldest slot of the page.
+the agent's and the server's signatures. A client reads a named carrier by signature. A status read may also
+search the wallet's finalized history, starting at the block that issued the signed blockhash. The RPC must
+verify the hash at that block before using its slot as a cutoff. This also works for journals without a signing
+time. A failed or missing transaction lookup leaves the search incomplete, and the rail still checks the other
+listed signatures for a carrier. An incomplete search proves no lapse. A fresh authorization goes to the seller
+after a blockhash read, without searching history.
 
-An operation gets only the context of its challenge, which names neither the facilitator nor the end of the offer.
-The hook keeps the last 64 challenges that its process read, and a later run of a request goes on with the
-facilitator and the end of the offer that the journal retains for the same purchase. A request that no journal
-retains needs the challenge in the hook's memory, and is refused without it. Of every context that the process
-read, the hook also keeps, for the life of the process, whether its offers differed and their earliest end, since
-the caller may hold any of them. Two offers with one context that the seller settles, with another facilitator or
-other terms, are refused, also once one of them ended or gave way: the context does not say which one the payment
-is for. Of the offers with one context that the payer settles, the earliest end decides, also once it passed.
+The client independently checks that a finalized bank no longer accepts the hash and is later than a bank that
+accepted it. Without a validity observation, it uses a bank whose block time is at least ten minutes after the
+agent signed or, for older journals, after the first status read. The client records the carrier, including a
+failed transaction, and retains the validity observation for future reads.
+
+An operation's challenge context names neither the facilitator nor the offer deadline. The hook caches the
+last 64 distinct contexts with their offers. While a context is cached, conflicting terms prevent a
+seller-settled payment, and payer settlement uses the earliest deadline seen for the context. Once evicted,
+the context must be read again for a new request. A retained request keeps its original terms and deadline
+in the journal.
+
+The paid-call ledger tests can also use the deployed Lighthouse bytes with `ALLOWIT_TEST_LIGHTHOUSE_SO`.
+Set `ALLOWIT_TEST_X402_REFERENCE_DIR` to a directory with `@x402/svm` 2.31.0 installed to run the reference
+verifier on the ledger test's authorization.
 
 ## The facilitator
 

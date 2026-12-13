@@ -710,28 +710,6 @@ fn transfer(bundle: &Bundle, request: &Request) -> Result<(String, u64)> {
     Ok((request.to.clone(), units))
 }
 
-/// The seller's facilitator that the payment of `context` under `request_id` names: none when
-/// the payer settles, and none for a contract wallet, which the request's own check refuses on
-/// such an offer. The request that `retained` holds for the same purchase decides first: a
-/// repeat of the request goes on with its own facilitator, whatever offer came since. A new
-/// request takes it from the challenge that this process read ([`crate::x402::remembered`]):
-/// an operation gets only the context of its challenge.
-fn facilitator(
-    bundle: &Bundle,
-    request_id: &str,
-    context: &PaidService,
-    retained: &dyn Fn(&PaidService) -> Result<Option<Facilitator>>,
-) -> Result<Option<Facilitator>> {
-    if context.settled_by != SettledBy::Seller || bundle.config.route == Route::Vault {
-        return Ok(None);
-    }
-    if let Some(kept) = retained(context)? {
-        return Ok(Some(kept));
-    }
-    let challenge = crate::x402::remembered(context)?.ok_or_else(not_at_hand)?;
-    facilitated(&challenge, request_id).map(Some)
-}
-
 /// The facilitator that the payment of `challenge` under `request_id` names.
 fn facilitated(challenge: &Challenge, request_id: &str) -> Result<Facilitator> {
     let (fee_payer, memo, settle_within) = crate::x402::facilitated(challenge, request_id)?;
@@ -750,19 +728,41 @@ fn not_at_hand() -> Error {
 }
 
 /// The rail's request of the host request `request` under `request_id`: a transfer, a deposit
-/// or a redeem, or the payment of a seller's challenge. `retained` is as for [`facilitator`].
+/// or a redeem, or the payment of a seller's challenge. A retained purchase keeps its terms.
 fn rail_request(
     bundle: &Bundle,
     request_id: &str,
     request: &Request,
-    retained: &dyn Fn(&PaidService) -> Result<Option<Facilitator>>,
+    retained: &dyn Fn(&PaidService) -> Result<Option<packets::Purchase>>,
 ) -> Result<packets::Request> {
     let (recipient, units, op) = operation(bundle, request)?;
     let Some(context) = &request.paid_service else {
         return crate::agent::operation(bundle, request_id, &recipient, units, op);
     };
-    let facilitator = facilitator(bundle, request_id, context, retained)?;
-    crate::agent::purchase(bundle, request_id, context, facilitator)
+    if bundle.config.route == Route::Vault {
+        return crate::agent::purchase(bundle, request_id, context, None);
+    }
+    let purchase = if let Some(kept) = retained(context)? {
+        kept
+    } else {
+        let read = crate::x402::remembered(context)?;
+        let settled_by = (context.settled_by == SettledBy::Seller)
+            .then(|| facilitated(read.as_ref().ok_or_else(not_at_hand)?, request_id))
+            .transpose()?;
+        packets::Purchase {
+            settled_by,
+            guard: Some(packets::PurchaseGuard {
+                expires_at: read.and_then(|offer| offer.expires_at),
+            }),
+        }
+    };
+    crate::agent::purchase_with_guard(
+        bundle,
+        request_id,
+        context,
+        purchase.settled_by,
+        purchase.guard,
+    )
 }
 
 /// Run `work` with the agent's client for `profile`: the backend of the configured authority,
@@ -1007,7 +1007,8 @@ impl ExecutionProvider for Execution {
             let asked = rail_request(&record.profile, id, request, &|context| {
                 Ok(record
                     .request
-                    .facilitator()
+                    .purchase
+                    .as_ref()
                     .filter(|_| record.paid_service.as_ref() == Some(context))
                     .cloned())
             })?;
@@ -1432,7 +1433,7 @@ mod tests {
         let built = build(paid(settled.clone())).unwrap();
         assert_eq!(built["input"]["recipient"], seller);
         assert_eq!(built["input"]["units"], "1000");
-        assert_eq!(built["input"]["purchase"], json!({}));
+        assert_eq!(built["input"]["purchase"], json!({"guard":{}}));
         // The payment is exactly the challenge's transfer of the wallet's own token.
         let mut dearer = paid(settled.clone());
         dearer.amount = units(Asset::Installed, 1_001);
@@ -1450,7 +1451,7 @@ mod tests {
         let accepted = json!({
             "scheme": "exact", "network": DEVNET, "amount": "1000", "asset": USDC_DEVNET,
             "payTo": seller, "maxTimeoutSeconds": 600,
-            "extra": {"feePayer": facilitator.identity(), "challengeId": "c-2"},
+            "extra": {"feePayer": facilitator.identity(), "challengeId": "c-2", "expiresAt": 4_000_000_000u64},
         });
         let document =
             json!({"x402Version": 2, "resource": {"url": RESOURCE}, "accepts": [accepted]});
@@ -1483,7 +1484,7 @@ mod tests {
         assert_eq!(built["input"]["recipient"], seller);
         assert_eq!(
             built["input"]["purchase"],
-            json!({"settledBy": {
+            json!({"guard": {"expiresAt": 4_000_000_000u64}, "settledBy": {
                 "feePayer": facilitator.identity(),
                 "memo": crate::x402::purchase_memo(&challenge, "call-0001").unwrap(),
                 "settleWithin": 600,
@@ -1499,9 +1500,21 @@ mod tests {
         };
         let mut never_read = exact.clone();
         never_read.challenge_id = Some("c-3".into());
-        let retained = |context: &PaidService| Ok((*context == never_read).then(|| kept.clone()));
+        let retained = |context: &PaidService| {
+            Ok((*context == never_read).then(|| packets::Purchase {
+                settled_by: Some(kept.clone()),
+                guard: Some(packets::PurchaseGuard {
+                    expires_at: challenge.expires_at,
+                }),
+            }))
+        };
         let resumed = rail_request(&bundle, "call-0002", &paid(never_read.clone()), &retained);
-        assert_eq!(resumed.unwrap().facilitator(), Some(&kept));
+        let resumed = resumed.unwrap();
+        assert_eq!(resumed.facilitator(), Some(&kept));
+        assert_eq!(
+            resumed.purchase.unwrap().guard.unwrap().expires_at,
+            challenge.expires_at
+        );
         let mut another = never_read.clone();
         another.challenge_id = Some("c-4".into());
         assert!(rail_request(&bundle, "call-0002", &paid(another), &retained).is_err());
@@ -1554,18 +1567,30 @@ mod tests {
         assert_eq!(again.context(), context);
         assert_ne!(first, second);
         let bundle = fixture_bundle();
+        let request = Request {
+            paid_service: Some(context),
+            ..ask(units(
+                allowit_core::vendor::input::asset::Asset::Installed,
+                1_000,
+            ))
+        };
         // A new request does not say which of the two it pays: it is refused before anything
         // is signed, and signs for neither facilitator.
-        let fresh = facilitator(&bundle, "call-0002", &context, &|_| Ok(None)).unwrap_err();
+        let fresh = rail_request(&bundle, "call-0002", &request, &|_| Ok(None)).unwrap_err();
         assert!(
             fresh.message.contains("more than one offer"),
             "{}",
             fresh.message
         );
         // The request that the journal retains goes on with its own.
-        let retained = |_: &PaidService| Ok(Some(kept.clone()));
-        let resumed = facilitator(&bundle, "call-0001", &context, &retained).unwrap();
-        assert_eq!(resumed, Some(kept.clone()));
+        let retained = |_: &PaidService| {
+            Ok(Some(packets::Purchase {
+                settled_by: Some(kept.clone()),
+                guard: None,
+            }))
+        };
+        let resumed = rail_request(&bundle, "call-0001", &request, &retained).unwrap();
+        assert_eq!(resumed.facilitator(), Some(&kept));
     }
 
     #[test]

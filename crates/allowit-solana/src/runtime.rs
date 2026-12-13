@@ -10,7 +10,7 @@
 //! outcome stays unknown.
 use crate::config::{self, Route, WalletConfig, hex32};
 use crate::native::{Address, OwnerStep, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, Wallet, fee};
-use crate::owner::{Account, Ledger, Status as Seen};
+use crate::owner::{Account, BLOCKHASH_LIFE_BLOCKS, Ledger, Status as Seen};
 use crate::packets::{
     self, CodeDoc, CodeStep, OpKind, OwnerDoc, OwnerSignedDoc, PACKETS, PreparedDoc, ReceiptDoc,
     Received, Request, SignedDoc, SignedPacket, SnapshotDoc, Transfer, VaultOp, check_request,
@@ -88,12 +88,11 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     /// block height of that bank. A read whose height cannot be established is an uncertain
     /// error.
     fn account_at(&self, address: &Address) -> Result<(u64, Option<Account>)>;
-    /// The signatures of the finalized transactions that name `address` and whose block time
-    /// is `since` or later, or unknown, newest first, read from a node whose finalized bank is
-    /// at the slot `min_slot` or past it. The history states that bank: every transaction that
-    /// it finalized is listed. A read can stop at a bound of its own before `since`: it then
+    /// The signatures of the finalized transactions that name `address` starting at
+    /// `start`, newest first, from a node at slot `min_slot` or later.
+    /// A read can stop at its own bound before reaching `start`: it then
     /// keeps what it read and says that the history is not complete, which proves no absence.
-    fn history(&self, address: &Address, since: u64, min_slot: u64) -> Result<History>;
+    fn history(&self, address: &Address, start: HistoryStart, min_slot: u64) -> Result<History>;
     /// Whether the finalized bank of a node at the slot `min_slot` or past it still takes a
     /// transaction with `blockhash`, and the slot of that bank.
     fn blockhash_valid(&self, blockhash: &Hash, min_slot: u64) -> Result<BlockhashRead>;
@@ -113,12 +112,21 @@ pub struct BlockhashRead {
     pub valid: bool,
 }
 
+/// The oldest point a finalized address history needs to include.
+#[derive(Clone, Copy, Debug)]
+pub enum HistoryStart {
+    /// Only for searches that do not prove a payment's absence.
+    Time(u64),
+    /// The block that issued the signed recent blockhash. The height is a lookup hint.
+    Blockhash { hash: Hash, height: u64 },
+}
+
 /// What one read of an account's history gave ([`Chain::history`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct History {
     /// The signatures that the read listed, newest first.
     pub signatures: Vec<[u8; 64]>,
-    /// Whether they are every transaction since the time asked for.
+    /// Whether they are every transaction since the point asked for.
     pub complete: bool,
     /// The finalized bank that the read is of: its slot and its block height. A transaction
     /// that this bank or a bank before it finalized is listed.
@@ -136,7 +144,7 @@ struct Carried {
 /// The absence of a transaction in a history that the read did not reach to the end.
 fn incomplete() -> Error {
     Error::uncertain(
-        "The wallet's history is longer than the rail reads, and its newest part holds no transaction of the payment; the absence of a transaction is not proven",
+        "The wallet's finalized history could not be read completely; it does not prove the absence of the payment",
     )
 }
 
@@ -485,7 +493,7 @@ impl Runtime {
                 refused
             })?;
         // The seller can still hand the account to another owner before the payment runs. The
-        // payment checks the owner again on the ledger ([`crate::native::owner_guard`]) and
+        // payment checks the owner again on the ledger and
         // fails then, so it never credits an account that the seller no longer owns.
         if owner != payee {
             return Err(Error::coded(
@@ -501,12 +509,13 @@ impl Runtime {
 
     /// The finalized transaction that carried the message of the prepared payment `doc`,
     /// whoever paid its fee, from the finalized history of the wallet's token account since
-    /// the payment's preparation: a payment moves that account, so its transaction names it.
+    /// the block that issued the recent blockhash: a payment moves that account, so its
+    /// transaction names it.
     /// `None` when that history holds no such transaction. A history longer than the read takes
     /// is searched as far as it was read: a transaction there is found, and its absence there is
     /// an uncertain error, since an older row could hold it.
     fn carried(&self, doc: &PreparedDoc) -> Result<Option<Finalized>> {
-        let read = self.carried_at(doc, doc.created_at, 0)?;
+        let read = self.carried_at(doc, 0)?;
         if read.finalized.is_none() && !read.history.complete {
             return Err(incomplete());
         }
@@ -514,20 +523,29 @@ impl Runtime {
     }
 
     /// [`Self::carried`] from a node whose finalized bank is at the slot `min_slot` or past
-    /// it, with the history that it searched: that bank, and whether the read reached the
-    /// payment's preparation, which happened at `prepared_at` by the reader's clock. A history
+    /// it, with the history and whether it reached the blockhash's issuing block. A history
     /// that the read did not reach to the end is no error here.
-    fn carried_at(&self, doc: &PreparedDoc, prepared_at: u64, min_slot: u64) -> Result<Carried> {
-        let since = prepared_at.saturating_sub(HISTORY_CLOCK_MARGIN_SECS);
-        let history = self
+    fn carried_at(&self, doc: &PreparedDoc, min_slot: u64) -> Result<Carried> {
+        let message = STANDARD
+            .decode(&doc.message)
+            .map_err(|_| Error::config("Invalid prepared payment"))?;
+        let start = HistoryStart::Blockhash {
+            hash: payment::blockhash(&message)?,
+            height: doc
+                .last_valid_block_height
+                .saturating_sub(BLOCKHASH_LIFE_BLOCKS),
+        };
+        let mut history = self
             .chain
-            .history(&doc.config.token_account()?, since, min_slot)?;
+            .history(&doc.config.token_account()?, start, min_slot)?;
         for signature in &history.signatures {
-            let finalized = self.chain.transaction(signature)?.ok_or_else(|| {
-                Error::uncertain(
-                    "The ledger lists a transaction of the wallet that it does not return; the read decides nothing",
-                )
-            })?;
+            let finalized = match self.chain.transaction(signature) {
+                Ok(Some(finalized)) => finalized,
+                Ok(None) | Err(_) => {
+                    history.complete = false;
+                    continue;
+                }
+            };
             let signatures = usize::from(*finalized.wire.first().unwrap_or(&0));
             let message = finalized.wire.get(1 + 64 * signatures..).unwrap_or(&[]);
             if message_hash(message) == doc.transaction_hash {
@@ -588,7 +606,7 @@ impl Runtime {
     /// bank that the history is of: a node that did not finalize the transaction yet is also
     /// before that height, and proves no lapse.
     fn authorization_status(&self, doc: &PreparedDoc) -> Result<Status> {
-        let read = self.carried_at(doc, doc.created_at, 0)?;
+        let read = self.carried_at(doc, 0)?;
         let past = read.history.height > doc.last_valid_block_height;
         Ok(match read.finalized {
             Some(finalized) if finalized.failed => Status::Failed,
@@ -606,9 +624,9 @@ impl Runtime {
     /// The agent's own read of the payment authorization `p`, which takes no block height and
     /// no time from the server. The transaction that carried it is read by its signature when
     /// the agent's journal names one (`known.carrier`, as [`Self::observe_carrier`]). Then the
-    /// blockhash is read, and, when `search` is set, the wallet's history since the agent
-    /// signed (`known.signed_at`, by the agent's clock), less [`HISTORY_CLOCK_MARGIN_SECS`].
-    /// Older records without a signing time search as far back as the node can go. A read
+    /// blockhash is read, and, when `search` is set, the wallet's history since the ledger
+    /// issued that hash. The history checks the issuing block's hash before using it as a
+    /// cutoff, including for older records without a signing time. A read
     /// without `search` hands over the authorization without reading the history.
     ///
     /// Without a transaction that carried it, the authorization lapsed when a finalized bank
@@ -661,8 +679,7 @@ impl Runtime {
                 ..Default::default()
             });
         }
-        let prepared_at = known.signed_at.unwrap_or(0);
-        let read = self.carried_at(&doc.prepared, prepared_at, bank.slot)?;
+        let read = self.carried_at(&doc.prepared, bank.slot)?;
         if let Some(finalized) = read.finalized {
             let carrier: [u8; 64] = finalized
                 .wire
@@ -1715,7 +1732,7 @@ impl RuntimeProvider for Runtime {
         }
         // The height is that of the bank that the history is of: a node that did not finalize
         // a transaction of the payment yet is also before it.
-        let read = self.carried_at(&doc, doc.created_at, 0)?;
+        let read = self.carried_at(&doc, 0)?;
         if read.history.height <= doc.last_valid_block_height || read.finalized.is_some() {
             return Ok(false);
         }

@@ -375,10 +375,7 @@ fn requirement(resource: &str, document: &Value, accepted: &Value) -> Result<Opt
     };
     let units = token_units(&accepted["amount"])
         .ok_or_else(|| Error::usage("The seller's payment challenge names an invalid amount."))?;
-    // The fee payer appears in no instruction of the payment: not the mint, a program, the
-    // recipient's account or the recipient, which the check of the seller's account names
-    // ([`crate::native::owner_guard`]). Such an offer is refused here, so that a later offer
-    // can be taken.
+    // The fee payer appears in no instruction of the payment.
     let mint = parse_address(asset)
         .ok_or_else(|| Error::usage("The seller's payment challenge names an invalid mint."))?;
     let recipient = parse_address(pay_to).expect("checked above");
@@ -387,6 +384,8 @@ fn requirement(resource: &str, document: &Value, accepted: &Value) -> Result<Opt
         TOKEN_PROGRAM,
         MEMO_PROGRAM,
         COMPUTE_BUDGET_PROGRAM,
+        crate::native::LIGHTHOUSE_PROGRAM,
+        crate::native::CLOCK_SYSVAR,
         associated_token_account(&recipient, &mint),
         recipient,
     ]
@@ -807,7 +806,7 @@ fn payment_at(
         ));
     }
     let memo = purchase_memo(challenge, request_id)?;
-    let prepared = transfer(
+    let prepared = transfer_with_guard(
         wallet,
         &t.pay_to,
         t.units,
@@ -818,6 +817,9 @@ fn payment_at(
             budget,
         },
         recent.blockhash,
+        Some(crate::packets::PurchaseGuard {
+            expires_at: challenge.expires_at,
+        }),
     )?;
     let expires_height = check_expiry(t.settle_within, &recent)?;
     Ok(Payment {
@@ -849,10 +851,27 @@ pub fn transfer(
     settlement: &Facilitated<'_>,
     blockhash: Hash,
 ) -> Result<Prepared> {
+    transfer_with_guard(wallet, pay_to, units, decimals, settlement, blockhash, None)
+}
+
+pub(crate) fn transfer_with_guard(
+    wallet: &Wallet,
+    pay_to: &Address,
+    units: u64,
+    decimals: u8,
+    settlement: &Facilitated<'_>,
+    blockhash: Hash,
+    guard: Option<crate::packets::PurchaseGuard>,
+) -> Result<Prepared> {
     let fee_payer = settlement.fee_payer;
     if signer_identity(&fee_payer.to_bytes()).is_err() || is_reserved(&fee_payer) {
         return Err(Error::usage(
             "The payment names no facilitator that can sign and pay its fee.",
+        ));
+    }
+    if pay_to == &fee_payer {
+        return Err(Error::usage(
+            "The payment challenge names the recipient as the facilitator.",
         ));
     }
     if [wallet.owner, wallet.agent, wallet.server].contains(&fee_payer) {
@@ -873,15 +892,28 @@ pub fn transfer(
             "The payment's network fee of {fee} lamports is above the bound of {MAX_FEE}."
         )));
     }
-    let prepared = wallet.purchase(
-        pay_to,
-        units,
-        decimals,
-        budget,
-        Some(settlement.memo),
-        &fee_payer,
-        blockhash,
-    )?;
+    let prepared = if let Some(guard) = guard {
+        wallet.guarded_purchase(
+            pay_to,
+            units,
+            decimals,
+            budget,
+            settlement.memo,
+            &fee_payer,
+            blockhash,
+            guard.expires_at,
+        )?
+    } else {
+        wallet.purchase(
+            pay_to,
+            units,
+            decimals,
+            budget,
+            Some(settlement.memo),
+            &fee_payer,
+            blockhash,
+        )?
+    };
     // The fee payer signs first and appears in no instruction: not as the mint, a program or
     // an account of the transfer.
     let message = prepared.message();
@@ -927,64 +959,45 @@ pub fn facilitated(challenge: &Challenge, request_id: &str) -> Result<(Address, 
 /// The most challenges that the hook keeps whole.
 const MAX_REMEMBERED: usize = 64;
 
-/// What the hook keeps of the challenges that this process read.
-struct Memory {
-    /// The newest challenges, whole, the newest last.
-    kept: Vec<Challenge>,
-    /// Of every operation context that this process read, by the SHA-256 of the context: what
-    /// a payment of it must not lose when its challenges give way to newer ones. A few dozen
-    /// bytes a context, kept for the life of the process.
-    seen: std::collections::BTreeMap<[u8; 32], Seen>,
-}
-
-/// What the challenges of one operation context hold in common ([`Memory::seen`]).
-struct Seen {
-    /// The SHA-256 of the first challenge read with the context.
-    first: [u8; 32],
-    /// Whether a later challenge with the context differed from the first.
+/// The newest challenge for a context, with any ambiguity seen while it is cached.
+struct Remembered {
+    context: allowit_core::vendor::paid_service::PaidService,
+    challenge: Challenge,
     differ: bool,
-    /// The earliest end of them, `u64::MAX` for none.
-    earliest_end: u64,
+    earliest_end: Option<u64>,
 }
 
-static MEMORY: std::sync::Mutex<Memory> = std::sync::Mutex::new(Memory {
-    kept: Vec::new(),
-    seen: std::collections::BTreeMap::new(),
-});
-
-/// The SHA-256 of a serialized value; a value that cannot be serialized gives a digest of its
-/// own, which differs from any other.
-fn value_digest(value: &impl serde::Serialize, own: &[u8]) -> [u8; 32] {
-    match serde_json::to_vec(value) {
-        Ok(bytes) => Sha256::digest(bytes).into(),
-        Err(_) => Sha256::digest([b"unencoded:".as_slice(), own].concat()).into(),
-    }
-}
+static MEMORY: std::sync::Mutex<Vec<Remembered>> = std::sync::Mutex::new(Vec::new());
 
 fn remember(challenge: &Challenge) {
     let mut memory = MEMORY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let context = value_digest(&challenge.context(), b"context");
-    let whole = value_digest(challenge, b"challenge");
-    let end = challenge.expires_at.unwrap_or(u64::MAX);
-    memory
-        .seen
-        .entry(context)
-        .and_modify(|seen| {
-            seen.differ |= seen.first != whole;
-            seen.earliest_end = seen.earliest_end.min(end);
-        })
-        .or_insert(Seen {
-            first: whole,
-            differ: false,
-            earliest_end: end,
-        });
-    memory.kept.retain(|known| known != challenge);
-    if memory.kept.len() >= MAX_REMEMBERED {
-        memory.kept.remove(0);
+    keep(&mut memory, challenge);
+}
+
+fn keep(memory: &mut Vec<Remembered>, challenge: &Challenge) {
+    let context = challenge.context();
+    let previous = memory
+        .iter()
+        .position(|known| known.context == context)
+        .map(|index| memory.remove(index));
+    let earliest_end = previous
+        .as_ref()
+        .and_then(|known| known.earliest_end)
+        .into_iter()
+        .chain(challenge.expires_at)
+        .min();
+    let differ = previous.is_some_and(|known| known.differ || known.challenge != *challenge);
+    if memory.len() == MAX_REMEMBERED {
+        memory.remove(0);
     }
-    memory.kept.push(challenge.clone());
+    memory.push(Remembered {
+        context,
+        challenge: challenge.clone(),
+        differ,
+        earliest_end,
+    });
 }
 
 /// The challenge that the hook read in this process whose operation context is `context`, and
@@ -994,13 +1007,9 @@ fn remember(challenge: &Challenge) {
 /// challenge, or whose memory of it gave way to 64 later ones: the payment of such a context
 /// needs the request that the journal retains for it.
 ///
-/// Two offers with one context can differ, and the caller can hold either of them. The hook
-/// remembers that of every context that this process read, also once the offers ended or gave
-/// way to newer ones, so that a payment never takes another offer than the caller's. A payment
-/// that the seller settles binds its facilitator and its terms, which the proof of the one
-/// offer would refuse for the other, so such a context is refused. A payment that the payer
-/// settles depends on nothing beyond the context but the end of the offer: the earliest end
-/// of every offer read with the context decides, and the challenge returned states it.
+/// Two offers with one context can differ. While the context is cached, a seller-settled
+/// offer is refused if its terms changed. For payer settlement the earliest cached end
+/// applies. The journal binds a request to its original offer across cache eviction.
 pub fn remembered(
     context: &allowit_core::vendor::paid_service::PaidService,
 ) -> Result<Option<Challenge>> {
@@ -1015,15 +1024,7 @@ fn remembered_at(
     let memory = MEMORY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(seen) = memory.seen.get(&value_digest(context, b"context")) else {
-        return Ok(None);
-    };
-    let Some(read) = memory
-        .kept
-        .iter()
-        .rev()
-        .find(|challenge| challenge.context() == *context)
-    else {
+    let Some(seen) = memory.iter().find(|seen| seen.context == *context) else {
         return Ok(None);
     };
     if seen.differ && context.settled_by == SettledBy::Seller {
@@ -1031,8 +1032,8 @@ fn remembered_at(
             "This process read more than one offer of the seller for this payment, with another facilitator, end or terms, and the payment does not say which one it pays. Nothing was signed. A payment from a new process reads the seller's offer anew.",
         ));
     }
-    let mut read = read.clone();
-    read.expires_at = (seen.earliest_end != u64::MAX).then_some(seen.earliest_end);
+    let mut read = seen.challenge.clone();
+    read.expires_at = seen.earliest_end;
     if live(&read, now).is_err() {
         return Err(Error::usage(match seen.differ {
             false => "The seller's payment offer has expired.",
@@ -1314,8 +1315,20 @@ pub fn check_payment(wire: &[u8], accepted: &Value, max_fee: u64) -> Result<Paym
     }
     // After the transfer, the check that the recipient owns the credited account, then the
     // memo; each is optional.
-    let (guard, rest) = match rest {
+    let (legacy_guard, rest) = match rest {
         [guard, rest @ ..] if guard.program == ASSOCIATED_TOKEN_PROGRAM => (Some(guard), rest),
+        _ => (None, rest),
+    };
+    let (owner_guard, rest) = match rest {
+        [guard, rest @ ..] if guard.program == crate::native::LIGHTHOUSE_PROGRAM => {
+            (Some(guard), rest)
+        }
+        _ => (None, rest),
+    };
+    let (expiry_guard, rest) = match rest {
+        [guard, rest @ ..] if guard.program == crate::native::LIGHTHOUSE_PROGRAM => {
+            (Some(guard), rest)
+        }
         _ => (None, rest),
     };
     let memo = match rest {
@@ -1353,7 +1366,7 @@ pub fn check_payment(wire: &[u8], accepted: &Value, max_fee: u64) -> Result<Paym
     // `CreateIdempotent` of exactly that account for the recipient and the mint, funded by a
     // signer of the payment other than the fee payer, which no writable account lets it pay:
     // it creates nothing, and fails unless the recipient owns the account.
-    if let Some(guard) = guard {
+    if let Some(guard) = legacy_guard {
         let named = |i: usize| guard.accounts.get(i).map(|a| tx.keys[*a]);
         let funder = guard.accounts.first().copied().unwrap_or(0);
         if guard.data != [crate::native::OWNER_GUARD_TAG]
@@ -1367,6 +1380,29 @@ pub fn check_payment(wire: &[u8], accepted: &Value, max_fee: u64) -> Result<Paym
         {
             return Err(invalid(
                 "its fourth instruction is not the check of the recipient's account",
+            ));
+        }
+    }
+    if let Some(guard) = owner_guard {
+        let expected = crate::native::seller_owner_guard(&account(2), &pay_to);
+        if legacy_guard.is_some()
+            || guard.accounts != [transfer.accounts[2]]
+            || guard.data != expected.data
+        {
+            return Err(invalid("its owner assertion differs from the recipient"));
+        }
+    }
+    let deadline = named_expiry(&accepted["extra"])?;
+    if let Some(guard) = expiry_guard {
+        let expected = crate::native::seller_expiry_guard(
+            deadline.ok_or_else(|| invalid("its deadline is not in the requirement"))?,
+        )?;
+        if guard.accounts.len() != 1
+            || tx.keys[guard.accounts[0]] != crate::native::CLOCK_SYSVAR
+            || guard.data != expected.data
+        {
+            return Err(invalid(
+                "its deadline assertion differs from the requirement",
             ));
         }
     }
@@ -2144,7 +2180,26 @@ mod tests {
     #[test]
     fn a_signed_payment_is_checked_against_its_requirement() {
         let c = parse_challenge(&document(vec![accepted()])).unwrap();
-        let wire = signed(&c);
+        // Keep exercising the older ATA assertion accepted by the rail's facilitator.
+        let payment = transfer(
+            &wallet(),
+            &key(20).parse().unwrap(),
+            2_500_000,
+            6,
+            &Facilitated {
+                fee_payer: key(21).parse().unwrap(),
+                memo: &purchase_memo(&c, REQUEST).unwrap(),
+                budget: Budget::PAYMENT,
+            },
+            recent().blockhash,
+        )
+        .unwrap();
+        let wire = payment
+            .wire(&[
+                payment.sign(&signer(2)).unwrap(),
+                payment.sign(&signer(3)).unwrap(),
+            ])
+            .unwrap();
         let checked = check_payment(&wire, &accepted(), MAX_FEE).unwrap();
         assert_eq!(
             (checked.units, checked.signatures, checked.fee),
@@ -2736,7 +2791,7 @@ mod tests {
         let from_challenge = payment(&wallet(), &c, REQUEST, Budget::PAYMENT, recent())
             .unwrap()
             .prepared;
-        let from_request = transfer(
+        let from_request = transfer_with_guard(
             &wallet(),
             &key(20).parse().unwrap(),
             2_500_000,
@@ -2747,10 +2802,13 @@ mod tests {
                 budget: Budget::PAYMENT,
             },
             recent().blockhash,
+            Some(crate::packets::PurchaseGuard {
+                expires_at: c.expires_at,
+            }),
         )
         .unwrap();
         assert_eq!(from_request.message_bytes(), from_challenge.message_bytes());
-        // The newest of two challenges with one context is the one that is paid.
+        // The facilitator and terms must bind to one challenge.
         let mut renewed = accepted();
         renewed["extra"]["note"] = json!("second reply");
         let (headers, body) = reply_of(&document(vec![renewed]));
@@ -2847,26 +2905,22 @@ mod tests {
                 "{at}"
             );
         }
-        // An offer that gave way to 64 later ones answers nothing. Read again with another
-        // facilitator, its context is still refused: the caller may hold the first offer.
-        let evicted = "https://seller.example/evicted-memory";
-        let held = exact(evicted, 21, 3_000);
-        assert_eq!(
-            remembered_at(&held.context(), 1_000).unwrap(),
-            Some(held.clone())
-        );
-        for n in 0..MAX_REMEMBERED {
-            exact(&format!("https://seller.example/filler/{n}"), 23, 3_000);
+    }
+
+    #[test]
+    fn rotating_seller_contexts_keep_at_most_sixty_four_entries() {
+        let mut memory = Vec::new();
+        let url = "https://seller.example/rotating";
+        let mut offer = requirement(url, &json!({"x402Version": 2}), &accepted())
+            .unwrap()
+            .unwrap();
+        for n in 0..(MAX_REMEMBERED * 100) {
+            offer.id = Some(format!("offer-{n}"));
+            keep(&mut memory, &offer);
+            assert!(memory.len() <= MAX_REMEMBERED);
         }
-        assert_eq!(remembered_at(&held.context(), 1_000).unwrap(), None);
-        let other = exact(evicted, 22, 3_000);
-        assert_eq!(other.context(), held.context());
-        assert!(
-            remembered_at(&held.context(), 1_000)
-                .unwrap_err()
-                .message
-                .contains("more than one offer")
-        );
+        assert_eq!(memory.len(), MAX_REMEMBERED);
+        assert_eq!(memory[0].challenge.id.as_deref(), Some("offer-6336"));
     }
 
     #[test]

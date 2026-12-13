@@ -329,15 +329,12 @@ impl Wallet {
         Prepared::new(&ixs, payer, blockhash)
     }
 
-    /// The payment of a purchase from the seller whose wallet address is `pay_to`: [`Self::payment`]
+    /// The legacy payment of a purchase from the seller at `pay_to`: [`Self::payment`]
     /// of `amount` to the associated token account of `pay_to`, and after the transfer the
     /// check that `pay_to` still owns that account when the payment runs ([`owner_guard`]). The
     /// seller can hand its account to another owner after the server read it; the payment then
     /// fails and moves nothing, and never credits an account that the seller no longer owns.
-    /// The server's key is the check's funder. Every purchase takes the check, whoever pays its
-    /// fee: a seller whose facilitator's key is `pay_to` itself would name its fee payer in the
-    /// check, which the x402 `exact` scheme refuses ([`crate::x402::transfer`]), so such a
-    /// seller is not paid.
+    /// The server's key is the check's funder. Kept to reconstruct older signed messages.
     #[allow(clippy::too_many_arguments)]
     pub fn purchase(
         &self,
@@ -354,6 +351,30 @@ impl Wallet {
         // After the compute budget and the transfer, before the memo: the transfer keeps its
         // place of the x402 `exact` scheme.
         ixs.insert(3, owner_guard(pay_to, &self.mint, &self.server));
+        Prepared::new(&ixs, payer, blockhash)
+    }
+
+    /// A purchase whose owner and optional deadline assertions are understood by x402
+    /// facilitators. The fee payer participates only as the transaction fee payer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn guarded_purchase(
+        &self,
+        pay_to: &Address,
+        amount: u64,
+        decimals: u8,
+        budget: Budget,
+        memo: &str,
+        payer: &Address,
+        blockhash: Hash,
+        expires_at: Option<u64>,
+    ) -> Result<Prepared> {
+        let destination = crate::x402::associated_token_account(pay_to, &self.mint);
+        let mut ixs =
+            self.payment_ixs(&destination, amount, decimals, budget, Some(memo), payer)?;
+        ixs.insert(3, seller_owner_guard(&destination, pay_to));
+        if let Some(expires_at) = expires_at {
+            ixs.insert(4, seller_expiry_guard(expires_at)?);
+        }
         Prepared::new(&ixs, payer, blockhash)
     }
 
@@ -616,6 +637,36 @@ pub fn owner_guard(owner: &Address, mint: &Address, funder: &Address) -> Instruc
             r(TOKEN_PROGRAM),
         ],
     )
+}
+
+/// Lighthouse's assertion program, supported by the reference x402 SVM verifier.
+pub const LIGHTHOUSE_PROGRAM: Address =
+    solana_address::address!("L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95");
+pub(crate) const CLOCK_SYSVAR: Address =
+    solana_address::address!("SysvarC1ock11111111111111111111111111111111");
+pub(crate) const SELLER_OWNER_ASSERTION: [u8; 3] = [9, 0, 1];
+pub(crate) const SELLER_EXPIRY_ASSERTION: [u8; 3] = [15, 0, 4];
+
+pub(crate) fn seller_owner_guard(token_account: &Address, owner: &Address) -> Instruction {
+    // AssertTokenAccount, silent logging, Owner, then the pubkey and Equal.
+    let mut data = SELLER_OWNER_ASSERTION.to_vec();
+    data.extend_from_slice(owner.as_ref());
+    data.push(0);
+    Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(*token_account)])
+}
+
+pub(crate) fn seller_expiry_guard(expires_at: u64) -> Result<Instruction> {
+    // AssertSysvarClock, silent logging, UnixTimestamp, then the timestamp and LessThan.
+    let expires_at = i64::try_from(expires_at)
+        .map_err(|_| Error::usage("The seller's payment challenge has an invalid expiry."))?;
+    let mut data = SELLER_EXPIRY_ASSERTION.to_vec();
+    data.extend_from_slice(&expires_at.to_le_bytes());
+    data.push(3);
+    Ok(Instruction::new_with_bytes(
+        LIGHTHOUSE_PROGRAM,
+        &data,
+        vec![r(CLOCK_SYSVAR)],
+    ))
 }
 
 /// The instruction tag of the Associated Token Account program's `CreateIdempotent`.

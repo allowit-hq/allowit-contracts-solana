@@ -18,6 +18,9 @@ use solana_message::Message;
 use solana_signature::Signature;
 use solana_transaction::Transaction;
 
+#[path = "common/lighthouse.rs"]
+mod lighthouse;
+
 const TOKEN: u64 = 1_000_000;
 const RESOURCE: &str = "https://seller.example/report?id=7";
 
@@ -51,6 +54,7 @@ fn fixture_send(svm: &mut LiteSVM, ixs: &[Instruction], payer: &KeySigner) {
 #[test]
 fn an_exact_payment_from_a_native_wallet_settles_through_a_three_signature_facilitator() {
     let mut svm = LiteSVM::new();
+    lighthouse::install(&mut svm);
     let (owner, agent, server, facilitator, seller) =
         (signer(1), signer(2), signer(3), signer(4), signer(5));
     for s in [&owner, &facilitator] {

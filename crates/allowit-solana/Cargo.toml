@@ -45,6 +45,9 @@ litesvm = "0.18.2"
 solana-account = "4"
 # The ledger tests set the clock that LiteSVM serves.
 solana-clock = "3.2.1"
+# Native stand-in for the Lighthouse assertions in offline ledger tests.
+solana-instruction-error = "2.5"
+solana-program-runtime = { version = "4.3.2", features = ["agave-unstable-api"] }
 # The ledger tests decode the wire bytes that a facilitator receives.
 solana-transaction = { version = "4.3", features = ["wincode"] }
 wincode = "0.6"

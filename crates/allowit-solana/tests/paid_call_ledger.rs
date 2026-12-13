@@ -32,6 +32,7 @@ struct World {
 
 fn world() -> World {
     let f = fixture(5 * TOKEN, 10 * TOKEN);
+    lighthouse::install(&mut f.chain.0.lock().unwrap().svm);
     let profile = serde_json::from_slice(&f.bundle(&f.owner)).unwrap();
     let facilitator = signer(40);
     let seller = address(&signer(41));
@@ -90,6 +91,48 @@ fn no_wait(_: Duration) {
     panic!("the client waited for the seller's settlement");
 }
 
+/// Optionally run the installed reference verifier on the authorization that the ledger
+/// test sends. The signer only supplies its public address and simulates locally.
+fn verify_with_reference(proof: &allowit_core::vendor::paid_service::Proof, legacy_wire: &[u8]) {
+    let Some(path) = std::env::var_os("ALLOWIT_TEST_X402_REFERENCE_DIR") else {
+        return;
+    };
+    let result = std::process::Command::new("node")
+        .current_dir(path)
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+import { ExactSvmScheme } from '@x402/svm/exact/facilitator';
+const proof = JSON.parse(Buffer.from(process.argv[1], 'base64').toString());
+const signer = {
+    getAddresses: () => [proof.accepted.extra.feePayer],
+    simulateTransaction: async () => {},
+};
+const reference = new ExactSvmScheme(signer, undefined, { maxRequiredSignatures: 3 });
+const verified = await reference.verify(proof, proof.accepted);
+if (!verified.isValid) throw new Error(JSON.stringify(verified));
+console.log('Reference facilitator accepted the rail authorization.');
+const old = { ...proof, payload: { transaction: process.argv[2] } };
+const rejected = await reference.verify(old, old.accepted);
+if (rejected.isValid || rejected.invalidReason !== 'invalid_exact_svm_payload_unknown_instruction') {
+    throw new Error(JSON.stringify(rejected));
+}
+console.log('Reference facilitator rejected the legacy ATA guard as an unknown instruction.');
+"#,
+            &proof.value,
+            &STANDARD.encode(legacy_wire),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    print!("{}", String::from_utf8_lossy(&result.stdout));
+}
+
 /// The facilitator of `challenge` for the request `id`, as the rail's execution names it.
 fn facilitator_of(challenge: &Challenge, id: &str) -> Facilitator {
     let read = x402::remembered(&challenge.context())
@@ -122,7 +165,13 @@ fn a_native_wallet_pays_a_seller_that_takes_a_settled_transfer_and_presents_the_
 
     let client = w.client(&server, false);
     let outcome = client
-        .pay_seller("call-0001", &context, None, None, Duration::ZERO)
+        .pay_seller(
+            "call-0001",
+            &context,
+            None,
+            challenge.expires_at,
+            Duration::ZERO,
+        )
         .unwrap();
     assert_eq!(outcome.status, Status::Confirmed);
     assert_eq!(w.f.balance(&w.seller_account), PRICE);
@@ -133,7 +182,10 @@ fn a_native_wallet_pays_a_seller_that_takes_a_settled_transfer_and_presents_the_
     assert_eq!(server.phases(), ["prepare", "submit"]);
     assert_eq!(calls[0]["paidService"], json!(context));
     assert_eq!(calls[0]["request"]["recipient"], w.seller.to_string());
-    assert_eq!(calls[0]["request"]["purchase"], json!({}));
+    assert_eq!(
+        calls[0]["request"]["purchase"],
+        json!({"guard": {"expiresAt": challenge.expires_at}})
+    );
     assert!(calls[1].get("paidService").is_none());
     assert_eq!(w.submissions(), 1);
     // The outcome states the purchase and the settled transaction, and the proof presents
@@ -291,7 +343,7 @@ fn a_native_wallet_pays_an_exact_offer_through_the_sellers_facilitator() {
             "call-0001",
             &context,
             Some(named.clone()),
-            None,
+            challenge.expires_at,
             Duration::from_secs(60),
         )
         .unwrap();
@@ -309,7 +361,7 @@ fn a_native_wallet_pays_an_exact_offer_through_the_sellers_facilitator() {
     assert_eq!(calls[0]["paidService"], json!(context));
     assert_eq!(
         calls[0]["request"]["purchase"],
-        json!({"settledBy": {
+        json!({"guard": {"expiresAt": challenge.expires_at}, "settledBy": {
             "feePayer": named.fee_payer, "memo": named.memo, "settleWithin": 600,
         }})
     );
@@ -341,6 +393,25 @@ fn a_native_wallet_pays_an_exact_offer_through_the_sellers_facilitator() {
     // requirement, signs as fee payer and sends it: the seller is paid, and the facilitator
     // pays the fee of three signatures.
     let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    let legacy =
+        w.f.wallet
+            .purchase(
+                &w.seller,
+                PRICE,
+                DECIMALS,
+                allowit_solana::packets::PURCHASE_BUDGET,
+                Some(&named.memo),
+                &address(&w.facilitator),
+                w.f.chain.recent().unwrap().blockhash,
+            )
+            .unwrap();
+    let legacy_wire = legacy
+        .wire(&[
+            legacy.sign(&w.f.agent).unwrap(),
+            legacy.sign(&w.f.server).unwrap(),
+        ])
+        .unwrap();
+    verify_with_reference(&proof, &legacy_wire);
     let before =
         w.f.chain
             .0
@@ -674,64 +745,36 @@ fn a_seller_that_allows_less_than_one_blockhash_gets_no_authorization() {
 }
 
 #[test]
-fn a_native_payment_cannot_sign_a_dated_offer_even_if_the_blockhash_outlasts_it() {
+fn the_native_exact_deadline_rolls_back_the_transfer_with_a_live_blockhash() {
     let w = world();
     let server = w.server();
-    let expires_at = NOW + 151;
-    // 151 seconds exceed the former estimate of the blockhash's lifetime. Neither
-    // settlement path can enforce the offer's deadline on chain.
-    for (exact, settled, id, request) in [
-        (false, true, "northwind.0.1800000000.a1b2c3", "call-0101"),
-        (true, false, "quickfx.1.1800000000.0a0b0c", "call-0102"),
-    ] {
-        let seller = w.seller(id, exact, settled);
-        let challenge = seller.challenge().unwrap();
-        let named = exact.then(|| facilitator_of(&challenge, request));
-        let refused = w
-            .client(&server, false)
-            .pay_seller(
-                request,
-                &challenge.context(),
-                named,
-                Some(expires_at),
-                Duration::ZERO,
-            )
-            .err()
-            .unwrap();
-        assert!(
-            refused
-                .message
-                .contains("cannot enforce the seller's offer expiry"),
-            "{}",
-            refused.message
-        );
-        // The intent stays retained under the offer's end: a repeat is refused again, and
-        // nothing was signed.
-        let named = exact.then(|| facilitator_of(&challenge, request));
-        assert!(
-            w.client(&server, false)
-                .pay_seller(
-                    request,
-                    &challenge.context(),
-                    named,
-                    Some(NOW + 3_600),
-                    Duration::ZERO,
-                )
-                .is_err()
-        );
-        assert!(!server.signed.borrow().contains_key(request));
-    }
-    assert_eq!(server.phases(), ["prepare"; 4], "nothing was signed");
-    // The ledger clock advances past the deadline with no new block. The blockhash would
-    // still be valid, but neither path has a signed payment to send.
+    let seller = w.seller("quickfx.1.1800000000.105ffe", true, false);
+    let challenge = seller.challenge().unwrap();
+    let request = "call-0102";
+    let named = facilitator_of(&challenge, request);
+    let expires_at = challenge.expires_at.unwrap();
+    let outcome = w
+        .client(&server, true)
+        .pay_seller(
+            request,
+            &challenge.context(),
+            Some(named),
+            Some(expires_at),
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert_eq!(outcome.status, Status::Submitted);
     {
         let mut state = w.f.chain.0.lock().unwrap();
-        state.clock = expires_at + 1;
+        state.clock = expires_at;
         assert_eq!(state.height, 1_000);
         assert!(state.issued.values().any(|height| *height > state.height));
     }
-    assert_eq!(w.submissions(), 0);
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    let signature = seller.settles(&w.f.chain, &w.facilitator, &proof);
+    assert!(w.f.chain.0.lock().unwrap().finalized[&signature].failed);
     assert_eq!(w.f.balance(&w.seller_account), 0);
+    assert_eq!(w.f.balance(&w.f.wallet.token_account()), 10 * TOKEN);
 }
 
 #[test]
@@ -947,11 +990,10 @@ fn a_settlement_in_the_newest_part_of_a_long_history_is_read_before_anyone_names
 }
 
 #[test]
-fn the_offer_check_takes_no_block_height_from_the_server() {
+fn an_expired_native_offer_is_refused_even_when_the_server_reports_no_blocks_left() {
     let w = world();
     let server = w.server();
-    // Even a blockhash reported to have no blocks left can stay valid while the ledger
-    // stalls. The server's reported height cannot make a dated Native offer payable.
+    // The offer deadline is checked against the agent's time, regardless of the block height.
     server.reports_height.set(Some(1_150));
     let seller = w.seller("northwind.0.1800000000.3a3a3a", false, true);
     let refused = w
@@ -960,15 +1002,13 @@ fn the_offer_check_takes_no_block_height_from_the_server() {
             "call-0401",
             &seller.challenge().unwrap().context(),
             None,
-            Some(NOW + 20),
+            Some(NOW),
             Duration::ZERO,
         )
         .err()
         .unwrap();
     assert!(
-        refused
-            .message
-            .contains("cannot enforce the seller's offer expiry"),
+        refused.message.contains("The seller's offer has expired"),
         "{}",
         refused.message
     );
@@ -1287,7 +1327,7 @@ fn a_server_clock_ahead_hides_no_settlement_from_the_agents_read() {
     // The server's clock is 12 minutes ahead: it dates the preparation 720 seconds after the
     // agent signs. The seller settles the authorization at once.
     server.clock_ahead.set(720);
-    let (seller, challenge, outcome, _) = authorize(
+    let (seller, challenge, outcome, signed) = authorize(
         &w,
         &server,
         "quickfx.1.1800000000.3c3c3c",
@@ -1301,8 +1341,18 @@ fn a_server_clock_ahead_hides_no_settlement_from_the_agents_read() {
     // blockhash has expired. The agent's own read searches the history from the time at which
     // it signed, by its own clock, and finds the settlement, whose block time is before the
     // server's time of preparation.
-    server.claims_lapse.set(true);
     w.f.chain.0.lock().unwrap().height = 1_151;
+    let prepared = server.prepared.borrow()["call-0901"].clone();
+    assert!(!w.f.runtime.lapsed(&prepared).unwrap());
+    assert_eq!(w.f.runtime.status(&signed).unwrap(), Status::Confirmed);
+    assert_eq!(
+        w.f.runtime
+            .observe_authorizations(&[prepared])
+            .unwrap()
+            .len(),
+        1
+    );
+    server.claims_lapse.set(true);
     let read = w
         .client(&server, true)
         .status("call-0901", Duration::ZERO)
@@ -1500,6 +1550,15 @@ fn an_older_authorization_without_a_signing_time_can_still_lapse() {
         let mut state = w.f.chain.0.lock().unwrap();
         state.height = 1_151;
         state.clock = NOW + 700;
+        state.history_bound = Some(4_000);
+        let at = w.f.wallet.token_account();
+        state.named.remove(&at);
+        for n in 0..=4_000u64 {
+            let mut signature = [98; 64];
+            signature[..8].copy_from_slice(&n.to_le_bytes());
+            state.heights.insert(signature, 999);
+            state.named.entry(at).or_default().push(signature);
+        }
     }
     let mut client = w.client(&server, true);
     client.clock = &|| Ok(NOW + 700);
@@ -1514,4 +1573,36 @@ fn an_older_authorization_without_a_signing_time_can_still_lapse() {
     let after = client.status(request, Duration::ZERO).unwrap();
     assert_eq!(after.status, Status::Failed);
     assert_eq!(after.document["lapsed"], true);
+}
+
+#[test]
+fn a_missing_history_transaction_cannot_hide_the_next_carrier_or_prove_lapse() {
+    let w = world();
+    let server = w.server();
+    let request = "call-1501";
+    let (seller, challenge, outcome, signed) =
+        authorize(&w, &server, "quickfx.1.1800000000.35ab45", request, true);
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    let carrier = seller.settles(&w.f.chain, &w.facilitator, &proof);
+    let at = w.f.wallet.token_account();
+    {
+        let mut state = w.f.chain.0.lock().unwrap();
+        state.height = 1_151;
+        let missing = [97; 64];
+        state.heights.insert(missing, 1_150);
+        state.named.entry(at).or_default().push(missing);
+    }
+    let prepared = server.prepared.borrow()[request].clone();
+    assert_eq!(w.f.runtime.status(&signed).unwrap(), Status::Confirmed);
+    assert!(!w.f.runtime.lapsed(&prepared).unwrap());
+    server.claims_lapse.set(true);
+    assert_eq!(
+        w.client(&server, true)
+            .status(request, Duration::ZERO)
+            .unwrap()
+            .status,
+        Status::Confirmed
+    );
+    w.f.chain.0.lock().unwrap().finalized.remove(&carrier);
+    assert!(w.f.runtime.lapsed(&prepared).is_err());
 }

@@ -91,6 +91,17 @@ pub struct Purchase {
     /// when the server sends the payment and the client presents the settled transaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_by: Option<Facilitator>,
+    /// Assertions carried by the signed transfer. Earlier purchase packets used an ATA
+    /// owner check and carried no expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<PurchaseGuard>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PurchaseGuard {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 /// The seller's facilitator of an x402 `exact` payment, as the request of the payment names it.
@@ -456,8 +467,7 @@ pub const PAYMENT_BUDGET: Budget = Budget {
 };
 
 /// The compute budget of a Native wallet's purchase: [`PAYMENT_BUDGET`] and the check that the
-/// seller owns the credited account ([`native::owner_guard`]), which the Associated Token Account
-/// program runs on an account that exists ([`payment::GUARD_UNITS`]). The fee is the same as a
+/// seller owns the credited account, with room for the deadline assertion. The fee is the same as a
 /// payment's: the priority fee rounds up to one lamport.
 pub const PURCHASE_BUDGET: Budget = Budget {
     units: 60_000,
@@ -599,6 +609,18 @@ pub fn payment_message(
     // associated token account of the wallet's mint, and fails unless the address still owns
     // it when the payment runs.
     let Some(facilitator) = &purchase.settled_by else {
+        if let Some(guard) = purchase.guard {
+            return wallet.guarded_purchase(
+                &recipient,
+                request.units,
+                config.decimals,
+                PURCHASE_BUDGET,
+                &memo(request),
+                &wallet.server,
+                blockhash,
+                guard.expires_at,
+            );
+        }
         return wallet.purchase(
             &recipient,
             request.units,
@@ -630,7 +652,7 @@ pub fn payment_message(
     }
     // The facilitator pays the fee of this budget. It covers the transfer, the check of the
     // seller's account and the purchase memo.
-    crate::x402::transfer(
+    crate::x402::transfer_with_guard(
         wallet,
         &recipient,
         request.units,
@@ -641,6 +663,7 @@ pub fn payment_message(
             budget: PURCHASE_BUDGET,
         },
         blockhash,
+        purchase.guard,
     )
 }
 
@@ -1780,7 +1803,10 @@ pub(crate) mod tests {
     fn purchase_doc(settled_by: Option<Facilitator>) -> (PreparedDoc, Message) {
         let config = sample();
         let request = Request {
-            purchase: Some(Purchase { settled_by }),
+            purchase: Some(Purchase {
+                settled_by,
+                guard: None,
+            }),
             ..request(&config, 2_000_000)
         };
         let wallet = config.roles().unwrap();
@@ -1891,6 +1917,7 @@ pub(crate) mod tests {
             let mut doc = exact.clone();
             doc.request.purchase = Some(Purchase {
                 settled_by: Some(facilitator(seconds)),
+                guard: None,
             });
             doc.request_hash = request_hash(&doc.request).unwrap();
             doc.observed_height = observed_height;
@@ -1911,6 +1938,7 @@ pub(crate) mod tests {
             let request = Request {
                 purchase: Some(Purchase {
                     settled_by: Some(named),
+                    guard: None,
                 }),
                 ..transfer.clone()
             };
@@ -1942,6 +1970,7 @@ pub(crate) mod tests {
             &vault,
             &of_vault(Purchase {
                 settled_by: Some(facilitator(600)),
+                guard: None,
             }),
         )
         .unwrap_err();
@@ -1950,7 +1979,10 @@ pub(crate) mod tests {
             check_request(
                 &vault.roles().unwrap(),
                 &vault,
-                &of_vault(Purchase { settled_by: None })
+                &of_vault(Purchase {
+                    settled_by: None,
+                    guard: None
+                })
             )
             .is_err()
         );

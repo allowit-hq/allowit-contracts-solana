@@ -622,7 +622,14 @@ impl Client<'_> {
         wait: Duration,
     ) -> Result<Outcome> {
         self.check()?;
-        let request = agent::purchase(self.profile, request_id, context, facilitator)?;
+        let guard = match self.retained_purchase(request_id, context)? {
+            Some(record) => record.request.purchase.and_then(|purchase| purchase.guard),
+            None => Some(packets::PurchaseGuard {
+                expires_at: offer_expires_at,
+            }),
+        };
+        let request =
+            agent::purchase_with_guard(self.profile, request_id, context, facilitator, guard)?;
         self.run(request_id, request, Some(context), offer_expires_at, wait)
     }
 
@@ -745,22 +752,25 @@ impl Client<'_> {
     }
 }
 
-/// A vault payment carries an expiry that the program enforces against the ledger's clock.
-/// A Native transfer has only the blockhash's height limit. During a halt that height can
-/// stay unchanged past the end of the offer, so a dated offer needs a vault payment.
+/// Check the expiry that the signed instructions enforce against the ledger's clock.
 fn within_offer(doc: &PreparedDoc, expires_at: u64, now: u64) -> Result<()> {
     if now >= expires_at {
         return Err(Error::usage(
             "The seller's offer has expired. Request the resource again for a new offer.",
         ));
     }
-    let Some(binding) = &doc.vault else {
+    let deadline = doc
+        .vault
+        .as_ref()
+        .map(|binding| binding.expires_at)
+        .or_else(|| doc.request.purchase.as_ref()?.guard?.expires_at);
+    let Some(deadline) = deadline else {
         return Err(Error::usage(
-            "Native wallet payments cannot enforce the seller's offer expiry on the ledger. Request an offer without an expiry.",
+            "The payment does not enforce the seller's offer expiry. Request the resource again for a new offer.",
         ));
     };
-    if binding.expires_at > expires_at {
-        let lands_by = binding.expires_at - 1;
+    if deadline > expires_at {
+        let lands_by = deadline - 1;
         return Err(Error::usage(format!(
             "The seller's offer ends at {expires_at}, and this payment could still settle until {lands_by}: the seller could refuse it after the money moved. Nothing was signed. Request the resource again for a new offer."
         )));
