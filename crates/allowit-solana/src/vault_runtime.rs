@@ -1116,6 +1116,7 @@ impl Runtime {
                     "The earlier shared rules program cannot write the values of a new wallet",
                 ));
             }
+            vault.check_creation_program(self.network)?;
             self.check_state_served(config)?;
             let deployment = self.check_program_deployment(config)?;
             let roles = config.roles()?;

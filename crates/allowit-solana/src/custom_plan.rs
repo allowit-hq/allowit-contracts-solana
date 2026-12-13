@@ -307,7 +307,29 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
     }
     impl<'ast> Visit<'ast> for Reads {
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-            use syn::parse::Parser;
+            use syn::parse::{ParseStream, Parser};
+            if mac.path.is_ident("matches") {
+                let args = |input: ParseStream<'_>| -> syn::Result<_> {
+                    let value = input.parse::<Expr>()?;
+                    input.parse::<Token![,]>()?;
+                    syn::Pat::parse_multi_with_leading_vert(input)?;
+                    let guard = if input.peek(Token![if]) {
+                        input.parse::<Token![if]>()?;
+                        Some(input.parse::<Expr>()?)
+                    } else {
+                        None
+                    };
+                    input.parse::<Option<Token![,]>>()?;
+                    Ok((value, guard))
+                };
+                if let Ok((value, guard)) = args.parse2(mac.tokens.clone()) {
+                    self.visit_expr(&value);
+                    if let Some(guard) = &guard {
+                        self.visit_expr(guard);
+                    }
+                }
+                return;
+            }
             if mac.path.get_ident().is_some_and(|name| {
                 matches!(
                     name.unraw().to_string().as_str(),
@@ -418,6 +440,21 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
         match item {
             Item::Use(_) => {}
             Item::Const(item) => {
+                fn bare(ty: &SynType) -> &SynType {
+                    match ty {
+                        SynType::Paren(ty) => bare(&ty.elem),
+                        SynType::Group(ty) => bare(&ty.elem),
+                        _ => ty,
+                    }
+                }
+                if !matches!(bare(&item.ty), SynType::Reference(ty)
+                    if ty.mutability.is_none()
+                        && ty.lifetime.as_ref().is_none_or(|life| life.ident == "static" || life.ident == "_")
+                        && matches!(bare(&ty.elem), SynType::Path(path)
+                            if path.qself.is_none() && path.path.get_ident().is_some_and(|name| name.unraw() == "str")))
+                {
+                    return Err(refuse("a constant of the source is not declared as `&str`"));
+                }
                 let Expr::Lit(lit) = &*item.expr else {
                     return Err(refuse("a constant of the source is not a text"));
                 };
@@ -1778,6 +1815,35 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     Ok(())
 }"#;
         assert!(plan(source).unwrap_err().message.contains("\"a-cap\""));
+    }
+
+    #[test]
+    fn rejects_ill_typed_key_constant() {
+        let source = r#"use allowit::prelude::*;
+const CAP: u32 = "cap";
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[CAP].ok())?;
+    Ok(())
+}"#;
+        assert!(plan(source).unwrap().is_err());
+        let valid = source.replace("CAP: u32", "CAP: &'static str");
+        assert!(plan(&valid).unwrap().is_ok());
+    }
+
+    #[test]
+    fn refuses_unreadable_constant_inside_matches() {
+        let source = r#"use allowit::prelude::*;
+const CAP: &str = "a-cap";
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    assert!(matches!(allowit::param::<bool>(ctx, CAP), true));
+    Ok(())
+}"#;
+        assert!(plan(source).unwrap_err().message.contains("\"a-cap\""));
+        let guard = source.replace(
+            "allowit::param::<bool>(ctx, CAP), true",
+            "true, true if allowit::param::<bool>(ctx, CAP)",
+        );
+        assert!(plan(&guard).unwrap_err().message.contains("\"a-cap\""));
     }
 
     #[test]

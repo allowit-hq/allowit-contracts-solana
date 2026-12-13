@@ -127,8 +127,8 @@ pub const RULES_DEVNET: Address = address!("35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXH
 /// (`.github/workflows/vault.yml` keeps the build equal to it). A change to `programs/check` or
 /// `crates/policy` before the deployment is another code: this hash changes with it.
 pub const RULES_DEVNET_SHA256: [u8; 32] = [
-    0xbc, 0x1f, 0xf8, 0x13, 0xd2, 0x53, 0x0e, 0xac, 0xe0, 0x5d, 0xea, 0x42, 0xfa, 0xf5, 0x9e, 0xa8,
-    0x96, 0x9f, 0x63, 0x39, 0x23, 0x50, 0xaf, 0x0a, 0x97, 0x44, 0x4f, 0x3e, 0x2b, 0x33, 0x5d, 0xa0,
+    0x98, 0xaf, 0x0a, 0xe5, 0xe4, 0x0e, 0x14, 0x25, 0x24, 0x77, 0xca, 0xbd, 0x8f, 0x9a, 0xb2, 0xf9,
+    0x52, 0x68, 0x88, 0x15, 0xe4, 0x28, 0x04, 0xe2, 0x41, 0x97, 0x05, 0x42, 0xc1, 0xf8, 0x82, 0x26,
 ];
 
 /// The vault programs whose Custom states the shared rules program of Solana Devnet takes: the
@@ -462,6 +462,16 @@ pub fn associated_token_account(holder: &Address, mint: &Address) -> Address {
 }
 
 impl Vault {
+    /// First creation is available only on the current vault program of the network.
+    pub(crate) fn check_creation_program(&self, network: &str) -> Result<()> {
+        if self.program != programs(network)?[0].0 {
+            return Err(Error::unsupported(
+                "A new wallet needs the current vault program",
+            ));
+        }
+        Ok(())
+    }
+
     /// The state PDA and its bump.
     pub fn state_and_bump(&self) -> (Address, u8) {
         Address::find_program_address(

@@ -209,6 +209,9 @@ export interface VaultExpected {
     rules?: unknown;
     /** The reviewed value of each rule, by its name: base units and counts as decimal text, lists as arrays. */
     params?: unknown;
+    /** The installed rules and values before a Standard params update, in the same form as `rules` and `params`. */
+    currentRules?: unknown;
+    currentParams?: unknown;
     /** The reviewed amount in base units: a creation's first deposit (0 for none), a deposit, a withdrawal. */
     amount?: unknown;
     recipient?: unknown;
@@ -241,12 +244,13 @@ export declare function vaultStepHolds(facts: VaultStepFacts, action: string, in
  * token; a deposit names only the vault's token account, which anyone can open while no vault exists, and a deposit
  * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
  * installation's, which the owner reads, unless the step is the update that writes them. A Simple vault takes no
- * rules, and the vault is of the reviewed `kind` when the host states one. A creation needs no state and is not checked. An unreadable node throws: nothing is signed then.
+ * rules, and the vault is of the reviewed `kind` when the host states one. An update on a Standard vault requires
+ * the current rules and values of the installation. A creation needs no state. An unreadable node throws.
  */
 export declare function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {
     agent: string;
     server: string;
-}, send?: Send, kind?: unknown): Promise<string | null>;
+}, send?: Send, kind?: unknown, expected?: Pick<VaultExpected, 'currentRules' | 'currentParams'> | null): Promise<string | null>;
 /** The rules that a policy stores, one line each: the standard param and its value as the vault will read it. */
 export declare function policyLines(policy: StoredPolicy, symbol: string): string[];
 /**

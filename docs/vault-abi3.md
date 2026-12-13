@@ -266,8 +266,8 @@ another vault program: such a vault would be created and never get its values. L
 each vault program: the write of the plan and the values, payments, refusals by the plan, and the close.
 
 Deployment state: the code of this revision is not deployed yet. `scripts/build-sbf.sh` gives
-`target/deploy/allowit_rules.so` of 135,112 bytes, SHA-256
-`bc1ff813d2530eace05dea42faf59ea8969f63392350af0a97444f3e2b335da0`, which is `vault::RULES_DEVNET_SHA256` and the
+`target/deploy/allowit_rules.so` of 135,840 bytes, SHA-256
+`98af0ae5e40e14252477cabd8f9ab2f952688815e42804e241970542c1f88226`, which is `vault::RULES_DEVNET_SHA256` and the
 line of the `Vault program` workflow. `vault::RULES_DEVNET` and `RULES_PROGRAMS` of the browser package still name
 `35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx`, the immutable build of an earlier revision (SHA-256
 `4d2301e9…20b4`), as a placeholder: that program takes a state of the earlier vault program only and holds no write
@@ -291,8 +291,9 @@ creation under the vault program of new wallets.
 The rules plan (`custom_plan` of the rail crate, `allowit::plan` of the on-chain binding) is a pure function of the
 source: Core derives the on-chain part, and the rail reads it. A plan expresses canonical rules on the owner's params,
 typed reads of params (`i128`, `u64`, `u32`), assertions of comparisons joined by `&&` and `||` over such reads, integer
-literals and the request's `amount`, `amount_in`, `min_out` and `spent_units` (each an `i128`; both sides of a
-comparison have one type, as Rust requires), and a `match` on the operation, whose
+literals and the request's `amount`, `amount_in`, `min_out` and `spent_units` (each an `i128`). Both sides of a
+comparison have one type, as Rust requires. A literal needs a typed operand on the other side and must fit that
+operand's type. A plan can also express a `match` on the operation, whose
 arm for a transfer is the arm that Rust takes (the vault executes transfers only). `execute` ends with `Ok(())`. Any
 other statement, a guard, an attribute, an item inside `execute`, a suffixed literal, more than 64 conditions in all or
 a plan over 768 bytes has no plan: the wallet then takes a program of its own. A read of a param by a text key that no
@@ -500,8 +501,9 @@ again and recovers its shares.
 Limits, before Mainnet:
 - Custom checks receive the ledger time from ABI 3. The signed `expires_at` stays in the vault, where it bounds
   execution. The check program supplies the earliest still-live deadline (`now + 1`) to Core, which enforces the
-  owner's expiry as a ledger-time cutoff. Off-chain Core policy evaluation can also compare the request deadline
-  to the policy expiry.
+  owner's expiry as a ledger-time cutoff. A request whose signed deadline exceeds the owner's policy expiry can
+  therefore pass on chain before that cutoff. Off-chain Core policy evaluation can compare the signed deadline
+  to the policy expiry and refuse that request.
   To enforce that comparison on chain, a new vault ABI needs to pass the signed deadline to the check program.
 - The loss bound reads the tokenized vault's own preview. The Devnet test vault prices a share at what its admin
   sets and does not hold reserves for every share, so a share that it values can still fail to redeem. A product

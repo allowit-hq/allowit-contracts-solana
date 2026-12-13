@@ -102,7 +102,8 @@ function storedValue(value, depth, items) {
                 throw new Error('A flag is unreadable.');
             return Uint8Array.of(1, body ? 1 : 0);
         case 'Str': {
-            if (typeof body !== 'string')
+            // In Unicode mode a valid surrogate pair is one code point, so this only finds unmatched halves.
+            if (typeof body !== 'string' || /[\uD800-\uDFFF]/u.test(body))
                 throw new Error('A text is unreadable.');
             const text = utf8(body);
             if (text.length > MAX_TEXT)
@@ -376,6 +377,7 @@ export function planKeys(plan) {
         at += length;
     };
     let conds = 64;
+    // Numeric operands return their encoded type or the literal that must fit the other operand's type.
     const cond = (depth, boolean) => {
         if (depth >= 8 || --conds < 0)
             throw new Error('deep');
@@ -383,30 +385,40 @@ export function planKeys(plan) {
         if (boolean !== (tag >= 3 && tag <= 5))
             throw new Error('type');
         switch (tag) {
-            case 0:
-                if ((at += 16) > plan.length)
+            case 0: {
+                if (at + 16 > plan.length)
                     throw new Error('short');
-                return;
-            case 1:
-                if (byte() > 2)
+                const value = readU64(plan, at) | (readU64(plan, at + 8) << 64n);
+                at += 16;
+                return BigInt.asIntN(128, value);
+            }
+            case 1: {
+                const type = byte();
+                if (type > 2)
                     throw new Error('type');
                 key();
-                return;
+                return type;
+            }
             case 2:
                 if (byte() > 3)
                     throw new Error('field');
-                return;
-            case 3:
+                return 0;
+            case 3: {
                 if (byte() > 5)
                     throw new Error('comparison');
-                cond(depth + 1, false);
-                cond(depth + 1, false);
-                return;
+                const left = cond(depth + 1, false), right = cond(depth + 1, false);
+                const type = typeof left === 'number' ? left : right;
+                const other = typeof left === 'number' ? right : left;
+                if (typeof type !== 'number' || other === null || (typeof other === 'number' && type !== other)
+                    || (typeof other === 'bigint' && type !== 0 && (other < 0n || other >= (1n << (type === 1 ? 64n : 32n)))))
+                    throw new Error('type');
+                return null;
+            }
             case 4:
             case 5:
                 cond(depth + 1, true);
                 cond(depth + 1, true);
-                return;
+                return null;
             default: throw new Error('condition');
         }
     };

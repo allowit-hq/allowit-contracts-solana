@@ -87,6 +87,20 @@ test('the stored form of the values is the one that the crate writes', () => {
   assert.throws(() => storedValues({a: deep}));
 });
 
+test('refuses_non_utf8_custom_text', () => {
+  for (const text of ['\uD800', '\uDC00', 'a\uD800b']) {
+    assert.throws(() => storedValues({note: {Str: text}}), /text is unreadable/);
+  }
+  assert.ok(storedValues({note: {Str: '\u{1F600}\uFFFD'}}));
+});
+
+test('refuses_rules_plan_comparisons_of_mixed_integer_types', () => {
+  const comparedToCap = type => Uint8Array.of(1, 1, 2, 3, 0, 2, 0, 1, type, 3, 99, 97, 112);
+  assert.deepEqual(planKeys(comparedToCap(0)), ['cap']);
+  assert.equal(planKeys(comparedToCap(1)), null);
+  assert.equal(planKeys(comparedToCap(2)), null);
+});
+
 test('every step of a Custom wallet is read back and made again byte for byte', () => {
   custom.steps.forEach((made, at) => {
     const step = facts(at);

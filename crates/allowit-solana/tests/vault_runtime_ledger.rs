@@ -3900,9 +3900,8 @@ fn a_custom_policy_wallet_of_a_rules_plan_pays_through_the_shared_rules_program(
     assert_eq!(f.vault.program, vault::DEVNET_PROGRAM);
 }
 
-/// The shared rules program takes a wallet of the earlier vault program too: the same creation,
-/// values, payments, refusals and close, with that program's vault. Its close has no recovery
-/// of shares: the earlier program holds none.
+/// The shared rules program takes an existing wallet of the earlier vault program too: its
+/// pending values write, payments, refusals and close. The close has no recovery of shares.
 #[test]
 fn a_rules_wallet_of_the_earlier_vault_program_pays_refuses_and_closes() {
     let Some(file) = earlier_program() else {
@@ -4058,6 +4057,49 @@ fn refuses_to_create_a_legacy_rules_wallet_before_funding() {
 }
 
 #[test]
+fn refuses_new_rules_wallet_under_earlier_vault_program() {
+    CHECK.set("allowit_rules.so");
+    SOURCE.set(PLAN_SOURCE);
+    let mut f = fixture_of(Tier::Custom, 0, false);
+    f.config.params = plan_params(AllowitValue::Int(3_000), &f.payee_owner);
+    let mut installation = installed_before_creation(&f);
+    f.vault.program = vault::DEVNET_EARLIER_PROGRAM;
+    f.config.wallet = f.vault.state().to_string();
+    installation.config = serde_json::value::to_raw_value(&f.config).unwrap();
+    f.chain.0.lock().unwrap().programs.insert(
+        f.vault.check_program(),
+        Some(Program {
+            immutable: true,
+            digest: f.config.module_digest,
+        }),
+    );
+    assert!(f.chain.account(&f.vault.state()).unwrap().is_none());
+    let error = f
+        .runtime
+        .prepare_owner(
+            &installation,
+            OwnerAction::Create {
+                wasm: allowit_solana::custom_build::plan_code(PLAN_SOURCE)
+                    .unwrap()
+                    .unwrap(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap_err();
+    assert!(error.message.contains("current vault program"), "{error}");
+    let owner_error =
+        allowit_solana::vault_client::check_custom_creation(&f.runtime, &f.config, TOKEN, &[])
+            .unwrap_err();
+    assert!(
+        owner_error.message.contains("current vault program"),
+        "{owner_error}"
+    );
+}
+
+#[test]
 fn a_write_cannot_change_values_at_an_already_payable_version() {
     CHECK.set("allowit_rules.so");
     VALUES.set(false);
@@ -4120,6 +4162,36 @@ fn a_write_rejects_a_non_boolean_assertion_operand() {
     let mut blob = (plan.len() as u16).to_le_bytes().to_vec();
     blob.extend(plan);
     blob.extend(vault::check_values(&BTreeMap::new()).unwrap());
+    let rent = f
+        .chain
+        .deposit((vault::CHECK_STATE_HEAD + blob.len() + 4) as u64)
+        .unwrap();
+    let fund = allowit_solana::loader::transfer(&address(&f.owner), &f.vault.check_state(), rent);
+    let write = f
+        .vault
+        .set_check_values(state.created_slot, state.version, &blob);
+    assert!(!try_send(&f.chain, &[fund, write], &f.owner));
+    assert!(values_on_the_ledger(&f).is_none());
+}
+
+#[test]
+fn a_rules_write_rejects_mixed_integer_comparison_types() {
+    CHECK.set("allowit_rules.so");
+    VALUES.set(false);
+    SOURCE.set(PLAN_SOURCE);
+    let f = custom_fixture(TOKEN);
+    let state = f.state();
+    // The version-1 encoding of `request.amount < cap`, with `cap` read as u32.
+    let plan = [1, 1, 2, 3, 0, 2, 0, 1, 2, 3, b'c', b'a', b'p'];
+    let mut blob = (plan.len() as u16).to_le_bytes().to_vec();
+    blob.extend(plan);
+    blob.extend(
+        vault::check_values(&BTreeMap::from([(
+            "cap".into(),
+            allowit_core::policy::PolicyValue(AllowitValue::Int(10)),
+        )]))
+        .unwrap(),
+    );
     let rent = f
         .chain
         .deposit((vault::CHECK_STATE_HEAD + blob.len() + 4) as u64)

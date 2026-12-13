@@ -98,7 +98,7 @@ export const RULES_PROGRAMS = Object.freeze({
  */
 export const RULES_CODES = Object.freeze({
     [DEVNET]: Object.freeze([
-        Object.freeze({ program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: 'bc1ff813d2530eace05dea42faf59ea8969f63392350af0a97444f3e2b335da0',
+        Object.freeze({ program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: '98af0ae5e40e14252477cabd8f9ab2f952688815e42804e241970542c1f88226',
             vaults: Object.freeze(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC', '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: true }),
         Object.freeze({ program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: '4d2301e91688f2616ed19cdc9469af7503854650a6d85e8a95c6ec59916e20b4',
             vaults: Object.freeze(['4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: false }),
@@ -240,19 +240,26 @@ function readParam(reader) {
                 return { type: 'operations', value: '*' };
             if (all !== 1)
                 throw new Error('The operations are unreadable.');
-            return { type: 'operations', value: Array.from({ length: readLength(reader) }, () => new TextDecoder('utf-8', { fatal: true }).decode(reader.take(readLength(reader, MAX_NAME_BYTES)))) };
+            return { type: 'operations', value: Array.from({ length: readLength(reader) }, () => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(reader.take(readLength(reader, MAX_NAME_BYTES)))) };
         }
         default: throw new Error('The value has an unknown type.');
     }
 }
 function readPolicy(reader) {
     const sourceHash = hex(reader.take(32)), checkProgram = base58(reader.take(32));
+    return { sourceHash, checkProgram, ...readRulesAndParams(reader) };
+}
+function readRulesAndParams(reader) {
     const rules = Array.from(reader.take(readLength(reader)));
     const params = Array.from({ length: readLength(reader) }, () => readParam(reader));
-    return { sourceHash, checkProgram, rules, params };
+    return { rules, params };
 }
 /** The type of the value that the vault stores for the rule of each index. */
 const RULE_TYPES = ['amount', 'amount', 'amount', 'amount', 'count', 'addresses', 'addresses', 'expiry', 'operations'];
+const OPERATION_NAMES = new Set(['transfer', 'swap', 'deposit', 'redeem', 'custom']);
+/** Core's operation names and custom call forms. A custom function is a 1 to 32 byte symbol. */
+const operationName = (name) => OPERATION_NAMES.has(name)
+    || /^custom(?::[A-Za-z0-9]+)?\.[A-Za-z0-9_]{1,32}(?![\s\S])/.test(name);
 /**
  * Whether the vault takes `policy` for a wallet of `kind` (null: an update, whose kind the bytes do not name). A
  * creation and an update of a Custom wallet name a check program, which the vault would call on every payment:
@@ -264,9 +271,9 @@ function policyFits(kind, policy) {
         return false;
     if (kind === 'simple' && policy.rules.length !== 0)
         return false;
-    // A negative limit or time is one that the vault refuses after the fee is paid, as is an operation without a name.
+    // The vault refuses negative limits and times and names outside Core's operations grammar.
     const sane = (param) => param.type === 'amount' || param.type === 'expiry' ? param.value >= 0n
-        : param.type !== 'operations' || param.value === '*' || param.value.every(name => name.length > 0);
+        : param.type !== 'operations' || param.value === '*' || param.value.every(operationName);
     return new Set(policy.rules).size === policy.rules.length
         && policy.rules.every((rule, i) => RULE_TYPES[rule] === policy.params[i].type && sane(policy.params[i]));
 }
@@ -570,9 +577,10 @@ export function vaultStepHolds(facts, action, installation, expected) {
  * token; a deposit names only the vault's token account, which anyone can open while no vault exists, and a deposit
  * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
  * installation's, which the owner reads, unless the step is the update that writes them. A Simple vault takes no
- * rules, and the vault is of the reviewed `kind` when the host states one. A creation needs no state and is not checked. An unreadable node throws: nothing is signed then.
+ * rules, and the vault is of the reviewed `kind` when the host states one. An update on a Standard vault requires
+ * the current rules and values of the installation. A creation needs no state. An unreadable node throws.
  */
-export async function vaultStepRefusal(network, facts, installation, send, kind) {
+export async function vaultStepRefusal(network, facts, installation, send, kind, expected) {
     if (facts.step.kind === 'create_wallet')
         return null;
     const state = await account(network, facts.wallet, send);
@@ -609,6 +617,31 @@ export async function vaultStepRefusal(network, facts, installation, send, kind)
         const moves = step.kind === 'close' && step.check?.pause ? 2 : 1;
         if (step.version !== stored + moves)
             return 'This step was prepared for another state of the wallet than the network holds now.';
+    }
+    if (step.kind === 'update_params') {
+        const liveKind = kindOf(state.data[2]);
+        const reader = new Reader(state.data);
+        let live;
+        try {
+            // The stored source hash and check program precede the nonce and 64 bytes of figures.
+            reader.take(176);
+            const sourceHash = hex(reader.take(32)), checkProgram = base58(reader.take(32));
+            reader.take(8 + 64);
+            live = { sourceHash, checkProgram, ...readRulesAndParams(reader) };
+            if (!reader.done || !policyFits(liveKind, live))
+                return "The wallet's current policy is unreadable.";
+        }
+        catch {
+            return "The wallet's current policy is unreadable.";
+        }
+        if (liveKind === 'standard') {
+            if (expected?.currentRules == null || expected.currentParams == null) {
+                return "This update requires the installation's current rules and values.";
+            }
+            if (!policyIsReviewed(live, expected.currentRules, expected.currentParams)) {
+                return "The wallet's rules or values on the network differ from the installation. Read the wallet again before updating.";
+            }
+        }
     }
     // A wallet that pins the shared rules program closes its check state in the same transaction: the shared program
     // reads the vault's owner, so after the vault's close the deposits of the check state and its staging stay behind.

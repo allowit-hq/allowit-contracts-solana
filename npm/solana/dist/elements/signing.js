@@ -323,7 +323,7 @@ export function ownerSignElement() {
                     // A step on an existing vault is signed only for the vault that the network holds: of this owner and
                     // token, with the agent and the server that are shown.
                     before = async () => {
-                        const refusal = await vaultStepRefusal(id, vault, stated, undefined, expected?.kind);
+                        const refusal = await vaultStepRefusal(id, vault, stated, undefined, expected?.kind, expected);
                         if (refusal)
                             throw Object.assign(new Error(`${refusal} Nothing was signed.`), { code: 'wallet_mismatch' });
                     };

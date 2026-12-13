@@ -33,7 +33,7 @@ jobs:
         # revision of programs/check and crates/policy, which the deployment puts on Devnet. A change to either
         # crate before the deployment is another code: update this hash, that constant and that section together.
         # After the deployment a change is a new deployment, as for the vault program.
-        run: echo "bc1ff813d2530eace05dea42faf59ea8969f63392350af0a97444f3e2b335da0  target/deploy/allowit_rules.so" | sha256sum -c -
+        run: echo "98af0ae5e40e14252477cabd8f9ab2f952688815e42804e241970542c1f88226  target/deploy/allowit_rules.so" | sha256sum -c -
       - name: Format and lints of the tests
         working-directory: sbf-tests
         run: |

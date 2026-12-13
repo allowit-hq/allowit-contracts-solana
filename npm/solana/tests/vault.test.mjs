@@ -28,6 +28,51 @@ const read = (message, wallet = vault.wallet) => {
 };
 const step = (action, at = 0) => vault.steps.filter(s => s.action === action)[at];
 
+test('refuses_invalid_standard_operation_name', () => {
+  const update = read(step('update_params').message).step;
+  const withOperation = name => {
+    const policy = {...update.policy, params: [update.policy.params[0], {type: 'operations', value: [name]}]};
+    return read(base64(messageBytes(vaultStepMessage(ids, {...update, policy}, vault.tag, v.blockhash))));
+  };
+  for (const name of ['refund', '*', 'custom.', 'custom:bad-contract.send', 'custom.send\n']) {
+    assert.equal(withOperation(name), null, name);
+  }
+  for (const name of ['transfer', 'swap', 'deposit', 'redeem', 'custom', 'custom.send', `custom:${v.recipient}.send`]) {
+    assert.ok(withOperation(name), name);
+  }
+});
+
+test('refuses_standard_update_from_stale_values', async () => {
+  const update = read(step('update_params').message);
+  const policy = (cap, calls) => ({
+    ...update.step.policy, rules: [0, 4],
+    params: [{type: 'amount', value: cap}, {type: 'count', value: calls}],
+  });
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit', 'call_limit'],
+    params: {payment_limit: '3000000', call_limit: '20'},
+    currentRules: ['payment_limit', 'call_limit'], currentParams: {payment_limit: '3000000', call_limit: '10'},
+  };
+  const prepared = vaultStepMessage(ids, {...update.step, policy: policy(3_000_000n, 20n)}, vault.tag, v.blockhash);
+  const facts = read(base64(messageBytes(prepared)));
+  const onChain = cap => {
+    const head = new Uint8Array(312);
+    head.set([3, vault.bump, 2, 0, 4, 0, 0, 0]);
+    [v.owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
+    head.set(hexBytes(vault.sourceHash), 176);
+    const message = vaultStepMessage(ids, {...update.step, policy: policy(cap, 10n)}, vault.tag, v.blockhash);
+    const rulesAndParams = instructionsOf(message)[0].data.subarray(133);
+    const data = concat(head, rulesAndParams);
+    return node({getAccountInfo: {value: {owner: vault.program, data: [base64(data), 'base64'], lamports: 2_000_000}}});
+  };
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = (cap, expected = reviewed) => vaultStepRefusal(v.network, facts, installation, onChain(cap), expected.kind, expected);
+  assert.match(await refusal(1_000_000n), /differ from the installation/);
+  assert.match(await refusal(3_000_000n, {...reviewed, currentParams: undefined}), /requires the installation's current rules and values/);
+  assert.match(await refusal(3_000_000n, {...reviewed, currentRules: ['call_limit', 'payment_limit']}), /differ from the installation/);
+  assert.equal(await refusal(3_000_000n), null);
+});
+
 test('the addresses of a vault are the ones that the crate derives', () => {
   assert.equal(vaultProgram(v.network), vault.program);
   assert.equal(vaultProgram('solana:mainnet'), null);
@@ -166,18 +211,22 @@ test('a step on an existing vault is signed only for the vault that the network 
   // The stored version is one below the version of the step that is asked, and a resume finds the vault paused.
   const versions = {pause: 1, resume: 2, close: 3, update_params: 4};
   let asked = 'fund';
+  const createBytes = unbase64(step('create_wallet').message);
+  const rulesAndParams = instructionsOf(readMessage(createBytes))[0].data.subarray(162);
   const state = ({abi = 3, kind = 2, owner = v.owner, agent = v.agent, server = v.server, mint = v.mint, program = vault.program,
-    version = versions[asked] ?? 1, paused = asked === 'resume', source = vault.sourceHash, length = 240} = {}) => {
+    version = versions[asked] ?? 1, paused = asked === 'resume', source = vault.sourceHash, length = 312 + rulesAndParams.length} = {}) => {
     const data = new Uint8Array(length);
     data.set([abi, vault.bump, kind, paused ? 1 : 0, version, 0, 0, 0]);
     [owner, agent, server, mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
     if (length >= 208) data.set(Uint8Array.from(source.match(/../g), byte => parseInt(byte, 16)), 176);
+    if (length >= 312 + rulesAndParams.length) data.set(rulesAndParams, 312);
     return node({getAccountInfo: {value: {lamports: 2_000_000, owner: program, data: [base64(data), 'base64']}}});
   };
   const facts = action => read(step(action).message);
   const refusal = (action, make) => {
     asked = action;
-    return vaultStepRefusal(v.network, facts(action), installation, typeof make === 'function' && make.length === 0 ? make() : make);
+    return vaultStepRefusal(v.network, facts(action), installation, typeof make === 'function' && make.length === 0 ? make() : make,
+      undefined, {currentRules: reviewed.rules, currentParams: reviewed.params});
   };
   for (const action of ['fund', 'pause', 'resume', 'withdraw', 'close', 'update_params']) assert.equal(await refusal(action, () => state()), null, action);
   // A step for another version than the vault's next one, a pause of a paused vault and a resume of an active one.
@@ -210,6 +259,7 @@ test('a step on an existing vault is signed only for the vault that the network 
   // the expected version or not, nor for a state too short to say.
   assert.match(await refusal('update_params', () => state({source: 'cd'.repeat(32)})), /another policy/);
   assert.match(await refusal('update_params', () => state({length: 200})), /another policy/);
+  assert.match(await refusal('update_params', () => state({length: 312})), /current policy is unreadable/);
   assert.equal(await refusal('fund', () => state({source: 'cd'.repeat(32)})), null);
   // A creation needs no state: the node is not asked.
   assert.equal(await refusal('create_wallet', node({})), null);

@@ -709,6 +709,16 @@ pub mod solana {
             U32,
         }
 
+        impl Type {
+            fn fits(self, value: i128) -> bool {
+                match self {
+                    Self::I128 => true,
+                    Self::U64 => u64::try_from(value).is_ok(),
+                    Self::U32 => u32::try_from(value).is_ok(),
+                }
+            }
+        }
+
         /// A condition of an assertion.
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub enum Cond {
@@ -718,6 +728,23 @@ pub mod solana {
             Compare(u8, Box<Cond>, Box<Cond>),
             And(Box<Cond>, Box<Cond>),
             Or(Box<Cond>, Box<Cond>),
+        }
+
+        fn comparison_fits(left: &Cond, right: &Cond) -> bool {
+            let ty = |operand: &Cond| match operand {
+                Cond::Param(ty, _) => Some(*ty),
+                Cond::Field(_) => Some(Type::I128),
+                _ => None,
+            };
+            // A literal takes the other operand's type. Two literals are outside the plan grammar.
+            match (left, right) {
+                (Cond::Int(value), other) | (other, Cond::Int(value)) => {
+                    ty(other).is_some_and(|ty| ty.fits(*value))
+                }
+                _ => ty(left)
+                    .zip(ty(right))
+                    .is_some_and(|(left, right)| left == right),
+            }
         }
 
         /// One step of a plan.
@@ -814,7 +841,7 @@ pub mod solana {
                     out.extend_from_slice(&[2, *field]);
                 }
                 Cond::Compare(op, left, right) => {
-                    if usize::from(*op) >= COMPARISONS.len() {
+                    if usize::from(*op) >= COMPARISONS.len() || !comparison_fits(left, right) {
                         return None;
                     }
                     out.extend_from_slice(&[3, *op]);
@@ -913,11 +940,12 @@ pub mod solana {
                     if usize::from(op) >= COMPARISONS.len() {
                         return None;
                     }
-                    Cond::Compare(
-                        op,
-                        Box::new(get_cond(rest, false, depth + 1, conds)?),
-                        Box::new(get_cond(rest, false, depth + 1, conds)?),
-                    )
+                    let left = get_cond(rest, false, depth + 1, conds)?;
+                    let right = get_cond(rest, false, depth + 1, conds)?;
+                    if !comparison_fits(&left, &right) {
+                        return None;
+                    }
+                    Cond::Compare(op, Box::new(left), Box::new(right))
                 }
                 tag @ (4 | 5) => {
                     let left = Box::new(get_cond(rest, true, depth + 1, conds)?);
@@ -937,12 +965,7 @@ pub mod solana {
             let AllowitValue::Int(value) = ctx.params[key] else {
                 return Err(AllowitError::InvalidParam);
             };
-            let fits = match ty {
-                Type::I128 => true,
-                Type::U64 => u64::try_from(value).is_ok(),
-                Type::U32 => u32::try_from(value).is_ok(),
-            };
-            if fits {
+            if ty.fits(value) {
                 Ok(value)
             } else {
                 Err(AllowitError::InvalidParam)
