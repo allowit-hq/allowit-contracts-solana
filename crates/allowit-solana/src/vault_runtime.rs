@@ -1111,6 +1111,11 @@ impl Runtime {
             // the program, it must be the code that the installation names. Where it does not,
             // this step deploys it first, from the buffer that the server wrote and handed
             // over, and removes its upgrade authority, all in the owner's one transaction.
+            if config.rules_program().is_some_and(|rules| !rules.writes) {
+                return Err(Error::unsupported(
+                    "The earlier shared rules program cannot write the values of a new wallet",
+                ));
+            }
             self.check_state_served(config)?;
             let deployment = self.check_program_deployment(config)?;
             let roles = config.roles()?;
@@ -1513,7 +1518,8 @@ impl Runtime {
         if Self::stages_a_part(&ixs, &vault.check_program()) {
             return Ok(ixs);
         }
-        ixs.insert(ixs.len() - 1, ix);
+        let write = ixs.pop().expect("a values write");
+        ixs.extend([ix, vault::bind_check_values_update(write)]);
         Ok(ixs)
     }
 

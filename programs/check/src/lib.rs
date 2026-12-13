@@ -66,6 +66,7 @@ use borsh::BorshDeserialize;
 use solana_account_info::AccountInfo;
 use solana_cpi::invoke_signed;
 use solana_instruction::{AccountMeta, Instruction};
+use solana_instructions_sysvar::{load_current_index_checked, load_instruction_at_checked};
 use solana_program_error::{ProgramError, ProgramResult};
 use solana_pubkey::Pubkey;
 
@@ -80,6 +81,8 @@ const COMMIT_VALUES: u8 = 2;
 /// The first byte of the owner's instruction that closes the check state and the staging
 /// account. Not 3: a check starts with the vault's ABI byte, 3.
 const CLOSE_VALUES: u8 = 4;
+/// The vault's UpdatePolicy instruction tag in ABI 3.
+const UPDATE_POLICY: u8 = 5;
 /// The seed of the wallet's staging account, after the vault state's address.
 const STAGING_SEED: &[u8] = b"staging";
 /// The bytes that every part of one staging and its commit name first: the slot of the
@@ -305,12 +308,19 @@ fn parts<'a>(
 /// the head, the values and the room of the policy's kept state. A later write replaces the
 /// values and keeps the kept state; the account keeps the lamports of a larger earlier write.
 fn set_values(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
-    let [vault, owner, check_state, system] = accounts else {
+    let [vault, owner, check_state, system_or_instructions] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let header = owner_of(program, vault, owner)?;
     let values = of_version(&header, of_creation(&header, data)?)?;
-    write_values(program, vault, &header, check_state, system, values)
+    write_values(
+        program,
+        vault,
+        &header,
+        check_state,
+        system_or_instructions,
+        values,
+    )
 }
 
 /// `owner` signs, and it is the owner of the Custom vault `vault` that pins this program. The
@@ -510,7 +520,7 @@ fn stage_values(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Prog
 /// The owner funds the check state for its size before this instruction in the same
 /// transaction, and takes the lamports of the staging account.
 fn commit_values(program: &Pubkey, accounts: &[AccountInfo], id: &[u8]) -> ProgramResult {
-    let [vault, owner, check_state, system, staging] = accounts else {
+    let [vault, owner, check_state, system_or_instructions, staging] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let header = owner_of(program, vault, owner)?;
@@ -534,7 +544,14 @@ fn commit_values(program: &Pubkey, accounts: &[AccountInfo], id: &[u8]) -> Progr
         }
         staged[STAGING_HEAD..].to_vec()
     };
-    write_values(program, vault, &header, check_state, system, &values)?;
+    write_values(
+        program,
+        vault,
+        &header,
+        check_state,
+        system_or_instructions,
+        &values,
+    )?;
     // The staging account closes: its lamports go to the owner, and the ledger removes an
     // account without lamports.
     if !owner.is_writable {
@@ -553,18 +570,14 @@ fn commit_values(program: &Pubkey, accounts: &[AccountInfo], id: &[u8]) -> Progr
 ///
 /// The values of one life of the wallet are written at most once at each version of the
 /// vault: a check state that holds values written at this version or a later one refuses the
-/// write (`AccountAlreadyInitialized`). The first write of a life starts the check state at the
-/// version of that time; the owner's update moves the version before its write. So a write
-/// that the owner signed for a version that has passed, such as a second attempt of the
-/// creation's write, never replaces values that a later write or an update put there, and no
-/// payment that the agent and the server signed at a version runs with values that changed at
-/// that version.
+/// write (`AccountAlreadyInitialized`). The first write starts the check state. A replacement
+/// must run directly after an UpdatePolicy that advanced this vault to the named version.
 fn write_values<'a>(
     program: &Pubkey,
     vault: &AccountInfo,
     header: &[u8; 240],
     check_state: &AccountInfo<'a>,
-    system: &AccountInfo<'a>,
+    system_or_instructions: &AccountInfo<'a>,
     values: &[u8],
 ) -> ProgramResult {
     let created = &header[CREATED_SLOT];
@@ -596,6 +609,9 @@ fn write_values<'a>(
             if held.is_some() && written_at() >= version {
                 return Err(ProgramError::AccountAlreadyInitialized);
             }
+            if held.is_some() {
+                require_policy_update(program, vault, &header[VERSION], system_or_instructions)?;
+            }
             // The plan is the wallet's code: within one life of the wallet a write keeps it, and
             // only the values change. A payment that the agent and the server signed runs the
             // rules that they signed it under.
@@ -611,12 +627,12 @@ fn write_values<'a>(
         kept
     } else if *check_state.owner == SYSTEM_PROGRAM
         && check_state.data_is_empty()
-        && *system.key == SYSTEM_PROGRAM
+        && *system_or_instructions.key == SYSTEM_PROGRAM
     {
         allocate(
             program,
             check_state,
-            system,
+            system_or_instructions,
             len,
             &[vault.key.as_ref(), &[bump]],
         )?;
@@ -634,6 +650,33 @@ fn write_values<'a>(
     let values_end = VALUES_HEAD + values.len();
     stored[VALUES_HEAD..values_end].copy_from_slice(values);
     write_kept(&mut stored[values_end..], &kept)
+}
+
+/// Only a top-level write immediately after this vault's version advance can replace values.
+/// Checking the current instruction also excludes a CPI after an intervening payment.
+fn require_policy_update(
+    program: &Pubkey,
+    vault: &AccountInfo,
+    version: &[u8],
+    instructions: &AccountInfo,
+) -> ProgramResult {
+    let bad = ProgramError::InvalidInstructionData;
+    let current = usize::from(load_current_index_checked(instructions)?);
+    let previous = current.checked_sub(1).ok_or(bad.clone())?;
+    let write = load_instruction_at_checked(current, instructions)?;
+    let update = load_instruction_at_checked(previous, instructions)?;
+    if write.program_id.as_ref() != program.as_ref()
+        || update.program_id.as_ref() != vault.owner.as_ref()
+        || !update
+            .accounts
+            .first()
+            .is_some_and(|account| account.pubkey.as_ref() == vault.key.as_ref())
+        || update.data.first() != Some(&UPDATE_POLICY)
+        || update.data.get(1..5) != Some(version)
+    {
+        return Err(bad);
+    }
+    Ok(())
 }
 
 /// Write the stored form `kept` of the kept state, with its length first, to the room `room`.
@@ -722,7 +765,9 @@ fn check(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResu
             token_out: None,
             min_out: 0,
             now,
-            // ABI 3 already enforces the transaction's deadline before making this call.
+            // The vault enforces the signed deadline but omits it from the check ABI.
+            // Use the earliest deadline of a request the vault could still execute, so a
+            // policy expiry at or before the ledger time still refuses the payment.
             expires_at: now + 1,
             spent_units: amount,
             gas_units: 0,

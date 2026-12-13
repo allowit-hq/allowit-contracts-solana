@@ -123,12 +123,12 @@ pub const RULES_DEVNET: Address = address!("35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXH
 /// it as its module digest is a wallet of the shared rules program ([`Vault::rules`]).
 ///
 /// It is the hash of `target/deploy/allowit_rules.so` as `scripts/build-sbf.sh` builds this
-/// revision (`7c039f9d…77b2`, 127,720 bytes), the code that the deployment puts on the ledger
+/// revision (`bc1ff813…5da0`, 135,112 bytes), the code that the deployment puts on the ledger
 /// (`.github/workflows/vault.yml` keeps the build equal to it). A change to `programs/check` or
 /// `crates/policy` before the deployment is another code: this hash changes with it.
 pub const RULES_DEVNET_SHA256: [u8; 32] = [
-    0x7c, 0x03, 0x9f, 0x9d, 0x13, 0xa6, 0x8c, 0x80, 0x41, 0xe3, 0x6d, 0xff, 0x96, 0x8e, 0x4e, 0x01,
-    0x9d, 0x0b, 0xa2, 0xcf, 0x14, 0x0b, 0xe3, 0x83, 0x3e, 0x8e, 0xdb, 0xd7, 0xf1, 0xa7, 0x77, 0xb2,
+    0xbc, 0x1f, 0xf8, 0x13, 0xd2, 0x53, 0x0e, 0xac, 0xe0, 0x5d, 0xea, 0x42, 0xfa, 0xf5, 0x9e, 0xa8,
+    0x96, 0x9f, 0x63, 0x39, 0x23, 0x50, 0xaf, 0x0a, 0x97, 0x44, 0x4f, 0x3e, 0x2b, 0x33, 0x5d, 0xa0,
 ];
 
 /// The vault programs whose Custom states the shared rules program of Solana Devnet takes: the
@@ -1075,6 +1075,14 @@ pub const SET_CHECK_VALUES: u8 = 0;
 pub const STAGE_CHECK_VALUES: u8 = 1;
 /// The first byte of the owner's instruction that commits the staged values.
 pub const COMMIT_CHECK_VALUES: u8 = 2;
+
+/// Bind a values write or commit to the UpdatePolicy immediately before it. Updating an
+/// existing check state needs the Instructions sysvar in place of System, which allocates
+/// the account on its first write.
+pub fn bind_check_values_update(mut write: Instruction) -> Instruction {
+    write.accounts[3] = r(address!("Sysvar1nstructions1111111111111111111111111"));
+    write
+}
 /// The first byte of the owner's instruction that closes a check state and its staging account.
 /// Not 3: a check starts with the vault's ABI byte, 3.
 pub const CLOSE_CHECK_VALUES: u8 = 4;

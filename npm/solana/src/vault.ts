@@ -26,6 +26,11 @@ export const programDataOf = (program: string): string => programAddress([key(pr
 
 /** Verify the immutable program account and the hash of its executable bytes. */
 export async function programRefusal(network: string, program: string, codeHash: string, send?: Send): Promise<'missing' | 'mutable' | 'different' | null> {
+  const code = await immutableProgram(network, program, send);
+  return typeof code === 'string' ? code : code.hash === codeHash ? null : 'different';
+}
+
+async function immutableProgram(network: string, program: string, send?: Send): Promise<'missing' | 'mutable' | {hash: string}> {
   const held = await account(network, program, send, 16_384, 30_000);
   const dataAt = programDataOf(program);
   if (!held || held.owner !== UPGRADEABLE_LOADER || held.data.length !== PROGRAM_LEN || readU32(held.data, 0) !== 2
@@ -33,7 +38,7 @@ export async function programRefusal(network: string, program: string, codeHash:
   const data = await account(network, dataAt, send, 4 * (PROGRAM_DATA_HEAD + MAX_CODE), 30_000);
   if (!data || data.owner !== UPGRADEABLE_LOADER || data.data.length <= PROGRAM_DATA_HEAD || readU32(data.data, 0) !== 3) return 'missing';
   if (data.data[12] !== 0) return 'mutable';
-  return hex(sha256(data.data.subarray(PROGRAM_DATA_HEAD))) === codeHash ? null : 'different';
+  return {hash: hex(sha256(data.data.subarray(PROGRAM_DATA_HEAD)))};
 }
 /**
  * The immutable vault programs of each network that serves one (`docs/vault-abi3.md`, "Devnet deployment"): the
@@ -99,7 +104,7 @@ export interface RulesCode {program: string; codeHash: string; vaults: readonly 
  */
 export const RULES_CODES: Readonly<Record<string, readonly RulesCode[]>> = Object.freeze({
   [DEVNET]: Object.freeze([
-    Object.freeze({program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: '7c039f9d13a68c8041e36dff968e4e019d0ba2cf140be3833e8edbd7f1a777b2',
+    Object.freeze({program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: 'bc1ff813d2530eace05dea42faf59ea8969f63392350af0a97444f3e2b335da0',
       vaults: Object.freeze(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC', '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: true}),
     Object.freeze({program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: '4d2301e91688f2616ed19cdc9469af7503854650a6d85e8a95c6ec59916e20b4',
       vaults: Object.freeze(['4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: false}),
@@ -651,9 +656,19 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
   // paused, and only such a wallet.
   if (step.kind === 'close' && step.check && !step.check.pause && !paused) return 'This close does not pause the wallet first: the rules state of a wallet that is not paused does not close.';
   if (step.kind === 'close' && step.check?.pause && paused) return 'This wallet is paused already.';
-  if (step.kind === 'close' && closeRecovers(facts.program).length > 0) {
-    const helper = RULES_CODES[canonicalNetwork(network) ?? '']?.[0];
-    const available = !!helper && await programRefusal(network, helper.program, helper.codeHash, send) === null;
+  if (step.kind === 'close') {
+    const codes = RULES_CODES[canonicalNetwork(network) ?? ''] ?? [];
+    const check = step.check;
+    const deployed = check ? await immutableProgram(network, check.program, send) : null;
+    if (check && (deployed === null || typeof deployed === 'string'
+      || !codes.some(code => code.program === check.program && code.codeHash === deployed.hash && code.vaults.includes(facts.program)))) {
+      return 'The immutable rules program on the network does not support this vault program.';
+    }
+    if (closeRecovers(facts.program).length === 0) return null;
+    const helper = codes[0];
+    const available = !!helper && (check?.program === helper.program
+      ? deployed !== null && typeof deployed !== 'string' && deployed.hash === helper.codeHash
+      : await programRefusal(network, helper.program, helper.codeHash, send) === null);
     if (step.conditionalRecovery && !available) {
       return 'The immutable share recovery program is unavailable on this network.';
     }

@@ -3,11 +3,15 @@
 //! another write of the same version changes nothing.
 use super::{
     process_instruction, ABI, CREATED_SLOT, CUSTOM, SET_VALUES, SYSTEM_PROGRAM, TEST_VAULT,
-    VALUES_HEAD, VAULT_SEED, VERSION, WRITTEN_AT,
+    UPDATE_POLICY, VALUES_HEAD, VAULT_SEED, VERSION, WRITTEN_AT,
 };
 use allowit::plan::{self, Step};
 use allowit::{values, AllowitMap, AllowitValue};
 use solana_account_info::AccountInfo;
+use solana_instruction::{BorrowedAccountMeta, BorrowedInstruction};
+use solana_instructions_sysvar::{
+    construct_instructions_data, store_current_index_checked, ID as INSTRUCTIONS,
+};
 use solana_program_error::{ProgramError, ProgramResult};
 use solana_pubkey::Pubkey;
 
@@ -71,8 +75,28 @@ impl Wallet {
         data.extend_from_slice(&CREATED.to_le_bytes());
         data.extend_from_slice(&named.to_le_bytes());
         data.extend_from_slice(blob);
+        let mut update = vec![UPDATE_POLICY];
+        update.extend_from_slice(&self.header[VERSION]);
+        let mut instructions = construct_instructions_data(&[
+            BorrowedInstruction {
+                program_id: &TEST_VAULT,
+                accounts: vec![BorrowedAccountMeta {
+                    pubkey: &self.vault,
+                    is_signer: false,
+                    is_writable: true,
+                }],
+                data: &update,
+            },
+            BorrowedInstruction {
+                program_id: &PROGRAM,
+                accounts: vec![],
+                data: &data,
+            },
+        ])
+        .unwrap();
+        store_current_index_checked(&mut instructions, 1).unwrap();
         let mut lamports = [0u64; 4];
-        let [vault, owner, check_state, system] = &mut lamports;
+        let [vault, owner, check_state, sysvar] = &mut lamports;
         let accounts = vec![
             AccountInfo::new(
                 &self.vault,
@@ -94,13 +118,13 @@ impl Wallet {
                 false,
             ),
             AccountInfo::new(
-                &SYSTEM_PROGRAM,
+                &INSTRUCTIONS,
                 false,
                 false,
-                system,
-                &mut [],
+                sysvar,
+                &mut instructions,
                 &SYSTEM_PROGRAM,
-                true,
+                false,
             ),
         ];
         process_instruction(&PROGRAM, &accounts, &data)

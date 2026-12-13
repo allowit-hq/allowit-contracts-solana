@@ -185,33 +185,31 @@ fn the_stored_form_holds_a_plan_within_its_bounds() {
     assert!(plan::decode(&longer).is_none());
     assert!(plan::decode(&stored[..stored.len() - 1]).is_none());
 
-    // An assertion of one comparison is three conditions: 21 of them are 63, and one more
-    // condition is the last that a plan holds.
-    let compared = || {
-        Step::Assert(Cond::Compare(
-            2,
-            Box::new(Cond::Field(0)),
-            Box::new(Cond::Int(0)),
-        ))
-    };
-    let mut most: Vec<Step> = (0..21).map(|_| compared()).collect();
-    most.push(Step::Assert(Cond::Field(0)));
+    // A comparison uses three conditions, and a conjunction of two comparisons uses seven.
+    let compare = || Cond::Compare(2, Box::new(Cond::Field(0)), Box::new(Cond::Int(0)));
+    let mut most: Vec<Step> = (0..19).map(|_| Step::Assert(compare())).collect();
+    most.push(Step::Assert(Cond::And(
+        Box::new(compare()),
+        Box::new(compare()),
+    )));
     let stored = plan::encode(&most).unwrap();
     assert_eq!(plan::decode(&stored).unwrap(), most);
     let mut over = most.clone();
-    over.push(Step::Assert(Cond::Field(0)));
+    let extra = Step::Assert(compare());
+    let extra_bytes = plan::encode(std::slice::from_ref(&extra)).unwrap();
+    over.push(extra);
     assert!(plan::encode(&over).is_none());
-    // The same bytes by hand: one step more, of one condition.
+    // The same bytes by hand with one comparison more.
     let mut by_hand = stored.clone();
     by_hand[1] += 1;
-    by_hand.extend_from_slice(&[2, 2, 0]);
+    by_hand.extend_from_slice(&extra_bytes[2..]);
     assert!(plan::decode(&by_hand).is_none());
 
     // Eight conditions deep, and no deeper.
     let nested = |depth: usize| {
-        let mut cond = Cond::Field(0);
-        for _ in 1..depth {
-            cond = Cond::And(Box::new(cond), Box::new(Cond::Field(0)));
+        let mut cond = compare();
+        for _ in 2..depth {
+            cond = Cond::And(Box::new(cond), Box::new(compare()));
         }
         [Step::Assert(cond)]
     };

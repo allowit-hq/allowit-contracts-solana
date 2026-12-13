@@ -15,11 +15,12 @@ import { Reader, base58, concat, equal, hex, readU32, readU64, sha256, u32, u64,
 import { address, compile, instructionsOf, messageBytes, withSeed } from './message.js';
 import { MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM } from './native-wallet.js';
 import { assets } from './networks.js';
-import { account, deposit as rentOf } from './rpc.js';
+import { account, accounts, deposit as rentOf } from './rpc.js';
 import { ASSOCIATED_TOKEN_PROGRAM, MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER, VAULT_DECIMALS, associatedTokenAccount, isRulesProgram, programAddress, programDataOf, programRefusal, rulesCodeOf, rulesServe, vaultProgram, vaultPrograms, vaultState } from './vault.js';
 export { RULES_CODES, RULES_PROGRAMS, UPGRADEABLE_LOADER, isRulesProgram, rulesCodeOf, rulesServe } from './vault.js';
 const RENT_SYSVAR = 'SysvarRent111111111111111111111111111111111';
 const CLOCK_SYSVAR = 'SysvarC1ock11111111111111111111111111111111';
+const INSTRUCTIONS_SYSVAR = 'Sysvar1nstructions1111111111111111111111111';
 /** The bytes of a buffer before its code. */
 const BUFFER_HEAD = 37;
 /** The most bytes of a check state, and of the stored values that one instruction writes and that one part stages. */
@@ -173,12 +174,12 @@ function stepInstructions(ids, step) {
     const checkState = checkStateOf(ids.wallet, ids.checkProgram), staging = checkStagingOf(ids.wallet, ids.checkProgram);
     const check = (data, accounts) => ({ program: ids.checkProgram, accounts, data });
     const funded = (to, lamports, ixs) => lamports === 0n ? ixs : [transfer(ids.owner, to, lamports), ...ixs];
-    const write = (created, version, how) => {
+    const write = (created, version, how, programAccount = SYSTEM_PROGRAM) => {
         if (!Number.isInteger(version) || version < 0 || version > 0xffff_ffff)
             throw new Error('The version is out of range.');
         return 'values' in how
-            ? check(concat([0], u64(created), u32(version), how.values), [r(ids.wallet), ws(ids.owner), w(checkState), r(SYSTEM_PROGRAM)])
-            : check(concat([2], u64(created), u32(version), hash32(how.commit)), [r(ids.wallet), ws(ids.owner), w(checkState), r(SYSTEM_PROGRAM), w(staging)]);
+            ? check(concat([0], u64(created), u32(version), how.values), [r(ids.wallet), ws(ids.owner), w(checkState), r(programAccount)])
+            : check(concat([2], u64(created), u32(version), hash32(how.commit)), [r(ids.wallet), ws(ids.owner), w(checkState), r(programAccount), w(staging)]);
     };
     switch (step.kind) {
         case 'create_wallet': {
@@ -225,7 +226,7 @@ function stepInstructions(ids, step) {
             return funded(checkState, step.funding, [
                 { program: ids.program, accounts: [w(ids.wallet), ws(ids.owner), r(SYSTEM_PROGRAM)],
                     data: concat([5], u32(step.version), key(step.agent), key(step.server), customPolicy(step.sourceHash, ids.checkProgram)) },
-                write(step.created, step.version, step.write)
+                write(step.created, step.version, step.write, INSTRUCTIONS_SYSVAR)
             ]);
         }
     }
@@ -375,10 +376,13 @@ export function planKeys(plan) {
         at += length;
     };
     let conds = 64;
-    const cond = (depth) => {
+    const cond = (depth, boolean) => {
         if (depth >= 8 || --conds < 0)
             throw new Error('deep');
-        switch (byte()) {
+        const tag = byte();
+        if (boolean !== (tag >= 3 && tag <= 5))
+            throw new Error('type');
+        switch (tag) {
             case 0:
                 if ((at += 16) > plan.length)
                     throw new Error('short');
@@ -395,13 +399,13 @@ export function planKeys(plan) {
             case 3:
                 if (byte() > 5)
                     throw new Error('comparison');
-                cond(depth + 1);
-                cond(depth + 1);
+                cond(depth + 1, false);
+                cond(depth + 1, false);
                 return;
             case 4:
             case 5:
-                cond(depth + 1);
-                cond(depth + 1);
+                cond(depth + 1, true);
+                cond(depth + 1, true);
                 return;
             default: throw new Error('condition');
         }
@@ -422,7 +426,7 @@ export function planKeys(plan) {
                     key();
                     break;
                 case 2:
-                    cond(0);
+                    cond(0, true);
                     break;
                 default: return null;
             }
@@ -522,7 +526,8 @@ export function customStepHolds(facts, action, installation, expected) {
     // state holds the head, the values and the room of the policy's kept state.
     const stored = reviewed && kept !== null && CHECK_STATE_HEAD + reviewed.length + kept <= MAX_CHECK_STATE ? reviewed : null;
     const part = (staged) => !!stored && stored.length > DIRECT_VALUES && staged.total === stored.length
-        && staged.id === hex(sha256(stored)) && staged.part.length > 0 && staged.part.length <= STAGED_PART
+        && staged.id === hex(sha256(stored)) && staged.offset >= 0 && staged.offset < stored.length
+        && staged.part.length === Math.min(STAGED_PART, stored.length - staged.offset)
         && equal(staged.part, stored.subarray(staged.offset, staged.offset + staged.part.length));
     switch (step.kind) {
         case 'create_wallet':
@@ -603,7 +608,11 @@ export async function customStepRefusal(network, facts, installation, expected, 
             ? 'A wallet of an earlier build was at this address, and its check program is not served. Create the wallet from a new policy instance.' : null;
     }
     // The vault's state: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
-    const state = await wholeAccount(network, facts.wallet, send);
+    const commit = step.kind === 'commit_values' ? step.id : step.kind === 'update_params' && 'commit' in step.write ? step.write.commit : null;
+    const reads = [facts.wallet, checkStateOf(facts.wallet, facts.checkProgram)];
+    if (commit !== null || step.kind === 'stage_values')
+        reads.push(checkStagingOf(facts.wallet, facts.checkProgram));
+    const [state, values, staged] = await accounts(network, reads, send);
     // An update names the vault's program, which must own the state. A write, a part and a commit name only the check
     // program and the wallet: the same bytes serve a wallet of either program of the network.
     const owners = step.kind === 'update_params' ? [facts.program] : vaultPrograms(network);
@@ -634,7 +643,6 @@ export async function customStepRefusal(network, facts, installation, expected, 
     // The check program takes the step only for the vault of the creation that the step names.
     if (step.created !== readU64(state.data, 168))
         return 'This step was prepared for another creation of this wallet than the network holds now.';
-    const values = await wholeAccount(network, checkStateOf(facts.wallet, facts.checkProgram), send);
     {
         // The check state is an account of the check program once the owner's values are written.
         // It names the vault and the slot of the vault's creation (layout 4: the layout byte, the
@@ -664,10 +672,7 @@ export async function customStepRefusal(network, facts, installation, expected, 
         }
     }
     // Only a prefix of the reviewed blob, for this creation and id, counts as progress.
-    const commit = step.kind === 'commit_values' ? step.id : step.kind === 'update_params' && 'commit' in step.write ? step.write.commit : null;
     const reviewed = reviewedValues(expected), kept = keptBytes(expected, isRulesProgram(facts.checkProgram));
-    const staged = commit !== null || step.kind === 'stage_values'
-        ? await wholeAccount(network, checkStagingOf(facts.wallet, facts.checkProgram), send) : null;
     if (commit !== null || step.kind === 'stage_values') {
         const head = staged && staged.owner === facts.checkProgram && staged.data.length >= STAGING_HEAD ? staged.data : null;
         const total = head ? head[40] | head[41] << 8 : -1, written = head ? head[42] | head[43] << 8 : -1;

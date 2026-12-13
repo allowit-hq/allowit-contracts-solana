@@ -7,7 +7,7 @@ import {compile, messageBytes, readWire, verify, wire} from '../dist/message.js'
 import {approvalStep, canonical, installationOnChain, messageHash, ownerStepsMessage, ownerStepsOf, prepareSetup, walletOf} from '../dist/native-wallet.js';
 import {address} from '../dist/message.js';
 import {signatureOf} from '../dist/signatures.js';
-import {USDC, forgedRefill, installation, node, roles, v} from './helpers.mjs';
+import {USDC, forgedRefill, installation, node, roles, snapshot, v} from './helpers.mjs';
 
 class FakeNode extends EventTarget {
   constructor(tag) {
@@ -819,7 +819,8 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
     const page = wallet();
     const before = globalThis.fetch;
     // The deposit of the check state is the 1,000,000 lamports that the write sends.
-    globalThis.fetch = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}, getMinimumBalanceForRentExemption: 1_000_000});
+    const read = ([at]) => accounts[at] ?? {value: null};
+    globalThis.fetch = node({getAccountInfo: read, getMultipleAccounts: snapshot(read), getMinimumBalanceForRentExemption: 1_000_000});
     try {
       const made = shown();
       const seen = events(made, 'allowit-signed', 'allowit-error');
@@ -908,7 +909,8 @@ test('every step of a Custom wallet is signed through the element, only for the 
     const page = wallet();
     const before = globalThis.fetch;
     // The deposits: of the staging, of the program account, and of a check state, which the wallet's accounts hold.
-    globalThis.fetch = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null},
+    const read = ([at]) => accounts[at] ?? {value: null};
+    globalThis.fetch = node({getAccountInfo: read, getMultipleAccounts: snapshot(read),
       getMinimumBalanceForRentExemption: ([length]) => length === 44 + stored.length ? 3_000_000 : length === 36 ? RENT : 1_000_000});
     try {
       const made = element('owner-sign', {network, step: {action, payload, hash: messageHash(unbase64(payload)), expiresAt: later}, summary: [], owner, expected});

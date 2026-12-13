@@ -294,7 +294,7 @@ fn vectors() -> Value {
             "update_params",
             vec![
                 custom_earlier(),
-                earlier.set_check_values(CREATED, 5, &stored),
+                vault::bind_check_values_update(earlier.set_check_values(CREATED, 5, &stored)),
             ],
         ),
         earlier_step(
@@ -360,14 +360,17 @@ fn vectors() -> Value {
         ),
         step(
             "update_params",
-            vec![update_custom(), held.set_check_values(CREATED, 5, &stored)],
+            vec![
+                update_custom(),
+                vault::bind_check_values_update(held.set_check_values(CREATED, 5, &stored)),
+            ],
         ),
         step(
             "update_params",
             vec![
                 lamports(&held.owner, &held.check_state(), 7),
                 update_custom(),
-                held.commit_check_values(CREATED, 5, &id),
+                vault::bind_check_values_update(held.commit_check_values(CREATED, 5, &id)),
             ],
         ),
         step(

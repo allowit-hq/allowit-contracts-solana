@@ -761,7 +761,7 @@ pub mod solana {
                     }
                     Step::Assert(cond) => {
                         out.push(2);
-                        put_cond(&mut out, cond, 0, &mut conds)?;
+                        put_cond(&mut out, cond, true, 0, &mut conds)?;
                     }
                 }
             }
@@ -785,8 +785,16 @@ pub mod solana {
             Some(())
         }
 
-        fn put_cond(out: &mut Bytes<u8>, cond: &Cond, depth: u8, conds: &mut u16) -> Option<()> {
-            if depth >= MAX_DEPTH {
+        fn put_cond(
+            out: &mut Bytes<u8>,
+            cond: &Cond,
+            boolean: bool,
+            depth: u8,
+            conds: &mut u16,
+        ) -> Option<()> {
+            if depth >= MAX_DEPTH
+                || boolean != matches!(cond, Cond::Compare(..) | Cond::And(..) | Cond::Or(..))
+            {
                 return None;
             }
             *conds = conds.checked_sub(1)?;
@@ -810,13 +818,13 @@ pub mod solana {
                         return None;
                     }
                     out.extend_from_slice(&[3, *op]);
-                    put_cond(out, left, depth + 1, conds)?;
-                    put_cond(out, right, depth + 1, conds)?;
+                    put_cond(out, left, false, depth + 1, conds)?;
+                    put_cond(out, right, false, depth + 1, conds)?;
                 }
                 Cond::And(left, right) | Cond::Or(left, right) => {
                     out.push(if matches!(cond, Cond::And(..)) { 4 } else { 5 });
-                    put_cond(out, left, depth + 1, conds)?;
-                    put_cond(out, right, depth + 1, conds)?;
+                    put_cond(out, left, true, depth + 1, conds)?;
+                    put_cond(out, right, true, depth + 1, conds)?;
                 }
             }
             Some(())
@@ -847,7 +855,7 @@ pub mod solana {
                         ty: get_type(&mut rest)?,
                         key: get_key(&mut rest)?,
                     },
-                    2 => Step::Assert(get_cond(&mut rest, 0, &mut conds)?),
+                    2 => Step::Assert(get_cond(&mut rest, true, 0, &mut conds)?),
                     _ => return None,
                 };
                 steps.push(step);
@@ -879,14 +887,18 @@ pub mod solana {
             })
         }
 
-        fn get_cond(rest: &mut &[u8], depth: u8, conds: &mut u16) -> Option<Cond> {
+        fn get_cond(rest: &mut &[u8], boolean: bool, depth: u8, conds: &mut u16) -> Option<Cond> {
             if depth >= MAX_DEPTH {
                 return None;
             }
             // The budget is spent before the condition is built: a plan over it allocates no
             // more than the budget's conditions.
             *conds = conds.checked_sub(1)?;
-            Some(match take(rest, 1)?[0] {
+            let tag = take(rest, 1)?[0];
+            if boolean != matches!(tag, 3..=5) {
+                return None;
+            }
+            Some(match tag {
                 0 => Cond::Int(i128::from_le_bytes(take(rest, 16)?.try_into().ok()?)),
                 1 => Cond::Param(get_type(rest)?, get_key(rest)?),
                 2 => {
@@ -903,13 +915,13 @@ pub mod solana {
                     }
                     Cond::Compare(
                         op,
-                        Box::new(get_cond(rest, depth + 1, conds)?),
-                        Box::new(get_cond(rest, depth + 1, conds)?),
+                        Box::new(get_cond(rest, false, depth + 1, conds)?),
+                        Box::new(get_cond(rest, false, depth + 1, conds)?),
                     )
                 }
                 tag @ (4 | 5) => {
-                    let left = Box::new(get_cond(rest, depth + 1, conds)?);
-                    let right = Box::new(get_cond(rest, depth + 1, conds)?);
+                    let left = Box::new(get_cond(rest, true, depth + 1, conds)?);
+                    let right = Box::new(get_cond(rest, true, depth + 1, conds)?);
                     if tag == 4 {
                         Cond::And(left, right)
                     } else {

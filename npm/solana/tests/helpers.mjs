@@ -8,6 +8,8 @@ export const USDC = {symbol: 'USDC', issuer: v.mint};
 export const installation = {wallet: v.tokenAccount, agent: v.agent, server: v.server};
 export const found = value => value === 'ready' ? 'ready' : 'nothing' in value ? {nothing: BigInt(value.nothing)} : {funded: BigInt(value.funded)};
 
+export const snapshot = read => ([addresses]) => ({context: {slot: 101}, value: addresses.map(at => read([at]).value)});
+
 /** A fake RPC node: `answers` maps a method to its result, or to a function of the params. */
 export function node(answers, asked = []) {
   return async (url, init) => {

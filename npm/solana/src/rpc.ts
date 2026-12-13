@@ -33,8 +33,21 @@ export interface Account {lamports: bigint; owner: string; data: Uint8Array}
 export async function account(network: string, at: string, send?: Send, maxEncodedBytes = 16_384, timeoutMs = 15_000): Promise<Account | null> {
   const result = await call(network, 'getAccountInfo', [at, {encoding: 'base64', ...FINALIZED}], send, timeoutMs);
   if (!object(result) || !('value' in result)) throw new Error('The Solana RPC node gave no account answer.');
-  if (result.value === null) return null;
-  const value = result.value;
+  return readAccount(result.value, maxEncodedBytes);
+}
+
+/** Accounts from one finalized bank, in the order requested. */
+export async function accounts(network: string, addresses: string[], send?: Send): Promise<Array<Account | null>> {
+  const result = await call(network, 'getMultipleAccounts', [addresses, {encoding: 'base64', ...FINALIZED}], send);
+  if (!object(result) || !object(result.context) || !count(result.context.slot)
+    || !Array.isArray(result.value) || result.value.length !== addresses.length) {
+    throw new Error('The Solana RPC node gave no account snapshot.');
+  }
+  return result.value.map(value => readAccount(value, 16_384));
+}
+
+function readAccount(value: unknown, maxEncodedBytes: number): Account | null {
+  if (value === null) return null;
   const data = object(value) && Array.isArray(value.data) && value.data[1] === 'base64' ? unbase64(value.data[0], maxEncodedBytes) : null;
   if (!object(value) || !count(value.lamports) || !address(value.owner) || !data) throw new Error('The Solana RPC node gave an unreadable account.');
   return {lamports: BigInt(value.lamports), owner: value.owner as string, data};

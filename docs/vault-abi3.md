@@ -133,7 +133,8 @@ Custom wallet. The rail names the check state in every payment of a Custom walle
 Only the check program writes the check state, by the owner's instructions: the write below, or the commit of
 staged values (first data byte 2, further below). The write has first data byte 0, then the slot of the vault's
 creation as `u64`, the vault's version as `u32`, then the stored values.
-Accounts: state PDA (read-only), owner (signer), check state (writable), System. The program takes it
+Accounts: state PDA (read-only), owner (signer), check state (writable), System for creation or the
+Instructions sysvar for an update. The program takes it
 only from the owner that the vault's state names, for a Custom vault that pins this program. The owner funds the
 account for its size in the same transaction, before the instruction. A later write replaces the values and
 keeps the policy's kept state.
@@ -141,7 +142,8 @@ keeps the policy's kept state.
 A write (and a commit) takes effect only at the version that it names, which must be the vault's version then, and
 once at each version: the check state keeps the version of its last write, and a write at that version or an
 earlier one is refused (`AccountAlreadyInitialized`). The creation's write names the vault's version at that time; an
-update moves the vault to its next version (UpdatePolicy) before its write, in the same transaction. So a write that
+update moves the vault to its next version (UpdatePolicy) immediately before its write, in the same transaction.
+The program verifies this instruction through the Instructions sysvar before replacing the values. So a write that
 the owner signed and that lands late, such as a second attempt of the creation's write after an update lowered a
 limit, names a version that is gone and changes nothing, and the values that a payment runs with change only with
 the vault's version, which the payment names. A pause and a resume move the version too, and a late write still
@@ -228,7 +230,8 @@ or continues a staging of another id, which the commit of the approved values re
   stages no values that would make a check state of more than 2,048 bytes: no commit would take them.
 - Commit, first data byte 2, then the slot of the vault's creation, the vault's version (`u32`, as a write names it)
   and the id. Accounts: state PDA (read-only),
-  owner (signer, writable), check state (writable), System, staging account (writable). The staging account must
+  owner (signer, writable), check state (writable), System for creation or the Instructions sysvar for
+  an update, staging account (writable). The staging account must
   be of that slot and id and hold the whole values. The program writes them to the check state as the one instruction above writes its data, closes
   the staging account and gives its lamports to the owner. The owner funds the check state before the commit, in
   the same transaction.
@@ -263,8 +266,8 @@ another vault program: such a vault would be created and never get its values. L
 each vault program: the write of the plan and the values, payments, refusals by the plan, and the close.
 
 Deployment state: the code of this revision is not deployed yet. `scripts/build-sbf.sh` gives
-`target/deploy/allowit_rules.so` of 127,720 bytes, SHA-256
-`7c039f9d13a68c8041e36dff968e4e019d0ba2cf140be3833e8edbd7f1a777b2`, which is `vault::RULES_DEVNET_SHA256` and the
+`target/deploy/allowit_rules.so` of 135,112 bytes, SHA-256
+`bc1ff813d2530eace05dea42faf59ea8969f63392350af0a97444f3e2b335da0`, which is `vault::RULES_DEVNET_SHA256` and the
 line of the `Vault program` workflow. `vault::RULES_DEVNET` and `RULES_PROGRAMS` of the browser package still name
 `35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx`, the immutable build of an earlier revision (SHA-256
 `4d2301e9…20b4`), as a placeholder: that program takes a state of the earlier vault program only and holds no write
@@ -277,8 +280,9 @@ The earlier build at `35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx` (SHA-256 `4d
 `vault::RULES_DEVNET_EARLIER`) has wallets of its own: installations that name its code, under the earlier vault
 program. The rail knows every shared rules program by its code (`vault::rules_programs`), so such an installation
 calls that program at that address: its payments, pause, resume, withdrawals and close run as before. That build
-writes a check state of layout 3 and takes writes without the vault's version, so the rail refuses an update of its
-values: the owner closes the wallet and creates a new one. The browser package holds the same table (`RULES_CODES`,
+writes a check state of layout 3 and takes writes without the vault's version, so the rail refuses both a new
+wallet and an update of an existing wallet's values with that code. The owner can close the wallet and create a
+new one with the current build. The browser package holds the same table (`RULES_CODES`,
 `rulesCodeOf`): it signs a step that writes the values of a rules wallet only for the code that the review names, of
 a program that takes the wallet's vault program and the writes of this revision. The address alone does not tell
 the two builds apart while the placeholder stands, so a review that names the earlier build's code authorizes no
@@ -494,6 +498,11 @@ owner's key and instance id fix: the owner who creates the wallet again with the
 again and recovers its shares.
 
 Limits, before Mainnet:
+- Custom checks receive the ledger time from ABI 3. The signed `expires_at` stays in the vault, where it bounds
+  execution. The check program supplies the earliest still-live deadline (`now + 1`) to Core, which enforces the
+  owner's expiry as a ledger-time cutoff. Off-chain Core policy evaluation can also compare the request deadline
+  to the policy expiry.
+  To enforce that comparison on chain, a new vault ABI needs to pass the signed deadline to the check program.
 - The loss bound reads the tokenized vault's own preview. The Devnet test vault prices a share at what its admin
   sets and does not hold reserves for every share, so a share that it values can still fail to redeem. A product
   vault needs a program whose preview a redeem honors, and a new deployment of this program that pins it.

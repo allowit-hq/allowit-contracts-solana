@@ -154,8 +154,9 @@ fn readable_key(key: &str) -> bool {
 
 /// The first key of a read by a text in `part` that is no readable key: `ctx.params["KEY"]`, or
 /// any other value indexed by a text, such as `(ctx).params["KEY"]`, `{ &ctx.params }["KEY"]`
-/// or a name that holds the params, and a call of `param` or `index` with such a text, such as
-/// `allowit::param(ctx, "KEY")` or `ctx.params.index("KEY")`. Only a map is indexed by a text,
+/// or a name that holds the params. Also catches `allowit::param`, `.index` and `Index::index`
+/// calls with such a text, like `allowit::param(ctx, "KEY")` or `ctx.params.index("KEY")`.
+/// Only a map is indexed by a text,
 /// and no map of a policy holds such a key, so the read stops wherever it runs. The tokens are
 /// read, not the syntax, so a read inside any macro counts, whatever the macro's own syntax.
 /// Parentheses and a block around the text are taken away. A text is the same key in every
@@ -186,13 +187,16 @@ fn unreadable_text_key(part: &str) -> Option<String> {
         for (at, token) in tokens.iter().enumerate() {
             // A call of `allowit::param` or `index`, with or without a turbofish.
             let punct = |at: usize, sign: char| matches!(tokens.get(at), Some(TokenTree::Punct(punct)) if punct.as_char() == sign);
+            let qualified_by = |name: &str| {
+                at >= 3
+                    && punct(at - 1, ':')
+                    && punct(at - 2, ':')
+                    && matches!(&tokens[at - 3], TokenTree::Ident(namespace) if namespace.unraw() == name)
+            };
             if let TokenTree::Ident(ident) = token
-                && (ident.unraw() == "index"
-                    || (ident.unraw() == "param"
-                        && at >= 3
-                        && punct(at - 1, ':')
-                        && punct(at - 2, ':')
-                        && matches!(&tokens[at - 3], TokenTree::Ident(namespace) if namespace.unraw() == "allowit")))
+                && ((ident.unraw() == "index"
+                    && ((at >= 1 && punct(at - 1, '.')) || qualified_by("Index")))
+                    || (ident.unraw() == "param" && qualified_by("allowit")))
             {
                 let mut next = at + 1;
                 if punct(next, ':') && punct(next + 1, ':') && punct(next + 2, '<') {
@@ -302,6 +306,27 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
         unreadable: Option<String>,
     }
     impl<'ast> Visit<'ast> for Reads {
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            use syn::parse::Parser;
+            if mac.path.get_ident().is_some_and(|name| {
+                matches!(
+                    name.unraw().to_string().as_str(),
+                    "assert"
+                        | "assert_eq"
+                        | "assert_ne"
+                        | "debug_assert"
+                        | "debug_assert_eq"
+                        | "debug_assert_ne"
+                )
+            }) && let Ok(args) =
+                Punctuated::<Expr, Token![,]>::parse_terminated.parse2(mac.tokens.clone())
+            {
+                for arg in &args {
+                    self.visit_expr(arg);
+                }
+            }
+        }
+
         fn visit_block(&mut self, block: &'ast Block) {
             self.scopes
                 .push(constants(block.stmts.iter().filter_map(|stmt| {
@@ -648,7 +673,9 @@ impl Reader {
             return Err(refuse("a canonical rule on another value than a param"));
         }
         let read = match &*reference.expr {
-            Expr::MethodCall(call) if call.method == "ok" && call.args.is_empty() => {
+            Expr::MethodCall(call)
+                if call.method == "ok" && call.args.is_empty() && call.turbofish.is_none() =>
+            {
                 &*call.receiver
             }
             other => other,
@@ -1731,5 +1758,37 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                 "deny_below"
             ]
         );
+    }
+    #[test]
+    fn rejects_wrong_explicit_rule_argument_type() {
+        let source = r#"use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params["cap"].ok::<u32>())?;
+    Ok(())
+}"#;
+        assert!(plan_of_part(source).is_err());
+    }
+
+    #[test]
+    fn refuses_unreadable_constant_inside_assert() {
+        let source = r#"use allowit::prelude::*;
+const CAP: &str = "a-cap";
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    assert!(allowit::param::<bool>(ctx, CAP));
+    Ok(())
+}"#;
+        assert!(plan(source).unwrap_err().message.contains("\"a-cap\""));
+    }
+
+    #[test]
+    fn local_index_helper_can_take_hyphenated_text() {
+        let source = r#"use allowit::prelude::*;
+fn index(label: &str) -> bool { label == "a-cap" }
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let _ = ctx;
+    assert!(index("a-cap"));
+    Ok(())
+}"#;
+        assert!(plan(source).unwrap().is_err());
     }
 }
