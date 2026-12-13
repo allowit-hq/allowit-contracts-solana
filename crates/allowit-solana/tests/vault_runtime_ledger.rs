@@ -3912,7 +3912,7 @@ fn a_rules_wallet_of_the_earlier_vault_program_pays_refuses_and_closes() {
 
 /// Run with `EARLIER_RULES_SO` pointing to the deployed rules program's earlier bytes.
 #[test]
-fn a_wallet_of_the_earlier_rules_deployment_still_pays_withdraws_and_closes() {
+fn legacy_rules_wallet_can_pay_with_a_different_fallback_error() {
     let Some(rules_file) = std::env::var_os("EARLIER_RULES_SO") else {
         eprintln!("Set EARLIER_RULES_SO to exercise the earlier rules deployment");
         return;
@@ -3926,7 +3926,7 @@ fn a_wallet_of_the_earlier_rules_deployment_still_pays_withdraws_and_closes() {
     let mut f = fixture_of(Tier::Custom, 0, false);
     f.config.policy_source = PLAN_SOURCE.replace(
         "_ => return Err(AllowitError::OperationNotAllowed)",
-        "_ => ()",
+        "_ => return Err(AllowitError::PaymentLimitExceeded)",
     );
     f.config.source_hash = source_hash(&f.config.policy_source);
     f.vault.rules = Some(vault::RULES_DEVNET_EARLIER);

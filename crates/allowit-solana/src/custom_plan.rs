@@ -126,7 +126,7 @@ pub fn plan(source: &str) -> Result<std::result::Result<Vec<Step>, PlanRefusal>>
     // A param whose key no owner's values can hold stops every payment that reads it, in the
     // shared program and in a program of the wallet's own alike: a source that reads one by a
     // text, anywhere in its on-chain part, or whose plan stops at one makes no wallet.
-    if let Some(key) = unreadable_text_key(&part) {
+    if let Some(key) = unreadable_text_key(&part).or_else(|| unreadable_named_param_key(&part)) {
         return Err(Error::usage(format!(
             "The policy reads {UNREADABLE_KEY}: {key:?}, which no values can hold"
         )));
@@ -159,32 +159,42 @@ fn readable_key(key: &str) -> bool {
 /// and no map of a policy holds such a key, so the read stops wherever it runs. The tokens are
 /// read, not the syntax, so a read inside any macro counts, whatever the macro's own syntax.
 /// Parentheses and a block around the text are taken away. A text is the same key in every
-/// scope; a key named by a constant is checked where the translator resolves it.
+/// scope. Named arguments to `allowit::param` are checked against the source's constants separately.
 fn unreadable_text_key(part: &str) -> Option<String> {
     use proc_macro2::{Delimiter, TokenStream, TokenTree};
     use syn::ext::IdentExt;
     /// The unreadable text among the arguments `args` of a call, if any.
-    fn text_argument(args: TokenStream) -> Option<String> {
+    fn text_argument(args: TokenStream, param: bool) -> Option<String> {
         let args =
             syn::parse::Parser::parse2(Punctuated::<Expr, Token![,]>::parse_terminated, args)
                 .ok()?;
-        args.iter().find_map(|arg| match unparenthesized(arg) {
+        let text = |arg| match unparenthesized(arg) {
             Expr::Lit(syn::ExprLit {
                 lit: Lit::Str(text),
                 ..
             }) if !readable_key(&text.value()) => Some(text.value()),
             _ => None,
-        })
+        };
+        if param {
+            text(args.get(1)?)
+        } else {
+            args.iter().find_map(text)
+        }
     }
     fn scan(stream: TokenStream) -> Option<String> {
         let tokens: Vec<TokenTree> = stream.into_iter().collect();
         for (at, token) in tokens.iter().enumerate() {
-            // A call of `param` or `index`, with or without a turbofish: its arguments.
+            // A call of `allowit::param` or `index`, with or without a turbofish.
+            let punct = |at: usize, sign: char| matches!(tokens.get(at), Some(TokenTree::Punct(punct)) if punct.as_char() == sign);
             if let TokenTree::Ident(ident) = token
-                && matches!(ident.unraw().to_string().as_str(), "param" | "index")
+                && (ident.unraw() == "index"
+                    || (ident.unraw() == "param"
+                        && at >= 3
+                        && punct(at - 1, ':')
+                        && punct(at - 2, ':')
+                        && matches!(&tokens[at - 3], TokenTree::Ident(namespace) if namespace.unraw() == "allowit")))
             {
                 let mut next = at + 1;
-                let punct = |at: usize, sign: char| matches!(tokens.get(at), Some(TokenTree::Punct(punct)) if punct.as_char() == sign);
                 if punct(next, ':') && punct(next + 1, ':') && punct(next + 2, '<') {
                     let mut depth = 0usize;
                     next += 2;
@@ -203,7 +213,7 @@ fn unreadable_text_key(part: &str) -> Option<String> {
                 }
                 if let Some(TokenTree::Group(args)) = tokens.get(next)
                     && args.delimiter() == Delimiter::Parenthesis
-                    && let Some(key) = text_argument(args.stream())
+                    && let Some(key) = text_argument(args.stream(), ident.unraw() == "param")
                 {
                     return Some(key);
                 }
@@ -267,6 +277,75 @@ fn unreadable_text_key(part: &str) -> Option<String> {
         _ => part,
     };
     scan(tokens.parse().ok()?)
+}
+
+/// Check constant keys passed to the binding, including constants declared later in the same block.
+fn unreadable_named_param_key(part: &str) -> Option<String> {
+    type Constants = BTreeMap<String, Option<String>>;
+    fn constants<'a>(items: impl Iterator<Item = &'a Item>) -> Constants {
+        items
+            .filter_map(|item| {
+                let Item::Const(item) = item else { return None };
+                let text = match unparenthesized(&item.expr) {
+                    Expr::Lit(syn::ExprLit {
+                        lit: Lit::Str(text),
+                        ..
+                    }) => Some(text.value()),
+                    _ => None,
+                };
+                Some((item.ident.unraw().to_string(), text))
+            })
+            .collect()
+    }
+    struct Reads {
+        scopes: Vec<Constants>,
+        unreadable: Option<String>,
+    }
+    impl<'ast> Visit<'ast> for Reads {
+        fn visit_block(&mut self, block: &'ast Block) {
+            self.scopes
+                .push(constants(block.stmts.iter().filter_map(|stmt| {
+                    if let Stmt::Item(item) = stmt {
+                        Some(item)
+                    } else {
+                        None
+                    }
+                })));
+            syn::visit::visit_block(self, block);
+            self.scopes.pop();
+        }
+        fn visit_expr_call(&mut self, call: &'ast ExprCall) {
+            if self.unreadable.is_some() {
+                return;
+            }
+            if let Expr::Path(function) = unparenthesized(&call.func)
+                && function.qself.is_none()
+                && function.path.segments.len() == 2
+                && function.path.segments[0].ident.unraw() == "allowit"
+                && function.path.segments[1].ident.unraw() == "param"
+                && let Some(arg) = call.args.get(1)
+                && let Expr::Path(key) = unparenthesized(arg)
+                && key.qself.is_none()
+                && let Some(key) = key.path.get_ident()
+                && let Some(Some(text)) = self
+                    .scopes
+                    .iter()
+                    .rev()
+                    .find_map(|scope| scope.get(&key.unraw().to_string()))
+                && !readable_key(text)
+            {
+                self.unreadable = Some(text.clone());
+            }
+            syn::visit::visit_expr_call(self, call);
+        }
+    }
+    let file = syn::parse_file(part).ok()?;
+    let mut reads = Reads {
+        scopes: vec![constants(file.items.iter())],
+        unreadable: None,
+    };
+    reads.visit_file(&file);
+    reads.unreadable
 }
 
 /// An expression without parentheses or a block containing only that expression.
@@ -658,6 +737,7 @@ impl Reader {
                             // This comparison is checked for its type only. Its arm emits no plan.
                             return Ok(Cond::Int(0));
                         }
+                        let (left_expr, right_expr) = (left, right);
                         let (left, right) = (
                             self.integer(left, depth + 1)?,
                             self.integer(right, depth + 1)?,
@@ -669,6 +749,16 @@ impl Reader {
                             Cond::Param(Type::U64, _) => u64::try_from(value).is_ok(),
                             _ => true,
                         };
+                        // Rust rejects unsigned negation even when the literal's value is zero.
+                        let unsigned_negation = |expr: &Expr, other: &Cond| {
+                            matches!(other, Cond::Param(Type::U32 | Type::U64, _))
+                                && matches!(unparenthesized(expr), Expr::Unary(unary) if matches!(unary.op, UnOp::Neg(_)))
+                        };
+                        if unsigned_negation(left_expr, &right)
+                            || unsigned_negation(right_expr, &left)
+                        {
+                            return refuse("a negated literal compared with an unsigned integer");
+                        }
                         // Rust compares two integers of one type only: a request's field is an
                         // `i128`, a read has the type it names, and a literal takes the other's.
                         let typed = |cond: &Cond| match cond {
@@ -1098,6 +1188,19 @@ pub fn values_blob(steps: &[Step], values: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Read the params beside an installed rules plan without deriving the plan from source.
+pub(crate) fn params_after_plan(blob: &[u8]) -> Option<&[u8]> {
+    let len = usize::from(u16::from_le_bytes(blob.get(..2)?.try_into().ok()?));
+    let plan = blob.get(2..2 + len)?;
+    if !(2..=MAX_PLAN_BYTES).contains(&len)
+        || plan[0] != VERSION
+        || usize::from(plan[1]) > MAX_STEPS
+    {
+        return None;
+    }
+    blob.get(2 + len..)
+}
+
 /// The keys of the owner's params that `steps` read, which the values must hold: a step whose
 /// key the values lack stops every payment.
 pub fn missing_keys<'a>(steps: &'a [Step], keys: &[&str]) -> Vec<&'a str> {
@@ -1223,6 +1326,53 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {{
             assert!(plan(&source).unwrap_err().message.contains("\"a-cap\""));
             assert!(plan(&source.replace("a-cap", "cap")).unwrap().is_ok());
         }
+    }
+
+    #[test]
+    fn refuses_unreadable_constant_passed_to_param() {
+        let source = r#"
+use allowit::prelude::*;
+const CAP: &str = "a-cap";
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let cap: i128 = allowit::param(ctx, CAP);
+    assert!(ctx.request.amount <= cap);
+    Ok(())
+}
+"#;
+        assert!(plan(source).unwrap_err().to_string().contains("\"a-cap\""));
+        let local = source.replace(
+            "    let cap:",
+            "    const CAP: &str = \"cap\";\n    let cap:",
+        );
+        assert!(plan(&local).unwrap().is_err());
+    }
+
+    #[test]
+    fn rejects_unsigned_negation_of_zero() {
+        let source = r#"
+use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let cap: u32 = ctx.params["cap"].ok();
+    assert!(cap >= -0);
+    Ok(())
+}
+"#;
+        assert!(plan(source).unwrap().is_err());
+        assert!(plan(&source.replace("u32", "i128")).unwrap().is_ok());
+    }
+
+    #[test]
+    fn local_param_helper_can_take_hyphenated_text() {
+        let source = r#"
+use allowit::prelude::*;
+fn param(label: &str) -> bool { label == "a-cap" }
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let _ = ctx;
+    assert!(param("a-cap"));
+    Ok(())
+}
+"#;
+        assert!(plan(source).unwrap().is_err());
     }
 
     /// A source that keeps state of its own, or computes, has no plan.

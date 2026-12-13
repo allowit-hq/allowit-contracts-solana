@@ -364,14 +364,25 @@ impl Runtime {
         if config.kind() != WalletKind::Custom {
             return Ok(());
         }
-        match self.check_values_held(config)? {
-            None => Err(Error::usage(
+        let Some(held) = self.check_values_held(config)? else {
+            return Err(Error::usage(
                 "The owner has not written the wallet's values to the ledger yet: the wallet pays nothing before that",
-            )),
-            Some(held) if held != config.check_values()? => Err(Error::config(
+            ));
+        };
+        let matches = if config.rules_program().is_some_and(|rules| !rules.writes) {
+            // The earlier immutable program runs the plan that the owner installed. The vault
+            // still pins the source and program, and we check the params after that stored plan.
+            let params = vault::check_values(&config.params)?;
+            crate::custom_plan::params_after_plan(&held) == Some(params.as_slice())
+        } else {
+            held == config.check_values()?
+        };
+        if matches {
+            Ok(())
+        } else {
+            Err(Error::config(
                 "The wallet's values on the ledger are not the values that the installation names",
-            )),
-            Some(_) => Ok(()),
+            ))
         }
     }
 
