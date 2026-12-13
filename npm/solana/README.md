@@ -117,10 +117,12 @@ The server's key is the one value of an installation that the owner does not rev
 - SPL Token sets a Native wallet's delegate and allowance anew with each approval, whatever the wallet held: of a
   refill, a pause and a setup, the one that lands last decides. A refill that landed after a pause would let the
   wallet pay again, and one that landed after a setup with another server would give the wallet back to the earlier
-  server. The element therefore signs no setup, refill or pause of a wallet while another one of the same wallet that
-  it signed in this browser can still land (`approvals.ts`): until the network holds it finalized, or its blockhash
-  lapsed at the finalized bank and the network holds no transaction of it. Such a step is refused with
-  `wallet_mismatch`; `prepareSetup` keeps the setups that it completes in the same way.
+  server. The element allows one setup, refill or pause of a wallet at a time from the first ledger check through
+  signing. Tabs on the same origin share that reservation when the browser provides Web Locks. Before the next approval,
+  the element waits until the earlier signature is finalized, or its blockhash lapsed at the finalized bank and
+  the network holds no transaction of it (`approvals.ts`). It reports a conflict with `wallet_mismatch`.
+  Signature records use the site's browser storage, with an in-page fallback. `prepareSetup` records the setups
+  that it completes.
 
 An approval of a Native policy (`approve_policy`) signs a message. With `data.intent` it is compared with the intent
 (`readApproval`): the intent is the creation of a Native wallet or a change of its values, the approval is for the

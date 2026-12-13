@@ -362,7 +362,7 @@ function fixtureWallet({onConnect = null, onSign = null} = {}) {
         const payload = base64(readWire(input.transaction).message);
         asked.push(payload);
         // The owner can take any time in the wallet's prompt: the page goes on meanwhile.
-        onSign?.();
+        await onSign?.(payload);
         const entry = fixture.cases.find(c => c.step.payload === payload && c.signed);
         if (!entry) throw new Error('The fixture wallet signs no such transaction.');
         return [{signedTransaction: unbase64(entry.signed, 4_096)}];
@@ -533,14 +533,19 @@ test('owner-sign signs no approval of a Native wallet while a refill that it sig
   const fund = honest('native fund USDC'), pause = honest('native pause USDC');
   const settled = fund.settled[0], blockhash = stepMessage(fund.step).parsed.blockhash;
   // The network of both steps; the refill's signature is answered as `held`, its blockhash as still valid.
-  const run = async (entry, held) => {
+  const run = async (entry, held, walletDisappears = false) => {
     const [fetchBefore, nowBefore] = [globalThis.fetch, Date.now];
     // An approval that an earlier test signed is final, as in `atFixture`.
     const reads = fixtureLedger([...fund.reads, ...pause.reads, ...fixture.cases.flatMap(c => c.settled ?? [])]);
+    let refillFinalized = false;
     globalThis.fetch = async (url, init) => {
       const {method, params} = JSON.parse(init.body);
-      if (method === 'getSignatureStatuses' && params[0][0] === settled.body.params[0][0])
+      if (method === 'getSignatureStatuses' && params[0][0] === settled.body.params[0][0]) {
+        refillFinalized = held;
         return {ok: true, json: async () => ({jsonrpc: '2.0', id: 1, result: held ? settled.reply.result : {context: {slot: 5_000}, value: [null]}})};
+      }
+      if (walletDisappears && refillFinalized && method === 'getAccountInfo' && params[0] === v.tokenAccount)
+        return {ok: true, json: async () => ({jsonrpc: '2.0', id: 1, result: {context: {slot: 5_001}, value: null}})};
       if (method === 'isBlockhashValid' && params[0] === blockhash) return {ok: true, json: async () => ({jsonrpc: '2.0', id: 1, result: {context: {slot: 5_000}, value: true}})};
       return reads(url, init);
     };
@@ -565,6 +570,98 @@ test('owner-sign signs no approval of a Native wallet while a refill that it sig
   assert.deepEqual(refused.asked, []);
   // Once the refill is final, the pause is signed after it.
   assert.deepEqual((await run(pause, true)).seen, [['allowit-signed', pause.step.hash, undefined]]);
+  // Finalization can advance the bank during the check. Read the wallet after the earlier signature's status.
+  assert.deepEqual((await run(fund, false)).seen, [['allowit-signed', fund.step.hash, undefined]]);
+  const closed = await run(pause, true, true);
+  assert.deepEqual(closed.asked, []);
+  assert.match(closed.seen[0][2], /wallet does not exist on the network/);
+});
+
+test('owner-sign refuses a concurrent pause while the refill prompt is open', async () => {
+  const fund = honest('native fund USDC'), pause = honest('native pause USDC');
+  const refillPrompt = Promise.withResolvers(), finishRefill = Promise.withResolvers();
+  await atFixture([...fund.reads, ...pause.reads], async page => {
+    const refill = ownerSign(fund), stop = ownerSign(pause);
+    const signed = events(refill, 'allowit-signed', 'allowit-error');
+    const refused = events(stop, 'allowit-signed', 'allowit-error');
+    const pending = click(refill, 'Sign in wallet');
+    try {
+      await refillPrompt.promise;
+      await click(stop, 'Sign in wallet');
+      assert.equal(page.asked.length, 1, 'the pause must not open a second wallet prompt');
+      assert.deepEqual(refused.map(([type, detail]) => [type, detail.code]), [['allowit-error', 'wallet_mismatch']]);
+    } finally {
+      finishRefill.resolve();
+      await pending;
+    }
+    assert.deepEqual(signed.map(([type, detail]) => [type, detail.hash]), [['allowit-signed', fund.step.hash]]);
+    // When the refill is finalized, as the fixture bank reports, the reservation has been released and pause can sign.
+    await click(stop, 'Sign in wallet');
+    assert.deepEqual(page.asked, [fund.step.payload, pause.step.payload]);
+    assert.deepEqual(refused.at(-1), ['allowit-signed', {signedPayload: pause.signed, hash: pause.step.hash}]);
+  }, {onSign: payload => {
+    if (payload === fund.step.payload) {
+      refillPrompt.resolve();
+      return finishRefill.promise;
+    }
+  }});
+});
+
+test('Native approval prompts share a reservation and signature records across tabs', async () => {
+  const firstTab = await import('../dist/approvals.js?first-tab');
+  const secondTab = await import('../dist/approvals.js?second-tab');
+  const fund = honest('native fund USDC'), pause = honest('native pause USDC');
+  const {blockhash} = stepMessage(fund.step).parsed;
+  const {signatures: [signature]} = readWire(unbase64(fund.signed));
+  const storage = new Map(), locked = new Set(), enter = Promise.withResolvers(), finish = Promise.withResolvers();
+  const storageBefore = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const navigatorBefore = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'localStorage', {configurable: true, value: {
+    getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key),
+  }});
+  Object.defineProperty(globalThis, 'navigator', {configurable: true, value: {locks: {
+    request: async (key, options, callback) => {
+      assert.equal(options.ifAvailable, true);
+      if (locked.has(key)) return callback(null);
+      locked.add(key);
+      try {
+        return await callback({name: key});
+      } finally {
+        locked.delete(key);
+      }
+    },
+  }}});
+  const {wallet} = installation;
+  const read = () => secondTab.earlierApproval(network, wallet, pause.step.hash, node({
+    getSignatureStatuses: {context: {slot: 5_000}, value: [null]},
+    isBlockhashValid: {context: {slot: 5_000}, value: true},
+  }));
+  let signing;
+  try {
+    signing = firstTab.withApprovalPrompt(network, wallet, async () => {
+      enter.resolve();
+      await finish.promise;
+      firstTab.approving(network, wallet, fund.step.hash, blockhash, signature);
+    });
+    // The other tab has already read this wallet and must see records written since then.
+    assert.equal(await read(), null);
+    await enter.promise;
+    await assert.rejects(secondTab.withApprovalPrompt(network, wallet, async () => assert.fail('overlapping prompt')),
+      {code: 'wallet_mismatch'});
+    finish.resolve();
+    await signing;
+    assert.match(await secondTab.withApprovalPrompt(network, wallet, read), /can still reach the network/);
+  } finally {
+    finish.resolve();
+    try {
+      await signing;
+    } finally {
+      if (storageBefore) Object.defineProperty(globalThis, 'localStorage', storageBefore);
+      else delete globalThis.localStorage;
+      if (navigatorBefore) Object.defineProperty(globalThis, 'navigator', navigatorBefore);
+      else delete globalThis.navigator;
+    }
+  }
 });
 
 test('owner-sign signs the setup of a Native wallet for the intent of its creation, and no other setup', async () => {

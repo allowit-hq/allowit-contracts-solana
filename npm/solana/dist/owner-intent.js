@@ -206,6 +206,12 @@ const mismatch = (message) => new OwnerStepRefused(message, 'wallet_mismatch');
  * the wallet would write it back: the step differs from the network, not from a request that names no agent.
  */
 const keepsAgent = (held, written) => mismatch(`This wallet on the network has the agent ${held}, and the step sets the agent ${written}: a change of values keeps the agent. Load the policy of the wallet again before you change its values.`);
+/** Wait for an earlier approval before reading the state it can change. */
+async function checkEarlierApproval(network, wallet, hash, send) {
+    const open = await earlierApproval(network, wallet, hash, send);
+    if (open)
+        throw mismatch(open);
+}
 /** The comparison of one transaction step with the owner's intent. It resolves for the step of the owner's request. */
 async function compare(id, step, tx, intent, send, now) {
     const request = asked(intent, id);
@@ -258,6 +264,7 @@ async function compare(id, step, tx, intent, send, now) {
             throw differs('The step stays valid for longer than five minutes.');
         if (!own.some(candidate => candidate.wallet === setup.wallet))
             throw otherWallet();
+        await checkEarlierApproval(id, setup.wallet, step.hash, send);
         const roles = { owner: intent.owner, mint: setup.mint, agent: setup.agent, server: setup.server };
         // What the setup opens follows from the network, never from the step: at each of the two addresses the account
         // that is there, or the deposit that the network asks for one that is not, less what someone sent there already.
@@ -312,6 +319,8 @@ async function compare(id, step, tx, intent, send, now) {
             if (one.allowance !== funding)
                 throw differs(`The step lets the agent and the server spend up to ${plainDecimal(one.allowance, listed.decimals)} ${listed.symbol}. A refill approves the amount of your request, ${plainDecimal(funding, listed.decimals)} ${listed.symbol}, and replaces what the wallet could still spend.`);
         }
+        if (one.kind === 'approve')
+            await checkEarlierApproval(id, facts.wallet, step.hash, send);
         const held = await walletOnChain(id, facts.wallet, send);
         if (held === 'absent')
             throw mismatch('This wallet does not exist on the network.');
@@ -578,13 +587,6 @@ export async function ownerStepCheck(network, step, data, send, now = Math.floor
         const reading = readStep(id, tx, intent);
         if (!labelsOf(intent, reading).includes(step.action))
             throw new OwnerStepRefused(`The step is named ${step.action}. ${request}`);
-        // An approval of a Native wallet is held to the wallet as the network holds it now: no other approval of the wallet
-        // that this browser signed may land after it.
-        if (approvesDelegate(reading)) {
-            const open = await earlierApproval(id, reading.wallet, step.hash, send);
-            if (open)
-                throw mismatch(open);
-        }
     }
     catch (error) {
         if (error instanceof OwnerStepRefused)

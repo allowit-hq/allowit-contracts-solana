@@ -2,7 +2,7 @@ import { base64, unbase64 } from '../bytes.js';
 import { address, canSign, readWire } from '../message.js';
 import { canonicalNetwork } from '../networks.js';
 import { APPROVE_POLICY } from '../native-wallet.js';
-import { approving } from '../approvals.js';
+import { approving, withApprovalPrompt } from '../approvals.js';
 import { OwnerStepRefused, approvalCheck, approvesDelegate, describe, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage } from '../owner-intent.js';
 import { reviewAnswer } from '../review-answer.js';
 import { signInAccount } from '../sign-in.js';
@@ -128,7 +128,7 @@ export function ownerSignElement() {
              * wallet's prompt can stay open while the host replaces the review: a signature that the owner gives there after
              * is of a review that the element no longer shows, and it is reported nowhere.
              */
-            const signer = (label, sign, delivered) => {
+            const signer = (label, sign) => {
                 const node = button(label, async () => {
                     node.disabled = true;
                     status.textContent = 'Checking the step…';
@@ -142,7 +142,6 @@ export function ownerSignElement() {
                         if (lapsed())
                             throw expired();
                         status.textContent = 'Signed.';
-                        delivered?.(signedPayload);
                         emit(this, 'allowit-signed', { signedPayload, hash: step.hash });
                     }
                     catch (error) {
@@ -235,7 +234,8 @@ export function ownerSignElement() {
                 rows.push(h('dt', {}, 'Checked before you sign'), h('dd', {}, 'This step is compared with your request and with the wallet as the network holds it. A step that differs is not signed.'));
             }
             rows.push(h('dt', {}, 'Expires'), h('dd', {}, expiry(step.expiresAt)));
-            const sign = signer('Sign in wallet', async () => {
+            const nativeApproval = approvesDelegate(reading) ? reading : null;
+            const signTransaction = async () => {
                 // The step is compared with what the owner asked for before the wallet opens. The owner's account of that
                 // request signs: the wallet must hold it.
                 const owner = await ownerStepCheck(id, step, stated);
@@ -246,19 +246,19 @@ export function ownerSignElement() {
                 status.textContent = 'Waiting for the wallet…';
                 const { signWalletTransaction } = await import('../wallet.js');
                 const signedPayload = await signWalletTransaction(tx.bytes, owner, id, open);
-                if (!live())
+                if (!open())
                     return null;
                 const signed = readWire(unbase64(signedPayload) ?? new Uint8Array());
-                if (signed)
+                if (signed) {
                     remember(step.hash, signed.signatures[0]);
+                    if (nativeApproval)
+                        approving(id, nativeApproval.wallet, step.hash, tx.parsed.blockhash, signed.signatures[0]);
+                }
                 return signedPayload;
-            }, signedPayload => {
-                // The host gets an approval of a Native wallet: no other approval of that wallet is signed here until this one
-                // is final or lapsed.
-                const signed = readWire(unbase64(signedPayload) ?? new Uint8Array());
-                if (signed && reading && approvesDelegate(reading))
-                    approving(id, reading.wallet, step.hash, tx.parsed.blockhash, signed.signatures[0]);
-            });
+            };
+            const sign = signer('Sign in wallet', () => nativeApproval
+                ? withApprovalPrompt(id, nativeApproval.wallet, signTransaction)
+                : signTransaction());
             this.replaceChildren(h('dl', { class: 'owner-step' }, ...rows), h('div', { class: 'actions' }, sign, cancel), status);
         }
     };

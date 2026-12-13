@@ -1,4 +1,6 @@
 import { type Send } from './rpc.js';
+/** Reserve this wallet from its ledger check through the recording of its signature. */
+export declare function withApprovalPrompt<T>(network: string, wallet: string, prompt: () => Promise<T>): Promise<T>;
 /** Keep the approval of `wallet` with `hash`, its owner's `signature` and its `blockhash`, which the owner signed. */
 export declare function approving(network: string, wallet: string, hash: string, blockhash: string, signature: Uint8Array): void;
 /**

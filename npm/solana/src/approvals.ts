@@ -17,6 +17,7 @@ const PREFIX = 'allowit-solana:approving:';
 const KEPT = 16;
 interface Approving {hash: string; signature: string; blockhash: string}
 const seen = new Map<string, Approving[]>();
+const prompting = new Set<string>();
 const storage = (): Storage | null => {
   try {
     return typeof localStorage === 'undefined' ? null : localStorage;
@@ -31,23 +32,46 @@ const wellFormed = (item: unknown): item is Approving => !!item && typeof item =
   && typeof (item as Approving).blockhash === 'string' && unbase58((item as Approving).blockhash, 32) !== null;
 
 function load(key: string): Approving[] {
-  let list = seen.get(key);
-  if (!list) {
-    try {
-      const stored: unknown = JSON.parse(storage()?.getItem(key) ?? '[]');
-      list = Array.isArray(stored) ? stored.filter(wellFormed) : [];
-    } catch {
-      list = [];
-    }
+  const saved = seen.get(key);
+  if (saved) return [...saved];
+  try {
+    const stored: unknown = JSON.parse(storage()?.getItem(key) ?? '[]');
+    return Array.isArray(stored) ? stored.filter(wellFormed) : [];
+  } catch {
+    return [];
   }
-  return [...list];
 }
 function save(key: string, list: Approving[]): void {
+  const store = storage();
+  if (store) {
+    try {
+      if (list.length === 0) store.removeItem(key);
+      else store.setItem(key, JSON.stringify(list));
+      seen.delete(key);
+      return;
+    } catch {
+      // Keep the signature in this page if browser storage is unavailable.
+    }
+  }
   seen.set(key, list);
+}
+
+/** Reserve this wallet from its ledger check through the recording of its signature. */
+export async function withApprovalPrompt<T>(network: string, wallet: string, prompt: () => Promise<T>): Promise<T> {
+  const key = keyOf(network, wallet);
+  const busy = () => Object.assign(new Error('Another step for this wallet is being signed. Finish that step before signing this one.'), {code: 'wallet_mismatch'});
+  if (prompting.has(key)) throw busy();
+  prompting.add(key);
   try {
-    if (list.length === 0) storage()?.removeItem(key);
-    else storage()?.setItem(key, JSON.stringify(list));
-  } catch { /* The memory of this page is enough for this run. */ }
+    const locks = globalThis.navigator?.locks;
+    if (!locks) return await prompt();
+    return await locks.request(key, {ifAvailable: true}, lock => {
+      if (!lock) throw busy();
+      return prompt();
+    });
+  } finally {
+    prompting.delete(key);
+  }
 }
 
 /** Keep the approval of `wallet` with `hash`, its owner's `signature` and its `blockhash`, which the owner signed. */
@@ -74,8 +98,8 @@ export async function earlierApproval(network: string, wallet: string, hash: str
     }
     gone.add(item.hash);
   }
-  // An approval that this page signed meanwhile is kept.
-  save(key, load(key).filter(item => !gone.has(item.hash)));
+  // Re-read storage so that a signature recorded during these RPC calls is kept.
+  if (gone.size > 0) save(key, load(key).filter(item => !gone.has(item.hash)));
   return open && `You signed another step of this wallet that can still reach the network (step ${open.hash.slice(0, 16)}…). The network applies the allowance and the server of the step that lands last, whatever the order in which you signed them. Wait until that step is final, or until it lapses about two minutes after it was prepared, and sign this step then.`;
 }
 
