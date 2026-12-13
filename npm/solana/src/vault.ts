@@ -273,6 +273,8 @@ export function storedPolicyOf(data: Uint8Array): StoredPolicy | null {
 
 /** The type of the value that the vault stores for the rule of each index. */
 export const RULE_TYPES: readonly VaultParam['type'][] = ['amount', 'amount', 'amount', 'amount', 'count', 'addresses', 'addresses', 'expiry', 'operations'];
+// The operation name grammar in Core's `op_name_ok` and its `MAX_TEXT` bound. All accepted characters are ASCII.
+const OPERATION_NAME = /^(?:transfer|swap|deposit|redeem|custom(?:(?::[A-Za-z0-9]+)?\.[A-Za-z0-9_]{1,32})?)$/;
 /**
  * Whether the vault takes `policy` for a wallet of `kind` (null: an update, whose kind the bytes do not name). A
  * creation and an update of a Custom wallet name a check program, which the vault would call on every payment:
@@ -282,9 +284,9 @@ export const RULE_TYPES: readonly VaultParam['type'][] = ['amount', 'amount', 'a
 function policyFits(kind: VaultKind | null, policy: StoredPolicy): boolean {
   if (kind === 'custom' || policy.checkProgram !== NO_CHECK_PROGRAM || policy.rules.length !== policy.params.length) return false;
   if (kind === 'simple' && policy.rules.length !== 0) return false;
-  // A negative limit or time is one that the vault refuses after the fee is paid, as is an operation without a name.
+  // The vault checks the range of limits and times and the names of operations through Core.
   const sane = (param: VaultParam) => param.type === 'amount' || param.type === 'expiry' ? param.value >= 0n
-    : param.type !== 'operations' || param.value === '*' || param.value.every(name => name.length > 0);
+    : param.type !== 'operations' || param.value === '*' || param.value.every(name => name.length <= 256 && OPERATION_NAME.test(name));
   return new Set(policy.rules).size === policy.rules.length
     && policy.rules.every((rule, i) => RULE_TYPES[rule] === policy.params[i].type && sane(policy.params[i]));
 }

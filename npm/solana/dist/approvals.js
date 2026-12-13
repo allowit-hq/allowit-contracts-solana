@@ -25,31 +25,39 @@ const storage = () => {
     }
 };
 const keyOf = (network, wallet) => `${PREFIX}${network}:${wallet}`;
+const isSlot = (value) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const wellFormed = (item) => !!item && typeof item === 'object'
     && typeof item.hash === 'string' && /^[0-9a-f]{64}$/.test(item.hash)
     && typeof item.signature === 'string' && unbase58(item.signature, 64) !== null
     && typeof item.blockhash === 'string' && unbase58(item.blockhash, 32) !== null
-    && (item.validAt === undefined || (Number.isSafeInteger(item.validAt) && item.validAt >= 0));
+    && (item.validAt === undefined || isSlot(item.validAt));
 function load(key) {
     const saved = seen.get(key);
     if (saved)
-        return [...saved];
+        return saved;
     try {
-        const stored = JSON.parse(storage()?.getItem(key) ?? '[]');
-        return Array.isArray(stored) ? stored.filter(wellFormed) : [];
+        const stored = JSON.parse(storage()?.getItem(key) ?? 'null');
+        // Earlier pages saved just the pending records.
+        if (Array.isArray(stored))
+            return { pending: stored.filter(wellFormed) };
+        if (stored && typeof stored === 'object') {
+            const { pending, finalizedAt } = stored;
+            return { pending: Array.isArray(pending) ? pending.filter(wellFormed) : [], finalizedAt: isSlot(finalizedAt) ? finalizedAt : undefined };
+        }
     }
     catch {
-        return [];
+        // The page can still record new approvals if storage later becomes available.
     }
+    return { pending: [] };
 }
-function save(key, list) {
+function save(key, history) {
     const store = storage();
     if (store) {
         try {
-            if (list.length === 0)
+            if (history.pending.length === 0 && history.finalizedAt === undefined)
                 store.removeItem(key);
             else
-                store.setItem(key, JSON.stringify(list));
+                store.setItem(key, JSON.stringify(history));
             seen.delete(key);
             return;
         }
@@ -57,7 +65,11 @@ function save(key, list) {
             // Keep the signature in this page if browser storage is unavailable.
         }
     }
-    seen.set(key, list);
+    seen.set(key, history);
+}
+/** The earliest bank that can be used to read the wallet after this browser observed its approval settle. */
+export function approvalFinalizedAt(network, wallet) {
+    return load(keyOf(network, wallet)).finalizedAt;
 }
 /** Reserve this wallet from its ledger check through the recording of its signature. */
 export async function withApprovalPrompt(network, wallet, prompt) {
@@ -86,38 +98,49 @@ export function approving(network, wallet, hash, blockhash, signature, validAt) 
     if (!wellFormed(item) || signature.every(byte => byte === 0))
         return;
     const key = keyOf(network, wallet);
-    save(key, [...load(key).filter(earlier => earlier.hash !== hash), item].slice(-KEPT));
+    const history = load(key);
+    save(key, { ...history, pending: [...history.pending.filter(earlier => earlier.hash !== hash), item].slice(-KEPT) });
 }
 /**
  * Why the approval of `wallet` with `hash` may not be signed now, or null: another approval of the wallet that this
- * browser signed can still land after it. The approvals that can no longer land are forgotten. A node that cannot be
- * read throws.
+ * browser signed can still land after it. When a successful approval settles, keep its slot even after forgetting
+ * its signature, so a later check cannot read a wallet from before the approval. An unreadable node throws.
  */
 export async function earlierApproval(network, wallet, hash, send) {
     const key = keyOf(network, wallet), gone = new Set();
+    const { pending, finalizedAt: previousSlot } = load(key);
+    let finalizedAt = previousSlot;
     let open = null;
     let observed = false;
-    for (const item of load(key)) {
+    for (const item of pending) {
         if (item.hash === hash)
             continue;
-        open = await pendingApproval(network, item, send);
-        if (open) {
+        const read = await pendingApproval(network, item, send);
+        if (read && typeof read === 'object') {
+            open = read;
             observed = open !== item;
             break;
         }
+        if (typeof read === 'number')
+            finalizedAt = Math.max(finalizedAt ?? 0, read);
         gone.add(item.hash);
     }
     // Re-read storage so that a signature recorded during these RPC calls is kept.
     if (gone.size > 0 || observed) {
-        save(key, load(key).filter(item => !gone.has(item.hash)).map(item => observed && open && item.signature === open.signature ? open : item));
+        const latest = load(key);
+        const remaining = latest.pending.filter(item => !gone.has(item.hash)).map(item => observed && open && item.signature === open.signature ? open : item);
+        if (latest.finalizedAt !== undefined)
+            finalizedAt = Math.max(finalizedAt ?? 0, latest.finalizedAt);
+        save(key, { pending: remaining, finalizedAt });
     }
     return open && `You signed another step of this wallet that can still reach the network (step ${open.hash.slice(0, 16)}…). The network applies the allowance and the server of the step that lands last, whatever the order in which you signed them. Wait until that step is final, or until the network can confirm its blockhash lapsed, and sign this step then.`;
 }
-/** The approval if it can still land, with any newly learned slot for an older record. */
+/** The pending record, the slot it applied at, or null when it can no longer apply. */
 async function pendingApproval(network, item, send) {
     const first = await status(network, item.signature, send);
+    const completed = (held) => held.failed ? null : held.slot;
     if (first.status)
-        return first.status.finalized ? null : item;
+        return first.status.finalized ? completed(first.status) : item;
     const lapsed = await blockhashValid(network, item.blockhash, send);
     if (lapsed.valid)
         return item.validAt === undefined ? { ...item, validAt: lapsed.at } : item;
@@ -127,6 +150,6 @@ async function pendingApproval(network, item, send) {
     // A transaction might have landed before expiry. Read the signature again at the expiry bank or past it.
     const after = await status(network, item.signature, send);
     if (after.status)
-        return after.status.finalized ? null : item;
+        return after.status.finalized ? completed(after.status) : item;
     return after.at < lapsed.at ? item : null;
 }

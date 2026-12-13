@@ -196,9 +196,9 @@ export declare function checkCodeRefusal(network: string, program: string, code:
 /**
  * Why a Custom wallet does not hold the reviewed values, or null: its check state on the network, of the vault's
  * creation in the slot `created`, holds exactly the values that the owner writes for the review (with the plan before
- * them for a wallet of the shared rules program). A step that lets the wallet pay again or pays into it is held to
- * them. An unreadable node throws.
+ * them for a wallet of the shared rules program). The check state must be read at or after the slot of the vault
+ * version that the step checks. An unreadable node throws.
  */
-export declare function customValuesRefusal(network: string, wallet: string, checkProgram: string, created: bigint, expected: CustomExpected, send?: Send): Promise<string | null>;
+export declare function customValuesRefusal(network: string, wallet: string, checkProgram: string, created: bigint, expected: CustomExpected, vaultSlot: number, send?: Send): Promise<string | null>;
 /** What a step of a Custom wallet does, in the owner's words, for a step that `customStepOf` read. */
 export declare function describeCustomStep(facts: CustomStepFacts, network: string): string[];

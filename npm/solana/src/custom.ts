@@ -15,7 +15,7 @@ import {Reader, base58, concat, equal, hex, readU32, readU64, sha256, u32, u64, 
 import {address, compile, instructionsOf, messageBytes, withSeed, type AccountMeta, type Instruction, type Message} from './message.js';
 import {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} from './native-wallet.js';
 import {assets} from './networks.js';
-import {call, deposit as rentOf, type Account, type Send} from './rpc.js';
+import {account, call, deposit as rentOf, type Account, type Send} from './rpc.js';
 import {ASSOCIATED_TOKEN_PROGRAM, VAULT_DECIMALS, associatedTokenAccount, isRulesProgram, programAddress, rulesServe, vaultProgram, vaultPrograms, vaultState} from './vault.js';
 export {RULES_PROGRAMS, isRulesProgram, rulesServe} from './vault.js';
 import {unbase64} from './bytes.js';
@@ -695,13 +695,13 @@ export async function checkCodeRefusal(network: string, program: string, code: s
 /**
  * Why a Custom wallet does not hold the reviewed values, or null: its check state on the network, of the vault's
  * creation in the slot `created`, holds exactly the values that the owner writes for the review (with the plan before
- * them for a wallet of the shared rules program). A step that lets the wallet pay again or pays into it is held to
- * them. An unreadable node throws.
+ * them for a wallet of the shared rules program). The check state must be read at or after the slot of the vault
+ * version that the step checks. An unreadable node throws.
  */
-export async function customValuesRefusal(network: string, wallet: string, checkProgram: string, created: bigint, expected: CustomExpected, send?: Send): Promise<string | null> {
+export async function customValuesRefusal(network: string, wallet: string, checkProgram: string, created: bigint, expected: CustomExpected, vaultSlot: number, send?: Send): Promise<string | null> {
   const reviewed = reviewedValues(expected);
   if (!reviewed) return 'The values that were reviewed are unreadable.';
-  const values = await wholeAccount(network, checkStateOf(wallet, checkProgram), send);
+  const values = await account(network, checkStateOf(wallet, checkProgram), send, vaultSlot);
   const written = !!values && values.owner === checkProgram && values.data.length >= CHECK_STATE_HEAD && values.data[0] === CHECK_STATE_LAYOUT
     && base58(values.data.subarray(1, 33)) === wallet && readU64(values.data, 33) === created;
   if (!written) return 'The creation of this wallet is not complete: it has no values yet.';

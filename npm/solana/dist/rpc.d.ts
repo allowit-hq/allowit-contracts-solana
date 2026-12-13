@@ -11,8 +11,13 @@ export interface Account {
     owner: string;
     data: Uint8Array;
 }
-/** The account at `at` in the finalized bank, or null when there is none. */
-export declare function account(network: string, at: string, send?: Send): Promise<Account | null>;
+/** The finalized account at `at`, or null. If a slot is required, the reply itself must meet that bound. */
+export declare function account(network: string, at: string, send?: Send, minContextSlot?: number): Promise<Account | null>;
+/** The account at `at` and the finalized bank slot that supplied it. */
+export declare function accountContext(network: string, at: string, send?: Send): Promise<{
+    account: Account | null;
+    slot: number;
+}>;
 /** The deposit that keeps an account of `length` bytes, in lamports. */
 export declare function deposit(network: string, length: number, send?: Send): Promise<bigint>;
 /** A blockhash of the finalized bank. */

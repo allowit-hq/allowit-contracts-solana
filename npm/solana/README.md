@@ -73,8 +73,9 @@ as `ownerSignComparesIntent`: a host offers the owner steps of a rail only when 
   account of the wallet's token and to no other account; its amount is the step's.
 - A deposit and a resume of a vault are signed only while the wallet on the network holds the reviewed policy: its
   source hash, for a Standard wallet its stored rules and values, and for a Custom wallet its check program and the
-  values in its check state. A pause, a return and a close take away what a wallet can pay and are signed whatever it
-  holds. Every step of a Custom wallet after its creation, the first write of its values included, is signed only
+  values in its check state. The check-state read must be at or after the finalized slot that supplied the vault
+  version. A pause, a return and a close take away what a wallet can pay and are signed whatever it holds. Every
+  step of a Custom wallet after its creation, the first write of its values included, is signed only
   for a vault whose state names the reviewed source: wallets of the shared rules program share its code.
 - The labels of a change of values: the transaction that stages a part of a Custom wallet's values is
   `stage_params`, and the one that completes the change is `update_params`.
@@ -123,17 +124,19 @@ The server's key is the one value of an installation that the owner does not rev
   blockhash reports it invalid and a signature read at or past that bank finds no transaction (`approvals.ts`).
   The element records the slot at signing. A record from an earlier package version can learn that slot on a later
   read that finds the hash still valid. While the slot is unknown, the browser needs the earlier signature to finalize
-  before it can clear that record. It reports a conflict with `wallet_mismatch`.
+  before it can clear that record. It reports a conflict with `wallet_mismatch`. After a successful approval
+  finalizes, later wallet reads must come from its transaction slot or later, including on a retry.
   Signature records use the site's browser storage, with an in-page fallback. `prepareSetup` records the setups
   that it completes.
 
 An approval of a Native policy (`approve_policy`) signs a message. With `data.intent` it is compared with the intent
 (`readApproval`): the intent is the creation of a Native wallet or a change of its values, the approval is for the
-wallet of the owner, the token and the agent of the intent, and every field that the wallet signs is the reviewed one
-(`approvalHolds`: source, values, token, agent, and the policy instance derived from the wallet and network, with the
-rules of the reviewed policy when the intent states them and no tier). Right before the wallet signs, the wallet must
-name the delegate of the approval's agent and server on the network (`approvalCheck`). The fee ceiling is within the rail's bounds: at least the network's fee of one
-signature, 5,000 lamports, and at most 20,000. An approval without an intent is not signed: `data.expected` binds
+wallet of the owner, the token and the agent of the intent. `approvalHolds` compares the source, values, token,
+agent, rules when reviewed, and policy instance. It uses `intent.installation` if supplied and derives the instance
+from the wallet and network for a new setup. A Native approval has no tier and includes a 32-byte module digest
+encoded as lowercase hex. Right before the wallet signs, the wallet must name the delegate of the approval's agent
+and server on the network (`approvalCheck`). The fee ceiling ranges from 5,000 to 20,000 lamports. An approval
+without an intent is not signed: `data.expected` binds
 neither the rules nor the tier nor the fee ceiling of the message.
 
 An intent whose reviewed policy names no `asset` is a policy in SOL, the asset of the network itself, as Core reads

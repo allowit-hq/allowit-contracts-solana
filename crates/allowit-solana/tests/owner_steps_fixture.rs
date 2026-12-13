@@ -38,7 +38,7 @@ const NOW: u64 = 1_800_000_000;
 /// The slot of the bank that answers every read, and of every settled step.
 const SLOT: u64 = 4_242;
 /// The slot of the creation of every vault.
-const CREATED: u64 = 0x0102_0304_0506;
+const CREATED: u64 = SLOT - 1;
 /// The public RPC endpoint of Solana Devnet, as a browser requests it.
 const RPC: &str = "https://api.devnet.solana.com/";
 /// The upgradeable loader, which owns a program and its data account.
@@ -947,6 +947,22 @@ fn fixture(code: &[u8]) -> Value {
             entry.insert("step".into(), json!({"action": case.action, "payload": STANDARD.encode(prepared.message_bytes()), "hash": hash, "expiresAt": NOW + 240}));
             entry.insert("intent".into(), case.intent);
             let mut reads = case.bank.reads(&case.lengths);
+            let accounts = reads.as_array_mut().unwrap();
+            if entry["intent"]["walletKind"] == "custom" && matches!(case.action, "fund" | "resume") {
+                for read in accounts.iter_mut().filter(|read| {
+                    read["reply"]["result"]["value"]["owner"] == vault::RULES_DEVNET.to_string()
+                }) {
+                    read["body"]["params"][1]["minContextSlot"] = json!(SLOT);
+                }
+            }
+            if entry["intent"]["walletKind"] == "native" {
+                // A prior approval in the same browser may have finalized at this slot.
+                if let Some(read) = accounts.iter().find(|read| read["body"]["params"][0] == entry["intent"]["wallet"]) {
+                    let mut bounded = read.clone();
+                    bounded["body"]["params"][1]["minContextSlot"] = json!(SLOT);
+                    accounts.push(bounded);
+                }
+            }
             if case.refusal.is_none()
                 && entry["intent"]["walletKind"] == "native"
                 && matches!(case.action, "fund" | "pause" | "set_up_wallet")
@@ -1081,6 +1097,29 @@ fn custom_write(fixture: &Value) -> &Value {
         .unwrap()
 }
 
+#[test]
+fn honest_vault_exists_at_fixture_read_slot() {
+    let fixture = committed_fixture();
+    let entry = custom_write(&fixture);
+    let vault_read = entry["reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|read| &read["reply"]["result"])
+        .find(|result| result["value"]["owner"] == vault::DEVNET_PROGRAM.to_string())
+        .unwrap();
+    let data = STANDARD
+        .decode(vault_read["value"]["data"][0].as_str().unwrap())
+        .unwrap();
+    let state: VaultState = borsh::from_slice(&data).unwrap();
+    let slot = vault_read["context"]["slot"].as_u64().unwrap();
+    assert!(
+        state.created_slot <= slot,
+        "vault created at {} was read at {slot}",
+        state.created_slot
+    );
+}
+
 fn rules_code(entry: &Value) -> Vec<u8> {
     let loader: Address = LOADER.parse().unwrap();
     let data_at = Address::find_program_address(&[vault::RULES_DEVNET.as_ref()], &loader).0;
@@ -1105,6 +1144,7 @@ fn honest_custom_write_executes_on_fixture_bank() {
 
     // Keep the fixture's exact signature and message. The fixture uses a fixed blockhash.
     let mut svm = LiteSVM::new().with_blockhash_check(false);
+    svm.warp_to_slot(SLOT);
     let owner = fixture["owner"].as_str().unwrap().parse().unwrap();
     svm.airdrop(&owner, 100_000_000).unwrap();
     svm.add_program_from_file(vault::DEVNET_PROGRAM, sbf_file("allowit_vault.so"))

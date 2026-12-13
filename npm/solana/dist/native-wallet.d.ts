@@ -160,7 +160,7 @@ export declare function plainDecimal(value: bigint, decimals: number): string;
  * What a setup of `roles` must open at the wallet's address and at its delegate's, as the finalized bank holds them
  * now (`prepareSetup` builds the setup from the same reads). Null at an address that holds another account.
  */
-export declare function setupFound(network: string, roles: Roles, send?: Send): Promise<{
+export declare function setupFound(network: string, roles: Roles, send?: Send, minContextSlot?: number): Promise<{
     token: Found | null;
     delegate: Found | null;
 }>;
@@ -338,9 +338,11 @@ export declare function policyApproval(message: unknown, network: string): Polic
  * token of the reviewed policy, and the fee ceiling is within the rail's bounds. The agent and the server must be the ones of
  * `installation`, the installation of `wallet` that the host states: the wallet address binds the agent and leaves
  * the server out, so an approval's own agent and server prove nothing. Without the installation, no approval holds.
+ * An installed policy can name its own instance. For a new setup the instance defaults to the wallet-derived one.
+ * The rail checks the module digest against the installation when it validates the signed approval.
  * Any other field, or any other value, is refused.
  */
-export declare function approvalHolds(approval: PolicyApproval, wallet: string, reviewed: ReviewedPolicy, installation?: Installation | null): boolean;
+export declare function approvalHolds(approval: PolicyApproval, wallet: string, reviewed: ReviewedPolicy, installation?: Installation | null, policyInstance?: string): boolean;
 /** The step that asks the owner's wallet to approve a policy. It signs the message and moves nothing. */
 export declare function approvalStep(message: string, now?: number): {
     action: string;

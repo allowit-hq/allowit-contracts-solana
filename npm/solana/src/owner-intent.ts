@@ -18,7 +18,7 @@
  * rail's own translator (`policy-translator.ts`).
  */
 import type {OwnerIntent, OwnerIntentAction, OwnerStep, ReviewedPolicy, WalletKindId} from '@allowit/core';
-import {earlierApproval} from './approvals.js';
+import {approvalFinalizedAt, earlierApproval} from './approvals.js';
 import {base58, hex, readU32, readU64, sha256, unbase64, utf8} from './bytes.js';
 import {checkCodeRefusal, customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram, type CustomExpected, type CustomStepFacts} from './custom.js';
 import {canSign, readMessage, type Message} from './message.js';
@@ -26,7 +26,7 @@ import {APPROVE_POLICY, MAX_FEE_LAMPORTS, MIN_FEE_LAMPORTS, SET_UP_WALLET, TOKEN
   nativePolicyInstance, sameFound, setupFound, setupOf, units, walletAddressOf, walletOnChain, type OwnerStepsFacts, type PolicyApproval, type SetupFacts} from './native-wallet.js';
 import {SOL_MINT, assets, canonicalNetwork, type AssetInfo} from './networks.js';
 import {translate, type Translated} from './policy-translator.js';
-import {account, type Account, type Send} from './rpc.js';
+import {account, accountContext, type Account, type Send} from './rpc.js';
 import {RULE_TYPES, RULES_PROGRAMS, STANDARD_PARAMS, VAULT_DECIMALS, associatedTokenAccount, describeVaultStep, policyIsReviewed, storedPolicyOf, vaultProgram, vaultPrograms,
   vaultState, vaultStepHolds, vaultStepOf, vaultStepRefusal, type VaultExpected, type VaultStepFacts} from './vault.js';
 
@@ -226,13 +226,13 @@ function statedValue(type: typeof RULE_TYPES[number], value: unknown): unknown {
  * A vault's state in the finalized bank: its fixed head (`docs/vault-abi3.md`), or null for anything else. `state` is
  * the one read of the account that every later check of the step uses too.
  */
-interface HeldVault {program: string; kind: number; paused: boolean; version: number; owner: string; agent: string; server: string; mint: string; data: Uint8Array; state: Account}
+interface HeldVault {program: string; kind: number; paused: boolean; version: number; owner: string; agent: string; server: string; mint: string; data: Uint8Array; state: Account; slot: number}
 async function vaultOnChain(network: string, wallet: string, send?: Send): Promise<HeldVault | null> {
-  const state = await account(network, wallet, send);
+  const {account: state, slot} = await accountContext(network, wallet, send);
   if (!state || !vaultPrograms(network).includes(state.owner) || state.data.length < 136 || state.data[0] !== 3) return null;
   const at = (offset: number) => base58(state.data.subarray(offset, offset + 32));
   return {program: state.owner, kind: state.data[2], paused: state.data[3] === 1, version: readU32(state.data, 4), owner: at(8), agent: at(40), server: at(72), mint: at(104),
-    data: state.data, state};
+    data: state.data, state, slot};
 }
 
 const sourceHash = (intent: OwnerIntent): string => hex(sha256(utf8(intent.reviewed.source)));
@@ -300,7 +300,7 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
     // What the setup opens follows from the network, never from the step: at each of the two addresses the account
     // that is there, or the deposit that the network asks for one that is not, less what someone sent there already.
     // A delegate account takes no more lamports than its deposit: SPL Token never closes a multisig.
-    const found = await setupFound(id, roles, send);
+    const found = await setupFound(id, roles, send, approvalFinalizedAt(id, setup.wallet));
     if (found.token === null) throw mismatch('The wallet\'s address holds an account that is not this wallet\'s token account.');
     if (found.delegate === null) throw mismatch('The delegate address of this wallet holds an account that is not the two-of-two multisig of this agent and this server.');
     if (!sameFound(setup.opens.token, found.token) || !sameFound(setup.opens.delegate, found.delegate))
@@ -463,7 +463,7 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
         if (intent.codeHash === undefined || !HASH.test(intent.codeHash)) throw differs('This page names no code hash of your build of the policy, so the code of the wallet cannot be compared with it.');
         const code = await checkCodeRefusal(id, stored.checkProgram, intent.codeHash, send);
         if (code) throw mismatch(code);
-        const values = await customValuesRefusal(id, reading.wallet, stored.checkProgram, readU64(held.data, 168), {...custom, mint: facts.mint}, send);
+        const values = await customValuesRefusal(id, reading.wallet, stored.checkProgram, readU64(held.data, 168), {...custom, mint: facts.mint}, held.slot, send);
         if (values) throw mismatch(values);
       }
     }
@@ -606,7 +606,7 @@ export function readApproval(network: string, step: OwnerStep, value: unknown, o
   if (message === null || !approval) throw differs('The step is no policy approval of this network.');
   if (approval.wallet !== wallet) throw differs(`The approval is for the wallet ${approval.wallet}, which is not the wallet of your account and this policy.`);
   const server = approval.fields.server;
-  if (large || typeof server !== 'string' || !approvalHolds(approval, wallet, intent.reviewed as ReviewedPolicy, {wallet, agent: intent.agent!, server}))
+  if (large || typeof server !== 'string' || !approvalHolds(approval, wallet, intent.reviewed as ReviewedPolicy, {wallet, agent: intent.agent!, server}, intent.installation))
     throw differs(approvalDifference(approval, intent, token.id, large?.literal));
   return {message, approval, wallet, agent: intent.agent!, server};
 }
@@ -660,7 +660,9 @@ function approvalDifference(approval: PolicyApproval, intent: OwnerIntent, mint:
   if (canonical(f.params) !== canonical(reviewed.params) || f.paramsHash !== hex(sha256(utf8(canonical(reviewed.params))))) return 'The approval names other values than the ones that you reviewed.';
   if (f.mint !== mint) return `The approval names the token ${String(f.mint)}, which is not the token of the policy that you reviewed.`;
   if (f.agent !== intent.agent) return `The approval names the agent ${String(f.agent)}, which is not the agent key of this policy.`;
-  if (f.policyInstance !== nativePolicyInstance(approval.network, approval.wallet)) return 'The approval must name the policy instance of this wallet.';
+  const instance = intent.installation ?? nativePolicyInstance(approval.network, approval.wallet);
+  if (!HASH.test(instance) || f.policyInstance !== instance) return 'The approval must name the policy instance of this wallet.';
+  if (typeof f.moduleDigest !== 'string' || !HASH.test(f.moduleDigest)) return 'The approval must name a valid module digest.';
   if (f.server === f.agent) return 'The approval names the agent as its server: the agent alone could then pay.';
   const fee = f.maxFeeLamports, named = feeLiteral ?? canonical(fee);
   // A whole number of lamports above the ceiling names the ceiling, however large it is.
