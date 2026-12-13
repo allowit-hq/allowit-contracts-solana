@@ -122,6 +122,10 @@ pub struct Record {
     /// of a payment authorization searches the history from it and dates a lapse after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_at: Option<u64>,
+    /// The first status read of an older authorization whose signing time was not recorded.
+    /// This bounds the signing time from above, so it can date a lapse but cannot cut off history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_read_at: Option<u64>,
 }
 
 /// The backend's answer to an execute or status call. Fields that the client does not read are
@@ -504,10 +508,15 @@ impl Client<'_> {
                 .map(|claimed| claimed.signature.as_str()))
             .and_then(|text| bs58::decode(text).into_vec().ok())
             .and_then(|bytes| <[u8; 64]>::try_from(bytes).ok());
+        let mut legacy_read_at = record.legacy_read_at;
+        if search && record.signed_at.is_none() && record.valid_at.is_none() {
+            legacy_read_at = legacy_read_at.or_else(|| (self.clock)().ok());
+        }
         let known = crate::runtime::AuthorizationKnown {
             carrier: named.as_ref(),
             valid_at: record.valid_at,
             signed_at: record.signed_at,
+            legacy_read_at,
         };
         let Ok(read) = chain.read_authorization(packet, known, search) else {
             return Ok((None, false));
@@ -527,6 +536,7 @@ impl Client<'_> {
         let next = Record {
             settlement: carrier.or_else(|| kept.settlement.clone()),
             valid_at: kept.valid_at.or(read.valid_at),
+            legacy_read_at: kept.legacy_read_at.or(legacy_read_at),
             ..kept.clone()
         };
         if next != kept {
@@ -552,7 +562,9 @@ impl Client<'_> {
         ) && Instant::now() + POLL_INTERVAL <= end
         {
             (self.sleep)(POLL_INTERVAL);
-            outcome = self.read(record, true)?;
+            // An earlier poll may have recorded a carrier or a blockhash observation.
+            let kept = self.retained(None, &record.request_id)?;
+            outcome = self.read(kept.as_ref().unwrap_or(record), true)?;
         }
         Ok(outcome)
     }
@@ -679,6 +691,7 @@ impl Client<'_> {
                 settlement: None,
                 valid_at: None,
                 signed_at: None,
+                legacy_read_at: None,
             },
         };
         // The intent is retained before the backend hears of it.

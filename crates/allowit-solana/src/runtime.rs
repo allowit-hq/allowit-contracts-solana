@@ -163,6 +163,8 @@ pub struct AuthorizationKnown<'a> {
     pub valid_at: Option<u64>,
     /// The Unix time at which the agent signed it, by the agent's clock.
     pub signed_at: Option<u64>,
+    /// For an older record without a signing time, the agent's time of its first status read.
+    pub legacy_read_at: Option<u64>,
 }
 
 /// What a receipt is checked against ([`Runtime::receipt_of`]).
@@ -615,9 +617,9 @@ impl Runtime {
     /// the blockhash then expired, and every transaction that could carry the payment is in
     /// that history. The bank must be later than the slot where the agent found the
     /// blockhash valid. Without that observation, it needs a block time at least
-    /// [`HISTORY_CLOCK_MARGIN_SECS`] after the agent signed. This allows for clock skew when
-    /// ruling out a bank behind the one that issued the blockhash. A read that finds the
-    /// blockhash valid returns its bank's slot for the next read.
+    /// [`HISTORY_CLOCK_MARGIN_SECS`] after the latest time it could have been signed. This
+    /// allows for clock skew when ruling out a bank behind the one that issued the blockhash.
+    /// A read that finds the blockhash valid returns its bank's slot for the next read.
     pub fn read_authorization(
         &self,
         p: &Signed,
@@ -686,10 +688,10 @@ impl Runtime {
             });
         }
         let lapsed = read.history.complete
-            && match (known.valid_at, known.signed_at) {
+            && match (known.valid_at, known.signed_at.or(known.legacy_read_at)) {
                 (Some(valid_at), _) => bank.slot > valid_at,
-                (None, Some(signed_at)) => self.chain.block_time(bank.slot).is_some_and(|time| {
-                    time >= signed_at.saturating_add(HISTORY_CLOCK_MARGIN_SECS)
+                (None, Some(signed_by)) => self.chain.block_time(bank.slot).is_some_and(|time| {
+                    time >= signed_by.saturating_add(HISTORY_CLOCK_MARGIN_SECS)
                 }),
                 (None, None) => false,
             };

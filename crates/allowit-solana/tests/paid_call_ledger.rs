@@ -1484,3 +1484,34 @@ fn an_authorization_whose_blockhash_the_agent_never_found_valid_still_lapses() {
     assert_eq!(read.document["lapsed"], true);
     assert_eq!(w.f.balance(&w.seller_account), 0);
 }
+
+#[test]
+fn an_older_authorization_without_a_signing_time_can_still_lapse() {
+    let w = world();
+    let server = w.server();
+    let request = "call-1402";
+    authorize(&w, &server, "quickfx.1.1800000000.6d6d6e", request, false);
+    // Older journals kept neither the signing time nor a bank at which the hash was valid
+    // when the agent could not read the ledger.
+    for record in w.journal.0.borrow_mut().values_mut() {
+        record.as_object_mut().unwrap().remove("signedAt");
+    }
+    {
+        let mut state = w.f.chain.0.lock().unwrap();
+        state.height = 1_151;
+        state.clock = NOW + 700;
+    }
+    let mut client = w.client(&server, true);
+    client.clock = &|| Ok(NOW + 700);
+    let before = client.status(request, Duration::ZERO).unwrap();
+    assert_eq!(before.status, Status::SubmissionUnknown);
+    assert_eq!(journal_record(&w, request)["legacyReadAt"], NOW + 700);
+    assert!(journal_record(&w, request).get("signedAt").is_none());
+
+    // A later client uses the retained upper bound from the first read.
+    w.f.chain.0.lock().unwrap().clock = NOW + 1_300;
+    client.clock = &|| Ok(NOW + 1_300);
+    let after = client.status(request, Duration::ZERO).unwrap();
+    assert_eq!(after.status, Status::Failed);
+    assert_eq!(after.document["lapsed"], true);
+}

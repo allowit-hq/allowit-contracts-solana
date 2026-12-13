@@ -81,10 +81,11 @@ The client reads the settlement by the signature
 that the server or its journal names, or else in that history. It states a lapse only when a finalized bank no
 longer takes the blockhash, that bank is past the one that gave it (later than a bank at which the agent found the
 blockhash valid, or with a block time ten minutes or more after the agent signed), and the history of that bank
-holds no such transaction. Its journal keeps the transaction it found, a failed one too, the bank at which the
-blockhash was valid and the time of the signature. A read that decides nothing or fails, whatever the agent's RPC
-answered, still hands the authorization over. A history of more than one page is read with a cursor that no node
-orders otherwise: the next page starts after the last row whose slot is newer than the oldest slot of the page.
+holds no such transaction. For older entries without a signing time or a validity observation, the first status
+read records a local time by which the agent had already signed. Its journal also keeps the transaction it found,
+a failed one too, the bank at which the blockhash was valid and the time of the signature. A read that fails
+or leaves settlement unresolved still hands the authorization over. For paginated history, the next page starts
+after the last row whose slot is newer than the oldest slot of the page.
 
 An operation gets only the context of its challenge, which names neither the facilitator nor the end of the offer.
 The hook keeps the last 64 challenges that its process read, and a later run of a request goes on with the
