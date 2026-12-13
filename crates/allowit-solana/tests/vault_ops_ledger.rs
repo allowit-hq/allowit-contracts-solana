@@ -624,11 +624,11 @@ fn the_agent_reports_redeem_proceeds_only_from_its_own_ledger_read() {
             f.validity(),
         )
         .unwrap();
+    let agent_signature = f.runtime.sign(&i, &prepared, &f.agent, NOW).unwrap();
     let signed = f.sign(&i, &prepared);
     let (status, receipt) = f.run(&signed);
     assert_eq!(status, Status::Confirmed);
     let signed_doc: SignedDoc = serde_json::from_str(signed.0.document().get()).unwrap();
-    let agent_signature = f.runtime.sign(&i, &prepared, &f.agent, NOW).unwrap();
     let backend = StatusReply {
         record: serde_json::to_value(Record {
             version: 1,
