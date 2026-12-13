@@ -618,12 +618,15 @@ pub fn payment_message(
             "The memo of the payment is not the memo of a purchase",
         ));
     }
-    if !(1..=allowit_core::vendor::paid_service::MAX_SETTLE_WITHIN)
+    // The seller allows the whole life of a fresh blockhash, whatever heights a server reports
+    // for the one that it took.
+    if !(crate::x402::MIN_SETTLE_WITHIN..=allowit_core::vendor::paid_service::MAX_SETTLE_WITHIN)
         .contains(&facilitator.settle_within)
     {
-        return Err(Error::usage(
-            "The settlement time of the payment is out of range",
-        ));
+        return Err(Error::usage(format!(
+            "The settlement time of the payment is out of range: a seller's facilitator is paid only when the seller allows at least {} seconds, the whole life of a blockhash",
+            crate::x402::MIN_SETTLE_WITHIN
+        )));
     }
     // The facilitator pays the fee of this budget. It covers the transfer, the check of the
     // seller's account and the purchase memo.
@@ -1881,15 +1884,24 @@ pub(crate) mod tests {
         assert!(metadata.seller_settles);
         assert_eq!(metadata.debit.recipient, transfer.recipient);
         // The seller's settlement time bounds the life of the blockhash: 150 blocks are left
-        // here, and 60 seconds admit 120.
-        let mut long = exact.clone();
-        long.request.purchase = Some(Purchase {
-            settled_by: Some(facilitator(60)),
-        });
-        long.request_hash = request_hash(&long.request).unwrap();
-        assert!(long.validate().is_err());
-        long.observed_height = 130;
-        long.validate().unwrap();
+        // here, and 75 seconds admit them. A seller that allows less is refused whatever
+        // heights the server reports, even a blockhash with no block left: a fresh blockhash
+        // lives 150 blocks.
+        let within = |seconds: u64, observed_height: u64| {
+            let mut doc = exact.clone();
+            doc.request.purchase = Some(Purchase {
+                settled_by: Some(facilitator(seconds)),
+            });
+            doc.request_hash = request_hash(&doc.request).unwrap();
+            doc.observed_height = observed_height;
+            doc.validate()
+        };
+        within(75, 100).unwrap();
+        assert!(within(75, 99).is_err());
+        for observed_height in [100, 130, 250] {
+            assert!(within(74, observed_height).is_err(), "{observed_height}");
+            assert!(within(60, observed_height).is_err(), "{observed_height}");
+        }
 
         // A facilitator that is one of the wallet's keys, a memo of another form and a
         // settlement time out of range are refused.
@@ -1910,7 +1922,13 @@ pub(crate) mod tests {
         assert!(refused(&|named| named.fee_payer = "facilitator".into()));
         assert!(refused(&|named| named.memo = "allowit:0000".into()));
         assert!(refused(&|named| named.settle_within = 0));
+        assert!(refused(&|named| named.settle_within = 74));
         assert!(refused(&|named| named.settle_within = 86_401));
+        // A facilitator whose key is the seller's address would be named in the check of the
+        // seller's account: the payment is refused.
+        assert!(refused(
+            &|named| named.fee_payer = transfer.recipient.clone()
+        ));
         // A contract wallet's transfer names the payee's wallet address already. An `exact`
         // offer is not for it: the refusal names the wallet kind that pays one.
         let vault = crate::config::tests::vault_sample(allowit_core::vendor::runtime::Tier::Simple);

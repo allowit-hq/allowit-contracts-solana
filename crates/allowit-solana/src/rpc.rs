@@ -489,6 +489,14 @@ impl Chain for Rpc {
     /// that the history states. The read ends at the first row older than `since`, or at a
     /// short page: the history is complete. After `HISTORY_PAGES` full pages it ends with the
     /// rows read so far, and the history is not complete.
+    ///
+    /// A page after the first may come from another node, which may order the rows of one slot
+    /// otherwise: a cursor in that slot could pass over a row that the first node listed after
+    /// it. So the next page starts after the last row with a slot newer than the page's oldest
+    /// slot. Every node lists all rows in older slots after that cursor. The page already
+    /// includes all rows in the cursor's own slot. A row read twice is listed once. A
+    /// full page of one slot leaves no such row, and the read ends there, not complete; so does
+    /// a page whose rows are not newest first.
     fn history(&self, address: &Address, since: u64, min_slot: u64) -> Result<History> {
         let bad = || malformed("getSignaturesForAddress");
         let bank = self.call(
@@ -505,52 +513,60 @@ impl Chain for Rpc {
                 "The Solana RPC answered from a bank before the one that the read needs; read again",
             ));
         }
-        let mut found = Vec::new();
-        let mut before: Option<String> = None;
+        let history = |signatures: Vec<[u8; 64]>, complete: bool| History {
+            signatures,
+            complete,
+            slot,
+            height,
+        };
+        let mut found: Vec<[u8; 64]> = Vec::new();
+        let mut listed = std::collections::HashSet::new();
+        let mut before: Option<(String, u64)> = None;
         for _ in 0..HISTORY_PAGES {
             let mut config =
                 json!({"limit":HISTORY_PAGE,"commitment":"finalized","minContextSlot":slot});
-            if let Some(before) = &before {
-                config["before"] = json!(before);
+            if let Some((cursor, _)) = &before {
+                config["before"] = json!(cursor);
             }
             let reply = self.call(
                 "getSignaturesForAddress",
                 json!([address.to_string(), config]),
             )?;
             let rows = reply.as_array().ok_or_else(bad)?;
+            // The rows of the page with their slots: newest first, and none newer than the
+            // cursor's slot.
+            let mut page: Vec<(String, u64)> = Vec::with_capacity(rows.len());
+            let mut newest = before.as_ref().map_or(u64::MAX, |(_, at)| *at);
             for row in rows {
                 let text = row["signature"].as_str().ok_or_else(bad)?;
+                let at = row["slot"].as_u64().ok_or_else(bad)?;
+                if at > newest {
+                    return Err(bad());
+                }
+                newest = at;
                 if row["blockTime"].as_u64().is_some_and(|time| time < since) {
-                    return Ok(History {
-                        signatures: found,
-                        complete: true,
-                        slot,
-                        height,
-                    });
+                    return Ok(history(found, true));
                 }
                 let signature: [u8; 64] = Some(text)
                     .filter(|text| text.len() <= 88)
                     .and_then(|text| bs58::decode(text).into_vec().ok())
                     .and_then(|bytes| bytes.try_into().ok())
                     .ok_or_else(bad)?;
-                found.push(signature);
-                before = Some(text.into());
+                if listed.insert(signature) {
+                    found.push(signature);
+                }
+                page.push((text.into(), at));
             }
             if rows.len() < HISTORY_PAGE {
-                return Ok(History {
-                    signatures: found,
-                    complete: true,
-                    slot,
-                    height,
-                });
+                return Ok(history(found, true));
             }
+            let oldest = page.last().map_or(0, |(_, at)| *at);
+            let Some(cursor) = page.iter().rev().find(|(_, at)| *at > oldest).cloned() else {
+                return Ok(history(found, false));
+            };
+            before = Some(cursor);
         }
-        Ok(History {
-            signatures: found,
-            complete: false,
-            slot,
-            height,
-        })
+        Ok(history(found, false))
     }
 
     /// `isBlockhashValid` at the finalized bank of a node at `min_slot` or past it, and the
@@ -569,6 +585,12 @@ impl Chain for Rpc {
             ));
         }
         Ok(BlockhashRead { slot, valid })
+    }
+
+    fn block_time(&self, slot: u64) -> Option<u64> {
+        self.call("getBlockTime", json!([slot]))
+            .ok()
+            .and_then(|time| time.as_u64())
     }
 }
 
@@ -1036,8 +1058,8 @@ mod tests {
         assert_eq!(asked[1].1[1]["commitment"], "finalized");
         // A bank before the slot that the read needs dates nothing.
         assert!(ledger.history(&address, 1_000, 321).is_err());
-        // Full pages without an end are not the whole history: the rows read are kept, and
-        // the history is not complete.
+        // A full page of one slot leaves no cursor that every node orders alike: the rows read
+        // are kept, and the history is not complete.
         let full: Vec<Value> = (0..HISTORY_PAGE).map(|_| row(1, json!(2_000))).collect();
         let (ledger, node) = rpc(vec![
             epoch.clone(),
@@ -1045,18 +1067,125 @@ mod tests {
         ]);
         let partial = ledger.history(&address, 1_000, 0).unwrap();
         assert!(!partial.complete);
+        assert_eq!(partial.signatures, [[1u8; 64]]);
+        assert_eq!(node.asked.lock().unwrap().len(), 2);
+        // Full pages without an end are not the whole history either.
+        let numbered = |n: usize, slot: u64| {
+            let mut signature = [0u8; 64];
+            signature[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            json!({"signature":bs58::encode(signature).into_string(),"slot":slot,"err":null,
+                "blockTime":2_000})
+        };
+        let pages: Vec<Value> = (0..HISTORY_PAGES)
+            .map(|page| {
+                let top = 1_000 - 10 * page as u64;
+                json!(
+                    (0..HISTORY_PAGE)
+                        .map(|n| numbered(page * HISTORY_PAGE + n, top - (n / 500) as u64))
+                        .collect::<Vec<_>>()
+                )
+            })
+            .collect();
+        let partial = Rpc(Arc::new(Pages::new(epoch.1.clone(), pages)))
+            .history(&address, 1_000, 0)
+            .unwrap();
+        assert!(!partial.complete);
         assert_eq!(partial.signatures.len(), HISTORY_PAGE * HISTORY_PAGES);
-        assert_eq!(partial.signatures[0], [1u8; 64]);
-        assert_eq!(node.asked.lock().unwrap().len(), 1 + HISTORY_PAGES);
-        assert!(node.asked.lock().unwrap()[2].1[1]["before"].is_string());
         for bad in [
             json!(null),
             json!([{"slot":1}]),
             json!([{"signature":"short"}]),
+            json!([{"signature":bs58::encode([1u8; 64]).into_string()}]),
+            // Rows that are not newest first.
+            json!([row(1, json!(2_000)), {"signature":bs58::encode([2u8; 64]).into_string(),
+                "slot":11,"err":null,"blockTime":2_000}]),
         ] {
             let (ledger, _) = rpc(vec![epoch.clone(), ("getSignaturesForAddress", bad)]);
             assert!(ledger.history(&address, 1_000, 0).is_err());
         }
+    }
+
+    /// A transport that answers `getEpochInfo` with `epoch` and each `getSignaturesForAddress`
+    /// with the next of `pages`, as one node after another, and records the cursors asked for.
+    struct Pages {
+        epoch: Value,
+        pages: Mutex<Vec<Value>>,
+        cursors: Mutex<Vec<Value>>,
+    }
+    impl Pages {
+        fn new(epoch: Value, pages: Vec<Value>) -> Self {
+            Self {
+                epoch,
+                pages: Mutex::new(pages),
+                cursors: Mutex::default(),
+            }
+        }
+    }
+    impl Transport for Pages {
+        fn call(&self, method: &str, params: Value) -> Result<Value> {
+            if method == "getEpochInfo" {
+                return Ok(self.epoch.clone());
+            }
+            assert_eq!(method, "getSignaturesForAddress");
+            self.cursors
+                .lock()
+                .unwrap()
+                .push(params[1]["before"].clone());
+            let mut pages = self.pages.lock().unwrap();
+            if pages.is_empty() {
+                return Err(Error::config("refused"));
+            }
+            Ok(pages.remove(0))
+        }
+    }
+
+    /// The second page of a history may come from a node that orders the rows of one slot
+    /// otherwise. The cursor is the last row of the first page whose slot is newer than the
+    /// page's oldest slot, so a row of that oldest slot that the first node listed after the
+    /// page's end is read on the second page, whatever order the second node gives it.
+    #[test]
+    fn a_later_page_from_another_node_misses_no_row_of_a_slot_that_the_cursor_shares() {
+        let address = Address::new_from_array([4; 32]);
+        let signature = |n: u64| {
+            let mut bytes = [0u8; 64];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            bytes
+        };
+        let row = |n: u64, slot: u64| {
+            json!({"signature":bs58::encode(signature(n)).into_string(),"slot":slot,"err":null,
+                "blockTime":2_000})
+        };
+        // The first node: 998 rows of slot 50, then rows 1_000 and 1_001 of slot 40; it lists
+        // the carrier, row 1_002 of slot 40, after them, past the end of the page.
+        let mut first: Vec<Value> = (0..998).map(|n| row(n, 50)).collect();
+        first.extend([row(1_000, 40), row(1_001, 40)]);
+        // The second node orders slot 40 as the carrier, then 1_000 and 1_001, then one older
+        // row: a cursor at row 1_001 would have passed over the carrier.
+        let second = json!([
+            row(1_002, 40),
+            row(1_000, 40),
+            row(1_001, 40),
+            row(2_000, 30)
+        ]);
+        let pages = Arc::new(Pages::new(
+            json!({"blockHeight":300,"absoluteSlot":320}),
+            vec![json!(first), second],
+        ));
+        let read = Rpc(pages.clone()).history(&address, 1_000, 0).unwrap();
+        assert!(read.complete);
+        assert!(read.signatures.contains(&signature(1_002)));
+        assert!(read.signatures.contains(&signature(2_000)));
+        // Every row once, newest first as read.
+        assert_eq!(read.signatures.len(), 1_002);
+        assert_eq!(read.signatures[0], signature(0));
+        // The second page starts after the last row of slot 50.
+        assert_eq!(
+            *pages.cursors.lock().unwrap(),
+            [
+                Value::Null,
+                json!(bs58::encode(signature(997)).into_string())
+            ]
+        );
     }
 
     #[test]
@@ -1070,7 +1199,7 @@ mod tests {
             ledger.blockhash_valid(&hash, 300).unwrap(),
             BlockhashRead {
                 slot: 320,
-                valid: false
+                valid: false,
             }
         );
         let asked = node.asked.lock().unwrap()[0].1.clone();
@@ -1080,6 +1209,12 @@ mod tests {
         assert!(ledger.blockhash_valid(&hash, 321).is_err());
         let (ledger, _) = rpc(vec![("isBlockhashValid", json!({"value":true}))]);
         assert!(ledger.blockhash_valid(&hash, 0).is_err());
+        // The block time of the bank that answered, by its slot.
+        let (ledger, node) = rpc(vec![("getBlockTime", json!(1_800_000_700u64))]);
+        assert_eq!(ledger.block_time(320), Some(1_800_000_700));
+        assert_eq!(node.asked.lock().unwrap()[0].1, json!([320]));
+        let (ledger, _) = rpc(vec![("getBlockTime", Value::Null)]);
+        assert_eq!(ledger.block_time(320), None);
     }
 
     /// A lapsed transaction is proven absent only by a history that reaches a transaction no

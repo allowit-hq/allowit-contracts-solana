@@ -62,6 +62,10 @@ static PAID_SERVICE: crate::x402::PaidService = crate::x402::PaidService;
 /// a retry with the same request ID is safe.
 pub const NETWORK_UNAVAILABLE: i32 = 7;
 
+/// The JSON-RPC error code of a Solana node that refuses a read for a bank (`minContextSlot`)
+/// that it has not reached.
+pub const MIN_CONTEXT_SLOT_NOT_REACHED: i64 = -32016;
+
 /// The mint that names SOL as a token.
 pub const WRAPPED_SOL_MINT: &str = "So11111111111111111111111111111111111111112";
 
@@ -249,6 +253,13 @@ impl Transport for HttpTransport {
             ErrorKind::Transport | ErrorKind::Read => Error::uncertain(format!(
                 "The Solana RPC did not answer {method}: {error} The result is unknown; look it up before any replacement."
             )),
+            // A node behind the bank that the read names refuses it: another node, or the same
+            // one later, answers. The read decides nothing.
+            ErrorKind::Refused if error.rpc_code == Some(MIN_CONTEXT_SLOT_NOT_REACHED) => {
+                Error::uncertain(format!(
+                    "The Solana RPC answered {method} from a node behind the bank that the read needs; read again"
+                ))
+            }
             // The node answered and refused, or answered in another form.
             _ => Error::config(format!("The Solana RPC refused {method}: {error}")),
         })
@@ -1216,6 +1227,82 @@ pub fn verify_message(address: &str, message: &[u8], signature: &[u8]) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Solana node on a local socket that answers each call with the JSON-RPC `error`.
+    fn refusing_node(error: Value) -> (Arc<dyn Transport>, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let node = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let read = stream.read(&mut buffer).unwrap();
+                seen.extend_from_slice(&buffer[..read]);
+                let text = String::from_utf8_lossy(&seen);
+                if let Some(head) = text.find("\r\n\r\n") {
+                    let length = text
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if seen.len() >= head + 4 + length {
+                        break;
+                    }
+                }
+                if read == 0 {
+                    break;
+                }
+            }
+            let request: Value = serde_json::from_slice(
+                &seen[String::from_utf8_lossy(&seen).find("\r\n\r\n").unwrap() + 4..],
+            )
+            .unwrap();
+            let body = serde_json::to_vec(
+                &serde_json::json!({"jsonrpc":"2.0","id":request["id"],"error":error}),
+            )
+            .unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        });
+        (PLUGIN.connect(DEVNET, &endpoint).unwrap(), node)
+    }
+
+    /// A node that has not reached the bank that a read names refuses it with JSON-RPC code
+    /// -32016: the read decides nothing, as when no node answers, and is no error of the
+    /// caller's input. Another refusal is still the node's refusal.
+    #[test]
+    fn a_node_behind_the_bank_that_a_read_names_decides_nothing() {
+        let (node, server) = refusing_node(serde_json::json!({
+            "code": MIN_CONTEXT_SLOT_NOT_REACHED,
+            "message": "Minimum context slot has not been reached",
+            "data": {"contextSlot": 100},
+        }));
+        let behind = node
+            .call("getSignaturesForAddress", serde_json::json!([]))
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(behind.code, Error::uncertain("").code, "{}", behind.message);
+        assert!(!behind.config);
+        let (node, server) = refusing_node(serde_json::json!({
+            "code": -32602,
+            "message": "Invalid params",
+        }));
+        let refused = node
+            .call("getSignaturesForAddress", serde_json::json!([]))
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(refused.config, "{}", refused.message);
+    }
 
     #[test]
     fn the_plugin_serves_devnet_with_the_native_wallet_and_two_vaults() {

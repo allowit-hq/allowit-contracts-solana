@@ -343,6 +343,10 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
         recent_lag: 0,
         history_bound: None,
         stale_histories: 0,
+        clock: NOW,
+        history_reads: 0,
+        transaction_reads: 0,
+        refuse_blockhash_reads: false,
     })));
     if created {
         let policy: StoredPolicy = config.stored_policy().unwrap();

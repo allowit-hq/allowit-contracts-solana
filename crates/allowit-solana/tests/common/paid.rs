@@ -237,6 +237,8 @@ pub struct Server<'a> {
     /// the payment that it prepares in place of the ones it read: a server that says the
     /// blockhash has no block left.
     pub reports_last_valid: std::cell::Cell<Option<u64>>,
+    /// How many seconds the server's clock is ahead of the ledger's and the agent's.
+    pub clock_ahead: std::cell::Cell<u64>,
     pub prepared: RefCell<BTreeMap<String, Prepared>>,
     pub signed: RefCell<BTreeMap<String, Signed>>,
     /// The receipts that the server read, which it keeps as the Allowit server does.
@@ -244,6 +246,10 @@ pub struct Server<'a> {
     paid: RefCell<BTreeMap<String, Value>>,
     /// The bodies of the calls, in order.
     pub calls: RefCell<Vec<Value>>,
+    /// The ledger whose reads the server counts ([`Server::counting`]), and how many reads of
+    /// a history and of a transaction it had answered when the server sent its last reply.
+    counted: Option<&'a Svm>,
+    pub reads_at_reply: std::cell::Cell<(usize, usize)>,
 }
 
 impl<'a> Server<'a> {
@@ -255,12 +261,21 @@ impl<'a> Server<'a> {
             claims_lapse: std::cell::Cell::new(false),
             reports_height: std::cell::Cell::new(None),
             reports_last_valid: std::cell::Cell::new(None),
+            clock_ahead: std::cell::Cell::new(0),
             prepared: RefCell::default(),
             signed: RefCell::default(),
             receipts: RefCell::default(),
             paid: RefCell::default(),
             calls: RefCell::default(),
+            counted: None,
+            reads_at_reply: std::cell::Cell::new((0, 0)),
         }
+    }
+    /// The server notes, at each reply, how many reads of a history and of a transaction
+    /// `chain` had answered: what the ledger answered after the reply is the client's.
+    pub fn counting(mut self, chain: &'a Svm) -> Self {
+        self.counted = Some(chain);
+        self
     }
     pub fn phases(&self) -> Vec<String> {
         self.calls
@@ -296,6 +311,7 @@ impl<'a> Server<'a> {
     }
     fn handle(&self, path: &str, body: &Value) -> Result<Value> {
         let (rt, i) = (self.runtime, &self.installation);
+        let now = NOW + self.clock_ahead.get();
         let id = body["requestId"].as_str().unwrap().to_owned();
         assert_eq!(body["policyId"], "policy-1");
         if path == STATUS_PATH {
@@ -333,8 +349,8 @@ impl<'a> Server<'a> {
                     &Terms::default(),
                     Some(&Accounting::default()),
                     Validity {
-                        now: NOW,
-                        expires_at: NOW + 60,
+                        now,
+                        expires_at: now + 60,
                     },
                 )?;
                 if let Some(height) = self.reports_last_valid.get() {
@@ -361,11 +377,11 @@ impl<'a> Server<'a> {
                 let prepared = self.prepared.borrow().get(&id).cloned().unwrap();
                 let agent: RoleSignature =
                     serde_json::from_value(body["agentSignature"].clone()).unwrap();
-                let prepared = rt.revalidate(i, &prepared, NOW)?;
-                let server = rt.sign(i, &prepared, self.key, NOW)?;
-                let signed = rt.authorize(i, &prepared, &[agent, server], NOW)?;
+                let prepared = rt.revalidate(i, &prepared, now)?;
+                let server = rt.sign(i, &prepared, self.key, now)?;
+                let signed = rt.authorize(i, &prepared, &[agent, server], now)?;
                 self.signed.borrow_mut().insert(id.clone(), signed.clone());
-                let status = rt.broadcast(&signed, NOW)?;
+                let status = rt.broadcast(&signed, now)?;
                 self.answer(&id, status)
             }
             other => panic!("unknown phase {other}"),
@@ -393,7 +409,13 @@ impl Backend for Server<'_> {
     }
     fn post(&self, path: &str, body: &Value) -> Result<Sent> {
         self.calls.borrow_mut().push(body.clone());
-        Ok(match self.handle(path, body) {
+        let handled = self.handle(path, body);
+        if let Some(chain) = self.counted {
+            let state = chain.0.lock().unwrap();
+            self.reads_at_reply
+                .set((state.history_reads, state.transaction_reads));
+        }
+        Ok(match handled {
             Ok(reply) => Sent::Reply(200, serde_json::to_vec(&reply).unwrap()),
             Err(error) => Sent::Reply(
                 409,

@@ -101,6 +101,10 @@ pub const DEFAULT_SETTLE_WITHIN: u64 = 60;
 pub const BLOCK_MILLIS: u64 = 500;
 /// The most blocks for which a blockhash stays valid.
 pub const MAX_VALID_BLOCKS: u64 = 150;
+/// The shortest settlement time of a seller whose facilitator a Native wallet pays, in seconds:
+/// the whole life of a fresh blockhash at the estimated block time [`BLOCK_MILLIS`]. The client
+/// applies this minimum even when the server reports fewer blocks left.
+pub const MIN_SETTLE_WITHIN: u64 = MAX_VALID_BLOCKS * BLOCK_MILLIS / 1000;
 /// The smallest compute-unit limit of a payment: [`Budget::PAYMENT`], which the ledger test shows
 /// is enough for a Native payment with its memo.
 pub const MIN_COMPUTE_UNITS: u32 = Budget::PAYMENT.units;
@@ -371,8 +375,10 @@ fn requirement(resource: &str, document: &Value, accepted: &Value) -> Result<Opt
     };
     let units = token_units(&accepted["amount"])
         .ok_or_else(|| Error::usage("The seller's payment challenge names an invalid amount."))?;
-    // The fee payer appears in no instruction of the payment: not the mint, a program or the
-    // recipient's account. Such an offer is refused here, so that a later offer can be taken.
+    // The fee payer appears in no instruction of the payment: not the mint, a program, the
+    // recipient's account or the recipient, which the check of the seller's account names
+    // ([`crate::native::owner_guard`]). Such an offer is refused here, so that a later offer
+    // can be taken.
     let mint = parse_address(asset)
         .ok_or_else(|| Error::usage("The seller's payment challenge names an invalid mint."))?;
     let recipient = parse_address(pay_to).expect("checked above");
@@ -382,6 +388,7 @@ fn requirement(resource: &str, document: &Value, accepted: &Value) -> Result<Opt
         MEMO_PROGRAM,
         COMPUTE_BUDGET_PROGRAM,
         associated_token_account(&recipient, &mint),
+        recipient,
     ]
     .contains(&named_fee_payer)
     {
@@ -1912,10 +1919,13 @@ mod tests {
         if signer_identity(&parse_address(USDC_DEVNET).unwrap().to_bytes()).is_ok() {
             assert!(parse_challenge(&document(vec![mint_payer.clone()])).is_err());
         }
+        // The seller's own address too: the check of its account names it.
+        let seller: Address = key(22).parse().unwrap();
         for fee_payer in [
             TOKEN_PROGRAM,
             MEMO_PROGRAM,
-            associated_token_account(&key(22).parse().unwrap(), &USDC_DEVNET.parse().unwrap()),
+            associated_token_account(&seller, &USDC_DEVNET.parse().unwrap()),
+            seller,
         ] {
             let mut a = mint_payer.clone();
             a["extra"]["feePayer"] = json!(fee_payer.to_string());

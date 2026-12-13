@@ -118,6 +118,10 @@ pub struct Record {
     /// ([`Runtime::read_authorization`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_at: Option<u64>,
+    /// The Unix time at which the agent signed the payment, by the agent's clock: its own read
+    /// of a payment authorization searches the history from it and dates a lapse after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_at: Option<u64>,
 }
 
 /// The backend's answer to an execute or status call. Fields that the client does not read are
@@ -316,8 +320,10 @@ impl Client<'_> {
         Ok(Some(record))
     }
 
-    /// Read the backend's `reply` against `record` and say where the payment stands.
-    fn outcome(&self, record: &Record, reply: &Reply) -> Result<Outcome> {
+    /// Read the backend's `reply` against `record` and say where the payment stands. `search`
+    /// lets the agent's own read of a payment authorization search the wallet's history; a
+    /// read that hands the authorization over does not.
+    fn outcome(&self, record: &Record, reply: &Reply, search: bool) -> Result<Outcome> {
         // The prepared payment is the agent's request, whatever the backend says about it.
         let (prepared, _) = agent::check_prepared(
             self.profile,
@@ -381,7 +387,8 @@ impl Client<'_> {
             if let Some(chain) = self.chain {
                 // The agent's own ledger read decides.
                 if seller_settles {
-                    (receipt, lapsed) = self.read_authorization(chain, record, reply, &packet)?;
+                    (receipt, lapsed) =
+                        self.read_authorization(chain, record, reply, &packet, search)?;
                 } else {
                     receipt = chain
                         .observe(&packet)?
@@ -471,18 +478,22 @@ impl Client<'_> {
     /// receipt of the transaction that carried it, or whether it lapsed. A settled
     /// authorization is read by the signature of that transaction when the journal or the
     /// server names one: the ledger shows whether that transaction carried it, and later
-    /// activity of the wallet's account does not hide it. Else the wallet's history is searched
-    /// for it. The journal keeps what the read showed: the transaction that carried it, a
-    /// failed one too, and the bank at which its blockhash was valid, which a later proof of
-    /// its lapse needs. A read that decides nothing, such as an RPC that does not answer, gives
-    /// neither: the authorization is still handed to the caller, since only the seller can
-    /// settle it.
+    /// activity of the wallet's account does not hide it. Else, with `search`, the wallet's
+    /// history is searched for it ([`Runtime::read_authorization`]). The journal keeps what the
+    /// read showed: the transaction that carried it, a failed one too, and the bank at which
+    /// its blockhash was valid, which a later proof of its lapse needs. A read that decides
+    /// nothing gives neither, and neither does a read that fails, whatever the agent's RPC
+    /// answered: a node behind the bank, a refusal, no answer. The read is the agent's own
+    /// check of the server's word, and no failure of it keeps the authorization from the
+    /// caller, since only the seller can settle it. A read without `search` hands over a fresh
+    /// authorization after checking its blockhash.
     fn read_authorization(
         &self,
         chain: &Runtime,
         record: &Record,
         reply: &Reply,
         packet: &allowit_core::vendor::runtime::Signed,
+        search: bool,
     ) -> Result<(Option<ReceiptDoc>, bool)> {
         let named = record
             .settlement
@@ -493,15 +504,13 @@ impl Client<'_> {
                 .map(|claimed| claimed.signature.as_str()))
             .and_then(|text| bs58::decode(text).into_vec().ok())
             .and_then(|bytes| <[u8; 64]>::try_from(bytes).ok());
-        let read = match chain.read_authorization(packet, named.as_ref(), record.valid_at) {
-            Ok(read) => read,
-            Err(error)
-                if error.code == Error::uncertain("").code
-                    || error.code == crate::plugin::NETWORK_UNAVAILABLE =>
-            {
-                return Ok((None, false));
-            }
-            Err(error) => return Err(error),
+        let known = crate::runtime::AuthorizationKnown {
+            carrier: named.as_ref(),
+            valid_at: record.valid_at,
+            signed_at: record.signed_at,
+        };
+        let Ok(read) = chain.read_authorization(packet, known, search) else {
+            return Ok((None, false));
         };
         let receipt = read
             .receipt
@@ -526,12 +535,12 @@ impl Client<'_> {
         Ok((receipt, read.lapsed))
     }
 
-    fn read(&self, record: &Record) -> Result<Outcome> {
+    fn read(&self, record: &Record, search: bool) -> Result<Outcome> {
         let reply = self.call(
             STATUS_PATH,
             json!({"policyId": self.profile.policy_id, "requestId": record.request_id}),
         )?;
-        self.outcome(record, &reply)
+        self.outcome(record, &reply, search)
     }
 
     /// Read until the payment is final or `wait` is over.
@@ -543,7 +552,7 @@ impl Client<'_> {
         ) && Instant::now() + POLL_INTERVAL <= end
         {
             (self.sleep)(POLL_INTERVAL);
-            outcome = self.read(record)?;
+            outcome = self.read(record, true)?;
         }
         Ok(outcome)
     }
@@ -643,9 +652,10 @@ impl Client<'_> {
         // once, and waiting would only spend its validity.
         let seller_settles = request.facilitator().is_some();
         let mut record = match self.retained(Some((&request, paid)), request_id)? {
-            // The agent signed already: this call reads, and signs nothing more.
+            // The agent signed already: this call reads, and signs nothing more. A payment
+            // authorization is handed over again at once; [`Self::status`] searches for it.
             Some(record) if record.agent_signature.is_some() => {
-                let outcome = self.read(&record)?;
+                let outcome = self.read(&record, !seller_settles)?;
                 if seller_settles {
                     return Ok(outcome);
                 }
@@ -668,6 +678,7 @@ impl Client<'_> {
                 offer_expires_at,
                 settlement: None,
                 valid_at: None,
+                signed_at: None,
             },
         };
         // The intent is retained before the backend hears of it.
@@ -694,6 +705,7 @@ impl Client<'_> {
         let signature = agent::sign(self.profile, &request, prepared, self.agent, now)?;
         record.prepared = Some(doc);
         record.agent_signature = Some(bs58::encode(&signature.bytes).into_string());
+        record.signed_at = Some(now);
         // The signature is retained before it leaves: from here the id only reads.
         self.save(&record)?;
         let reply = self.call(
@@ -701,7 +713,8 @@ impl Client<'_> {
             json!({"policyId": self.profile.policy_id, "requestId": request_id,
                 "phase": "submit", "agentSignature": signature}),
         )?;
-        let outcome = self.outcome(&record, &reply)?;
+        // A fresh authorization goes to the caller at once: its read searches no history.
+        let outcome = self.outcome(&record, &reply, !seller_settles)?;
         if seller_settles {
             return Ok(outcome);
         }
@@ -714,39 +727,27 @@ impl Client<'_> {
         let record = self
             .retained(None, request_id)?
             .ok_or_else(|| Error::usage("This request ID has no retained payment"))?;
-        let outcome = self.read(&record)?;
+        let outcome = self.read(&record, true)?;
         self.poll(&record, outcome, wait)
     }
 }
 
-/// The time of a block in the client's bound on when a payment can land ([`within_offer`]):
-/// two and a half slots of 400 ms. Blocks come this slowly only when more than half of the
-/// slots are skipped; at 500 ms a skip rate of a fifth already reached the bound.
-pub const OFFER_BLOCK_MILLIS: u64 = 1_000;
-
-/// The seller takes the payment of its offer until `expires_at`. A payment that could land at
-/// `expires_at` or later is not signed, since the seller could refuse its proof after the money
-/// moved.
-///
-/// A payment lands at the latest at the last valid height of its blockhash. The server's word on
-/// that height is no bound: a blockhash that is valid now is valid for at most
-/// [`crate::x402::MAX_VALID_BLOCKS`] more blocks, whatever the server reports, and the bound
-/// counts them at [`OFFER_BLOCK_MILLIS`] from the agent's own clock. The ledger binds the
-/// blockhash to a height, not to a time, and nothing in a Native wallet's transfer reads the
-/// ledger's clock: blocks that come more slowly still, as in a halt of the network, reach that
-/// height later, and the transfer can land then. A vault payment also carries its expiry, at
-/// which the vault program refuses it by the ledger's clock: it lands before it.
+/// A vault payment carries an expiry that the program enforces against the ledger's clock.
+/// A Native transfer has only the blockhash's height limit. During a halt that height can
+/// stay unchanged past the end of the offer, so a dated offer needs a vault payment.
 fn within_offer(doc: &PreparedDoc, expires_at: u64, now: u64) -> Result<()> {
-    let by_blockhash = now.saturating_add(
-        crate::x402::MAX_VALID_BLOCKS
-            .saturating_mul(OFFER_BLOCK_MILLIS)
-            .div_ceil(1000),
-    );
-    let lands_by = match &doc.vault {
-        Some(binding) => by_blockhash.min(binding.expires_at.saturating_sub(1)),
-        None => by_blockhash,
+    if now >= expires_at {
+        return Err(Error::usage(
+            "The seller's offer has expired. Request the resource again for a new offer.",
+        ));
+    }
+    let Some(binding) = &doc.vault else {
+        return Err(Error::usage(
+            "Native wallet payments cannot enforce the seller's offer expiry on the ledger. Request an offer without an expiry.",
+        ));
     };
-    if lands_by >= expires_at {
+    if binding.expires_at > expires_at {
+        let lands_by = binding.expires_at - 1;
         return Err(Error::usage(format!(
             "The seller's offer ends at {expires_at}, and this payment could still settle until {lands_by}: the seller could refuse it after the money moved. Nothing was signed. Request the resource again for a new offer."
         )));

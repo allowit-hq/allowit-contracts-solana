@@ -571,7 +571,8 @@ fn an_authorization_that_nobody_settles_lapses_with_its_blockhash() {
 fn a_seller_that_allows_less_than_one_blockhash_gets_no_authorization() {
     let w = world();
     let server = w.server();
-    // 60 seconds admit 120 blocks; the server's blockhash is valid for 150.
+    // 60 seconds admit 120 blocks, and a fresh blockhash lives 150. The agent refuses the offer
+    // before the server prepares anything.
     let seller = Seller {
         timeout: 60,
         ..w.seller("quickfx.1.1800000000.0a0b0c", true, false)
@@ -591,11 +592,38 @@ fn a_seller_that_allows_less_than_one_blockhash_gets_no_authorization() {
         .err()
         .unwrap();
     assert!(
-        refused.message.contains("the seller allows 120"),
+        refused.message.contains("at least 75 seconds"),
         "{}",
         refused.message
     );
-    assert_eq!(server.phases(), ["prepare"], "nothing was signed");
+    assert!(server.phases().is_empty(), "nothing was prepared");
+    // A server that reports a blockhash with no block left changes nothing: its report is no
+    // bound, and 74 seconds are refused as well, before the server hears of the payment.
+    server.reports_last_valid.set(Some(1_000));
+    let seller = Seller {
+        timeout: 74,
+        ..w.seller("quickfx.1.1800000000.0a0b0d", true, false)
+    };
+    let challenge = seller.challenge().unwrap();
+    let named = facilitator_of(&challenge, "call-0005");
+    let refused = w
+        .client(&server, true)
+        .pay_seller(
+            "call-0005",
+            &challenge.context(),
+            Some(named),
+            None,
+            Duration::ZERO,
+        )
+        .err()
+        .unwrap();
+    assert!(
+        refused.message.contains("at least 75 seconds"),
+        "{}",
+        refused.message
+    );
+    assert!(server.phases().is_empty(), "nothing was prepared");
+    server.reports_last_valid.set(None);
     // 75 seconds admit the whole life of a blockhash.
     let seller = Seller {
         timeout: 75,
@@ -616,39 +644,13 @@ fn a_seller_that_allows_less_than_one_blockhash_gets_no_authorization() {
     assert_eq!(outcome.status, Status::Submitted);
 
     // The bank read after the blockhash can see a later height than the bank that gave it:
-    // two blocks later, 148 blocks of the blockhash are left, which 74 seconds admit. The
-    // seller still allows less than the blockhash's life, and the server refuses it as it does
-    // when both reads see one height.
+    // two blocks later, 148 blocks of the blockhash are left. 75 seconds admit it, and the
+    // authorization records the later height.
     {
         let mut state = w.f.chain.0.lock().unwrap();
         state.height = 1_002;
         state.recent_lag = 2;
     }
-    let seller = Seller {
-        timeout: 74,
-        ..w.seller("quickfx.1.1800000002.0a0b0c", true, false)
-    };
-    let challenge = seller.challenge().unwrap();
-    let named = facilitator_of(&challenge, "call-0003");
-    let refused = w
-        .client(&server, false)
-        .pay_seller(
-            "call-0003",
-            &challenge.context(),
-            Some(named),
-            None,
-            Duration::ZERO,
-        )
-        .err()
-        .unwrap();
-    assert!(
-        refused
-            .message
-            .contains("valid for 150 blocks; the seller allows 148"),
-        "{}",
-        refused.message
-    );
-    // 75 seconds admit it; the authorization records the later height.
     let seller = Seller {
         timeout: 75,
         ..w.seller("quickfx.1.1800000003.0a0b0c", true, false)
@@ -672,11 +674,12 @@ fn a_seller_that_allows_less_than_one_blockhash_gets_no_authorization() {
 }
 
 #[test]
-fn a_payment_that_could_settle_after_the_sellers_offer_ends_is_not_signed() {
+fn a_native_payment_cannot_sign_a_dated_offer_even_if_the_blockhash_outlasts_it() {
     let w = world();
     let server = w.server();
-    // The server's blockhash is valid for 150 blocks, which take 150 seconds at the bound's
-    // block time: a payment prepared now could settle until NOW + 150.
+    let expires_at = NOW + 151;
+    // 151 seconds exceed the former estimate of the blockhash's lifetime. Neither
+    // settlement path can enforce the offer's deadline on chain.
     for (exact, settled, id, request) in [
         (false, true, "northwind.0.1800000000.a1b2c3", "call-0101"),
         (true, false, "quickfx.1.1800000000.0a0b0c", "call-0102"),
@@ -690,13 +693,15 @@ fn a_payment_that_could_settle_after_the_sellers_offer_ends_is_not_signed() {
                 request,
                 &challenge.context(),
                 named,
-                Some(NOW + 150),
+                Some(expires_at),
                 Duration::ZERO,
             )
             .err()
             .unwrap();
         assert!(
-            refused.message.contains("The seller's offer ends at"),
+            refused
+                .message
+                .contains("cannot enforce the seller's offer expiry"),
             "{}",
             refused.message
         );
@@ -714,41 +719,19 @@ fn a_payment_that_could_settle_after_the_sellers_offer_ends_is_not_signed() {
                 )
                 .is_err()
         );
+        assert!(!server.signed.borrow().contains_key(request));
     }
     assert_eq!(server.phases(), ["prepare"; 4], "nothing was signed");
+    // The ledger clock advances past the deadline with no new block. The blockhash would
+    // still be valid, but neither path has a signed payment to send.
+    {
+        let mut state = w.f.chain.0.lock().unwrap();
+        state.clock = expires_at + 1;
+        assert_eq!(state.height, 1_000);
+        assert!(state.issued.values().any(|height| *height > state.height));
+    }
     assert_eq!(w.submissions(), 0);
     assert_eq!(w.f.balance(&w.seller_account), 0);
-    // An offer that ends 80 seconds from now is not paid: with a fifth of the slots skipped,
-    // 150 blocks take 80 seconds, and the transfer could land as the offer ends.
-    let seller = w.seller("northwind.0.1800000000.d4e5f6", false, true);
-    let context = seller.challenge().unwrap().context();
-    let refused = w
-        .client(&server, false)
-        .pay_seller("call-0001", &context, None, Some(NOW + 80), Duration::ZERO)
-        .err()
-        .unwrap();
-    assert!(
-        refused
-            .message
-            .contains("could still settle until 1800000150"),
-        "{}",
-        refused.message
-    );
-    assert_eq!(w.submissions(), 0);
-    // An offer that outlasts the payment's blockhash at the bound's block time is paid.
-    let seller = w.seller("northwind.0.1800000000.d4e5f7", false, true);
-    let outcome = w
-        .client(&server, false)
-        .pay_seller(
-            "call-0002",
-            &seller.challenge().unwrap().context(),
-            None,
-            Some(NOW + 151),
-            Duration::ZERO,
-        )
-        .unwrap();
-    assert_eq!(outcome.status, Status::Confirmed);
-    assert_eq!(w.f.balance(&w.seller_account), PRICE);
 }
 
 #[test]
@@ -1222,4 +1205,284 @@ fn a_receipt_without_the_agents_and_the_servers_signatures_is_no_settlement() {
         .status("call-0801", Duration::ZERO)
         .unwrap();
     assert_eq!(read.status, Status::Confirmed);
+}
+
+#[test]
+fn a_seller_whose_facilitator_key_is_its_own_address_is_not_paid() {
+    let w = world();
+    let server = w.server();
+    // The seller names its own address as its facilitator's key. The payment's check of the
+    // seller's account names that address, and the fee payer appears in no instruction of an
+    // `exact` payment: the offer is refused when it is read.
+    let own = Seller {
+        facilitator: Some(w.seller),
+        ..w.seller("quickfx.1.1800000000.5c5c5c", true, false)
+    };
+    let refused = own.challenge().err().unwrap();
+    assert!(
+        refused.message.contains("as the fee payer"),
+        "{}",
+        refused.message
+    );
+    // An authorization that names that key all the same is refused before the server
+    // prepares it: the check of the seller's account is in every purchase, and it would name
+    // the fee payer.
+    let seller = w.seller("quickfx.1.1800000000.5d5d5d", true, false);
+    let challenge = seller.challenge().unwrap();
+    let named = Facilitator {
+        fee_payer: w.seller.to_string(),
+        ..facilitator_of(&challenge, "call-1101")
+    };
+    let refused = w
+        .client(&server, true)
+        .pay_seller(
+            "call-1101",
+            &challenge.context(),
+            Some(named.clone()),
+            None,
+            Duration::ZERO,
+        )
+        .err()
+        .unwrap();
+    assert!(
+        refused.message.contains("as the facilitator"),
+        "{}",
+        refused.message
+    );
+    assert!(server.phases().is_empty(), "nothing was prepared");
+    // A server that is asked to prepare it refuses it too.
+    let mut body = serde_json::to_value(
+        allowit_solana::agent::purchase(
+            &w.profile,
+            "call-1103",
+            &challenge.context(),
+            Some(facilitator_of(&challenge, "call-1103")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    body["purchase"]["settledBy"]["feePayer"] = json!(w.seller.to_string());
+    let (rt, i) = (&w.f.runtime, w.f.installed());
+    assert!(
+        rt.read_request(&i, &serde_json::to_vec(&body).unwrap())
+            .and_then(|packet| {
+                rt.prepare(
+                    &i,
+                    &packet,
+                    &Terms::default(),
+                    Some(&Accounting::default()),
+                    Validity {
+                        now: NOW,
+                        expires_at: NOW + 60,
+                    },
+                )
+            })
+            .is_err()
+    );
+    assert_eq!(w.submissions(), 0);
+}
+
+#[test]
+fn a_server_clock_ahead_hides_no_settlement_from_the_agents_read() {
+    let w = world();
+    let server = w.server();
+    // The server's clock is 12 minutes ahead: it dates the preparation 720 seconds after the
+    // agent signs. The seller settles the authorization at once.
+    server.clock_ahead.set(720);
+    let (seller, challenge, outcome, _) = authorize(
+        &w,
+        &server,
+        "quickfx.1.1800000000.3c3c3c",
+        "call-0901",
+        true,
+    );
+    assert_eq!(outcome.status, Status::Submitted);
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    let settled = seller.settles(&w.f.chain, &w.facilitator, &proof);
+    // The server names no settlement and says that the authorization lapsed, and the
+    // blockhash has expired. The agent's own read searches the history from the time at which
+    // it signed, by its own clock, and finds the settlement, whose block time is before the
+    // server's time of preparation.
+    server.claims_lapse.set(true);
+    w.f.chain.0.lock().unwrap().height = 1_151;
+    let read = w
+        .client(&server, true)
+        .status("call-0901", Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::Confirmed);
+    assert_eq!(
+        read.document["signature"],
+        bs58::encode(settled).into_string()
+    );
+    assert!(read.document.get("lapsed").is_none(), "{}", read.document);
+}
+
+/// The client's journal record of `request_id`.
+fn journal_record(w: &World, request_id: &str) -> serde_json::Value {
+    w.journal
+        .0
+        .borrow()
+        .values()
+        .find(|record| record["requestId"] == request_id)
+        .cloned()
+        .unwrap()
+}
+
+#[test]
+fn a_fresh_authorization_is_handed_over_without_a_search_of_the_history() {
+    let w = world();
+    let server = w.server().counting(&w.f.chain);
+    let reads = || {
+        let state = w.f.chain.0.lock().unwrap();
+        (state.history_reads, state.transaction_reads)
+    };
+    // Put a settled payment in the history so scanning it would also read a transaction.
+    let (prior, challenge, outcome, _) = authorize(
+        &w,
+        &server,
+        "quickfx.1.1800000000.4b4b4b",
+        "call-1200",
+        false,
+    );
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    prior.settles(&w.f.chain, &w.facilitator, &proof);
+    // Between the server's reply and the outcome, the agent's own RPC reads the blockhash and
+    // nothing else: no history, and no transaction of one, however long the wallet's history.
+    let (seller, challenge, outcome, _) = authorize(
+        &w,
+        &server,
+        "quickfx.1.1800000000.4c4c4c",
+        "call-1201",
+        true,
+    );
+    assert_eq!(outcome.status, Status::Submitted);
+    assert!(outcome.document["paymentAuthorization"].is_object());
+    assert_eq!(reads(), server.reads_at_reply.get());
+    // The journal keeps the bank at which the blockhash was valid, and the agent's time of
+    // signature.
+    let record = journal_record(&w, "call-1201");
+    assert_eq!(record["validAt"], 1_000);
+    assert_eq!(record["signedAt"], NOW);
+    // A repeat of the request hands it over again the same way.
+    let named = facilitator_of(&challenge, "call-1201");
+    let again = w
+        .client(&server, true)
+        .pay_seller(
+            "call-1201",
+            &challenge.context(),
+            Some(named),
+            None,
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert_eq!(again.status, Status::Submitted);
+    assert_eq!(
+        again.document["paymentAuthorization"],
+        outcome.document["paymentAuthorization"]
+    );
+    assert_eq!(reads(), server.reads_at_reply.get());
+    // A status read searches the history: the settlement that nobody names is found there.
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    seller.settles(&w.f.chain, &w.facilitator, &proof);
+    server.claims_lapse.set(true);
+    let read = w
+        .client(&server, true)
+        .status("call-1201", Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::Confirmed);
+    assert!(reads().0 > server.reads_at_reply.get().0);
+}
+
+#[test]
+fn a_refusal_of_the_agents_rpc_keeps_no_authorization_from_the_caller() {
+    let w = world();
+    let server = w.server();
+    // The agent's RPC refuses every read of a blockhash, with a refusal that is not one of a
+    // node behind the bank: the authorization still goes to the caller, and a status read
+    // still answers.
+    w.f.chain.0.lock().unwrap().refuse_blockhash_reads = true;
+    let (seller, challenge, outcome, _) = authorize(
+        &w,
+        &server,
+        "quickfx.1.1800000000.6c6c6c",
+        "call-1301",
+        true,
+    );
+    assert_eq!(outcome.status, Status::Submitted);
+    assert!(outcome.document["paymentAuthorization"].is_object());
+    assert!(journal_record(&w, "call-1301").get("validAt").is_none());
+    let read = w
+        .client(&server, true)
+        .status("call-1301", Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::Submitted);
+    assert!(read.document["paymentAuthorization"].is_object());
+    // The validity read now succeeds, but the history read reaches a replica behind that
+    // bank. The server names no receipt and the client still hands over the authorization.
+    {
+        let mut state = w.f.chain.0.lock().unwrap();
+        state.refuse_blockhash_reads = false;
+        state.stale_histories = 1;
+    }
+    server.claims_lapse.set(true);
+    let read = w
+        .client(&server, true)
+        .status("call-1301", Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::SubmissionUnknown);
+    assert!(read.document["paymentAuthorization"].is_object());
+    // The seller settles it, and the server names the settlement: the agent reads it by its
+    // signature, which needs no blockhash.
+    server.claims_lapse.set(false);
+    w.f.chain.0.lock().unwrap().refuse_blockhash_reads = true;
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    seller.settles(&w.f.chain, &w.facilitator, &proof);
+    let read = w
+        .client(&server, true)
+        .status("call-1301", Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::Confirmed);
+}
+
+#[test]
+fn an_authorization_whose_blockhash_the_agent_never_found_valid_still_lapses() {
+    let w = world();
+    let server = w.server();
+    // The agent's RPC answers no read of the blockhash while the authorization lives: the
+    // journal keeps no bank at which it was valid.
+    w.f.chain.0.lock().unwrap().refuse_blockhash_reads = true;
+    let (_, _, outcome, _) = authorize(
+        &w,
+        &server,
+        "quickfx.1.1800000000.6d6d6d",
+        "call-1401",
+        true,
+    );
+    assert_eq!(outcome.status, Status::Submitted);
+    assert!(journal_record(&w, "call-1401").get("validAt").is_none());
+    // The RPC recovers after the blockhash expired. A bank that no longer takes it, dated less
+    // than ten minutes after the agent signed, could be a node behind the bank that gave the
+    // blockhash: no lapse.
+    {
+        let mut state = w.f.chain.0.lock().unwrap();
+        state.refuse_blockhash_reads = false;
+        state.height = 1_151;
+        state.clock = NOW + 599;
+    }
+    let read = w
+        .client(&server, true)
+        .status("call-1401", Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::SubmissionUnknown);
+    assert!(read.document.get("lapsed").is_none(), "{}", read.document);
+    // Ten minutes after the agent signed, the bank is past the one that gave the blockhash,
+    // and its history holds no transaction of the authorization: it lapsed.
+    w.f.chain.0.lock().unwrap().clock = NOW + 600;
+    let read = w
+        .client(&server, true)
+        .status("call-1401", Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::Failed);
+    assert_eq!(read.document["lapsed"], true);
+    assert_eq!(w.f.balance(&w.seller_account), 0);
 }

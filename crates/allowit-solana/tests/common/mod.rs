@@ -95,6 +95,15 @@ pub struct State {
     /// The next reads of a history that come from a node behind every block of the test: they
     /// list nothing ([`Chain::history`] of [`Svm`]).
     pub stale_histories: usize,
+    /// The ledger's clock: the block time of the bank now, in Unix seconds. A transaction that
+    /// the ledger takes has the block time five seconds after it.
+    pub clock: u64,
+    /// How many reads of a history, and of a transaction, the ledger answered.
+    pub history_reads: usize,
+    pub transaction_reads: usize,
+    /// Every read of a blockhash is refused, as the RPC answers a node's refusal other than
+    /// one for a bank that it has not reached.
+    pub refuse_blockhash_reads: bool,
 }
 impl State {
     /// The answer of a read of a transaction: the stated error of a ledger that cannot be read.
@@ -201,7 +210,7 @@ impl Ledger for Svm {
                 failed,
                 fee,
                 slot: 42,
-                block_time: Some(NOW + 5),
+                block_time: Some(state.clock + 5),
                 balances,
             },
         );
@@ -242,8 +251,9 @@ impl Ledger for Svm {
 }
 impl Receipts for Svm {
     fn transaction(&self, signature: &[u8; 64]) -> Result<Option<Finalized>> {
-        let state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
         state.read()?;
+        state.transaction_reads += 1;
         Ok(state.finalized.get(signature).cloned())
     }
 }
@@ -281,9 +291,10 @@ impl Chain for Svm {
             }))
     }
     fn bank(&self) -> Result<Bank> {
+        let state = self.0.lock().unwrap();
         Ok(Bank {
-            height: self.0.lock().unwrap().height,
-            time: Some(NOW),
+            height: state.height,
+            time: Some(state.clock),
         })
     }
     fn account_at(&self, address: &Address) -> Result<(u64, Option<owner::Account>)> {
@@ -292,14 +303,17 @@ impl Chain for Svm {
     }
     /// The ledger's slots are its block heights. A stale read comes from a node that has
     /// finalized none of the test's blocks: it lists nothing, its bank is at height 0, and it
-    /// cannot answer for a later slot.
+    /// cannot answer for a later slot, as the RPC answers a node's refusal (-32016). The read
+    /// ends at the first transaction whose block time is before `since`: the history is
+    /// complete there.
     fn history(
         &self,
         address: &Address,
-        _: u64,
+        since: u64,
         min_slot: u64,
     ) -> Result<allowit_solana::runtime::History> {
         let mut state = self.0.lock().unwrap();
+        state.history_reads += 1;
         if state.stale_histories > 0 {
             state.stale_histories -= 1;
             if min_slot > 0 {
@@ -322,7 +336,19 @@ impl Chain for Svm {
         let mut signatures: Vec<[u8; 64]> = state
             .named
             .get(address)
-            .map(|ids| ids.iter().rev().copied().collect())
+            .map(|ids| {
+                ids.iter()
+                    .rev()
+                    .copied()
+                    .take_while(|id| {
+                        state
+                            .finalized
+                            .get(id)
+                            .and_then(|finalized| finalized.block_time)
+                            .is_none_or(|time| time >= since)
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         let complete = state
             .history_bound
@@ -335,26 +361,36 @@ impl Chain for Svm {
             height: state.height,
         })
     }
-    /// A blockhash that `recent` gave is valid up to its last valid height; the ledger takes no
-    /// other.
+    /// A blockhash that `recent` gave is valid up to its last valid height.
     fn blockhash_valid(
         &self,
         blockhash: &solana_hash::Hash,
         min_slot: u64,
     ) -> Result<allowit_solana::runtime::BlockhashRead> {
         let state = self.0.lock().unwrap();
+        state.read()?;
+        if state.refuse_blockhash_reads {
+            return Err(Error::config(
+                "The Solana RPC refused isBlockhashValid: RPC request failed (Refused).",
+            ));
+        }
         if min_slot > state.height {
             return Err(Error::uncertain(
                 "Minimum context slot has not been reached",
             ));
         }
+        let valid = state
+            .issued
+            .get(&blockhash.to_bytes())
+            .is_some_and(|last_valid| *last_valid >= state.height);
         Ok(allowit_solana::runtime::BlockhashRead {
             slot: state.height,
-            valid: state
-                .issued
-                .get(&blockhash.to_bytes())
-                .is_some_and(|last_valid| *last_valid >= state.height),
+            valid,
         })
+    }
+    fn block_time(&self, slot: u64) -> Option<u64> {
+        let state = self.0.lock().unwrap();
+        (slot == state.height).then_some(state.clock)
     }
 }
 
@@ -420,6 +456,10 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
         recent_lag: 0,
         history_bound: None,
         stale_histories: 0,
+        clock: NOW,
+        history_reads: 0,
+        transaction_reads: 0,
+        refuse_blockhash_reads: false,
     })));
     let setup = Request::Setup {
         allowance,

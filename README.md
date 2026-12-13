@@ -58,28 +58,33 @@ that another owner holds. The seller can still hand the account to another owner
 payment also checks it on the ledger: after its transfer, the Associated Token Account program's `CreateIdempotent`
 of that account, which creates nothing and fails unless the seller still owns it. A payment to a seller that changed
 the owner fails and moves nothing. The facilitator's check of an `exact` payment takes this instruction between the
-transfer and the memo.
+transfer and the memo. Every purchase takes it, so a seller whose facilitator's key is its own address is not paid:
+the check names that address, and an `exact` payment names its fee payer in no instruction.
 
-A seller's offer may end (`expiresAt`). The agent signs no payment that could still settle at that time. A
-blockhash that is valid when the agent signs lives at most 150 more blocks, whatever height the server reports, and
-the rail counts them at one second a block from the agent's clock, two and a half slots. The ledger binds a
-blockhash to a height, not to a time: on blocks slower still, as in a halt of the network, a Native wallet's payment
-can land later, and nothing in its transfer reads the ledger's clock to stop it. A
-contract wallet's payment carries its expiry, at which the vault program refuses it by the ledger's clock, so its
-bound is the earlier of the two.
+A seller's offer may end (`expiresAt`). For such an offer, the agent signs a contract wallet payment only if the
+offer is still open and the signed payment expires by the offer's deadline. The vault enforces the signed expiry
+against the ledger's clock. The agent refuses dated offers for Native wallets because a blockhash expires at a
+block height, which the network may reach after the offer ends.
 
 An `exact` request also names the facilitator's key, the purchase memo and the seller's settlement time. The
-server signs on the newest finalized blockhash and takes no older one, so it pays no seller that allows less than
-75 seconds, the whole life of a blockhash, whatever height the server reads after it. The outcome of the operation
-is `submitted` with the authorization. The server then reads the wallet's history for the transaction that carried
+server signs on the newest finalized blockhash. The agent requires at least 75 seconds, the estimated life of a
+fresh blockhash at 500 ms per block, even when the server reports fewer blocks left. The outcome is `submitted`
+with the authorization. The server then reads the wallet's history for the transaction that carried
 the authorization: its receipt settles the operation, and the facilitator paid its fee. Past the blockhash's last
 valid height, by the bank that its history read is of, with no such transaction, the authorization failed and moved
 nothing. A receipt of an authorization holds the facilitator's signature of its message and, in the other places,
-the agent's and the server's signatures. A client with its own RPC takes no height from the server: it reads the
-settlement by the signature that the server or its journal names, or else in the wallet's history, and it states a
-lapse only when a finalized bank after one at which it found the blockhash valid no longer takes it, with a history
-of that bank that holds no such transaction. Its journal keeps the transaction it found, a failed one too, and the
-bank at which the blockhash was valid. A read that decides nothing still hands the authorization over.
+the agent's and the server's signatures. A client with its own RPC takes no height and no time from the server. It
+hands a fresh authorization over after one read of its blockhash, and a repeat of the request does the same; a
+status read also searches the wallet's history, from the time at which the agent signed by its own clock,
+less ten minutes. Older journal entries without a signing time search back as far as the scan allows.
+The client reads the settlement by the signature
+that the server or its journal names, or else in that history. It states a lapse only when a finalized bank no
+longer takes the blockhash, that bank is past the one that gave it (later than a bank at which the agent found the
+blockhash valid, or with a block time ten minutes or more after the agent signed), and the history of that bank
+holds no such transaction. Its journal keeps the transaction it found, a failed one too, the bank at which the
+blockhash was valid and the time of the signature. A read that decides nothing or fails, whatever the agent's RPC
+answered, still hands the authorization over. A history of more than one page is read with a cursor that no node
+orders otherwise: the next page starts after the last row whose slot is newer than the oldest slot of the page.
 
 An operation gets only the context of its challenge, which names neither the facilitator nor the end of the offer.
 The hook keeps the last 64 challenges that its process read, and a later run of a request goes on with the
