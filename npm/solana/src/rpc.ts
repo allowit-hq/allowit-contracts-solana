@@ -30,12 +30,12 @@ const FINALIZED = {commitment: 'finalized'};
 export interface Account {lamports: bigint; owner: string; data: Uint8Array}
 
 /** The account at `at` in the finalized bank, or null when there is none. */
-export async function account(network: string, at: string, send?: Send): Promise<Account | null> {
-  const result = await call(network, 'getAccountInfo', [at, {encoding: 'base64', ...FINALIZED}], send);
+export async function account(network: string, at: string, send?: Send, maxEncodedBytes = 16_384, timeoutMs = 15_000): Promise<Account | null> {
+  const result = await call(network, 'getAccountInfo', [at, {encoding: 'base64', ...FINALIZED}], send, timeoutMs);
   if (!object(result) || !('value' in result)) throw new Error('The Solana RPC node gave no account answer.');
   if (result.value === null) return null;
   const value = result.value;
-  const data = object(value) && Array.isArray(value.data) && value.data[1] === 'base64' ? unbase64(value.data[0], 16_384) : null;
+  const data = object(value) && Array.isArray(value.data) && value.data[1] === 'base64' ? unbase64(value.data[0], maxEncodedBytes) : null;
   if (!object(value) || !count(value.lamports) || !address(value.owner) || !data) throw new Error('The Solana RPC node gave an unreadable account.');
   return {lamports: BigInt(value.lamports), owner: value.owner as string, data};
 }

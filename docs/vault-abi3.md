@@ -165,10 +165,10 @@ package signs a step after the creation only when the slot that the step names i
 network.
 
 This holds for a check program that is built from this revision on (check state layout 4). A check program is
-immutable, and an earlier build writes a check state without the version (layout 3) or without the slot (layout 2)
-and takes writes without them. The rail and the browser package do not serve a wallet of such a build: the rail refuses its check state as
-unreadable, and the browser package signs no step of it. Its owner withdraws and closes it with the vault's own
-steps, which call no check program. The address of a check program follows from the owner and the policy
+immutable. Layout 3 keeps the vault's creation slot and has no write version. The rail reads its values and kept
+state for payments after checking the creation slot and the installed program. Owner writes require layout 4.
+Layout 2 lacks the creation slot, so the rail cannot use it for payments. An owner can withdraw and close an
+earlier wallet with an authored check program using the vault's own steps. The address of a check program follows from the owner and the policy
 instance, and the program there cannot change: a wallet of a new build needs a new policy instance. The rail and
 the browser package refuse the creation of a vault at an address where a check state of another layout is left.
 Where an earlier build left its program and no check state, the creation is held to the code hash of the
@@ -263,8 +263,8 @@ another vault program: such a vault would be created and never get its values. L
 each vault program: the write of the plan and the values, payments, refusals by the plan, and the close.
 
 Deployment state: the code of this revision is not deployed yet. `scripts/build-sbf.sh` gives
-`target/deploy/allowit_rules.so` of 123,616 bytes, SHA-256
-`d21c8007a56a4e5a760c238a16bc81d4b30010388026040faeac587aead508af`, which is `vault::RULES_DEVNET_SHA256` and the
+`target/deploy/allowit_rules.so` of 127,720 bytes, SHA-256
+`7c039f9d13a68c8041e36dff968e4e019d0ba2cf140be3833e8edbd7f1a777b2`, which is `vault::RULES_DEVNET_SHA256` and the
 line of the `Vault program` workflow. `vault::RULES_DEVNET` and `RULES_PROGRAMS` of the browser package still name
 `35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx`, the immutable build of an earlier revision (SHA-256
 `4d2301e9…20b4`), as a placeholder: that program takes a state of the earlier vault program only and holds no write
@@ -467,26 +467,26 @@ redeem for now, down to zero; a redeem's value now less its least assets, down t
 of shares that the vault cannot value. The wallet counts the conversion bound as spent and no gas, since the
 server's key pays the fee.
 
-The owner's close of a wallet of the new program is the same transaction whatever the ledger holds when it is
-prepared. For each vault that the rail knows on the network (`networks::test_vault_states`), in order: the Associated
-Token Account program's idempotent creation of the wallet's share account and of the owner's share account, both
-paid by the owner, then RecoverShares of the whole balance at execution (`shares` = u64::MAX). Then the idempotent
-creation of the owner's token account, Close and the memo. A first deposit that lands after the close was prepared
-is recovered too. An empty share account of the wallet is closed by RecoverShares and its deposit returns to the
-owner; the owner's share account stays, as the owner's own. On Devnet the rail lists the three test vaults of the
+The owner's close of a wallet of the vault program with deposit and redeem is the same transaction whatever the
+ledger holds when it is prepared. For each listed vault (`networks::test_vault_states`), instruction 5 of the shared
+rules program checks the wallet's share account at execution. It skips a missing account, opens the owner's share
+account only when shares move, and calls RecoverShares with `shares = u64::MAX` for an existing account. This
+returns the share account's rent and recovers deposits that landed after preparation. The rail uses this
+instruction after verifying the immutable program's digest. Before that deployment, it uses the existing close
+with idempotent creation of both share accounts per listed vault. Both forms then open the owner's asset account
+if needed, close the vault and include the memo. On Devnet the rail lists the three test vaults of the
 admin `FEEfPYaQ31HwrcAdoDtXg9SUVpMTbT7JotQDSkYivwuA`, in this order: `devnet-usdc`
 `523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM`, `devnet-usdc-b` `6F2a6aqKjhDdDCwxqHdvsxz3gm1DDBF7EnGGRZqt7RJS` and
-`devnet-usdc-c` `FffGEDRw6kdT4WZbWR2nDcmr7yiZPFUCK52868UwfMPD`. The close with all three is 929 bytes signed, within
-the 1,232 bytes of a packet; a ledger test builds, signs and runs it.
+`devnet-usdc-c` `FffGEDRw6kdT4WZbWR2nDcmr7yiZPFUCK52868UwfMPD`. A ledger test closes with all three in one packet.
 
-The close is one step for every kind (`Vault::close_step`; `vault.ts` of the browser package builds and reads exactly
+The close is one step for every kind (`Vault::close_step_with_recovery`; `vault.ts` of the browser package builds and reads exactly
 it). A Custom wallet of the new program recovers the shares too: RecoverShares has no kind, and anyone can send
 shares to the wallet's share account. A wallet of the shared rules program adds, between the owner's token account
 and Close, the pause of a wallet that is not paused (`SetPause` at the next version) and the rules program's
 instruction `4`, which closes the check state and the staging account of the creation slot; Close is then at the
-version after the pause. With the three listed vaults and the pause that close is 14 instructions with the memo and
-1,052 bytes signed, within the 1,232 bytes of a packet; a rules wallet of the earlier program has no recovery, and
-its close is 5 instructions and 650 bytes. A ledger test builds, signs and runs each.
+version after the pause. With the three listed vaults and the pause, the conditional close is eight instructions
+including the memo. A rules wallet of the earlier vault program has no recovery and its close is five
+instructions. Ledger tests build, sign and run both.
 
 The owner recovers the shares of another vault of the same program with a step of its own (`recover_shares`) before
 the close. A share account that a close leaves behind stays the associated account of the state's address, which the

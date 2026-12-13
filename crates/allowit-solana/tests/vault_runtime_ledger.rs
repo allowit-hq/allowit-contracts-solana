@@ -1585,6 +1585,42 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
     assert_eq!(f.balance(&f.payee), 7 * TOKEN);
 }
 
+#[test]
+fn a_wallet_with_an_authored_check_state_in_layout_three_still_pays() {
+    let f = custom_fixture(10 * TOKEN);
+    let i = f.installed();
+    let at = f.vault.check_state();
+    let mut stored = account_on_the_ledger(&f, &at).unwrap();
+    assert_eq!(stored.data[0], vault::CHECK_STATE_LAYOUT);
+    stored.data[0] = vault::EARLIER_CHECK_STATE_LAYOUT;
+    stored.data.drain(41..45);
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .set_account(at, stored)
+        .unwrap();
+
+    // The fixture's immutable check program runs its policy on chain. The test supplies
+    // the account bytes that an earlier authored program would have written.
+    assert!(f.runtime.resources(&i).unwrap().wallet_present);
+    let (_, signed) = f.signed(&i, 1, TOKEN);
+    f.runtime.broadcast(&signed, NOW).unwrap();
+    assert_eq!(f.runtime.status(&signed).unwrap(), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), TOKEN);
+    let update = allowit_core::vendor::runtime::ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: None,
+        changes: f.config.params.clone(),
+    };
+    let error = f
+        .runtime
+        .prepare_params_update(&i, &update, 10_000, NOW)
+        .unwrap_err();
+    assert!(error.message.contains("earlier values layout"), "{error}");
+}
+
 /// The rail sizes a check state as the check program allocates it, and reads the kept state as
 /// the program writes it: the bounds and the room are the on-chain binding's own.
 #[test]
@@ -3885,6 +3921,11 @@ fn a_wallet_of_the_earlier_rules_deployment_still_pays_withdraws_and_closes() {
     EARLIER.set(Some(vault_file));
     SOURCE.set(PLAN_SOURCE);
     let mut f = fixture_of(Tier::Custom, 0, false);
+    f.config.policy_source = PLAN_SOURCE.replace(
+        "_ => return Err(AllowitError::OperationNotAllowed)",
+        "_ => ()",
+    );
+    f.config.source_hash = source_hash(&f.config.policy_source);
     f.vault.rules = Some(vault::RULES_DEVNET_EARLIER);
     f.config.module_digest = digest;
     f.config.params = plan_params(AllowitValue::Int(3_000), &f.payee_owner);
@@ -3917,7 +3958,11 @@ fn a_wallet_of_the_earlier_rules_deployment_still_pays_withdraws_and_closes() {
         &f.owner,
     );
     mint_to_vault(&f.chain, &f.vault, &f.owner, 10 * TOKEN);
-    let values = f.config.check_values().unwrap();
+    let steps = allowit_solana::custom_plan::plan(PLAN_SOURCE)
+        .unwrap()
+        .unwrap();
+    let params = vault::check_values(&f.config.params).unwrap();
+    let values = allowit_solana::custom_plan::values_blob(&steps, &params).unwrap();
     let mut write = f.vault.set_check_values(f.state().created_slot, 0, &values);
     write.data.drain(9..13);
     let check_state = f.vault.check_state();
@@ -4361,7 +4406,7 @@ fn a_rules_wallet_is_created_pays_refuses_and_closes() -> VaultFixture {
     let instructions = decoded.instructions.len();
     // The recovery of three vaults, the owner's token account, the pause, the check state's
     // close, the vault's close and the memo.
-    assert_eq!(instructions, if recovers { 3 * 3 + 5 } else { 5 });
+    assert_eq!(instructions, if recovers { 3 + 5 } else { 5 });
     assert_eq!(owner_step(&f, &close), Status::Confirmed);
     assert_eq!(lamports(&f.vault.check_state()), 0);
     assert_eq!(lamports(&staging), 0);
@@ -4376,10 +4421,8 @@ fn a_rules_wallet_is_created_pays_refuses_and_closes() -> VaultFixture {
             7 * TOKEN
         );
     }
-    // What the wallet held returns to the owner; the deposits of the accounts that the close
-    // opens for the owner (a token account and, for a program with vault operations, a share
-    // account of each listed vault) are the owner's own.
-    let opened = if recovers { 4 } else { 1 } * f.chain.deposit(165).unwrap();
+    // The owner pays for the asset account and, if there were shares, for the receiving share account.
+    let opened = if recovers { 2 } else { 1 } * f.chain.deposit(165).unwrap();
     assert!(lamports(&address(&f.owner)) + opened > before + held + staged - 10_000);
     assert!(f.runtime.wallet_closed(&i, 0).unwrap().is_some());
     f

@@ -3,7 +3,7 @@
  * the wallet's check program, the write of the owner's values to the wallet's check state, and the update of those
  * values (`crates/allowit-solana/src/vault.rs`, `loader.rs`, `docs/vault-abi3.md`, "Check state of a Custom wallet").
  * A pause, a resume, a deposit, a withdrawal and a close of a Custom wallet are the steps of every vault
- * (`vault.ts`): they never call the check program.
+ * (`vault.ts`). A close can call the shared rules program to recover shares and return check-state rent.
  *
  * The server prepares each step as one transaction that the owner signs and pays alone. This module reads such a
  * transaction back and tells what it does. Bytes are a step only when `customStepMessage` makes exactly them from
@@ -15,18 +15,13 @@ import { Reader, base58, concat, equal, hex, readU32, readU64, sha256, u32, u64,
 import { address, compile, instructionsOf, messageBytes, withSeed } from './message.js';
 import { MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM } from './native-wallet.js';
 import { assets } from './networks.js';
-import { call, deposit as rentOf } from './rpc.js';
-import { ASSOCIATED_TOKEN_PROGRAM, VAULT_DECIMALS, associatedTokenAccount, isRulesProgram, programAddress, rulesCodeOf, rulesServe, vaultProgram, vaultPrograms, vaultState } from './vault.js';
-export { RULES_CODES, RULES_PROGRAMS, isRulesProgram, rulesCodeOf, rulesServe } from './vault.js';
-import { unbase64 } from './bytes.js';
-/** The upgradeable loader, which owns a check program, its data account and the buffer of its code. */
-export const UPGRADEABLE_LOADER = 'BPFLoaderUpgradeab1e11111111111111111111111';
+import { account, deposit as rentOf } from './rpc.js';
+import { ASSOCIATED_TOKEN_PROGRAM, MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER, VAULT_DECIMALS, associatedTokenAccount, isRulesProgram, programAddress, programDataOf, programRefusal, rulesCodeOf, rulesServe, vaultProgram, vaultPrograms, vaultState } from './vault.js';
+export { RULES_CODES, RULES_PROGRAMS, UPGRADEABLE_LOADER, isRulesProgram, rulesCodeOf, rulesServe } from './vault.js';
 const RENT_SYSVAR = 'SysvarRent111111111111111111111111111111111';
 const CLOCK_SYSVAR = 'SysvarC1ock11111111111111111111111111111111';
-/** The bytes of a program account, of a buffer before its code and of a program data account before its code. */
-const PROGRAM_LEN = 36, BUFFER_HEAD = 37, PROGRAM_DATA_HEAD = 45;
-/** The most code bytes of a check program that the rail deploys. */
-const MAX_CODE = 390_000;
+/** The bytes of a buffer before its code. */
+const BUFFER_HEAD = 37;
 /** The most bytes of a check state, and of the stored values that one instruction writes and that one part stages. */
 const MAX_CHECK_STATE = 2_048, DIRECT_VALUES = 600, STAGED_PART = 760;
 /**
@@ -70,7 +65,6 @@ export const checkBufferOf = (owner, server, instance) => withSeed(server, seedO
 /** The check state of a wallet, which holds the owner's values, and its staging account. */
 export const checkStateOf = (wallet, checkProgram) => programAddress([key(wallet)], checkProgram).address;
 export const checkStagingOf = (wallet, checkProgram) => programAddress([key(wallet), utf8('staging')], checkProgram).address;
-const programDataOf = (program) => programAddress([key(program)], UPGRADEABLE_LOADER).address;
 /** A signed integer of 16 bytes, little-endian. */
 function i128(value) {
     if (value < -(1n << 127n) || value >= 1n << 127n)
@@ -547,19 +541,7 @@ export function customStepHolds(facts, action, installation, expected) {
     }
 }
 /** The account at `at` in the finalized bank, whole: a buffer and a program's code are far larger than a wallet's accounts. */
-async function wholeAccount(network, at, send) {
-    const result = await call(network, 'getAccountInfo', [at, { encoding: 'base64', commitment: 'finalized' }], send, 30_000);
-    if (!result || typeof result !== 'object' || !('value' in result))
-        throw new Error('The Solana RPC node gave no account answer.');
-    if (result.value === null)
-        return null;
-    const value = result.value;
-    const data = Array.isArray(value.data) && value.data[1] === 'base64' ? unbase64(value.data[0], 4 * (PROGRAM_DATA_HEAD + MAX_CODE)) : null;
-    if (typeof value.lamports !== 'number' || !Number.isSafeInteger(value.lamports) || value.lamports < 0 || !address(value.owner) || !data) {
-        throw new Error('The Solana RPC node gave an unreadable account.');
-    }
-    return { lamports: BigInt(value.lamports), owner: value.owner, data };
-}
+const wholeAccount = (network, at, send) => account(network, at, send, 4 * (PROGRAM_DATA_HEAD + MAX_CODE), 30_000);
 /**
  * Why a step of a Custom wallet must not be signed, or null: read from the finalized bank right before the wallet
  * signs. An unreadable node throws: nothing is signed then.
@@ -604,18 +586,12 @@ export async function customStepRefusal(network, facts, installation, expected, 
         return null;
     }
     // The program at the wallet's own address: immutable, with exactly the reviewed code.
-    const program = await wholeAccount(network, facts.checkProgram, send);
-    if (!program || program.owner !== UPGRADEABLE_LOADER || program.data.length !== PROGRAM_LEN || readU32(program.data, 0) !== 2)
+    const refusal = await programRefusal(network, facts.checkProgram, code, send);
+    if (refusal === 'missing')
         return 'The check program of this wallet is not on the network.';
-    const dataAt = base58(program.data.subarray(4));
-    if (dataAt !== programDataOf(facts.checkProgram))
-        return 'The check program of this wallet is not on the network.';
-    const data = await wholeAccount(network, dataAt, send);
-    if (!data || data.owner !== UPGRADEABLE_LOADER || data.data.length <= PROGRAM_DATA_HEAD || readU32(data.data, 0) !== 3)
-        return 'The check program of this wallet is not on the network.';
-    if (data.data[12] !== 0)
+    if (refusal === 'mutable')
         return 'The code of the check program can still change: it has an upgrade authority.';
-    if (hex(sha256(data.data.subarray(PROGRAM_DATA_HEAD))) !== code)
+    if (refusal === 'different')
         return otherCode;
     if (step.kind === 'create_wallet') {
         // A check state that this program left in another layout: the program is of an earlier build, which takes none

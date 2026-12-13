@@ -181,6 +181,10 @@ fn fixture_of(
     let mut svm = LiteSVM::new();
     svm.add_program_from_file(vault::DEVNET_PROGRAM, deployed("allowit_vault.so"))
         .unwrap();
+    let recovery = std::fs::read(deployed("allowit_rules.so")).unwrap();
+    let digest: [u8; 32] = sha2::Sha256::digest(&recovery).into();
+    assert_eq!(digest, vault::RULES_DEVNET_SHA256);
+    svm.add_program(vault::RULES_DEVNET, &recovery).unwrap();
     if let Some(file) = &earlier {
         assert_eq!(
             <[u8; 32]>::from(sha2::Sha256::digest(std::fs::read(file).unwrap())),
@@ -275,7 +279,13 @@ fn fixture_of(
         submissions: 0,
         finalized: BTreeMap::new(),
         named: BTreeMap::new(),
-        programs: BTreeMap::new(),
+        programs: BTreeMap::from([(
+            vault::RULES_DEVNET,
+            Some(allowit_solana::runtime::Program {
+                immutable: true,
+                digest,
+            }),
+        )]),
         heights: BTreeMap::new(),
     })));
     let create = vault
@@ -1291,16 +1301,35 @@ fn a_close_prepared_before_the_first_deposit_recovers_its_shares() {
     assert!(!f.exists(&share_account));
     assert!(!f.exists(&f.vault.state()));
     assert_eq!(f.balance(&f.vault.owner_token_account()), 8 * TOKEN);
+}
 
-    // A wallet that never deposited closes too: its empty share account is opened and closed in
-    // the step, and its deposit returns to the owner.
+#[test]
+fn a_close_without_shares_needs_only_the_signature_fee_with_an_existing_asset_account() {
     let g = standard(TOKEN);
     let i = g.installed();
-    g.chain.0.lock().unwrap().svm.warp_to_slot(600);
+    send(
+        &g.chain,
+        &[
+            g.vault.open_owner_token_account(),
+            g.vault
+                .open_share_account(&address(&g.owner), &g.tv.share_mint),
+        ],
+        &g.owner,
+    );
+    {
+        let owner = address(&g.owner);
+        let mut ledger = g.chain.0.lock().unwrap();
+        let mut account = ledger.svm.get_account(&owner).unwrap();
+        account.lamports = 5_000;
+        ledger.svm.set_account(owner, account).unwrap();
+        ledger.svm.warp_to_slot(600);
+    }
     let close = g.runtime.prepare_close(&i, 10_000, NOW).unwrap();
     assert_eq!(g.owner_step(&close), Status::Confirmed);
-    assert!(!g.exists(&g.vault.share_account(&g.tv.share_mint)));
-    assert!(g.exists(&g.vault.owner_share_account(&g.tv.share_mint)));
+    for tv in g.listed {
+        assert!(!g.exists(&g.vault.share_account(&tv.share_mint)));
+        assert!(!g.exists(&g.vault.owner_share_account(&tv.share_mint)));
+    }
     assert_eq!(g.balance(&g.vault.owner_token_account()), TOKEN);
     assert!(g.runtime.wallet_closed(&i, 0).unwrap().is_some());
 }

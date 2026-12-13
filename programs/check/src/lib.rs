@@ -147,6 +147,9 @@ mod policy;
 #[path = "../policy/state.rs"]
 mod state;
 
+#[cfg(feature = "rules")]
+mod share_recovery;
+
 #[derive(BorshDeserialize)]
 struct CheckInput {
     abi: u8,
@@ -169,6 +172,8 @@ fn process_instruction(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) 
         Some((&STAGE_VALUES, part)) => stage_values(program, accounts, part),
         Some((&COMMIT_VALUES, id)) => commit_values(program, accounts, id),
         Some((&CLOSE_VALUES, rest)) => close_values(program, accounts, rest),
+        #[cfg(feature = "rules")]
+        Some((&5, [])) => share_recovery::recover(accounts),
         _ => check(program, accounts, data),
     }
 }

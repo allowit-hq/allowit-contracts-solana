@@ -161,10 +161,10 @@
   },
   "rules": {
     "checkState": "3MhQGL5ipBP9A4esCJEa8YEzhCx8mjDTmFjXxtPgWmJ8",
-    "codeHash": "d21c8007a56a4e5a760c238a16bc81d4b30010388026040faeac587aead508af",
+    "codeHash": "7c039f9d13a68c8041e36dff968e4e019d0ba2cf140be3833e8edbd7f1a777b2",
     "codes": [
       {
-        "codeHash": "d21c8007a56a4e5a760c238a16bc81d4b30010388026040faeac587aead508af",
+        "codeHash": "7c039f9d13a68c8041e36dff968e4e019d0ba2cf140be3833e8edbd7f1a777b2",
         "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
         "program": "35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx",
         "vaults": [
@@ -291,6 +291,11 @@
   "tokenSeed": "t:90eef5877cbeeaa16b8ee533a6a2ff",
   "vault": {
     "bump": 253,
+    "conditionalClose": {
+      "action": "close",
+      "hash": "e82575626af9a11f7a9216aff715189ba6ae41cfc8fb80ad2d94114304bbddb0",
+      "message": "AQAKFIqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29cMRWFmskY7Bpo7kd1zYq2Vi3zd33YccIOSLZ8MpQq9zU1MoLoKK9JLrxTOEq9Zu3s5QHNuukGw3Erdd58WX3DNTs7D29eAaOrmkTvFzif1t1gtTByD19rPilAfGDX9eR+ZC8SifXxXoMs14jtDRkRmsQ/qAfoj8h/J6yOdpCDHxxlViQNXiOwurCVBM9vYbc5RqjOCib8BjjXq1bOEbwNs41E3VU64Q+/LcjWq+tuiGSjCs2fniHYRpNOxdJkSXqElmSGDWepv6UL9AVRjCYY+xHZyA4huH2kKUDY6fHfMRmlcuQPaE8PlTcRNkq12FI0GE2j60CF3t6yEnX9RxmYxe3GNuBAHinAmeonA4BlkebkC+7BCRUHAl27/m1jdh/iAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFSlNamSkhBk0k6HFg2jh8fDW13bySu4HkH6hAQQVEjQbd9uHXZaGT2cvhRs7reawctIXtX1s3kTqM9YV+/wCpElAC+IgA8Qr9M6qiJ+xmTm0liEq57qepAi+MaFhBiBge9vn3lVN1RFHJstIspqQJzVus6Zr8rMzD2rruVvlQEy7aIdsG7L+vpx1NjSxSC5jMH9ywbaQ7R2GFYXSKJwnJO0Qss5EhV/E6kz0BNCgtAytf/s0Botvxt3kGCN8ALqd3MG8qv03+zjkyLKdyPbp0qFwYBh97GtuOQUAHQGPr24yXJY9OJInxuz0QKRSODYMLWhOZ2v8QhASOe9jb6fhZxWqhznKGoOPaw9leEKzYfspAS0SoVCpD2q8phRut6eQHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwYOCQIAEQYIDBIKDwEFDgkCAA0DAQwSCg8BBQ4JAgATBAcMEgoPAQUSBgAJABAKDAEBDwYCABAFCQwFBgQAAAALAE5hbGxvd2l0Om93bmVyOjVhNWE1YTVhNWE1YTVhNWE1YTVhNWE1YTVhNWE1YTVhNWE1YTVhNWE1YTVhNWE1YTVhNWE1YTVhNWE1YTVhNWE="
+    },
     "earlier": {
       "program": "4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc",
       "steps": [

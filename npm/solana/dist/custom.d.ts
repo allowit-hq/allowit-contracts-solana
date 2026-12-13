@@ -1,8 +1,6 @@
 import { type Message } from './message.js';
 import { type Send } from './rpc.js';
-export { RULES_CODES, RULES_PROGRAMS, isRulesProgram, rulesCodeOf, rulesServe } from './vault.js';
-/** The upgradeable loader, which owns a check program, its data account and the buffer of its code. */
-export declare const UPGRADEABLE_LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
+export { RULES_CODES, RULES_PROGRAMS, UPGRADEABLE_LOADER, isRulesProgram, rulesCodeOf, rulesServe } from './vault.js';
 /** The check program of the Custom wallet of `owner` and `instance`: an account of the owner's key and a seed of the instance. */
 export declare const checkProgramOf: (owner: string, instance: Uint8Array) => string;
 /** The buffer that holds the check program's code before the owner deploys it: an account of the server's key. */

@@ -10,13 +10,31 @@
  */
 import {canonicalFunctions, type CanonicalFunctionName} from '@allowit/core';
 import {ed25519} from '@noble/curves/ed25519';
-import {Reader, base58, concat, equal, hex, sha256, u32, u64, utf8} from './bytes.js';
+import {Reader, base58, concat, equal, hex, readU32, sha256, u32, u64, utf8} from './bytes.js';
 import {address, compile, instructionsOf, messageBytes, type AccountMeta, type Instruction, type Message} from './message.js';
 import {DEVNET, assets, canonicalNetwork} from './networks.js';
 import {account, type Send} from './rpc.js';
 import {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} from './native-wallet.js';
 
 export const ASSOCIATED_TOKEN_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
+export const UPGRADEABLE_LOADER = 'BPFLoaderUpgradeab1e11111111111111111111111';
+export const PROGRAM_LEN = 36;
+export const PROGRAM_DATA_HEAD = 45;
+export const MAX_CODE = 390_000;
+
+export const programDataOf = (program: string): string => programAddress([key(program)], UPGRADEABLE_LOADER).address;
+
+/** Verify the immutable program account and the hash of its executable bytes. */
+export async function programRefusal(network: string, program: string, codeHash: string, send?: Send): Promise<'missing' | 'mutable' | 'different' | null> {
+  const held = await account(network, program, send, 16_384, 30_000);
+  const dataAt = programDataOf(program);
+  if (!held || held.owner !== UPGRADEABLE_LOADER || held.data.length !== PROGRAM_LEN || readU32(held.data, 0) !== 2
+    || base58(held.data.subarray(4)) !== dataAt) return 'missing';
+  const data = await account(network, dataAt, send, 4 * (PROGRAM_DATA_HEAD + MAX_CODE), 30_000);
+  if (!data || data.owner !== UPGRADEABLE_LOADER || data.data.length <= PROGRAM_DATA_HEAD || readU32(data.data, 0) !== 3) return 'missing';
+  if (data.data[12] !== 0) return 'mutable';
+  return hex(sha256(data.data.subarray(PROGRAM_DATA_HEAD))) === codeHash ? null : 'different';
+}
 /**
  * The immutable vault programs of each network that serves one (`docs/vault-abi3.md`, "Devnet deployment"): the
  * program of new wallets first, then the earlier one, which runs transfers only and whose wallets keep working.
@@ -81,7 +99,7 @@ export interface RulesCode {program: string; codeHash: string; vaults: readonly 
  */
 export const RULES_CODES: Readonly<Record<string, readonly RulesCode[]>> = Object.freeze({
   [DEVNET]: Object.freeze([
-    Object.freeze({program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: 'd21c8007a56a4e5a760c238a16bc81d4b30010388026040faeac587aead508af',
+    Object.freeze({program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: '7c039f9d13a68c8041e36dff968e4e019d0ba2cf140be3833e8edbd7f1a777b2',
       vaults: Object.freeze(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC', '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: true}),
     Object.freeze({program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: '4d2301e91688f2616ed19cdc9469af7503854650a6d85e8a95c6ec59916e20b4',
       vaults: Object.freeze(['4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: false}),
@@ -179,12 +197,13 @@ export type VaultStep =
   /**
    * Open the owner's token account when it is not open, move the balance there and close the vault. A wallet of a
    * program with vault operations first moves every share of each vault of `closeRecovers` to the owner's share
-   * account, opening both share accounts at the owner's cost; the wallet's emptied share account returns its deposit.
+   * account. With conditional recovery, only a transfer of held shares opens an owner share account. The legacy
+   * instructions open both share accounts at the owner's cost. The wallet's emptied share account returns its deposit.
    * A Custom wallet of the shared rules program closes its check state right before the vault (`check`): its deposit
    * returns to the owner too. The shared program closes the check state only of a paused wallet, so the close of a
    * wallet that is not paused pauses it first (`pause`), at the version before the close's own.
    */
-  | {kind: 'close'; version: number; check?: {program: string; created: bigint; pause?: true}}
+  | {kind: 'close'; version: number; conditionalRecovery?: true; check?: {program: string; created: bigint; pause?: true}}
   /** Replace the roles and the stored policy at `version`. */
   | {kind: 'update_params'; version: number; agent: string; server: string; policy: StoredPolicy}
   /**
@@ -322,19 +341,22 @@ function stepInstructions(ids: VaultIds, step: VaultStep): Instruction[] {
       key(step.to);
       return [vault(concat([4], u64(step.amount)), ownerTransfer(step.to))];
     case 'close': {
-      // The recovery of the shares of each known tokenized vault, whatever the ledger holds: the idempotent creation
-      // of the wallet's share account and of the owner's, both paid by the owner, then `RecoverShares` of the whole
-      // balance at execution (`u64::MAX`).
-      const recovery = closeRecovers(ids.program).flatMap(state => {
+      const known = closeRecovers(ids.program);
+      if (step.conditionalRecovery && known.length === 0) throw new Error('This vault program has no share recovery.');
+      const recovery = known.flatMap(state => {
         const mint = shareMint(state);
         const walletShares = associatedTokenAccount(ids.wallet, mint), ownerShares = associatedTokenAccount(ids.owner, mint);
+        const accounts = [w(ids.wallet), ws(ids.owner), r(mint), w(walletShares), w(ownerShares), r(TOKEN_PROGRAM)];
+        if (step.conditionalRecovery) return [{
+          program: RULES_PROGRAMS[DEVNET], data: Uint8Array.of(5),
+          accounts: [...accounts, r(ASSOCIATED_TOKEN_PROGRAM), r(SYSTEM_PROGRAM), r(ids.program)],
+        }];
         return [
           {program: ASSOCIATED_TOKEN_PROGRAM, data: Uint8Array.of(1),
             accounts: [ws(ids.owner), w(walletShares), r(ids.wallet), r(mint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)]},
           {program: ASSOCIATED_TOKEN_PROGRAM, data: Uint8Array.of(1),
             accounts: [ws(ids.owner), w(ownerShares), r(ids.owner), r(mint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)]},
-          vault(concat([8], u64(0xffff_ffff_ffff_ffffn)),
-            [w(ids.wallet), ws(ids.owner), r(mint), w(walletShares), w(ownerShares), r(TOKEN_PROGRAM)]),
+          vault(concat([8], u64(0xffff_ffff_ffff_ffffn)), accounts),
         ];
       });
       // Open the owner's associated token account when it is not open: the idempotent creation.
@@ -417,7 +439,9 @@ function readStep(body: Instruction[], program: string): {step: VaultStep; mint:
     }
     const open = body.at(check ? (check.pause ? -4 : -3) : -2);
     if (!open || open.program !== ASSOCIATED_TOKEN_PROGRAM || open.accounts.length !== 6) return null;
-    return {step: {kind: 'close', version: Number(BigInt.asUintN(32, at)), ...(check ? {check} : {})}, mint: open.accounts[3].address};
+    const conditionalRecovery = first.program === RULES_PROGRAMS[DEVNET] && first.data[0] === 5;
+    return {step: {kind: 'close', version: Number(BigInt.asUintN(32, at)),
+      ...(conditionalRecovery ? {conditionalRecovery: true} : {}), ...(check ? {check} : {})}, mint: open.accounts[3].address};
   }
   if (first.program !== program || body.length > 2) return null;
   const reader = new Reader(first.data);
@@ -589,8 +613,8 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
   // The state's fixed head: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
   if (!state || state.owner !== facts.program || state.data.length < 136 || state.data[0] !== 3) return 'This wallet does not exist on the network.';
   const at = (offset: number) => base58(state.data.subarray(offset, offset + 32));
-  // A Custom vault takes the steps of every vault that write no policy: they never call its check program. Its
-  // creation, the write of its values and their update are other transactions, which `custom.ts` reads.
+  // A Custom vault takes the steps of every vault that write no policy. Its creation and value writes are
+  // separate transactions, which `custom.ts` reads.
   if (kindOf(state.data[2]) === null || (state.data[2] === KIND_BYTES.custom && facts.step.kind === 'update_params')) return 'This wallet is of a kind that this step does not fit.';
   // The kind that the host reviewed is the kind of the vault: an update names none, the state does.
   if (kind !== undefined && kind !== null && KIND_BYTES[kind as VaultKind] !== state.data[2]) return 'This wallet is of another kind than the one that was reviewed.';
@@ -627,6 +651,12 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
   // paused, and only such a wallet.
   if (step.kind === 'close' && step.check && !step.check.pause && !paused) return 'This close does not pause the wallet first: the rules state of a wallet that is not paused does not close.';
   if (step.kind === 'close' && step.check?.pause && paused) return 'This wallet is paused already.';
+  if (step.kind === 'close' && step.conditionalRecovery) {
+    const helper = RULES_CODES[canonicalNetwork(network) ?? '']?.[0];
+    if (!helper || await programRefusal(network, helper.program, helper.codeHash, send)) {
+      return 'The immutable share recovery program is unavailable on this network.';
+    }
+  }
   if (step.kind === 'pause' && paused) return 'This wallet is paused already.';
   if (step.kind === 'resume' && !paused) return 'This wallet is not paused.';
   return null;
@@ -682,7 +712,12 @@ export function describeVaultStep(facts: VaultStepFacts, network: string): strin
     // The vault moves tokens only to a token account that its owner owns; this page cannot read whose account it is.
     case 'withdraw': return [`Move ${tokens(step.amount)} ${symbol} from the wallet ${facts.wallet} to the token account ${step.to}. The wallet refuses an account that you do not own.`];
     case 'close': return [
-      ...closeRecovers(facts.program).map(state => `First every share that the wallet holds of the vault ${state} moves to your share account ${associatedTokenAccount(facts.owner, shareMint(state))}. This step opens that account and the wallet's share account if they are not open, and you pay their deposits; the wallet's emptied share account returns its deposit to you.`),
+      ...closeRecovers(facts.program).map(state => {
+        const accounts = step.conditionalRecovery
+          ? "If shares move and your share account is missing, you pay its deposit."
+          : "This step opens both share accounts if needed, and you pay their deposits.";
+        return `First every share that the wallet holds of the vault ${state} moves to your share account ${associatedTokenAccount(facts.owner, shareMint(state))}. ${accounts} The wallet's emptied share account returns its deposit to you.`;
+      }),
       `Close the wallet ${facts.wallet}: its whole balance moves to your token account ${facts.ownerTokenAccount}, and the deposits of its accounts${step.check ? ', its check state among them,' : ''} return to you.`,
       ...(step.check?.pause ? ['The step pauses the wallet before it closes the check state, which closes only while the wallet is paused.'] : []),
       'If your token account is not open, this step opens it first and you pay its deposit.'];

@@ -513,6 +513,10 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             "tag": owner_tag,
             "sourceHash": hex(&[6; 32]),
             "steps": vault_steps,
+            "conditionalClose": step(
+                "close",
+                held.close_step_with_recovery(4, CREATED, false, &known, Some(vault::RULES_DEVNET)).unwrap(),
+            ),
             "knownVaults": known.iter().map(|state| state.to_string()).collect::<Vec<_>>(),
             "shareMints": known
                 .iter()

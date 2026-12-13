@@ -5,7 +5,7 @@ import {node, v} from './helpers.mjs';
 const {base64, concat, u64, unbase64, utf8} = await import('../dist/bytes.js');
 const {address, compile, instructionsOf, messageBytes, readMessage} =await import('../dist/message.js');
 const {MEMO_PROGRAM, TOKEN_PROGRAM} = await import('../dist/native-wallet.js');
-const {associatedTokenAccount, closeRecovers, describeVaultStep, policyLines, programAddress, shareMint, vaultStepRefusal, vaultProgram, vaultPrograms,
+const {RULES_PROGRAMS, UPGRADEABLE_LOADER, associatedTokenAccount, closeRecovers, describeVaultStep, policyLines, programAddress, programDataOf, shareMint, vaultStepRefusal, vaultProgram, vaultPrograms,
   vaultState, vaultStepHolds, vaultStepMessage, vaultStepOf} = await import('../dist/vault.js');
 
 const vault = v.vault;
@@ -305,6 +305,41 @@ test('the close of a wallet of the current program recovers the shares of every 
   assert.equal(read(forged(close.message, ixs => {ixs.splice(0, 2);})), null);
   // Only the close carries a recovery: a pause after one is no step.
   assert.equal(read(forged(step('pause').message, ixs => {ixs.splice(0, 0, ...instructionsOf(readMessage(unbase64(close.message))).slice(0, 3));})), null);
+});
+
+test('a conditional close binds the immutable helper and every listed share account', () => {
+  const {message} = vault.conditionalClose;
+  const facts = read(message);
+  assert.deepEqual(facts.step, {kind: 'close', version: 4, conditionalRecovery: true});
+  assert.equal(base64(messageBytes(vaultStepMessage(ids, facts.step, vault.tag, v.blockhash))), message);
+  assert.ok(vaultStepHolds(facts, 'close', installation));
+  assert.match(describeVaultStep(facts, v.network)[0], /If shares move and your share account is missing/);
+  assert.equal(read(forged(message, ixs => {ixs.splice(1, 1);})), null);
+  assert.equal(read(forged(message, ixs => {ixs[0].program = v.recipient;})), null);
+  assert.equal(read(forged(message, ixs => {ixs[0].accounts[4] = ixs[1].accounts[4];})), null);
+});
+
+test('the browser refuses a conditional close without the pinned recovery code', async () => {
+  const facts = read(vault.conditionalClose.message);
+  const state = new Uint8Array(240);
+  state.set([3, vault.bump, 1, 0, 3]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
+  const held = (owner, data) => ({value: {owner, lamports: 2_000_000, data: [base64(data), 'base64']}});
+  const helper = RULES_PROGRAMS[v.network], dataAt = programDataOf(helper);
+  const accounts = {
+    [vault.wallet]: held(vault.program, state),
+    [helper]: held(UPGRADEABLE_LOADER, concat([2, 0, 0, 0], address(dataAt))),
+  };
+  const send = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}});
+  for (const [size, authority] of [[0, 0], [46, 1], [46, 0]]) {
+    if (size) {
+      const data = new Uint8Array(size);
+      data[0] = 3;
+      data[12] = authority;
+      accounts[dataAt] = held(UPGRADEABLE_LOADER, data);
+    }
+    assert.match(await vaultStepRefusal(v.network, facts, installation, send), /immutable share recovery program is unavailable/);
+  }
 });
 
 test('a wallet of the earlier program keeps its steps, and its close recovers no shares', () => {

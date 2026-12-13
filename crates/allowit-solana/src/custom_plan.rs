@@ -157,8 +157,8 @@ fn readable_key(key: &str) -> bool {
 /// or a name that holds the params, and a call of `param` or `index` with such a text, such as
 /// `allowit::param(ctx, "KEY")` or `ctx.params.index("KEY")`. Only a map is indexed by a text,
 /// and no map of a policy holds such a key, so the read stops wherever it runs. The tokens are
-/// read, not the syntax, so a read inside any macro counts, whatever the macro's own syntax;
-/// parentheses and a block around the text are taken away. A text is the same key in every
+/// read, not the syntax, so a read inside any macro counts, whatever the macro's own syntax.
+/// Parentheses and a block around the text are taken away. A text is the same key in every
 /// scope; a key named by a constant is checked where the translator resolves it.
 fn unreadable_text_key(part: &str) -> Option<String> {
     use proc_macro2::{Delimiter, TokenStream, TokenTree};
@@ -168,7 +168,7 @@ fn unreadable_text_key(part: &str) -> Option<String> {
         let args =
             syn::parse::Parser::parse2(Punctuated::<Expr, Token![,]>::parse_terminated, args)
                 .ok()?;
-        args.into_iter().find_map(|arg| match unparenthesized(arg) {
+        args.iter().find_map(|arg| match unparenthesized(arg) {
             Expr::Lit(syn::ExprLit {
                 lit: Lit::Str(text),
                 ..
@@ -242,11 +242,11 @@ fn unreadable_text_key(part: &str) -> Option<String> {
             let Ok(index) = syn::parse2::<Expr>(group.stream()) else {
                 continue;
             };
-            let index = unparenthesized(index);
+            let index = unparenthesized(&index);
             if let Expr::Lit(syn::ExprLit {
                 lit: Lit::Str(text),
                 ..
-            }) = &index
+            }) = index
                 && !readable_key(&text.value())
             {
                 return Some(text.value());
@@ -259,24 +259,6 @@ fn unreadable_text_key(part: &str) -> Option<String> {
         "as", "break", "const", "else", "if", "in", "let", "match", "move", "mut", "ref", "return",
         "static", "unsafe", "while", "yield",
     ];
-    /// `expr` without the parentheses around it, and without a block that holds it alone.
-    fn unparenthesized(expr: Expr) -> Expr {
-        match expr {
-            Expr::Paren(inner) => unparenthesized(*inner.expr),
-            Expr::Group(inner) => unparenthesized(*inner.expr),
-            Expr::Block(mut block)
-                if block.label.is_none()
-                    && block.attrs.is_empty()
-                    && matches!(block.block.stmts.as_slice(), [Stmt::Expr(_, None)]) =>
-            {
-                match block.block.stmts.pop() {
-                    Some(Stmt::Expr(inner, None)) => unparenthesized(inner),
-                    _ => unreachable!("one expression"),
-                }
-            }
-            other => other,
-        }
-    }
     // A first line `#!` that no `[` follows is a shebang, which Rust and `syn` ignore.
     let tokens = match part.strip_prefix("#!") {
         Some(rest) if !rest.trim_start().starts_with('[') => {
@@ -285,6 +267,21 @@ fn unreadable_text_key(part: &str) -> Option<String> {
         _ => part,
     };
     scan(tokens.parse().ok()?)
+}
+
+/// An expression without parentheses or a block containing only that expression.
+fn unparenthesized(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Paren(inner) => unparenthesized(&inner.expr),
+        Expr::Group(inner) => unparenthesized(&inner.expr),
+        Expr::Block(block) if block.label.is_none() && block.attrs.is_empty() => {
+            match block.block.stmts.as_slice() {
+                [Stmt::Expr(inner, None)] => unparenthesized(inner),
+                _ => expr,
+            }
+        }
+        other => other,
+    }
 }
 
 /// Whether `source` has a plan: a custom-policy wallet of it calls the shared rules program.
@@ -350,6 +347,9 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
         constants,
         operation: None,
         reads: BTreeMap::new(),
+        rule_amounts: BTreeMap::new(),
+        addresses: Default::default(),
+        discarded: false,
         steps: Vec::new(),
     };
     reader.block(execute, true)?;
@@ -386,12 +386,18 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
     Ok(reader.steps)
 }
 
+#[derive(Clone)]
 struct Reader {
     constants: BTreeMap<String, String>,
     /// The name that `allowit::operations` gave.
     operation: Option<String>,
     /// The names that a typed read of a param bound, with the read.
     reads: BTreeMap<String, (Type, String)>,
+    /// Canonical rule results usable for type-checking an unprojected arm's comparisons.
+    rule_amounts: BTreeMap<String, Type>,
+    /// Address reads used only while checking a discarded arm.
+    addresses: std::collections::BTreeSet<String>,
+    discarded: bool,
     steps: Vec<Step>,
 }
 
@@ -429,9 +435,10 @@ impl Reader {
                     // A message after the condition is the text of the stop, which a plan does
                     // not keep.
                     if args.len() > 2
-                        || args.iter().skip(1).any(
-                            |arg| !matches!(arg, Expr::Lit(lit) if matches!(lit.lit, Lit::Str(_))),
-                        )
+                        || args.iter().skip(1).any(|arg| {
+                            !matches!(arg, Expr::Lit(lit) if matches!(&lit.lit,
+                                Lit::Str(text) if !text.value().contains(['{', '}'])))
+                        })
                     {
                         return refuse("an assertion with a formatted message");
                     }
@@ -439,6 +446,7 @@ impl Reader {
                     self.steps.push(Step::Assert(cond));
                 }
                 Stmt::Expr(Expr::Match(matched), _) => self.operation_match(matched)?,
+                Stmt::Expr(expr, _) if self.discarded && fixed_unit_or_return(expr) => {}
                 Stmt::Local(local) => {
                     let Some(init) = &local.init else {
                         return refuse("a `let` without a value");
@@ -450,13 +458,25 @@ impl Reader {
                         let Some(bound) = plain_name(&typed.pat) else {
                             return refuse("a param read bound by a pattern");
                         };
-                        let ty = integer_type(&typed.ty).ok_or_else(|| {
-                            PlanRefusal("a param read of another type than an integer".to_owned())
-                        })?;
+                        if bound == "ctx" {
+                            return refuse("a param read shadows the policy context");
+                        }
                         let key = self.typed_read(&init.expr)?;
+                        self.rule_amounts.remove(&bound);
+                        self.addresses.remove(&bound);
+                        self.reads.remove(&bound);
                         if self.operation.as_deref() == Some(bound.as_str()) {
                             self.operation = None;
                         }
+                        if self.discarded
+                            && matches!(&*typed.ty, SynType::Path(ty) if ty.qself.is_none() && ty.path.is_ident("Address"))
+                        {
+                            self.addresses.insert(bound);
+                            continue;
+                        }
+                        let ty = integer_type(&typed.ty).ok_or_else(|| {
+                            PlanRefusal("a param read of another type than an integer".to_owned())
+                        })?;
                         self.reads.insert(bound, (ty, key.clone()));
                         self.steps.push(Step::Read { ty, key });
                         continue;
@@ -470,7 +490,12 @@ impl Reader {
                     let Some(bound) = plain_name(&local.pat) else {
                         return refuse("a rule's result bound by a pattern");
                     };
+                    if bound == "ctx" {
+                        return refuse("a rule's result shadows the policy context");
+                    }
                     self.reads.remove(&bound);
+                    self.addresses.remove(&bound);
+                    self.rule_amounts.remove(&bound);
                     if matches!(
                         step,
                         Step::Rule {
@@ -478,9 +503,21 @@ impl Reader {
                             ..
                         }
                     ) {
-                        self.operation = Some(bound);
+                        self.operation = Some(bound.clone());
                     } else if self.operation.as_deref() == Some(bound.as_str()) {
                         self.operation = None;
+                    }
+                    if let Step::Rule { rule, .. } = step
+                        && let Some(ty) = match rule {
+                            "payment_limit"
+                            | "lifetime_spending_limit"
+                            | "daily_spending_limit"
+                            | "daily_volume_limit" => Some(Type::I128),
+                            "call_limit" => Some(Type::U64),
+                            _ => None,
+                        }
+                    {
+                        self.rule_amounts.insert(bound, ty);
                     }
                     self.steps.push(step);
                 }
@@ -612,6 +649,15 @@ impl Reader {
                             BinOp::Ne(_) => "!=",
                             _ => return refuse("an assertion with arithmetic"),
                         };
+                        if self.discarded
+                            && matches!(op, "==" | "!=")
+                            && self
+                                .address_type(left)
+                                .is_some_and(|ty| self.address_type(right) == Some(ty))
+                        {
+                            // This comparison is checked for its type only. Its arm emits no plan.
+                            return Ok(Cond::Int(0));
+                        }
                         let (left, right) = (
                             self.integer(left, depth + 1)?,
                             self.integer(right, depth + 1)?,
@@ -656,6 +702,37 @@ impl Reader {
         }
     }
 
+    /// The type of an address expression in a discarded arm, true for Option<Address>.
+    fn address_type(&self, expr: &Expr) -> Option<bool> {
+        match unparenthesized(expr) {
+            Expr::Path(path) if path.qself.is_none() => {
+                let name = path.path.get_ident()?.unraw().to_string();
+                self.addresses.contains(&name).then_some(false)
+            }
+            Expr::Field(field) => {
+                let Expr::Field(request) = &*field.base else {
+                    return None;
+                };
+                if !is_name(&request.base, "ctx")
+                    || !matches!(&request.member, syn::Member::Named(name) if name == "request")
+                {
+                    return None;
+                }
+                match &field.member {
+                    syn::Member::Named(name) if name == "token_out" => Some(true),
+                    syn::Member::Named(name) if name == "token_in" || name == "asset" => {
+                        Some(false)
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Call(call) if is_name(&call.func, "Some") && call.args.len() == 1 => {
+                (self.address_type(&call.args[0]) == Some(false)).then_some(true)
+            }
+            _ => None,
+        }
+    }
+
     /// A condition that is an integer: a literal, a name of a typed read, or a field of the
     /// request.
     fn integer(&self, expr: &Expr, depth: u8) -> std::result::Result<Cond, PlanRefusal> {
@@ -689,6 +766,12 @@ impl Reader {
                 self.reads
                     .get(&name)
                     .map(|(ty, key)| Cond::Param(*ty, key.clone()))
+                    .or_else(|| {
+                        self.discarded
+                            .then(|| self.rule_amounts.get(&name).copied())
+                            .flatten()
+                            .map(|ty| Cond::Param(ty, name))
+                    })
                     .ok_or_else(|| {
                         PlanRefusal("a condition on a name that is not a param read".to_owned())
                     })
@@ -717,12 +800,20 @@ impl Reader {
     /// `allowit`.
     fn key(&self, index: &Expr) -> std::result::Result<String, PlanRefusal> {
         let refuse = || PlanRefusal("a param read by a key that is not a fixed text".to_owned());
-        let key = match index {
+        let key = match unparenthesized(index) {
             Expr::Lit(lit) => match &lit.lit {
                 Lit::Str(text) => Ok(text.value()),
                 _ => Err(refuse()),
             },
-            Expr::Path(path) => {
+            Expr::Path(path)
+                if path.qself.is_none()
+                    && path.path.leading_colon.is_none()
+                    && path
+                        .path
+                        .segments
+                        .iter()
+                        .all(|part| part.arguments.is_none()) =>
+            {
                 let segments: Vec<String> = path
                     .path
                     .segments
@@ -782,11 +873,20 @@ impl Reader {
                     !exhaustive && transfer.is_none() && names.iter().any(|name| name == TRANSFER)
                 }
             };
-            if !unit_or_never(&arm.body) {
-                return refuse("an arm of the operation's `match` has an unsupported result");
-            }
             if takes_transfer {
                 transfer = Some(&*arm.body);
+            } else {
+                let mut discarded = self.clone();
+                discarded.discarded = true;
+                match &*arm.body {
+                    Expr::Block(block) if block.label.is_none() => {
+                        discarded.block(&block.block, false)?
+                    }
+                    expr if fixed_unit_or_return(expr) => {}
+                    _ => {
+                        return refuse("an arm of the operation's `match` has an unsupported body");
+                    }
+                }
             }
         }
         if !exhaustive {
@@ -798,33 +898,19 @@ impl Reader {
         let Expr::Block(block) = body else {
             return refuse("the transfer arm is not a block");
         };
-        let (reads, operation) = (self.reads.clone(), self.operation.clone());
-        self.block(&block.block, false)?;
-        self.reads = reads;
-        self.operation = operation;
+        let mut arm = self.clone();
+        arm.steps.clear();
+        arm.block(&block.block, false)?;
+        self.steps.extend(arm.steps);
         Ok(())
     }
 }
 
-/// Check the result of an arm of a `match` that stands as a statement. A return leaves the
-/// entire policy, so its operand must have the policy's result type.
-fn unit_or_never(expr: &Expr) -> bool {
-    let stops = |mac: &syn::Macro| {
-        ["panic", "unreachable", "todo", "unimplemented"]
-            .iter()
-            .any(|name| mac.path.is_ident(name))
-    };
-    match expr {
+/// A unit expression or a return of the policy's result type in a discarded arm.
+fn fixed_unit_or_return(expr: &Expr) -> bool {
+    match unparenthesized(expr) {
+        Expr::Tuple(tuple) => tuple.elems.is_empty(),
         Expr::Return(ret) => ret.expr.as_deref().is_some_and(fixed_operation_result),
-        Expr::Macro(mac) => stops(&mac.mac),
-        Expr::Block(block) if block.label.is_none() => match block.block.stmts.last() {
-            None => true,
-            Some(Stmt::Expr(last, None)) | Some(Stmt::Expr(last @ Expr::Return(_), Some(_))) => {
-                unit_or_never(last)
-            }
-            Some(Stmt::Macro(mac)) => mac.semi_token.is_some() || stops(&mac.mac),
-            Some(_) => true,
-        },
         _ => false,
     }
 }
@@ -1097,6 +1183,46 @@ mod tests {
                 )),
             ]
         );
+    }
+
+    #[test]
+    fn discarded_operation_arms_still_have_to_type_check() {
+        let source = |other: &str| {
+            format!(
+                "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {{
+    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
+    match op {{ \"transfer\" => {{}}, _ => {other} }}
+    Ok(())
+}}"
+            )
+        };
+        for invalid in [
+            "{ let bad: i128 = \"text\"; }",
+            "{ missing(); () }",
+            "{ return Ok(()); let bad: i128 = \"text\"; }",
+            "{ let bad: u64 = ctx.params[\"count\"].ok(); assert!(bad < ctx.request.amount); }",
+        ] {
+            assert!(plan_of_part(&source(invalid)).is_err(), "{invalid}");
+        }
+        let steps = plan_of_part(&source("()")).unwrap();
+        assert_eq!(steps, [rule("operations", "operations")]);
+    }
+
+    #[test]
+    fn a_grouped_constant_key_is_checked_before_fallback() {
+        for key in ["(CAP)", "{ (CAP) }"] {
+            let source = format!(
+                "use allowit::prelude::*;
+const CAP: &str = \"a-cap\";
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {{
+    let cap: i128 = ctx.params[{key}].ok();
+    assert!(ctx.request.amount <= cap);
+    Ok(())
+}}"
+            );
+            assert!(plan(&source).unwrap_err().message.contains("\"a-cap\""));
+            assert!(plan(&source.replace("a-cap", "cap")).unwrap().is_ok());
+        }
     }
 
     /// A source that keeps state of its own, or computes, has no plan.

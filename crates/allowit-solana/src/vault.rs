@@ -123,12 +123,12 @@ pub const RULES_DEVNET: Address = address!("35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXH
 /// it as its module digest is a wallet of the shared rules program ([`Vault::rules`]).
 ///
 /// It is the hash of `target/deploy/allowit_rules.so` as `scripts/build-sbf.sh` builds this
-/// revision (`d21c8007…08af`, 123,616 bytes), the code that the deployment puts on the ledger
+/// revision (`7c039f9d…77b2`, 127,720 bytes), the code that the deployment puts on the ledger
 /// (`.github/workflows/vault.yml` keeps the build equal to it). A change to `programs/check` or
 /// `crates/policy` before the deployment is another code: this hash changes with it.
 pub const RULES_DEVNET_SHA256: [u8; 32] = [
-    0xd2, 0x1c, 0x80, 0x07, 0xa5, 0x6a, 0x4e, 0x5a, 0x76, 0x0c, 0x23, 0x8a, 0x16, 0xbc, 0x81, 0xd4,
-    0xb3, 0x00, 0x10, 0x38, 0x80, 0x26, 0x04, 0x0f, 0xae, 0xac, 0x58, 0x7a, 0xea, 0xd5, 0x08, 0xaf,
+    0x7c, 0x03, 0x9f, 0x9d, 0x13, 0xa6, 0x8c, 0x80, 0x41, 0xe3, 0x6d, 0xff, 0x96, 0x8e, 0x4e, 0x01,
+    0x9d, 0x0b, 0xa2, 0xcf, 0x14, 0x0b, 0xe3, 0x83, 0x3e, 0x8e, 0xdb, 0xd7, 0xf1, 0xa7, 0x77, 0xb2,
 ];
 
 /// The vault programs whose Custom states the shared rules program of Solana Devnet takes: the
@@ -968,6 +968,17 @@ impl Vault {
         ixs
     }
 
+    /// Conditionally recover a listed vault's shares using the immutable shared rules program.
+    fn recover_shares_if_present(&self, helper: Address, share_mint: &Address) -> Instruction {
+        let mut accounts = self.recover_shares(share_mint, u64::MAX).accounts;
+        accounts.extend([
+            r(ASSOCIATED_TOKEN_PROGRAM),
+            r(SYSTEM_PROGRAM),
+            r(self.program),
+        ]);
+        Instruction::new_with_bytes(helper, &[5], accounts)
+    }
+
     /// The owner's close of the vault whose next version is `version`, as one transaction carries
     /// it before its memo. A vault of a program that runs vault operations first recovers every
     /// share of each tokenized vault of `known`, in order, whatever the ledger holds when the step
@@ -990,13 +1001,29 @@ impl Vault {
         paused: bool,
         known: &[Address],
     ) -> Result<Vec<Instruction>> {
+        self.close_step_with_recovery(version, created, paused, known, None)
+    }
+
+    /// The close with conditional recovery when the network has the immutable helper.
+    pub fn close_step_with_recovery(
+        &self,
+        version: u32,
+        created: u64,
+        paused: bool,
+        known: &[Address],
+        helper: Option<Address>,
+    ) -> Result<Vec<Instruction>> {
         let mut ixs = Vec::new();
         if runs_vault_ops(&self.program) {
             for state in known {
                 let share_mint = Tokenized::of(state, &self.mint).share_mint;
-                ixs.push(self.open_share_account(&self.owner, &share_mint));
-                ixs.push(self.open_owner_share_account(&share_mint));
-                ixs.push(self.recover_shares(&share_mint, u64::MAX));
+                if let Some(helper) = helper {
+                    ixs.push(self.recover_shares_if_present(helper, &share_mint));
+                } else {
+                    ixs.push(self.open_share_account(&self.owner, &share_mint));
+                    ixs.push(self.open_owner_share_account(&share_mint));
+                    ixs.push(self.recover_shares(&share_mint, u64::MAX));
+                }
             }
         }
         ixs.push(self.open_owner_token_account());
@@ -1100,8 +1127,8 @@ pub const CHECK_STATE_LAYOUT: u8 = 4;
 /// the policy's kept state, its length as `u16` first, in a room for every state key at its
 /// bound.
 pub const CHECK_STATE_HEAD: usize = 47;
-/// The first byte of a check state that the earlier shared rules program of Devnet
-/// ([`RULES_DEVNET_EARLIER`]) writes: the head of this layout has no version, and is
+/// The first byte of a check state that the earlier shared rules program and earlier authored
+/// check programs write: the head of this layout has no version, and is
 /// [`EARLIER_CHECK_STATE_HEAD`] bytes.
 pub const EARLIER_CHECK_STATE_LAYOUT: u8 = 3;
 /// The bytes of the head of a check state of the earlier layout.
@@ -1179,8 +1206,7 @@ pub struct CheckState<'a> {
 /// The check state bytes `data` of the vault at `state`, or `None` when the bytes are not what
 /// a check program writes for a vault at that address. The caller compares
 /// [`CheckState::created_slot`] with the vault's own.
-/// A check state of the earlier layout, which only the earlier shared rules program writes, is
-/// read as that layout.
+/// A check state of the earlier layout is read without a write version.
 pub fn check_state_parts<'a>(data: &'a [u8], state: &Address) -> Option<CheckState<'a>> {
     let (head_len, written_at) = match *data.first()? {
         CHECK_STATE_LAYOUT => (

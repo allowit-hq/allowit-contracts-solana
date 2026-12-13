@@ -218,8 +218,9 @@ it), and the reviewed values must hold every param that it reads among their own
 written: without one, every payment would stop at that step, and neither the creation nor the write is signed. The
 package checks the reviewed code digest against the known rules deployments and the vault programs each digest
 supports (`RULES_CODES`). Creation and updates require a deployment that accepts the versioned writes. Its close
-is the close of every wallet of its vault program, the recovery of the
-listed vaults' shares included, with the close of the check state right before the vault's own close, in the same
+is the close of every wallet of its vault program, including recovery of the listed vaults' shares. The browser
+checks the immutable helper's digest before signing a conditional recovery that opens share accounts only when
+needed. The shared-rules close also closes the check state right before the vault's own close, in the same
 transaction; the page signs that
 instruction only for the shared rules program and only for the vault's creation that the network holds, and it signs no
 close of a wallet that pins the shared program without it, whose check state would keep its deposit. The shared program

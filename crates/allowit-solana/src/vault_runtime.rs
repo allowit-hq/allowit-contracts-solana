@@ -268,7 +268,7 @@ impl Runtime {
         let Some(held) = self.vault_held(config)? else {
             return Ok(None);
         };
-        self.check_state_of(config, held.state.created_slot)
+        self.check_state_of(config, held.state.created_slot, false)
     }
 
     /// [`Self::check_state_held`] for the vault that was created in the slot `created`: a
@@ -278,6 +278,7 @@ impl Runtime {
         &self,
         config: &WalletConfig,
         created: u64,
+        writing: bool,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let vault = config.vault()?.expect("a vault document");
         let Some(account) = self
@@ -289,11 +290,10 @@ impl Runtime {
         };
         let state = vault::check_state_parts(&account.data, &vault.state())
             .ok_or_else(Self::check_state_unread)?;
-        // The earlier layout is the earlier shared rules program's, which the rail serves: of a
-        // program of the wallet's own it is an earlier build's, which the rail does not serve.
-        if state.written_at.is_none() && !config.rules_program().is_some_and(|rules| !rules.writes)
-        {
-            return Err(Self::check_state_unread());
+        if writing && state.written_at.is_none() {
+            return Err(Error::unsupported(
+                "This wallet's immutable check program uses an earlier values layout. To change its values, close the wallet and create a new one",
+            ));
         }
         Ok((state.created_slot == created).then(|| (state.values.to_vec(), state.kept.to_vec())))
     }
@@ -322,7 +322,7 @@ impl Runtime {
 
     fn check_state_unread() -> Error {
         Error::config(
-            "The wallet's check state is not in the form that a check program of this build writes. A wallet of an earlier build is not served: its owner closes it and creates a wallet from a new policy instance",
+            "The wallet's check state is unreadable. The owner can close the wallet and create one from a new policy instance",
         )
     }
 
@@ -342,7 +342,7 @@ impl Runtime {
         if config.kind() != WalletKind::Custom {
             return Ok(state);
         }
-        let Some((_, kept)) = self.check_state_of(config, created)? else {
+        let Some((_, kept)) = self.check_state_of(config, created, false)? else {
             return Ok(state);
         };
         let kept = vault::kept_state(&kept).ok_or_else(Self::check_state_unread)?;
@@ -1169,15 +1169,27 @@ impl Runtime {
             OwnerAction::Recover {
                 units: None,
                 recipient: None,
-            } => (
-                "close",
-                vault.close_step(
-                    next,
-                    held.state.created_slot,
-                    held.state.paused,
-                    &known_vaults(self.network),
-                )?,
-            ),
+            } => {
+                let helper = if vault::runs_vault_ops(&vault.program) {
+                    let rules = &vault::rules_programs(self.network)?[0];
+                    self.chain
+                        .program(&rules.program)?
+                        .filter(|program| program.immutable && program.digest == rules.sha256)
+                        .map(|_| rules.program)
+                } else {
+                    None
+                };
+                (
+                    "close",
+                    vault.close_step_with_recovery(
+                        next,
+                        held.state.created_slot,
+                        held.state.paused,
+                        &known_vaults(self.network),
+                        helper,
+                    )?,
+                )
+            }
             OwnerAction::Recover { .. } => {
                 return Err(Error::usage("A withdrawal names its recipient"));
             }
@@ -1298,7 +1310,10 @@ impl Runtime {
             .vault_held(config)?
             .ok_or_else(|| Error::usage("The wallet is not on the ledger yet"))?
             .state;
-        if self.check_state_of(config, held.created_slot)?.is_some() {
+        if self
+            .check_state_of(config, held.created_slot, false)?
+            .is_some()
+        {
             return Ok(None);
         }
         self.check_values_write_of(config, vault, held.created_slot, held.version)
@@ -1466,7 +1481,7 @@ impl Runtime {
         // creation that its write names: an update never pairs the version of a vault that its
         // owner closed with the creation of the vault that is there now.
         let created = held.created_slot;
-        let Some((live, _)) = self.check_state_of(config, created)? else {
+        let Some((live, _)) = self.check_state_of(config, created, true)? else {
             return Err(Error::usage(
                 "The wallet's creation is not complete: the owner has not written its values to the ledger yet",
             ));

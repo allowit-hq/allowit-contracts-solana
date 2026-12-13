@@ -12,7 +12,7 @@ export interface Account {
     data: Uint8Array;
 }
 /** The account at `at` in the finalized bank, or null when there is none. */
-export declare function account(network: string, at: string, send?: Send): Promise<Account | null>;
+export declare function account(network: string, at: string, send?: Send, maxEncodedBytes?: number, timeoutMs?: number): Promise<Account | null>;
 /** The deposit that keeps an account of `length` bytes, in lamports. */
 export declare function deposit(network: string, length: number, send?: Send): Promise<bigint>;
 /** A blockhash of the finalized bank. */

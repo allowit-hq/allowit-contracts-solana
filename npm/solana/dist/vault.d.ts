@@ -12,6 +12,13 @@ import { type CanonicalFunctionName } from '@allowit/core';
 import { type Message } from './message.js';
 import { type Send } from './rpc.js';
 export declare const ASSOCIATED_TOKEN_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+export declare const UPGRADEABLE_LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
+export declare const PROGRAM_LEN = 36;
+export declare const PROGRAM_DATA_HEAD = 45;
+export declare const MAX_CODE = 390000;
+export declare const programDataOf: (program: string) => string;
+/** Verify the immutable program account and the hash of its executable bytes. */
+export declare function programRefusal(network: string, program: string, codeHash: string, send?: Send): Promise<'missing' | 'mutable' | 'different' | null>;
 /** The vault program of new wallets on a network, or null when the rail serves none there. */
 export declare const vaultProgram: (network: string) => string | null;
 /** Every vault program that the rail serves on a network, the program of new wallets first. */
@@ -136,7 +143,8 @@ export type VaultStep =
 /**
  * Open the owner's token account when it is not open, move the balance there and close the vault. A wallet of a
  * program with vault operations first moves every share of each vault of `closeRecovers` to the owner's share
- * account, opening both share accounts at the owner's cost; the wallet's emptied share account returns its deposit.
+ * account. With conditional recovery, only a transfer of held shares opens an owner share account. The legacy
+ * instructions open both share accounts at the owner's cost. The wallet's emptied share account returns its deposit.
  * A Custom wallet of the shared rules program closes its check state right before the vault (`check`): its deposit
  * returns to the owner too. The shared program closes the check state only of a paused wallet, so the close of a
  * wallet that is not paused pauses it first (`pause`), at the version before the close's own.
@@ -144,6 +152,7 @@ export type VaultStep =
  | {
     kind: 'close';
     version: number;
+    conditionalRecovery?: true;
     check?: {
         program: string;
         created: bigint;
