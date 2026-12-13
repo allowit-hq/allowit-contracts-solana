@@ -197,8 +197,9 @@ the room of every key at that bound from the owner's first write on, since a pay
 check program keeps at most 8 state keys, and the rail writes a check state of at most 2,048 bytes. A value of
 more than 64 stored bytes has no room: the check program refuses the payment that would write it. So a policy
 whose own value grows past that bound stops its wallet's payments, a lasting key for good and a daily key until
-its window ends. The owner can still pause the wallet, withdraw from it and close it; no owner step resets the
-kept state.
+its window ends. The owner can pause and withdraw from the wallet. The check program accepts an explicit check
+state close while the vault is paused. Recreating that state starts with empty kept values, and resuming the vault
+advances its version.
 
 A program is not called in the slot of its deployment. So the creation of a Custom wallet is two or more
 transactions of the owner: the first deploys the check program and creates the vault with its first deposit, and
@@ -496,8 +497,8 @@ Limits, before Mainnet:
 - The loss bound reads the tokenized vault's own preview. The Devnet test vault prices a share at what its admin
   sets and does not hold reserves for every share, so a share that it values can still fail to redeem. A product
   vault needs a program whose preview a redeem honors, and a new deployment of this program that pins it.
-- An agent that reads no ledger itself takes the server's receipt after it checks it against the signed
-  transaction, as for a transfer: the receipt's credit is the server's word until the agent reads the ledger.
+- An agent needs its own RPC to confirm a deposit or redeem and report what the wallet received. A server receipt
+  can match the signed minimum without proving the transaction landed or showing the actual credit.
 - The vault program admits a deposit into any vault state of the pinned test vault program, while a close
   recovers the shares of the vaults that the rail lists (`networks::test_vault_states`). The rail prepares and
   signs a deposit only into a listed vault, so a wallet that only the rail serves holds no shares that its close

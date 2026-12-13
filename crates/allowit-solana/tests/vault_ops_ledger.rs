@@ -12,12 +12,15 @@ use allowit_core::{
         runtime::{Expense, ExpenseBound, FeeCeiling, OwnerPacket, Prepared, Signed, Tier, Usage},
     },
 };
+use allowit_solana::client::{Backend, Client, Record, Records, STATUS_PATH, Sent};
 use allowit_solana::networks::{TEST_VAULT_DEVNET, TEST_VAULT_STATE_DEVNET};
-use allowit_solana::packets::{self, ReceiptDoc, SignedDoc, VAULT_OP_BUDGET};
+use allowit_solana::packets::{self, OpKind, ReceiptDoc, SignedDoc, VAULT_OP_BUDGET, VaultOp};
 use allowit_solana::vault::{self, TOKENIZED_VAULT_PROGRAM, Tokenized, Vault, VaultState};
 use common::*;
+use serde_json::{Value, json};
 use sha2::Digest as _;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// A program that `scripts/build-sbf.sh` built, or the test vault program that its README builds.
 fn deployed(name: &str) -> PathBuf {
@@ -563,6 +566,111 @@ impl Ops {
 
 fn receipt_doc(receipt: &allowit_core::vendor::runtime::Receipt) -> ReceiptDoc {
     serde_json::from_str(receipt.0.document().get()).unwrap()
+}
+
+#[test]
+fn the_agent_reports_redeem_proceeds_only_from_its_own_ledger_read() {
+    struct StatusReply {
+        record: Value,
+        reply: Vec<u8>,
+    }
+    impl Backend for StatusReply {
+        fn origin(&self) -> &str {
+            "https://allowit.example"
+        }
+        fn post(&self, path: &str, _: &Value) -> Result<Sent> {
+            assert_eq!(path, STATUS_PATH);
+            Ok(Sent::Reply(200, self.reply.clone()))
+        }
+    }
+    impl Records for StatusReply {
+        fn load(&self, _: &str) -> Result<Option<Value>> {
+            Ok(Some(self.record.clone()))
+        }
+        fn save(&self, _: &str, _: &Value) -> Result<()> {
+            unreachable!("a status read does not change the request")
+        }
+    }
+
+    let f = simple(2 * TOKEN);
+    let i = f.installed();
+    let (deposit_step, _) = f.prepare(&i, 1, deposit(&f.tv, TOKEN, TOKEN)).unwrap();
+    assert_eq!(f.run(&f.sign(&i, &deposit_step)).0, Status::Confirmed);
+
+    let profile = serde_json::from_slice(&f.bundle()).unwrap();
+    let id = "redeem-1";
+    let request = allowit_solana::agent::operation(
+        &profile,
+        id,
+        &f.tv.state.to_string(),
+        TOKEN,
+        Some(VaultOp {
+            kind: OpKind::Redeem,
+            min_out: TOKEN,
+        }),
+    )
+    .unwrap();
+    let read = f
+        .runtime
+        .read_request(&i, &serde_json::to_vec(&request).unwrap())
+        .unwrap();
+    let prepared = f
+        .runtime
+        .prepare(
+            &i,
+            &read,
+            &terms_with(0),
+            Some(&Accounting::default()),
+            f.validity(),
+        )
+        .unwrap();
+    let signed = f.sign(&i, &prepared);
+    let (status, receipt) = f.run(&signed);
+    assert_eq!(status, Status::Confirmed);
+    let signed_doc: SignedDoc = serde_json::from_str(signed.0.document().get()).unwrap();
+    let agent_signature = f.runtime.sign(&i, &prepared, &f.agent, NOW).unwrap();
+    let backend = StatusReply {
+        record: serde_json::to_value(Record {
+            version: 1,
+            origin: "https://allowit.example".into(),
+            request_id: id.into(),
+            profile: profile.clone(),
+            request,
+            prepared: Some(signed_doc.prepared.clone()),
+            agent_signature: Some(bs58::encode(agent_signature.bytes).into_string()),
+        })
+        .unwrap(),
+        reply: serde_json::to_vec(&json!({
+            "prepared": prepared, "signedOperation": signed, "receipt": receipt,
+            "operation": {"status": status},
+        }))
+        .unwrap(),
+    };
+    // Even a well-formed receipt matching all the signed bytes is only a backend claim.
+    for (chain, status) in [
+        (None, Status::SubmissionUnknown),
+        (Some(&f.runtime), Status::Confirmed),
+    ] {
+        let client = Client {
+            backend: &backend,
+            records: &backend,
+            profile: &profile,
+            agent: &f.agent,
+            clock: &|| Ok(NOW),
+            chain,
+            sleep: &|_| {},
+        };
+        let outcome = client.status(id, Duration::ZERO).unwrap();
+        assert_eq!(outcome.status, status);
+        if chain.is_some() {
+            assert_eq!(
+                outcome.document["settlement"]["amount"]["units"],
+                TOKEN.to_string()
+            );
+        } else {
+            assert!(outcome.document.get("settlement").is_none());
+        }
+    }
 }
 
 #[test]
