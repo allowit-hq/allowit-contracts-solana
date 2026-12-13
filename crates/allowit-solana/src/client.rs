@@ -35,7 +35,7 @@ use allowit_core::{
         error::{Error, Result},
         execution::{EXPLORER_KEY, Outcome, Quantity, Settlement},
         input::asset::AssetDisplay,
-        paid_service::PaidService,
+        paid_service::{PaidService, SettledBy},
         plugin::LinkKind,
         request_proof,
         runtime::{PacketProvider as _, Signer, Status},
@@ -633,13 +633,16 @@ impl Client<'_> {
     ) -> Result<Outcome> {
         self.check()?;
         let retained = self.retained_purchase(request_id, context)?;
-        let exact =
-            if retained.is_none() && self.profile.config.route == crate::config::Route::Native {
-                crate::x402::exact_offer(context)?
-            } else {
-                None
-            };
-        let offer_expires_at = if let Some(offer) = &exact {
+        let offer = if retained.is_some() {
+            None
+        } else if context.settled_by == SettledBy::Payer {
+            crate::x402::settled_offer(context)?
+        } else if self.profile.config.route == crate::config::Route::Native {
+            crate::x402::exact_offer(context)?
+        } else {
+            None
+        };
+        let offer_expires_at = if let Some(offer) = &offer {
             if offer_expires_at.is_some() && offer_expires_at != offer.expires_at {
                 return Err(Error::usage(
                     "The payment names another deadline than the seller's offer.",
@@ -663,19 +666,21 @@ impl Client<'_> {
             agent::purchase_with_guard(self.profile, request_id, context, facilitator, guard)?;
         let server_context = match retained {
             Some(record) => record.server_paid_service,
-            None => exact
+            None => offer
                 .as_ref()
                 .map(|offer| {
-                    let (fee_payer, memo, settle_within) =
-                        crate::x402::facilitated(offer, request_id)?;
-                    if request.facilitator().is_none_or(|named| {
-                        named.fee_payer != fee_payer.to_string()
-                            || named.memo != memo
-                            || named.settle_within != settle_within
-                    }) {
-                        return Err(Error::usage(
-                            "The payment names different settlement terms than the seller's offer.",
-                        ));
+                    if context.settled_by == SettledBy::Seller {
+                        let (fee_payer, memo, settle_within) =
+                            crate::x402::facilitated(offer, request_id)?;
+                        if request.facilitator().is_none_or(|named| {
+                            named.fee_payer != fee_payer.to_string()
+                                || named.memo != memo
+                                || named.settle_within != settle_within
+                        }) {
+                            return Err(Error::usage(
+                                "The payment names different settlement terms than the seller's offer.",
+                            ));
+                        }
                     }
                     crate::x402::server_context(offer)
                 })

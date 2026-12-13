@@ -5,7 +5,7 @@
 //! authorization, which its facilitator signs as fee payer and sends. The server is the rail's
 //! own runtime over LiteSVM behind the two backend routes.
 mod common;
-use common::paid::{Kept, RESOURCE, Seller, Server, hand_over, open_account};
+use common::paid::{Kept, OFFER_EXPIRY, RESOURCE, Seller, Server, hand_over, open_account};
 use common::*;
 
 use allowit_core::vendor::{
@@ -77,6 +77,7 @@ impl World {
             units: PRICE,
             challenge_id: id,
             issued_at: NOW,
+            expires_at: OFFER_EXPIRY,
             facilitator: exact.then(|| address(&self.facilitator)),
             settled,
             timeout: 600,
@@ -160,7 +161,7 @@ fn a_native_wallet_pays_a_seller_that_takes_a_settled_transfer_and_presents_the_
     assert_eq!(challenge.settle_within, None);
     assert_eq!(challenge.pay_to, w.seller.to_string());
     assert_eq!(challenge.amount.units, PRICE.to_string());
-    assert_eq!(challenge.id.as_deref(), Some(seller.challenge_id));
+    assert!(challenge.id.as_deref().unwrap().starts_with("settled:"));
     assert_eq!(challenge.resource, RESOURCE);
     let context = challenge.context();
 
@@ -181,7 +182,7 @@ fn a_native_wallet_pays_a_seller_that_takes_a_settled_transfer_and_presents_the_
     // the server's key paid the fee and sent the payment.
     let calls = server.calls.borrow().clone();
     assert_eq!(server.phases(), ["prepare", "submit"]);
-    assert_eq!(calls[0]["paidService"], json!(context));
+    assert_eq!(calls[0]["paidService"]["challengeId"], seller.challenge_id);
     assert_eq!(calls[0]["request"]["recipient"], w.seller.to_string());
     assert_eq!(
         calls[0]["request"]["purchase"],
@@ -658,21 +659,6 @@ fn a_seller_that_allows_less_than_one_blockhash_gets_no_authorization() {
         refused.message
     );
     assert!(server.phases().is_empty(), "nothing was prepared");
-    // A server that reports a blockhash with no block left changes nothing: its report is no
-    // bound, and 74 seconds are refused as well, before the server hears of the payment.
-    server.reports_last_valid.set(Some(1_000));
-    let seller = Seller {
-        timeout: 74,
-        ..w.seller("quickfx.1.1800000000.0a0b0d", true, false)
-    };
-    let refused = seller.challenge().unwrap_err();
-    assert!(
-        refused.message.contains("at least 75 seconds"),
-        "{}",
-        refused.message
-    );
-    assert!(server.phases().is_empty(), "nothing was prepared");
-    server.reports_last_valid.set(None);
     // 75 seconds admit the whole life of a blockhash.
     let seller = Seller {
         timeout: 75,
@@ -720,6 +706,42 @@ fn a_seller_that_allows_less_than_one_blockhash_gets_no_authorization() {
     let authorization = &outcome.document["paymentAuthorization"];
     assert_eq!(authorization["lastValidBlockHeight"], 1_150);
     assert_eq!(authorization["blockHeight"], 1_002);
+}
+
+#[test]
+fn agent_refuses_a_prepared_exact_payment_below_seventy_five_seconds() {
+    let w = world();
+    let server = w.server();
+    let request = "call-0003";
+    authorize(&w, &server, "quickfx.1.1800000000.0a0b0d", request, false);
+    let mut doc: allowit_solana::packets::PreparedDoc =
+        serde_json::from_value(serde_json::to_value(&server.prepared.borrow()[request]).unwrap())
+            .unwrap();
+    doc.observed_height = 1_000;
+    doc.last_valid_block_height = 1_000;
+    // First verify that the prepared message works with both reported heights equal.
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    allowit_solana::agent::check_prepared(&w.profile, &doc.request, &bytes, NOW).unwrap();
+
+    // The timeout is a term of the authorization and does not change the signed instructions.
+    // Exercise the agent signing entry point directly so the seller parser cannot refuse first.
+    doc.request
+        .purchase
+        .as_mut()
+        .unwrap()
+        .settled_by
+        .as_mut()
+        .unwrap()
+        .settle_within = 74;
+    doc.request_hash = allowit_solana::packets::request_hash(&doc.request).unwrap();
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let refused =
+        allowit_solana::agent::sign(&w.profile, &doc.request, &bytes, &w.f.agent, NOW).unwrap_err();
+    assert!(
+        refused.message.contains("75 seconds"),
+        "{}",
+        refused.message
+    );
 }
 
 #[test]
@@ -973,7 +995,10 @@ fn an_expired_native_offer_is_refused_even_when_the_server_reports_no_blocks_lef
     let server = w.server();
     // The offer deadline is checked against the agent's time, regardless of the block height.
     server.reports_height.set(Some(1_150));
-    let seller = w.seller("northwind.0.1800000000.3a3a3a", false, true);
+    let seller = Seller {
+        expires_at: NOW,
+        ..w.seller("northwind.0.1800000000.3a3a3a", false, true)
+    };
     let refused = w
         .client(&server, false)
         .pay_seller(
@@ -1604,8 +1629,39 @@ fn history_rpc(
     .unwrap()
 }
 
+fn prepared_blockhash(prepared: &allowit_core::vendor::runtime::Prepared) -> String {
+    let doc = serde_json::to_value(prepared).unwrap();
+    let message = STANDARD.decode(doc["message"].as_str().unwrap()).unwrap();
+    wincode::deserialize::<Message>(&message)
+        .unwrap()
+        .recent_blockhash
+        .to_string()
+}
+
+fn history_block(
+    height: u64,
+    issued_hash: &str,
+    transactions: serde_json::Value,
+) -> serde_json::Value {
+    let blockhash = |height| {
+        if height == 1_000 {
+            return issued_hash.to_owned();
+        }
+        let mut bytes = [8; 32];
+        bytes[..8].copy_from_slice(&u64::to_le_bytes(height));
+        solana_hash::Hash::new_from_array(bytes).to_string()
+    };
+    json!({
+        "blockHeight": height,
+        "blockhash": blockhash(height),
+        "parentSlot": height - 1,
+        "previousBlockhash": blockhash(height - 1),
+        "transactions": transactions,
+    })
+}
+
 #[test]
-fn pruned_history_cannot_prove_lapse() {
+fn retention_from_another_replica_cannot_prove_lapse() {
     let w = world();
     let server = w.server();
     let (seller, challenge, outcome, signed) = authorize(
@@ -1621,11 +1677,18 @@ fn pruned_history_cannot_prove_lapse() {
         &w.facilitator,
         &x402::proof(&challenge, &outcome.document).unwrap(),
     );
-    let rpc = history_rpc(|method, _| match method {
+    let prepared = server.prepared.borrow();
+    let hash = prepared_blockhash(&prepared["call-1601"]);
+    let rpc = history_rpc(move |method, params| match method {
         "isBlockhashValid" => Ok(json!({"context":{"slot":1200},"value":false})),
         "getEpochInfo" => Ok(json!({"absoluteSlot":1200,"blockHeight":1200})),
         "getSignaturesForAddress" => Ok(json!([])),
-        "minimumLedgerSlot" => Ok(json!(1151)),
+        "minimumLedgerSlot" => Ok(json!(900)),
+        "getBlocksWithLimit" => Ok(json!([1000])),
+        "getBlock" if params[0] == 1000 => Ok(history_block(1000, &hash, json!([]))),
+        "getBlock" if params[0].as_u64().is_some_and(|slot| slot > 1150) => {
+            Ok(history_block(params[0].as_u64().unwrap(), &hash, json!([])))
+        }
         "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
         _ => Err(Error::uncertain("the issuing block was pruned")),
     });
@@ -1636,6 +1699,32 @@ fn pruned_history_cannot_prove_lapse() {
     let read = rpc.read_authorization(&signed, known, true).unwrap();
     assert!(read.receipt.is_none());
     assert!(!read.lapsed);
+}
+
+#[test]
+fn agent_proves_lapse_despite_wrong_server_height() {
+    let w = world();
+    let server = w.server();
+    server.reports_last_valid.set(Some(1_000));
+    let request = "call-1605";
+    authorize(&w, &server, "quickfx.1.1800000000.36ab46", request, true);
+    let prepared = server.prepared.borrow()[request].clone();
+    let hash = prepared_blockhash(&prepared);
+    let rpc = history_rpc(move |method, params| match method {
+        "isBlockhashValid" => Ok(json!({"context":{"slot":1151},"value":false})),
+        "getEpochInfo" => Ok(json!({"absoluteSlot":1151,"blockHeight":1151})),
+        "getSignaturesForAddress" => Ok(json!([])),
+        "minimumLedgerSlot" => Ok(json!(900)),
+        "getBlock" => Ok(history_block(params[0].as_u64().unwrap(), &hash, json!([]))),
+        "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
+        _ => Err(Error::uncertain("RPC does not have that block")),
+    });
+    server.claims_lapse.set(true);
+    let mut client = w.client(&server, false);
+    client.chain = Some(&rpc);
+    let read = client.status(request, Duration::ZERO).unwrap();
+    assert_eq!(read.status, Status::Failed);
+    assert_eq!(read.document["lapsed"], true);
 }
 
 #[test]
@@ -1708,6 +1797,8 @@ fn an_unrelated_v1_credit_does_not_prevent_lapse() {
     let server = w.server();
     let request = "call-1603";
     authorize(&w, &server, "quickfx.1.1800000000.38ab45", request, true);
+    let hash = prepared_blockhash(&server.prepared.borrow()[request]);
+    let account = w.f.wallet.token_account().to_string();
     let signature = bs58::encode([38; 64]).into_string();
     let mut wire = vec![0; 2_000];
     wire[0] = 0x81;
@@ -1717,7 +1808,18 @@ fn an_unrelated_v1_credit_does_not_prevent_lapse() {
         "isBlockhashValid" => Ok(json!({"context":{"slot":1200},"value":false})),
         "getEpochInfo" => Ok(json!({"absoluteSlot":1200,"blockHeight":1200})),
         "getSignaturesForAddress" => Ok(json!([{"signature": signature,"slot":1100}])),
-        "minimumLedgerSlot" => Ok(json!(0)),
+        "getBlock" => {
+            let height = params[0].as_u64().unwrap();
+            let transactions = if height == 1100 {
+                json!([{"transaction": {
+                    "accountKeys": [{"pubkey": account}],
+                    "signatures": [signature],
+                }}])
+            } else {
+                json!([])
+            };
+            Ok(history_block(height, &hash, transactions))
+        }
         "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
         "getTransaction" if params[1]["maxSupportedTransactionVersion"] == 1 => {
             assert_eq!(params[0], signature);
@@ -1775,4 +1877,39 @@ fn the_settled_proof_fixture_rejects_a_transfer_older_than_the_challenge() {
             .block_time = block_time;
         assert_eq!(seller.takes_settled(&w.f.chain, &proof).is_ok(), accepted);
     }
+}
+
+#[test]
+fn settled_proof_uses_the_owner_at_finalization() {
+    let w = world();
+    let server = w.server();
+    let seller = w.seller("northwind.0.1800000000.39ab46", false, true);
+    let other_owner = address(&signer(42));
+    let other_account = open_account(&w.f.chain, &other_owner);
+    let other = Seller {
+        pay_to: other_owner,
+        ..seller
+    };
+    let challenge = other.challenge().unwrap();
+    let outcome = w
+        .client(&server, false)
+        .pay_seller(
+            "call-1606",
+            &challenge.context(),
+            None,
+            challenge.expires_at,
+            Duration::ZERO,
+        )
+        .unwrap();
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    assert_eq!(w.f.balance(&other_account), PRICE);
+    other.takes_settled(&w.f.chain, &proof).unwrap();
+
+    // The later owner of the credited account was not credited by the transaction.
+    hand_over(&w.f.chain, &other_account, &w.seller);
+    assert_eq!(
+        seller.takes_settled(&w.f.chain, &proof).unwrap_err(),
+        "credited 0 of 20000"
+    );
+    other.takes_settled(&w.f.chain, &proof).unwrap();
 }

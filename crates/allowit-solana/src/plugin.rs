@@ -916,7 +916,7 @@ impl ExecutionProvider for Execution {
             // A repeat of a request goes on with what the journal retains for this purchase:
             // its facilitator and the end of its offer, whatever offer this process read since.
             // A new request takes both from the challenge that this process read, and is
-            // refused without it: the context names neither.
+            // refused without it: the context identifies the offer without carrying its terms.
             let (facilitator, expires_at) = match client.retained_purchase(id, context)? {
                 Some(record) => (
                     record.request.facilitator().cloned(),

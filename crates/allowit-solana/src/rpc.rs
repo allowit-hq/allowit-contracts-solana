@@ -124,52 +124,71 @@ impl Rpc {
         Ok(self.call("getBlockTime", json!([slot]))?.as_u64())
     }
 
-    /// Find the finalized block at `height` and verify its hash before using its slot.
-    /// A block's height is at most its slot. Each skipped slot increases that difference.
-    fn blockhash_slot(&self, hash: Hash, height: u64, bank: (u64, u64)) -> Result<Option<u64>> {
-        let (slot, bank_height) = bank;
-        let Some(skipped) = slot.checked_sub(bank_height) else {
-            return Ok(None);
-        };
-        if height > bank_height {
-            return Ok(None);
-        }
-        let mut probe = height + skipped;
-        for _ in 0..HISTORY_BLOCK_PROBES {
-            let slots = self.call(
-                "getBlocksWithLimit",
-                json!([probe, 1, {"commitment":"finalized","minContextSlot":slot}]),
-            )?;
-            let Some(at) = slots[0].as_u64().filter(|at| (probe..=slot).contains(at)) else {
-                return Ok(None);
-            };
-            let block = self.call(
-                "getBlock",
-                json!([at, {"commitment":"finalized","transactionDetails":"none",
-                    "rewards":false,"maxSupportedTransactionVersion":1}]),
-            )?;
-            let Some(found) = block["blockHeight"].as_u64() else {
-                return Ok(None);
-            };
-            match found.cmp(&height) {
-                std::cmp::Ordering::Equal => {
-                    return Ok(
-                        (block["blockhash"].as_str() == Some(&hash.to_string())).then_some(at)
-                    );
+    /// Read finalized blocks by parent slot and hash. Each reply must carry the accounts
+    /// of all its transactions. An address index or a separate retention reply cannot
+    /// establish that every block was covered.
+    fn authorization_history(
+        &self,
+        address: &Address,
+        hash: Hash,
+        mut history: History,
+    ) -> History {
+        let bad = || malformed("getBlock");
+        let bank_height = history.height;
+        let (mut slot, mut height) = (history.slot, bank_height);
+        let mut expected_hash = None;
+        let address = address.to_string();
+        let hash = hash.to_string();
+        let scan = (|| -> Result<bool> {
+            for _ in 0..HISTORY_BLOCKS {
+                let block = self.call(
+                    "getBlock",
+                    json!([slot, {"commitment":"finalized","transactionDetails":"accounts",
+                        "rewards":false,"maxSupportedTransactionVersion":1}]),
+                )?;
+                let blockhash = block["blockhash"].as_str().ok_or_else(bad)?;
+                if block["blockHeight"].as_u64() != Some(height)
+                    || expected_hash
+                        .as_deref()
+                        .is_some_and(|expected| expected != blockhash)
+                {
+                    return Ok(false);
                 }
-                std::cmp::Ordering::Less => return Ok(None),
-                std::cmp::Ordering::Greater => {
-                    // Use the nearer block to tighten the upper bound. The slots before
-                    // `at` but at or after `probe` were skipped.
-                    let upper = at.saturating_sub(found - height);
-                    if probe <= height || upper < height {
-                        return Ok(None);
+                for row in block["transactions"].as_array().ok_or_else(bad)? {
+                    let transaction = &row["transaction"];
+                    let keys = transaction["accountKeys"].as_array().ok_or_else(bad)?;
+                    let mut names_address = false;
+                    for key in keys {
+                        names_address |= key["pubkey"].as_str().ok_or_else(bad)? == address;
                     }
-                    probe = upper.min(probe - 1);
+                    if names_address {
+                        if history.signatures.len() == HISTORY_PAGE * HISTORY_PAGES {
+                            return Ok(false);
+                        }
+                        let signature = transaction["signatures"][0]
+                            .as_str()
+                            .and_then(decode_signature)
+                            .ok_or_else(bad)?;
+                        history.signatures.push(signature);
+                    }
                 }
+                if blockhash == hash {
+                    return Ok(bank_height - height > BLOCKHASH_LIFE_BLOCKS);
+                }
+                let (Some(parent), Some(parent_hash), Some(parent_height)) = (
+                    block["parentSlot"].as_u64().filter(|&parent| parent < slot),
+                    block["previousBlockhash"].as_str(),
+                    height.checked_sub(1),
+                ) else {
+                    return Ok(false);
+                };
+                (slot, height) = (parent, parent_height);
+                expected_hash = Some(parent_hash.to_owned());
             }
-        }
-        Ok(None)
+            Ok(false)
+        })();
+        history.complete = scan.unwrap_or(false);
+        history
     }
 }
 
@@ -547,8 +566,7 @@ impl Chain for Rpc {
     /// Pages of `getSignaturesForAddress`, newest first, from a node that has finalized the slot
     /// of the bank read just before, which is at `min_slot` or past it. That bank is the one
     /// that the history states. The scan ends at the first row older than `start`, or at a
-    /// short page. For a blockhash, this establishes completeness only if the endpoint
-    /// retained the ledger back to the issuing slot. A failed continuation or a page limit
+    /// short page. This finds candidate transactions. A failed continuation or a page limit
     /// leaves the history incomplete and preserves the signatures already read.
     ///
     /// A page after the first may come from another node, which may order the rows of one slot
@@ -580,17 +598,15 @@ impl Chain for Rpc {
             slot,
             height,
         };
+        let since = match start {
+            HistoryStart::Time(since) => since,
+            HistoryStart::Blockhash(hash) => {
+                return Ok(self.authorization_history(address, hash, history(Vec::new(), false)));
+            }
+        };
         let mut found: Vec<[u8; 64]> = Vec::new();
         let mut listed = std::collections::HashSet::new();
         let mut before: Option<(String, u64)> = None;
-        let floor = std::cell::OnceCell::new();
-        let issuing_slot = |hash, issued_at| {
-            *floor.get_or_init(|| {
-                self.blockhash_slot(hash, issued_at, (slot, height))
-                    .ok()
-                    .flatten()
-            })
-        };
         let scanned = (|| -> Result<bool> {
             for _ in 0..HISTORY_PAGES {
                 let mut config =
@@ -617,27 +633,10 @@ impl Chain for Rpc {
                         return Err(bad());
                     }
                     newest = at;
-                    let older = match start {
-                        HistoryStart::Time(since) => {
-                            row["blockTime"].as_u64().is_some_and(|time| time < since)
-                        }
-                        HistoryStart::Blockhash {
-                            hash,
-                            height: issued_at,
-                        } => {
-                            // Rows at or above this slot cannot predate the issuing block.
-                            at < issued_at.saturating_add(slot.saturating_sub(height))
-                                && issuing_slot(hash, issued_at).is_some_and(|floor| at < floor)
-                        }
-                    };
-                    if older {
+                    if row["blockTime"].as_u64().is_some_and(|time| time < since) {
                         return Ok(true);
                     }
-                    let signature: [u8; 64] = Some(text)
-                        .filter(|text| text.len() <= 88)
-                        .and_then(|text| bs58::decode(text).into_vec().ok())
-                        .and_then(|bytes| bytes.try_into().ok())
-                        .ok_or_else(bad)?;
+                    let signature = decode_signature(text).ok_or_else(bad)?;
                     if listed.insert(signature) {
                         found.push(signature);
                     }
@@ -656,19 +655,7 @@ impl Chain for Rpc {
         })();
         let complete = match scanned {
             Err(error) if before.is_none() => return Err(error),
-            Ok(true) => match start {
-                HistoryStart::Time(_) => true,
-                HistoryStart::Blockhash { hash, height } => self
-                    .call("minimumLedgerSlot", json!([]))
-                    .ok()
-                    .and_then(|retained| retained.as_u64())
-                    .is_some_and(|retained| {
-                        // A zero floor retains the whole ledger. Otherwise confirm the issuing
-                        // slot by hash. The retention boundary itself may be a partial slot.
-                        retained == 0
-                            || issuing_slot(hash, height).is_some_and(|issued| retained < issued)
-                    }),
-            },
+            Ok(true) => true,
             _ => false,
         };
         Ok(history(found, complete))
@@ -700,8 +687,15 @@ impl Chain for Rpc {
 /// The rows of one page of an address's history, and the most pages that one read takes.
 const HISTORY_PAGE: usize = 1_000;
 const HISTORY_PAGES: usize = 4;
-/// The most finalized blocks one scan uses to locate the verified issuing block.
-const HISTORY_BLOCK_PROBES: usize = 32;
+/// Bound the RPC work of one authorization history proof.
+const HISTORY_BLOCKS: usize = 512;
+fn decode_signature(text: &str) -> Option<[u8; 64]> {
+    if text.len() > 88 {
+        return None;
+    }
+    bs58::decode(text).into_vec().ok()?.try_into().ok()
+}
+
 /// The most blocks that one proof of absence reads to find a row's block height.
 const FLOOR_BLOCKS: usize = 8;
 
@@ -1223,41 +1217,53 @@ mod tests {
     }
 
     #[test]
-    fn authorization_history_uses_the_verified_issuing_slot_and_ignores_block_time() {
+    fn authorization_history_requires_the_issuing_hash_and_linked_blocks() {
         let address = Address::new_from_array([42; 32]);
-        let hash = Hash::new_from_array([51; 32]);
-        let row = |byte, slot| json!({"signature":bs58::encode([byte; 64]).into_string(),"slot":slot,"blockTime":1});
-        for authentic in [true, false] {
-            let reported = if authentic { hash } else { Hash::default() };
-            let (ledger, node) = rpc(vec![
-                (
-                    "getEpochInfo",
-                    json!({"absoluteSlot":330,"blockHeight":300}),
-                ),
-                (
-                    "getSignaturesForAddress",
-                    json!([row(1, 210), row(2, 199), row(3, 198)]),
-                ),
-                ("getBlocksWithLimit", json!([200])),
-                (
-                    "getBlock",
-                    json!({"blockHeight":170,"blockhash":reported.to_string()}),
-                ),
-                ("minimumLedgerSlot", json!(190)),
-            ]);
-            let read = ledger
-                .history(&address, HistoryStart::Blockhash { hash, height: 170 }, 330)
-                .unwrap();
-            let asked = node.asked.lock().unwrap();
-            assert_eq!(asked[2].1[0], 200);
-            assert_eq!(asked[2].1[2]["minContextSlot"], 330);
-            assert_eq!(asked[3].1[0], 200);
-            assert_eq!(read.complete, authentic);
-            if authentic {
-                assert_eq!(read.signatures, [[1; 64]]);
-            } else {
-                assert_eq!(read.signatures, [[1; 64], [2; 64], [3; 64]]);
+        let hash_at = |height| Hash::new_from_array([height; 32]).to_string();
+        struct Blocks<F>(F);
+        impl<F: Fn(u64) -> Value + Send + Sync> Transport for Blocks<F> {
+            fn call(&self, method: &str, params: Value) -> Result<Value> {
+                match method {
+                    "getEpochInfo" => Ok(json!({"absoluteSlot":352,"blockHeight":202})),
+                    "getBlock" => Ok(self.0(params[0].as_u64().unwrap())),
+                    _ => panic!("unexpected RPC call {method}"),
+                }
             }
+        }
+        for (broken_link, authentic_hash, complete) in [
+            (false, true, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let ledger = Rpc(Arc::new(Blocks(move |slot| {
+                // There are skipped slots between consecutive blocks.
+                let height = u8::try_from(slot - if slot < 200 { 149 } else { 150 }).unwrap();
+                if height == 0 {
+                    return Value::Null;
+                }
+                let transactions = if height == 80 {
+                    json!([{"transaction": {
+                        "accountKeys": [{"pubkey": address.to_string()}],
+                        "signatures": [bs58::encode([1; 64]).into_string()],
+                    }}])
+                } else {
+                    json!([])
+                };
+                json!({
+                    "blockHeight": height,
+                    "blockhash": hash_at(height),
+                    "parentSlot": if height == 50 { 198 } else { slot - 1 },
+                    "previousBlockhash": hash_at(if broken_link && height == 80 { 1 } else { height - 1 }),
+                    "transactions": transactions,
+                    "blockTime": 1,
+                })
+            })));
+            let hash = Hash::new_from_array([if authentic_hash { 51 } else { 0 }; 32]);
+            let read = ledger
+                .history(&address, HistoryStart::Blockhash(hash), 352)
+                .unwrap();
+            assert_eq!(read.complete, complete);
+            assert_eq!(read.signatures, [[1; 64]]);
         }
     }
 

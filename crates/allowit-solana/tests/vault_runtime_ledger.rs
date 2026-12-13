@@ -336,6 +336,7 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
         genesis: DEVNET_GENESIS.into(),
         submissions: 0,
         finalized: BTreeMap::new(),
+        token_balances: BTreeMap::new(),
         named: BTreeMap::new(),
         programs,
         heights: BTreeMap::new(),
@@ -4684,7 +4685,7 @@ fn the_shared_rules_program_runs_the_plans_assertion_on_chain() {
 #[test]
 fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
     use allowit_core::vendor::paid_service::SettledBy;
-    use common::paid::{Kept as Journal, Seller, Server};
+    use common::paid::{Kept as Journal, OFFER_EXPIRY, Seller, Server};
     use std::time::Duration;
     const PRICE: u64 = 20_000;
     for tier in [Tier::Simple, Tier::Standard] {
@@ -4707,6 +4708,7 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
             units: PRICE,
             challenge_id: "northwind.0.1800000000.a1b2c3",
             issued_at: NOW,
+            expires_at: OFFER_EXPIRY,
             facilitator: Some(address(&signer(40))),
             settled: true,
             timeout: 600,
@@ -4726,7 +4728,7 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
         assert_eq!(server.phases(), ["prepare", "submit"]);
         assert_eq!(calls[0]["request"]["recipient"], f.payee_owner.to_string());
         assert!(calls[0]["request"].get("purchase").is_none());
-        assert_eq!(calls[0]["paidService"], serde_json::json!(context));
+        assert_eq!(calls[0]["paidService"]["challengeId"], seller.challenge_id);
         assert_eq!(outcome.document["paidService"], serde_json::json!(context));
         assert_eq!(
             outcome.document["settlement"]["amount"]["units"],
@@ -4781,13 +4783,37 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
         // The vault program refuses the payment at its expiry, 60 seconds after its
         // preparation by the ledger's clock. An offer that ends in 70 seconds is paid, though
         // the payment's blockhash could outlive it; one that ends before the expiry is not.
+        let late_offer = Seller {
+            expires_at: NOW + 70,
+            ..seller
+        }
+        .challenge()
+        .unwrap();
         let late = client
-            .pay_seller("call-0003", &context, None, Some(NOW + 70), Duration::ZERO)
+            .pay_seller(
+                "call-0003",
+                &late_offer.context(),
+                None,
+                None,
+                Duration::ZERO,
+            )
             .unwrap();
         assert_eq!(late.status, Status::Confirmed, "{tier:?}");
         assert_eq!(f.balance(&f.payee), 2 * PRICE);
+        let early_offer = Seller {
+            expires_at: NOW + 59,
+            ..seller
+        }
+        .challenge()
+        .unwrap();
         let refused = client
-            .pay_seller("call-0004", &context, None, Some(NOW + 59), Duration::ZERO)
+            .pay_seller(
+                "call-0004",
+                &early_offer.context(),
+                None,
+                None,
+                Duration::ZERO,
+            )
             .err()
             .unwrap();
         assert!(

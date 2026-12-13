@@ -59,14 +59,25 @@ impl Journal for Book {
 }
 
 pub fn amount_of(svm: &LiteSVM, at: &Address) -> Option<(Address, u64)> {
+    token_balance(svm, at).map(|balance| (balance.mint, balance.units))
+}
+
+pub struct TokenAccountBalance {
+    pub mint: Address,
+    pub owner: Address,
+    pub units: u64,
+}
+
+fn token_balance(svm: &LiteSVM, at: &Address) -> Option<TokenAccountBalance> {
     let account = svm.get_account(at)?;
     if account.owner != TOKEN_PROGRAM || account.data.len() != TOKEN_ACCOUNT_LEN as usize {
         return None;
     }
-    Some((
-        Address::new_from_array(account.data[0..32].try_into().unwrap()),
-        u64::from_le_bytes(account.data[64..72].try_into().unwrap()),
-    ))
+    Some(TokenAccountBalance {
+        mint: Address::new_from_array(account.data[0..32].try_into().unwrap()),
+        owner: Address::new_from_array(account.data[32..64].try_into().unwrap()),
+        units: u64::from_le_bytes(account.data[64..72].try_into().unwrap()),
+    })
 }
 
 pub struct State {
@@ -80,6 +91,7 @@ pub struct State {
     pub genesis: String,
     pub submissions: usize,
     pub finalized: BTreeMap<[u8; 64], Finalized>,
+    pub token_balances: BTreeMap<[u8; 64], [Vec<Option<TokenAccountBalance>>; 2]>,
     /// Each account's finalized transactions, in the order the ledger took them.
     pub named: BTreeMap<Address, Vec<[u8; 64]>>,
     /// What a test states of a program in place of the ledger's own accounts: the program,
@@ -184,7 +196,10 @@ impl Ledger for Svm {
             clock.unix_timestamp = i64::try_from(state.clock).unwrap();
             state.svm.set_sysvar(&clock);
         }
-        let before: Vec<_> = keys.iter().map(|key| amount_of(&state.svm, key)).collect();
+        let before: Vec<_> = keys
+            .iter()
+            .map(|key| token_balance(&state.svm, key))
+            .collect();
         let result = state.svm.send_transaction(tx);
         if state.svm.get_transaction(&Signature::from(id)).is_none() {
             return Err(Error::usage("refused"));
@@ -193,16 +208,20 @@ impl Ledger for Svm {
             Ok(meta) => (false, meta.fee),
             Err(failure) => (true, failure.meta.fee),
         };
-        let balances = keys
+        let after: Vec<_> = keys
+            .iter()
+            .map(|key| token_balance(&state.svm, key))
+            .collect();
+        let balances = after
             .iter()
             .enumerate()
-            .filter_map(|(index, key)| {
-                let (mint, after) = amount_of(&state.svm, key)?;
+            .filter_map(|(index, balance)| {
+                let balance = balance.as_ref()?;
                 Some(TokenBalance {
                     index,
-                    mint,
-                    before: before[index].map_or(0, |(_, amount)| amount),
-                    after,
+                    mint: balance.mint,
+                    before: before[index].as_ref().map_or(0, |balance| balance.units),
+                    after: balance.units,
                 })
             })
             .collect();
@@ -211,6 +230,7 @@ impl Ledger for Svm {
         }
         let height = state.height;
         state.heights.insert(id, height);
+        state.token_balances.insert(id, [before, after]);
         let block_time = state.clock + 5;
         state.finalized.insert(
             id,
@@ -355,10 +375,10 @@ impl Chain for Svm {
                             .get(id)
                             .and_then(|finalized| finalized.block_time)
                             .is_none_or(|time| time >= since),
-                        HistoryStart::Blockhash { hash, height } => {
+                        HistoryStart::Blockhash(hash) => {
                             state.issued.get(&hash.to_bytes()).is_none_or(|last| {
-                                *last != height + owner::BLOCKHASH_LIFE_BLOCKS
-                                    || state.heights[id] >= height
+                                state.heights[id]
+                                    >= last.saturating_sub(owner::BLOCKHASH_LIFE_BLOCKS)
                             })
                         }
                     })
@@ -367,7 +387,14 @@ impl Chain for Svm {
             .unwrap_or_default();
         let complete = state
             .history_bound
-            .is_none_or(|bound| signatures.len() <= bound);
+            .is_none_or(|bound| signatures.len() <= bound)
+            && match start {
+                HistoryStart::Time(_) => true,
+                HistoryStart::Blockhash(hash) => state
+                    .issued
+                    .get(&hash.to_bytes())
+                    .is_some_and(|last| state.height > *last),
+            };
         signatures.truncate(state.history_bound.unwrap_or(usize::MAX));
         Ok(allowit_solana::runtime::History {
             signatures,
@@ -464,6 +491,7 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
         genesis: DEVNET_GENESIS.into(),
         submissions: 0,
         finalized: BTreeMap::new(),
+        token_balances: BTreeMap::new(),
         named: BTreeMap::new(),
         programs: BTreeMap::new(),
         heights: BTreeMap::new(),

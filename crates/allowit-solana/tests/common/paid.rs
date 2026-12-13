@@ -36,6 +36,7 @@ pub struct Seller {
     pub challenge_id: &'static str,
     /// The seller's Unix time when it issued this challenge.
     pub issued_at: u64,
+    pub expires_at: u64,
     /// The key of the seller's facilitator, when the seller offers x402 `exact`.
     pub facilitator: Option<Address>,
     /// Whether the seller also takes the proof of a settled transfer.
@@ -53,7 +54,7 @@ impl Seller {
             "maxTimeoutSeconds": self.timeout,
             "extra": {
                 "feePayer": self.facilitator.map(|key| key.to_string()),
-                "challengeId": self.challenge_id, "expiresAt": OFFER_EXPIRY,
+                "challengeId": self.challenge_id, "expiresAt": self.expires_at,
             },
         })
     }
@@ -85,7 +86,7 @@ impl Seller {
                         "maxTimeoutSeconds": self.timeout,
                         "extra": {
                             "proof": "settled-transaction", "challengeId": self.challenge_id,
-                            "expiresAt": OFFER_EXPIRY,
+                            "expiresAt": self.expires_at,
                         },
                     }],
                 })),
@@ -145,20 +146,17 @@ impl Seller {
         if block_time < self.issued_at.saturating_sub(5) {
             return Err("transaction is older than the challenge".into());
         }
-        let tx: Transaction = wincode::deserialize(&finalized.wire).unwrap();
         let mint: Address = USDC_DEVNET.parse().unwrap();
-        let credited: i128 = finalized
-            .balances
-            .iter()
-            .filter(|balance| {
-                balance.mint == mint
-                    && state
-                        .svm
-                        .get_account(&tx.message.account_keys[balance.index])
-                        .is_some_and(|held| held.data[32..64] == self.pay_to.to_bytes())
-            })
-            .map(|balance| i128::from(balance.after) - i128::from(balance.before))
-            .sum();
+        let [before, after] = &state.token_balances[&signature];
+        let total = |balances: &[Option<TokenAccountBalance>]| -> i128 {
+            balances
+                .iter()
+                .flatten()
+                .filter(|balance| balance.mint == mint && balance.owner == self.pay_to)
+                .map(|balance| i128::from(balance.units))
+                .sum()
+        };
+        let credited = total(after) - total(before);
         if credited < i128::from(self.units) {
             return Err(format!("credited {credited} of {}", self.units));
         }

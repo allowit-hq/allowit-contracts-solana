@@ -271,6 +271,7 @@ fn fixture_of(
         genesis: DEVNET_GENESIS.into(),
         submissions: 0,
         finalized: BTreeMap::new(),
+        token_balances: BTreeMap::new(),
         named: BTreeMap::new(),
         programs: BTreeMap::new(),
         heights: BTreeMap::new(),

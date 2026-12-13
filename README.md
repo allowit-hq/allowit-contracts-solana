@@ -63,9 +63,7 @@ its deadline. A Native purchase adds a Lighthouse assertion on the Clock sysvar.
 the deadline with its vault. A transaction at or past the deadline fails even when the blockhash is valid.
 
 An `exact` request also names the facilitator's key, the purchase memo and the seller's settlement time. The
-offer's local context uses a digest of the accepted terms as its challenge ID. Server accounting uses the
-seller's original ID when present, and the proof carries the original requirement. The rail selects the
-first live Devnet `exact` requirement that allows at least 75 seconds, the
+rail selects the first live Devnet `exact` requirement with a representable deadline that allows at least 75 seconds, the
 estimated life of a fresh blockhash at 500 ms per block. The server signs on the newest finalized blockhash.
 The agent requires the same minimum even when the server reports fewer blocks left. The outcome is `submitted`
 with the authorization. The server then reads the wallet's history for the transaction that carried
@@ -73,10 +71,10 @@ the authorization: its receipt settles the operation, and the facilitator paid i
 valid height, by the bank that its history read is of, with no such transaction, the authorization failed and moved
 nothing. A receipt of an authorization holds the facilitator's signature of its message and, in the other places,
 the agent's and the server's signatures. A client reads a named carrier by signature. A status read may also
-search the wallet's finalized history, starting at the block that issued the signed blockhash. The RPC must
-verify the hash at that block before using its slot as a cutoff. For a lapse, the endpoint must retain history
-through that slot. The rail checks the signatures already listed if a later page or an individual transaction
-lookup fails. An incomplete search proves no lapse. A fresh authorization goes to the seller
+search the wallet's finalized address index for a carrier. For a lapse, the rail follows finalized parent
+slots and hashes back to the block that issued the signed blockhash, checking the transactions in each block.
+The issuing height comes from this chain of blocks. A missing block, unreadable transaction, or a search that
+reaches its limit leaves the lapse unresolved. A fresh authorization goes to the seller
 after a blockhash read, without searching history.
 
 The client independently checks that a finalized bank no longer accepts the hash and is later than a bank that
@@ -84,11 +82,11 @@ accepted it. Without a validity observation, it uses a bank whose block time is 
 agent signed or, for older journals, after the first status read. The client records the carrier, including a
 failed transaction, and retains the validity observation for future reads.
 
-An operation's challenge context names neither the facilitator nor the offer deadline. The hook caches the
-last 64 distinct contexts with their offers. While a context is cached, conflicting terms prevent a
-seller-settled payment, and payer settlement uses the earliest deadline seen for the context. Once evicted,
-the context must be read again for a new request. A retained request keeps its original terms and deadline
-in the journal.
+Both offer forms use a digest of the accepted terms, including the deadline, as the local challenge ID. The
+hook caches the last 64 contexts with their offers. A new request needs the offer it names in the cache.
+A retained request keeps its original terms and deadline in the journal. Server accounting uses the seller's
+original ID when present. The settled-transfer proof also uses that ID, and an `exact` proof carries the
+original requirement.
 
 The paid-call ledger tests can also use the deployed Lighthouse bytes with `ALLOWIT_TEST_LIGHTHOUSE_SO`.
 Set `ALLOWIT_TEST_X402_REFERENCE_DIR` to a directory with `@x402/svm` 2.31.0 installed to run the reference

@@ -10,7 +10,7 @@
 //! outcome stays unknown.
 use crate::config::{self, Route, WalletConfig, hex32};
 use crate::native::{Address, OwnerStep, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, Wallet, fee};
-use crate::owner::{Account, BLOCKHASH_LIFE_BLOCKS, Ledger, Status as Seen};
+use crate::owner::{Account, Ledger, Status as Seen};
 use crate::packets::{
     self, CodeDoc, CodeStep, OpKind, OwnerDoc, OwnerSignedDoc, PACKETS, PreparedDoc, ReceiptDoc,
     Received, Request, SignedDoc, SignedPacket, SnapshotDoc, Transfer, VaultOp, check_request,
@@ -117,8 +117,8 @@ pub struct BlockhashRead {
 pub enum HistoryStart {
     /// Only for searches that do not prove a payment's absence.
     Time(u64),
-    /// The block that issued the signed recent blockhash. The height is a lookup hint.
-    Blockhash { hash: Hash, height: u64 },
+    /// A proof covering the full validity window of the signed recent blockhash.
+    Blockhash(Hash),
 }
 
 /// What one read of an account's history gave ([`Chain::history`]).
@@ -508,10 +508,9 @@ impl Runtime {
     }
 
     /// The finalized transaction that carried the message of the prepared payment `doc`,
-    /// whoever paid its fee, from the finalized history of the wallet's token account since
-    /// the block that issued the recent blockhash: a payment moves that account, so its
-    /// transaction names it.
-    /// `None` when that history holds no such transaction. A history longer than the read takes
+    /// whoever paid its fee, from the finalized address index of the wallet's token account.
+    /// A payment moves that account, so its transaction names it.
+    /// `None` when that index lists no such transaction. A history longer than the read takes
     /// is searched as far as it was read: a transaction there is found, and its absence there is
     /// an uncertain error, since an older row could hold it.
     fn carried(&self, doc: &PreparedDoc) -> Result<Option<Finalized>> {
@@ -523,18 +522,22 @@ impl Runtime {
     }
 
     /// [`Self::carried`] from a node whose finalized bank is at the slot `min_slot` or past
-    /// it, with the history and whether it reached the blockhash's issuing block. A history
-    /// that the read did not reach to the end is no error here.
+    /// it, with the address index results. A read that stopped partway through the index
+    /// still returns any carrier it found.
     fn carried_at(&self, doc: &PreparedDoc, min_slot: u64) -> Result<Carried> {
         let message = STANDARD
             .decode(&doc.message)
             .map_err(|_| Error::config("Invalid prepared payment"))?;
-        let start = HistoryStart::Blockhash {
-            hash: payment::blockhash(&message)?,
-            height: doc
-                .last_valid_block_height
-                .saturating_sub(BLOCKHASH_LIFE_BLOCKS),
-        };
+        self.carried_in(doc, &message, HistoryStart::Time(0), min_slot)
+    }
+
+    fn carried_in(
+        &self,
+        doc: &PreparedDoc,
+        message: &[u8],
+        start: HistoryStart,
+        min_slot: u64,
+    ) -> Result<Carried> {
         let mut history = self
             .chain
             .history(&doc.config.token_account()?, start, min_slot)?;
@@ -561,6 +564,10 @@ impl Runtime {
                 history.complete = false;
                 continue;
             };
+            if finalized.wire.get(1..65) != Some(&signature[..]) {
+                history.complete = false;
+                continue;
+            }
             if carried_message == message {
                 return Ok(Carried {
                     finalized: Some(finalized),
@@ -624,6 +631,7 @@ impl Runtime {
     fn authorization_status(&self, doc: &PreparedDoc) -> Result<Status> {
         let read = self.carried_at(doc, 0)?;
         let past = read.history.height > doc.last_valid_block_height;
+        let read = self.authorization_window(doc, read, past)?;
         Ok(match read.finalized {
             Some(finalized) if finalized.failed => Status::Failed,
             Some(_) => Status::Confirmed,
@@ -635,6 +643,29 @@ impl Runtime {
             }
             None => Status::Submitted,
         })
+    }
+
+    /// The address index can find a carrier quickly. Only a scan of the finalized validity
+    /// window can establish its absence.
+    fn authorization_window(
+        &self,
+        doc: &PreparedDoc,
+        read: Carried,
+        expired: bool,
+    ) -> Result<Carried> {
+        if read.finalized.is_some() || !expired {
+            return Ok(read);
+        }
+        let message = STANDARD
+            .decode(&doc.message)
+            .map_err(|_| Error::config("Invalid prepared payment"))?;
+        let hash = payment::blockhash(&message)?;
+        self.carried_in(
+            doc,
+            &message,
+            HistoryStart::Blockhash(hash),
+            read.history.slot,
+        )
     }
 
     /// The agent's own read of the payment authorization `p`, which takes no block height and
@@ -696,6 +727,7 @@ impl Runtime {
             });
         }
         let read = self.carried_at(&doc.prepared, bank.slot)?;
+        let read = self.authorization_window(&doc.prepared, read, !bank.valid)?;
         if let Some(finalized) = read.finalized {
             let carrier: [u8; 64] = finalized
                 .wire
@@ -1750,6 +1782,10 @@ impl RuntimeProvider for Runtime {
         // a transaction of the payment yet is also before it.
         let read = self.carried_at(&doc, 0)?;
         if read.history.height <= doc.last_valid_block_height || read.finalized.is_some() {
+            return Ok(false);
+        }
+        let read = self.authorization_window(&doc, read, true)?;
+        if read.finalized.is_some() {
             return Ok(false);
         }
         if !read.history.complete {
