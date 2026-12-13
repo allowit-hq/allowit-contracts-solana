@@ -1612,7 +1612,10 @@ fn a_wallet_with_an_authored_check_state_in_layout_three_still_pays() {
     let update = allowit_core::vendor::runtime::ParamsUpdate {
         policy_id: "policy-1".into(),
         expected_revision: None,
-        changes: f.config.params.clone(),
+        changes: BTreeMap::from([(
+            "payment_limit".into(),
+            allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(4 * TOKEN))),
+        )]),
     };
     let error = f
         .runtime
