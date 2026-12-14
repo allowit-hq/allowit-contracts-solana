@@ -6,6 +6,8 @@ mod common;
 use common::*;
 
 use allowit_core::vendor::{
+    execution::{LimitReport, Limits, Quantity, fee_charged},
+    input::asset::AssetDisplay,
     runtime::{Prepared, Signature as RoleSignature, Signed},
     typed_request::operation_nonce,
 };
@@ -177,6 +179,60 @@ impl World {
 }
 fn payee(w: &World) -> String {
     w.f.payee.to_string()
+}
+
+#[test]
+fn a_receipt_displays_server_accounting_alongside_its_verified_network_fee() {
+    struct Reporting<'a>(Server<'a>);
+    impl Backend for Reporting<'_> {
+        fn origin(&self) -> &str {
+            self.0.origin()
+        }
+        fn post(&self, path: &str, body: &Value) -> Result<Sent> {
+            let mut reply = self.0.handle(path, body)?;
+            let amount = |units| {
+                Quantity::new(
+                    units,
+                    AssetDisplay {
+                        symbol: "USDC".into(),
+                        decimals: 6,
+                        name: "USDC".into(),
+                        native: false,
+                    },
+                )
+            };
+            reply["feeCharged"] = json!(amount(1_000));
+            reply["limits"] = json!([LimitReport {
+                param: "daily_spending_limit".into(),
+                limit: amount(10_000_000),
+                spent: amount(2_001_000),
+                remaining: amount(7_999_000),
+            }]);
+            Ok(Sent::Reply(200, serde_json::to_vec(&reply).unwrap()))
+        }
+    }
+
+    let w = world();
+    let server = Reporting(Server::new(&w.f));
+    let client = Client {
+        backend: &server,
+        ..w.client(&server.0, true)
+    };
+    let receipt = client
+        .execute("with-accounting", &payee(&w), 2 * TOKEN, Duration::ZERO)
+        .unwrap();
+    let readback = client.status("with-accounting", Duration::ZERO).unwrap();
+    for outcome in [receipt, readback] {
+        assert_eq!(outcome.status, Status::Confirmed);
+        assert_eq!(fee_charged(&outcome.document).unwrap().units, "1000");
+        let limits = Limits::of(&outcome.document).unwrap();
+        assert_eq!(limits[0].spent.units, "2001000");
+        assert_eq!(limits[0].remaining.units, "7999000");
+        assert_eq!(
+            outcome.document["settlement"]["fee"]["asset"]["symbol"],
+            "SOL"
+        );
+    }
 }
 
 #[test]

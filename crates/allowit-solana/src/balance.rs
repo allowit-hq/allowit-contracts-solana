@@ -1,0 +1,344 @@
+//! Finalized SPL token holdings for a Native wallet or a vault.
+use crate::{
+    native::{MULTISIG_LEN, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, Wallet},
+    networks,
+    owner::{Account, endpoint_network},
+    plugin::PLUGIN,
+    price::PUBLIC_DEVNET_RPC,
+    rpc::Rpc,
+    vault::{self, Vault, VaultState},
+};
+use allowit_core::vendor::plugin::RailPlugin as _;
+use serde_json::{Value, json};
+use solana_address::Address;
+
+pub const FUNCTION: &str = "balance";
+
+/// Read a listed SPL mint. The host supplies the RPC and may bind the network.
+pub fn balance(args: &Value, facts: &Value) -> Result<Value, String> {
+    let requested = args["network"].as_str();
+    let network = facts["network"]
+        .as_str()
+        .or(requested)
+        .ok_or("A balance observation needs `network`")?;
+    if requested.is_some_and(|asked| asked != network) {
+        return Err("A balance observation is for the network of its policy".into());
+    }
+    networks::network(network).map_err(|error| error.to_string())?;
+    let endpoint = facts["rpc"].as_str().unwrap_or(PUBLIC_DEVNET_RPC);
+    let rpc = Rpc(PLUGIN
+        .connect(network, endpoint)
+        .map_err(|e| e.to_string())?);
+    observe(&rpc, network, args)
+}
+
+fn observe(rpc: &Rpc, network: &str, args: &Value) -> Result<Value, String> {
+    let holder: Address = args["holder"]
+        .as_str()
+        .ok_or("A balance observation needs `holder`")?
+        .parse()
+        .map_err(|_| "The balance holder must be a Solana address")?;
+    let asset = args["asset"]
+        .as_str()
+        .ok_or("A balance observation needs `asset`")?;
+    let token = networks::tokens(network)
+        .iter()
+        .find(|token| {
+            token
+                .issuer
+                .is_some_and(|mint| asset == mint || asset == token.code)
+        })
+        .ok_or("A balance observation needs a listed Solana SPL asset")?;
+    let mint_text = token.issuer.expect("a listed SPL mint");
+    let mint = mint_text.parse().expect("a listed Solana address");
+    endpoint_network(rpc, network).map_err(|e| e.to_string())?;
+    let ata = vault::associated_token_account(&holder, &mint);
+    let (mut slot, accounts) = rpc
+        .accounts_of_one_bank(&[holder, ata])
+        .map_err(|e| e.to_string())?;
+    let account = accounts[0]
+        .as_ref()
+        .ok_or("The balance holder has no finalized account")?;
+    let (balance, total) = if account.owner == TOKEN_PROGRAM {
+        let data = token_data(Some(account), &mint, None)?;
+        let total = units_at(data, 64);
+        let (total, allowance) = match delegate(data)? {
+            Some(address) if total > 0 && units_at(data, 121) > 0 => {
+                // Read the delegation and token balance together. A paused wallet keeps its
+                // allowance on an address without a multisig, to restore it on resume.
+                let (bank, accounts) = rpc
+                    .accounts_of_one_bank(&[holder, address])
+                    .map_err(|e| e.to_string())?;
+                let data = token_data(accounts[0].as_ref(), &mint, None)?;
+                if bank < slot || delegate(data)? != Some(address) {
+                    return Err(
+                        "The Native delegation changed during the balance read. Read again.".into(),
+                    );
+                }
+                slot = bank;
+                let total = units_at(data, 64);
+                let allowance = accounts[1]
+                    .as_ref()
+                    .filter(|account| is_native_delegate(account, &holder, &mint, data, &address))
+                    .map_or(0, |_| units_at(data, 121));
+                (total, allowance)
+            }
+            _ => (total, 0),
+        };
+        (total.min(allowance), total)
+    } else {
+        let programs = vault::programs(network).map_err(|e| e.to_string())?;
+        if !programs
+            .iter()
+            .any(|(program, _)| *program == account.owner)
+        {
+            return Err(
+                "The balance holder is neither a token account nor an Allowit vault".into(),
+            );
+        }
+        let state = VaultState::decode(&account.data).map_err(|e| e.to_string())?;
+        let vault = Vault {
+            program: account.owner,
+            owner: state.owner.into(),
+            instance: state.instance_id,
+            mint,
+            rules: None,
+        };
+        if state.mint != mint.to_bytes() || vault.state_and_bump() != (holder, state.bump) {
+            return Err("The balance holder differs from the vault state or its mint".into());
+        }
+        let data = token_data(accounts[1].as_ref(), &mint, Some(&holder))?;
+        let total = units_at(data, 64);
+        (total, total)
+    };
+    let observed_at = rpc
+        .block_time(slot)
+        .map_err(|e| e.to_string())?
+        .ok_or("The RPC did not date the finalized balance observation")?;
+    Ok(json!({
+        "holder": holder.to_string(),
+        "asset": mint_text,
+        "balance": balance.to_string(),
+        "total": total.to_string(),
+        "decimals": token.decimals,
+        "observedAt": observed_at,
+        "source": format!("Solana finalized slot {slot}"),
+    }))
+}
+
+fn token_data<'a>(
+    account: Option<&'a Account>,
+    mint: &Address,
+    owner: Option<&Address>,
+) -> Result<&'a [u8], String> {
+    account
+        .filter(|account| {
+            account.owner == TOKEN_PROGRAM
+                && account.data.len() == TOKEN_ACCOUNT_LEN as usize
+                && &account.data[..32] == mint.as_ref()
+                && account.data[108] == 1
+                && owner.is_none_or(|owner| &account.data[32..64] == owner.as_ref())
+        })
+        .map(|account| account.data.as_slice())
+        .ok_or_else(|| "The holder has no initialized token account of the requested mint".into())
+}
+
+fn delegate(data: &[u8]) -> Result<Option<Address>, String> {
+    match data[72..76] {
+        [0, 0, 0, 0] => Ok(None),
+        [1, 0, 0, 0] => Ok(Some(key_at(data, 76))),
+        _ => Err("The Native token account has an unreadable delegate".into()),
+    }
+}
+
+fn is_native_delegate(
+    account: &Account,
+    holder: &Address,
+    mint: &Address,
+    token: &[u8],
+    delegate: &Address,
+) -> bool {
+    if account.owner != TOKEN_PROGRAM || account.data.len() != MULTISIG_LEN as usize {
+        return false;
+    }
+    let wallet = Wallet {
+        owner: key_at(token, 32),
+        mint: *mint,
+        agent: key_at(&account.data, 3),
+        server: key_at(&account.data, 35),
+    };
+    wallet.is_delegate(&account.data)
+        && wallet.is_token_account(token)
+        && wallet.delegate() == *delegate
+        && wallet.token_account() == *holder
+}
+
+fn key_at(data: &[u8], offset: usize) -> Address {
+    Address::new_from_array(
+        data[offset..offset + 32]
+            .try_into()
+            .expect("validated layout"),
+    )
+}
+
+fn units_at(data: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(
+        data[offset..offset + 8]
+            .try_into()
+            .expect("validated layout"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DEVNET, USDC_DEVNET, packets::tests::key};
+    use allowit_core::vendor::{
+        error::Result as RailResult,
+        runtime::{Signer, Transport},
+    };
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+    };
+
+    type Exchange = (&'static str, Value, Value);
+    struct FakeRpc(Mutex<VecDeque<Exchange>>);
+
+    impl Transport for FakeRpc {
+        fn call(&self, method: &str, params: Value) -> RailResult<Value> {
+            let (wanted, args, reply) = self.0.lock().unwrap().pop_front().unwrap();
+            assert_eq!(method, wanted);
+            assert_eq!(params, args);
+            Ok(reply)
+        }
+    }
+
+    fn bank(slot: u64, holder: Address, other: Address, accounts: [Value; 2]) -> Exchange {
+        (
+            "getMultipleAccounts",
+            json!([[holder.to_string(), other.to_string()], {"encoding": "base64", "commitment": "finalized"}]),
+            json!({"context": {"slot": slot}, "value": accounts}),
+        )
+    }
+
+    fn account(owner: Address, data: &[u8]) -> Value {
+        json!({"owner": owner.to_string(), "lamports": 1, "data": [STANDARD.encode(data), "base64"]})
+    }
+
+    fn token(owner: Address, balance: u64) -> Vec<u8> {
+        let mut data = vec![0; TOKEN_ACCOUNT_LEN as usize];
+        let mint: Address = USDC_DEVNET.parse().unwrap();
+        data[..32].copy_from_slice(mint.as_ref());
+        data[32..64].copy_from_slice(owner.as_ref());
+        data[64..72].copy_from_slice(&balance.to_le_bytes());
+        data[108] = 1;
+        data
+    }
+
+    fn read(holder: Address, banks: impl IntoIterator<Item = Exchange>, slot: u64) -> Value {
+        let genesis = (
+            "getGenesisHash",
+            json!([]),
+            json!(DEVNET.trim_start_matches("solana:")),
+        );
+        let time = ("getBlockTime", json!([slot]), json!(1_800_000_000));
+        let exchanges = std::iter::once(genesis)
+            .chain(banks)
+            .chain([time])
+            .collect();
+        let rpc = Arc::new(FakeRpc(Mutex::new(exchanges)));
+        let args = json!({"holder": holder.to_string(), "asset": USDC_DEVNET});
+        let observed = observe(&Rpc(rpc.clone()), DEVNET, &args).unwrap();
+        assert!(rpc.0.lock().unwrap().is_empty());
+        assert_eq!(observed["decimals"], 6);
+        assert_eq!(observed["observedAt"], 1_800_000_000_u64);
+        assert_eq!(observed["source"], format!("Solana finalized slot {slot}"));
+        observed
+    }
+
+    #[test]
+    fn native_balance_is_bounded_by_the_active_allowance() {
+        let wallet = Wallet {
+            owner: key(1).identity().parse().unwrap(),
+            agent: key(2).identity().parse().unwrap(),
+            server: key(3).identity().parse().unwrap(),
+            mint: USDC_DEVNET.parse().unwrap(),
+        };
+        let holder = wallet.token_account();
+        let ata = vault::associated_token_account(&holder, &wallet.mint);
+        let mut multisig = vec![0; MULTISIG_LEN as usize];
+        multisig[..3].copy_from_slice(&[2, 2, 1]);
+        multisig[3..35].copy_from_slice(wallet.agent.as_ref());
+        multisig[35..67].copy_from_slice(wallet.server.as_ref());
+        for (delegate, held, expected) in [
+            (
+                wallet.delegate(),
+                account(TOKEN_PROGRAM, &multisig),
+                "2000000",
+            ),
+            (wallet.paused_delegate(), Value::Null, "0"),
+        ] {
+            let mut data = token(wallet.owner, 3_000_000);
+            data[72..76].copy_from_slice(&1_u32.to_le_bytes());
+            data[76..108].copy_from_slice(delegate.as_ref());
+            data[121..129].copy_from_slice(&2_000_000_u64.to_le_bytes());
+            let first = account(TOKEN_PROGRAM, &data);
+            data[64..72].copy_from_slice(&4_000_000_u64.to_le_bytes());
+            let latest = account(TOKEN_PROGRAM, &data);
+            let observed = read(
+                holder,
+                [
+                    bank(10, holder, ata, [first, Value::Null]),
+                    bank(12, holder, delegate, [latest, held]),
+                ],
+                12,
+            );
+            assert_eq!(observed["balance"], expected);
+            assert_eq!(observed["total"], "4000000");
+        }
+    }
+
+    #[test]
+    fn vault_balance_reads_its_token_account_at_the_state_slot() {
+        let vault = Vault {
+            program: vault::DEVNET_EARLIER_PROGRAM,
+            owner: key(1).identity().parse().unwrap(),
+            instance: [4; 32],
+            mint: USDC_DEVNET.parse().unwrap(),
+            rules: None,
+        };
+        let (holder, bump) = vault.state_and_bump();
+        let state = VaultState {
+            abi: vault::ABI,
+            bump,
+            kind: vault::STANDARD,
+            paused: false,
+            version: 1,
+            owner: vault.owner.to_bytes(),
+            mint: vault.mint.to_bytes(),
+            instance_id: vault.instance,
+            agent: [0; 32],
+            server: [0; 32],
+            created_slot: 1,
+            source_hash: [0; 32],
+            check_program: [0; 32],
+            nonce: 0,
+            figures: vault::Figures::default(),
+            rules: vec![],
+            params: vec![],
+        };
+        let accounts = [
+            account(vault.program, &borsh::to_vec(&state).unwrap()),
+            account(TOKEN_PROGRAM, &token(holder, 5_000_000)),
+        ];
+        let observed = read(
+            holder,
+            [bank(10, holder, vault.token_account(), accounts)],
+            10,
+        );
+        assert_eq!(observed["balance"], "5000000");
+        assert_eq!(observed["total"], "5000000");
+    }
+}

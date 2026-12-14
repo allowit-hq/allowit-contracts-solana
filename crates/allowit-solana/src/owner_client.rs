@@ -1534,6 +1534,8 @@ mod tests {
             signer: &owner,
             clock: &clock,
         };
+        // The shared funding test needs only this preflight and no installed vault fixture.
+        assert!(fund(&cx, b"{}", "invalid-doc-001", "1", "100").is_err());
         // The installation alone and the document that the setup prints are refused alike.
         for document in [&bare, &printed] {
             let error = fund(&cx, document, "fund-001", "1", "20000").unwrap_err();

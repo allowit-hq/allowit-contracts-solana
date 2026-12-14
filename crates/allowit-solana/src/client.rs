@@ -33,7 +33,9 @@ use allowit_core::{
     vendor::{
         RuntimeProvider as _,
         error::{Error, Result},
-        execution::{EXPLORER_KEY, Outcome, Quantity, Settlement},
+        execution::{
+            EXPLORER_KEY, FEE_CHARGED_KEY, LimitReport, Limits, Outcome, Quantity, Settlement,
+        },
         input::asset::AssetDisplay,
         paid_service::{PaidService, SettledBy},
         plugin::LinkKind,
@@ -50,6 +52,8 @@ use std::time::{Duration, Instant};
 pub const EXECUTE_PATH: &str = "/api/native/execute";
 /// The backend route that reads an operation.
 pub const STATUS_PATH: &str = "/api/native/execute/status";
+/// The backend route that reads the policy's spending limits without an operation.
+const LIMITS_PATH: &str = "/api/native/limits";
 /// The key of what a payment buys, in the preparation that the client sends and in an outcome
 /// document.
 pub const PAID_SERVICE_KEY: &str = "paidService";
@@ -146,10 +150,106 @@ struct Reply {
     /// What the server recorded that the operation pays for.
     #[serde(default)]
     paid_service: Option<Value>,
+    #[serde(flatten)]
+    accounting: Accounting,
 }
 #[derive(Deserialize)]
 struct Operation {
     status: Status,
+}
+
+/// The server's accounting display fields. They do not determine transaction status.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Accounting {
+    fee_charged: Option<Value>,
+    limits: Option<Value>,
+}
+
+fn wallet_asset(config: &crate::config::WalletConfig) -> AssetDisplay {
+    AssetDisplay {
+        symbol: config.asset_symbol.clone(),
+        decimals: config.decimals,
+        name: config.asset_symbol.clone(),
+        native: false,
+    }
+}
+
+fn reported_quantity(value: &Value, asset: &AssetDisplay) -> Option<Quantity> {
+    let stated: Quantity = serde_json::from_value(value.clone()).ok()?;
+    if stated.asset.symbol != asset.symbol
+        || stated.asset.decimals != asset.decimals
+        || stated.asset.native != asset.native
+    {
+        return None;
+    }
+    let units = stated
+        .units
+        .parse::<i128>()
+        .ok()
+        .filter(|units| *units >= 0)?;
+    // Keep display text under the rail's control.
+    Some(Quantity::new(units, asset.clone()))
+}
+
+impl Accounting {
+    fn limits(&self, asset: &AssetDisplay) -> Option<Vec<LimitReport>> {
+        self.limits
+            .as_ref()?
+            .as_array()?
+            .iter()
+            .map(|entry| {
+                let param = entry["param"].as_str()?;
+                if param.is_empty()
+                    || param.len() > 128
+                    || !param
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                {
+                    return None;
+                }
+                Some(LimitReport {
+                    param: param.to_owned(),
+                    limit: reported_quantity(&entry["limit"], asset)?,
+                    spent: reported_quantity(&entry["spent"], asset)?,
+                    remaining: reported_quantity(&entry["remaining"], asset)?,
+                })
+            })
+            .collect()
+    }
+
+    fn display(&self, outcome: &mut Outcome, asset: &AssetDisplay) {
+        if let Some(fee) = self
+            .fee_charged
+            .as_ref()
+            .and_then(|fee| reported_quantity(fee, asset))
+        {
+            outcome.document[FEE_CHARGED_KEY] = json!(fee);
+        }
+        if let Some(limits) = self.limits(asset) {
+            outcome.document[Limits::KEY] = json!(limits);
+        }
+    }
+}
+
+pub(crate) fn limits(backend: &dyn Backend, profile: &Bundle) -> Result<Option<Vec<LimitReport>>> {
+    let (status, body) = match backend.post(LIMITS_PATH, &json!({"policyId": profile.policy_id}))? {
+        Sent::Reply(status, body) => (status, body),
+        Sent::Unanswered => {
+            return Err(uncertain(
+                "The Allowit server did not answer the limits read.",
+            ));
+        }
+    };
+    match status {
+        404 => Ok(None),
+        200..=299 => {
+            let accounting: Accounting = serde_json::from_slice(&body)
+                .map_err(|_| uncertain("The Allowit server's answer is not a limits report."))?;
+            Ok(accounting.limits(&wallet_asset(&profile.config)))
+        }
+        _ => Err(refusal(status, &body)),
+    }
 }
 
 /// The agent's client for one wallet profile.
@@ -241,10 +341,16 @@ impl Backend for HttpBackend<'_> {
             ("Authorization".to_owned(), proof),
             ("Content-Type".to_owned(), "application/json".to_owned()),
         ];
+        // This query requests display fields only. The proof binds the route and its body.
+        let query = if matches!(path, EXECUTE_PATH | STATUS_PATH) {
+            "?include=limits"
+        } else {
+            ""
+        };
         let answer = self.http.send(
             HttpRequest {
                 method: Method::Post,
-                url: &format!("{}{path}", self.origin),
+                url: &format!("{}{path}{query}", self.origin),
                 headers: &headers,
                 body: Some(&bytes),
             },
@@ -419,7 +525,7 @@ impl Client<'_> {
                 "The Allowit server returned a receipt without the signed payment.",
             ));
         }
-        Self::payment_outcome(
+        let mut outcome = Self::payment_outcome(
             record,
             &prepared,
             reply.operation.status.clone(),
@@ -427,7 +533,11 @@ impl Client<'_> {
             authorization,
             receipt,
             lapsed,
-        )
+        )?;
+        reply
+            .accounting
+            .display(&mut outcome, &wallet_asset(&prepared.config));
+        Ok(outcome)
     }
 
     /// Format the payment and its ledger evidence for both online and offline status reads.
@@ -483,12 +593,7 @@ impl Client<'_> {
             document[crate::x402::AUTHORIZATION_KEY] = authorization;
         }
         if let Some(receipt) = &receipt {
-            let asset = AssetDisplay {
-                symbol: prepared.config.asset_symbol.clone(),
-                decimals: prepared.config.decimals,
-                name: prepared.config.asset_symbol.clone(),
-                native: false,
-            };
+            let asset = wallet_asset(&prepared.config);
             let settlement = Settlement {
                 height: receipt.slot,
                 fee: Quantity::new(i128::from(receipt.fee_lamports), networks::native_display()),
@@ -934,7 +1039,9 @@ mod tests {
     use std::net::TcpListener;
 
     /// One HTTP exchange on a local socket: the request as received, and `reply` sent back.
-    fn exchange(reply: &'static str) -> (String, std::thread::JoinHandle<Vec<u8>>) {
+    fn exchange(
+        reply: impl AsRef<str> + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<Vec<u8>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
@@ -962,7 +1069,7 @@ mod tests {
                     break;
                 }
             }
-            stream.write_all(reply.as_bytes()).unwrap();
+            stream.write_all(reply.as_ref().as_bytes()).unwrap();
             seen
         });
         (origin, server)
@@ -986,7 +1093,7 @@ mod tests {
         assert_eq!(refused.api_code.as_deref(), Some("wallet_paused"));
         assert!(refused.message.ends_with("stopped"), "{}", refused.message);
         let seen = String::from_utf8(server.join().unwrap()).unwrap();
-        assert!(seen.starts_with("POST /api/native/execute HTTP/1.1"));
+        assert!(seen.starts_with("POST /api/native/execute?include=limits HTTP/1.1"));
         let proof = seen
             .lines()
             .find_map(|line| {
@@ -1011,6 +1118,62 @@ mod tests {
         assert!(verify(STATUS_PATH, &canonical).is_err());
         assert!(verify(EXECUTE_PATH, b"{}").is_err());
         assert!(seen.ends_with(&String::from_utf8(serde_json::to_vec(&body).unwrap()).unwrap()));
+    }
+
+    #[test]
+    fn the_limits_read_authenticates_only_the_policy_and_reports_observed_counters() {
+        use allowit_core::vendor::plugin::RailPlugin as _;
+        let fixtures = (crate::PLUGIN.test_support().fixtures)();
+        let profile: Bundle = serde_json::from_slice(&fixtures.public_profile).unwrap();
+        let agent = key(2);
+        let clock = || Ok(1_800_000_000);
+        let asset = wallet_asset(&profile.config);
+        let report = LimitReport {
+            param: "daily_spending_limit".into(),
+            limit: Quantity::new(20_000_000, asset.clone()),
+            spent: Quantity::new(1_500_000, asset.clone()),
+            remaining: Quantity::new(18_500_000, asset),
+        };
+        let body = json!({ "limits": [report] }).to_string();
+        let (origin, server) = exchange(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        let backend = HttpBackend::new(&origin, &agent, &clock).unwrap();
+        assert_eq!(limits(&backend, &profile).unwrap(), Some(vec![report]));
+        let seen = String::from_utf8(server.join().unwrap()).unwrap();
+        assert!(seen.starts_with("POST /api/native/limits HTTP/1.1"));
+        let (head, body) = seen.split_once("\r\n\r\n").unwrap();
+        let proof = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim())
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            json!({"policyId": profile.policy_id})
+        );
+        assert_eq!(
+            request_proof::verify(
+                crate::proof::request_proof_protocol(),
+                proof.strip_prefix("Bearer ").unwrap_or(proof),
+                clock().unwrap(),
+                LIMITS_PATH,
+                body.as_bytes(),
+            )
+            .unwrap(),
+            agent.identity()
+        );
+
+        let (origin, server) = exchange(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"paymentLimits\":[]}",
+        );
+        let backend = HttpBackend::new(&origin, &agent, &clock).unwrap();
+        assert_eq!(limits(&backend, &profile).unwrap(), None);
+        server.join().unwrap();
     }
 
     #[test]
