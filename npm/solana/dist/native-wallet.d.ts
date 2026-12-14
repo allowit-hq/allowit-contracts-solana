@@ -12,7 +12,7 @@
  * to send it again or replace it.
  */
 import type { ReviewedPolicy, WalletAsset } from '@allowit/core';
-import { type Message } from './message.js';
+import { type Instruction, type Message } from './message.js';
 import { type Send } from './rpc.js';
 /** The action of the owner step that sets up the agent's wallet. */
 export declare const SET_UP_WALLET = "set_up_wallet";
@@ -23,6 +23,9 @@ export declare const SET_UP_WALLET = "set_up_wallet";
 export declare const APPROVE_POLICY = "approve_policy";
 export declare const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 export declare const SYSTEM_PROGRAM = "11111111111111111111111111111111";
+export declare const ASSOCIATED_TOKEN_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+export declare function associatedTokenAccount(holder: string, mint: string): string;
+export declare function openOwnerTokenAccount(owner: string, mint: string): Instruction;
 /** SPL Memo, the version that x402 facilitators accept. */
 export declare const MEMO_PROGRAM = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 /** The size of an SPL Token account and of an SPL Token multisig. */
@@ -44,6 +47,8 @@ export interface WalletAddresses {
     tokenAccount: string;
     delegate: string;
 }
+/** The off-curve delegate marker that binds a paused allowance to its installation. */
+export declare function pausedDelegateOf({ owner, mint, agent, server }: Roles): string;
 /**
  * Checks the roles and derives the wallet's addresses. The owner, the agent and the server are three keys that can
  * sign: with one key as both agent and server, one signature would meet the two-of-two delegate.
@@ -103,9 +108,17 @@ export type OwnerStepFact =
     allowance: bigint;
     decimals: number;
 }
+/** Park the remaining allowance with the owner while the multisig is paused. */
+ | {
+    kind: 'pause';
+    allowance: bigint;
+    decimals: number;
+}
 /** Revoke the delegate: no payment can follow. */
  | {
     kind: 'stop';
+} | {
+    kind: 'open_owner_token_account';
 }
 /** Move `amount` from the wallet to the token account `to`. */
  | {
@@ -237,6 +250,7 @@ export type HeldWallet = 'absent' | 'foreign' | {
     mint: string;
     delegated: boolean;
     installation: HeldInstallation | null;
+    delegateAddress?: string;
 };
 /**
  * Whether the delegate address of `roles` is free for them: no account sits there, or the rail's two-of-two multisig
@@ -244,8 +258,14 @@ export type HeldWallet = 'absent' | 'foreign' | {
  * other signers would get the allowance. An unreadable node throws.
  */
 export declare function delegateIsTheirs(network: string, roles: Roles, send?: Send): Promise<boolean>;
+/**
+ * The owner steps that each action of the rail's runtime makes: one step, of one kind. A transaction under one of
+ * these actions that does anything else is not that action.
+ */
 /** Whether `facts` are the owner steps of the action `action` of the request. */
 export declare function stepsAre(facts: OwnerStepsFacts, action: string): boolean;
+/** Check the live allowance on the owner's endpoint just before a pause or resume signature. */
+export declare function checkPauseAllowance(network: string, facts: OwnerStepsFacts, action: string, send?: Send): Promise<void>;
 export declare function walletOnChain(network: string, wallet: string, send?: Send): Promise<HeldWallet>;
 /** Whether owner steps act on the wallet of `installation`, with its agent and server: their delegate is then its delegate. */
 export declare function stepsHold(facts: OwnerStepsFacts, installation: unknown): boolean;

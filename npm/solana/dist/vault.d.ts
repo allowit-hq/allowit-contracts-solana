@@ -9,9 +9,10 @@
  * holds what the crate makes, and the tests compare every byte.
  */
 import { type CanonicalFunctionName } from '@allowit/core';
-import { type Message } from './message.js';
+import { programAddress, type Message } from './message.js';
 import { type Send } from './rpc.js';
-export declare const ASSOCIATED_TOKEN_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+import { ASSOCIATED_TOKEN_PROGRAM, associatedTokenAccount } from './native-wallet.js';
+export { ASSOCIATED_TOKEN_PROGRAM, associatedTokenAccount, programAddress };
 /** The vault program of new wallets on a network, or null when the rail serves none there. */
 export declare const vaultProgram: (network: string) => string | null;
 /** Every vault program that the rail serves on a network, the program of new wallets first. */
@@ -52,16 +53,6 @@ export declare const STANDARD_PARAMS: readonly CanonicalFunctionName[];
 /** The actions of a vault's owner steps, as the rail's runtime names them. Only a Custom wallet has `stage_params`. */
 export declare const VAULT_ACTIONS: readonly ["create_wallet", "fund", "pause", "resume", "withdraw", "close", "update_params", "stage_params", "recover_shares"];
 export type VaultAction = typeof VAULT_ACTIONS[number];
-/**
- * The program address of `seeds` under `program`, with its bump: the first bump from 255 down to 1 that is off the
- * curve, as Solana's `find_program_address` searches. The bump is one of the 16 seeds that an address may have.
- */
-export declare function programAddress(seeds: readonly Uint8Array[], program: string): {
-    address: string;
-    bump: number;
-};
-/** The associated token account of `holder` for `mint` under SPL Token. */
-export declare function associatedTokenAccount(holder: string, mint: string): string;
 /** The state address of the vault of `owner` and `instance`, 32 bytes: the wallet's address. */
 export declare function vaultState(program: string, owner: string, instance: Uint8Array): string;
 /** One stored value, typed as the vault decodes it. */
@@ -117,6 +108,7 @@ export type VaultStep =
     kind: 'withdraw';
     amount: bigint;
     to: string;
+    opens?: boolean;
 }
 /**
  * Open the owner's token account when it is not open, move the balance there and close the vault. A wallet of a

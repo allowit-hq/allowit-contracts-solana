@@ -9,14 +9,12 @@
  * holds what the crate makes, and the tests compare every byte.
  */
 import {canonicalFunctions, type CanonicalFunctionName} from '@allowit/core';
-import {ed25519} from '@noble/curves/ed25519';
 import {Reader, base58, concat, equal, hex, sha256, u32, u64, utf8} from './bytes.js';
-import {address, compile, instructionsOf, messageBytes, type AccountMeta, type Instruction, type Message} from './message.js';
+import {address, compile, instructionsOf, messageBytes, programAddress, type AccountMeta, type Instruction, type Message} from './message.js';
 import {DEVNET, assets, canonicalNetwork} from './networks.js';
 import {account, type Send} from './rpc.js';
-import {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} from './native-wallet.js';
-
-export const ASSOCIATED_TOKEN_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
+import {ASSOCIATED_TOKEN_PROGRAM, MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM, associatedTokenAccount, openOwnerTokenAccount} from './native-wallet.js';
+export {ASSOCIATED_TOKEN_PROGRAM, associatedTokenAccount, programAddress};
 /**
  * The immutable vault programs of each network that serves one (`docs/vault-abi3.md`, "Devnet deployment"): the
  * program of new wallets first, then the earlier one, which runs transfers only and whose wallets keep working.
@@ -97,34 +95,6 @@ const MAX_NAME_BYTES = 256;
 /** The check program of a Simple or Standard vault: none, the all-zero address. */
 const NO_CHECK_PROGRAM = '11111111111111111111111111111111';
 
-/** True when 32 bytes are a point of the curve: such bytes are no program address. */
-function onCurve(bytes: Uint8Array): boolean {
-  try {
-    ed25519.ExtendedPoint.fromHex(bytes, true);
-    return true;
-  } catch {
-    return false;
-  }
-}
-/**
- * The program address of `seeds` under `program`, with its bump: the first bump from 255 down to 1 that is off the
- * curve, as Solana's `find_program_address` searches. The bump is one of the 16 seeds that an address may have.
- */
-export function programAddress(seeds: readonly Uint8Array[], program: string): {address: string; bump: number} {
-  const owner = address(program);
-  if (!owner || seeds.length > 15 || seeds.some(seed => seed.length > 32)) throw new Error('The program address is invalid.');
-  for (let bump = 255; bump >= 1; bump--) {
-    const candidate = sha256(concat(...seeds, [bump], owner, utf8('ProgramDerivedAddress')));
-    if (!onCurve(candidate)) return {address: base58(candidate), bump};
-  }
-  throw new Error('The seeds have no program address.');
-}
-/** The associated token account of `holder` for `mint` under SPL Token. */
-export function associatedTokenAccount(holder: string, mint: string): string {
-  const [of, token, to] = [address(holder), address(TOKEN_PROGRAM), address(mint)];
-  if (!of || !token || !to) throw new Error('The token account is invalid.');
-  return programAddress([of, token, to], ASSOCIATED_TOKEN_PROGRAM).address;
-}
 /** The state address of the vault of `owner` and `instance`, 32 bytes: the wallet's address. */
 export function vaultState(program: string, owner: string, instance: Uint8Array): string {
   const of = address(owner);
@@ -156,7 +126,7 @@ export type VaultStep =
   | {kind: 'fund'; amount: bigint}
   | {kind: 'pause' | 'resume'; version: number}
   /** Move `amount` from the vault to the token account `to`, which the vault requires the owner to own. */
-  | {kind: 'withdraw'; amount: bigint; to: string}
+  | {kind: 'withdraw'; amount: bigint; to: string; opens?: boolean}
   /**
    * Open the owner's token account when it is not open, move the balance there and close the vault. A wallet of a
    * program with vault operations first moves every share of each vault of `closeRecovers` to the owner's share
@@ -301,7 +271,9 @@ function stepInstructions(ids: VaultIds, step: VaultStep): Instruction[] {
       if (step.amount <= 0n) throw new Error('A withdrawal moves a positive amount.');
       if (step.to === tokenAccount) throw new Error("A withdrawal goes to another account than the wallet's own.");
       key(step.to);
-      return [vault(concat([4], u64(step.amount)), ownerTransfer(step.to))];
+      if (step.opens && step.to !== ownerTokenAccount) throw new Error("The return opens only the owner's associated token account.");
+      return [...(step.opens ? [openOwnerTokenAccount(ids.owner, ids.mint)] : []),
+        vault(concat([4], u64(step.amount)), ownerTransfer(step.to))];
     case 'close': {
       // The recovery of the shares of each known tokenized vault, whatever the ledger holds: the idempotent creation
       // of the wallet's share account and of the owner's, both paid by the owner, then `RecoverShares` of the whole
@@ -319,8 +291,7 @@ function stepInstructions(ids: VaultIds, step: VaultStep): Instruction[] {
         ];
       });
       // Open the owner's associated token account when it is not open: the idempotent creation.
-      const open: Instruction = {program: ASSOCIATED_TOKEN_PROGRAM, data: Uint8Array.of(1),
-        accounts: [ws(ids.owner), w(ownerTokenAccount), r(ids.owner), r(ids.mint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)]};
+      const open = openOwnerTokenAccount(ids.owner, ids.mint);
       const close = vault(concat([6], version(step.version)), ownerTransfer(ownerTokenAccount));
       if (!step.check) return [...recovery, open, close];
       // The shared rules program closes the wallet's check state and its staging account, named by the slot of the
@@ -375,6 +346,10 @@ function readStep(body: Instruction[], program: string): {step: VaultStep; mint:
   // vault's return of nothing, then the deposit.
   if (body.length === 2 && first.program === program && first.data.length === 9 && first.data[0] === 4 && first.data.subarray(1).every(byte => byte === 0)
     && first.accounts.length === 6 && isDeposit(second)) return {step: {kind: 'fund', amount: amountOf(second)}, mint: second.accounts[1].address};
+  if (body.length === 2 && first.program === ASSOCIATED_TOKEN_PROGRAM && second.program === program
+    && second.data[0] === 4 && second.data.length === 9 && second.accounts.length === 6) {
+    return {step: {kind: 'withdraw', amount: amountOf(second), to: second.accounts[4].address, opens: true}, mint: second.accounts[2].address};
+  }
   // A share recovery: RecoverShares last, after the opening of the owner's share account or alone.
   const last = body.at(-1)!;
   if (last.program === program && last.data[0] === 8 && last.data.length === 9 && last.accounts.length === 6 && body.length <= 2) {
@@ -533,7 +508,7 @@ export interface VaultExpected {
  */
 export function vaultStepHolds(facts: VaultStepFacts, action: string, installation: {wallet: string; agent: string; server: string} | null,
   expected?: VaultExpected | null): boolean {
-  if (!installation || installation.wallet !== facts.wallet || facts.step.kind !== action) return false;
+  if (!installation || installation.wallet !== facts.wallet || facts.step.kind !== (action === 'return' ? 'withdraw' : action)) return false;
   // The token that the host states for the wallet is the token of the step: a step in another token holds nothing.
   if (expected?.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint) return false;
   const step = facts.step;
@@ -551,6 +526,7 @@ export function vaultStepHolds(facts: VaultStepFacts, action: string, installati
   if (step.kind === 'fund') return statedUnits(expected?.amount) === step.amount;
   // A share recovery holds for the tokenized vault that the request names: its share mint is the step's.
   if (step.kind === 'recover_shares') return typeof expected?.vault === 'string' && shareMint(expected.vault) === step.shareMint;
+  if (step.kind === 'withdraw' && action === 'return') return step.to === facts.ownerTokenAccount;
   if (step.kind === 'withdraw') return (!stated(expected?.recipient) || expected?.recipient === step.to)
     && (!stated(expected?.amount) || statedUnits(expected?.amount) === step.amount);
   return true;
@@ -656,7 +632,8 @@ export function describeVaultStep(facts: VaultStepFacts, network: string): strin
     case 'resume': return [`Resume the wallet ${facts.wallet}: the agent and the server can pay again.`,
       'A payment that was prepared before this step is refused by the wallet.'];
     // The vault moves tokens only to a token account that its owner owns; this page cannot read whose account it is.
-    case 'withdraw': return [`Move ${tokens(step.amount)} ${symbol} from the wallet ${facts.wallet} to the token account ${step.to}. The wallet refuses an account that you do not own.`];
+    case 'withdraw': return [`Move ${tokens(step.amount)} ${symbol} from the wallet ${facts.wallet} to the token account ${step.to}. The wallet refuses an account that you do not own.`,
+      ...(step.opens ? [`Open ${step.to} if needed. You pay its account deposit.`] : [])];
     case 'close': return [
       ...closeRecovers(facts.program).map(state => `First every share that the wallet holds of the vault ${state} moves to your share account ${associatedTokenAccount(facts.owner, shareMint(state))}. This step opens that account and the wallet's share account if they are not open, and you pay their deposits; the wallet's emptied share account returns its deposit to you.`),
       `Close the wallet ${facts.wallet}: its whole balance moves to your token account ${facts.ownerTokenAccount}, and the deposits of its accounts${step.check ? ', its check state among them,' : ''} return to you.`,

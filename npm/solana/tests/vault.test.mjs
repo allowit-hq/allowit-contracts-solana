@@ -26,6 +26,18 @@ const read = (message, wallet = vault.wallet) => {
 };
 const step = (action, at = 0) => vault.steps.filter(s => s.action === action)[at];
 
+test('return can open the owner ATA and leaves the vault open', () => {
+  const step = {kind: 'withdraw', to: vault.ownerTokenAccount, amount: 7n, opens: true};
+  const msg = vaultStepMessage(ids, step, stepTag(), v.blockhash);
+  const facts = vaultStepOf(messageBytes(msg), msg, v.network, ids.wallet, ids.mint);
+  assert.deepEqual(facts.step, step);
+  assert.equal(vaultStepHolds(facts, 'return', installation), true);
+  assert.equal(vaultStepHolds(facts, 'close', installation), false);
+  const other = vaultStepMessage(ids, {...step, to: v.recipient, opens: false}, stepTag(), v.blockhash);
+  assert.equal(vaultStepHolds(vaultStepOf(messageBytes(other), other, v.network, ids.wallet), 'return', installation), false);
+  function stepTag() { return `allowit:owner:${'ab'.repeat(32)}`; }
+});
+
 test('the addresses of a vault are the ones that the crate derives', () => {
   assert.equal(vaultProgram(v.network), vault.program);
   assert.equal(vaultProgram('solana:mainnet'), null);

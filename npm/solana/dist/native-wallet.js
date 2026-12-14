@@ -1,5 +1,5 @@
 import { base58, base64, concat, equal, hex, readU64, sha256, u32, u64, unbase64, utf8 } from './bytes.js';
-import { address, canSign, compile, instructionsOf, messageBytes, readMessage, readWire, verify, withSeed } from './message.js';
+import { address, canSign, compile, instructionsOf, messageBytes, programAddress, readMessage, readWire, verify, withSeed } from './message.js';
 import { assets, canonicalNetwork } from './networks.js';
 import { account, deposit, recentBlockhash, sendRaw, status } from './rpc.js';
 import { remember } from './signatures.js';
@@ -12,6 +12,17 @@ export const SET_UP_WALLET = 'set_up_wallet';
 export const APPROVE_POLICY = 'approve_policy';
 export const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 export const SYSTEM_PROGRAM = '11111111111111111111111111111111';
+export const ASSOCIATED_TOKEN_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
+export function associatedTokenAccount(holder, mint) {
+    const owner = address(holder), token = address(TOKEN_PROGRAM), asset = address(mint);
+    if (!owner || !asset)
+        throw new Error('An associated token account needs a holder and mint.');
+    return programAddress([owner, token, asset], ASSOCIATED_TOKEN_PROGRAM).address;
+}
+export function openOwnerTokenAccount(owner, mint) {
+    return { program: ASSOCIATED_TOKEN_PROGRAM, data: Uint8Array.of(1),
+        accounts: [ws(owner), w(associatedTokenAccount(owner, mint)), r(owner), r(mint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)] };
+}
 /** SPL Memo, the version that x402 facilitators accept. */
 export const MEMO_PROGRAM = 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr';
 /** The size of an SPL Token account and of an SPL Token multisig. */
@@ -24,6 +35,10 @@ const SETUP_WINDOW_SECS = 90;
 /** The most that one setup approves, in base units of the wallet's token. */
 const MAX_ALLOWANCE = 0xffffffffffffffffn;
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+/** The off-curve delegate marker that binds a paused allowance to its installation. */
+export function pausedDelegateOf({ owner, mint, agent, server }) {
+    return programAddress([utf8('allowit-native-paused-v1'), ...[owner, mint, agent, server].map(key => address(key))], TOKEN_PROGRAM).address;
+}
 /** A `createAccountWithSeed` seed: 32 characters, from a domain tag and the parts that it binds. */
 function seed(tag, parts) {
     const digest = sha256(concat(utf8('allowit-native-v1\0'), utf8(tag), ...parts.map(part => address(part))));
@@ -164,7 +179,9 @@ export function ownerStepsMessage(roles, steps, tag, blockhash) {
     const ixs = steps.map((step) => {
         switch (step.kind) {
             case 'approve': return token(13, [w(own.tokenAccount), r(roles.mint), r(own.delegate), rs(roles.owner)], checked(step.allowance, step.decimals));
+            case 'pause': return token(13, [w(own.tokenAccount), r(roles.mint), r(pausedDelegateOf(roles)), rs(roles.owner)], checked(step.allowance, step.decimals));
             case 'stop': return token(5, [w(own.tokenAccount), rs(roles.owner)]);
+            case 'open_owner_token_account': return openOwnerTokenAccount(roles.owner, roles.mint);
             case 'recover':
                 if (!address(step.to) || step.to === own.tokenAccount)
                     throw new Error("A recovery goes to another account than the wallet's own.");
@@ -192,17 +209,28 @@ export function ownerStepsOf(messageBytesIn, parsed, network) {
         const ixs = instructionsOf(parsed);
         const memo = ixs.at(-1), body = ixs.slice(0, -1);
         if (!id || parsed.signers !== 1 || !memo || memo.program !== MEMO_PROGRAM || memo.accounts.length !== 0
-            || body.length === 0 || body.some(ix => ix.program !== TOKEN_PROGRAM || ix.accounts.length === 0))
+            || body.length === 0 || body.some(ix => ix.accounts.length === 0))
             return null;
         const named = STEPS_TAG.exec(new TextDecoder('utf-8', { fatal: true }).decode(memo.data));
         if (!named)
             return null;
         const [, agent, server, tag] = named;
         const owner = parsed.keys[0];
-        const steps = body.map((ix) => {
+        const naming = body.find(ix => ix.program === TOKEN_PROGRAM && (ix.data[0] === 13 || ix.data[0] === 12));
+        const mint = naming ? naming.accounts[1]?.address
+            : assets(id).find(item => item.symbol !== 'SOL' && walletOf({ owner, mint: item.id, agent, server }).tokenAccount === body[0].accounts[0].address)?.id;
+        if (!mint)
+            return null;
+        const roles = { owner, mint, agent, server };
+        const paused = pausedDelegateOf(roles);
+        const steps = body.map((ix, index) => {
             const [kind, length] = [ix.data[0], ix.data.length];
+            if (ix.program === ASSOCIATED_TOKEN_PROGRAM && index === 0 && body[index + 1]?.data[0] === 12)
+                return { kind: 'open_owner_token_account' };
+            if (ix.program !== TOKEN_PROGRAM)
+                return null;
             if (kind === 13 && length === 10)
-                return { kind: 'approve', allowance: readU64(ix.data, 1), decimals: ix.data[9] };
+                return { kind: ix.accounts[2]?.address === paused ? 'pause' : 'approve', allowance: readU64(ix.data, 1), decimals: ix.data[9] };
             if (kind === 5 && length === 1)
                 return { kind: 'stop' };
             if (kind === 12 && length === 10 && ix.accounts.length === 4)
@@ -213,13 +241,6 @@ export function ownerStepsOf(messageBytesIn, parsed, network) {
         });
         if (steps.some(step => step === null))
             return null;
-        // The mint that a step names, or the listed token whose wallet the first step acts on.
-        const naming = body.find(ix => ix.data[0] === 13 || ix.data[0] === 12);
-        const mint = naming ? naming.accounts[1]?.address
-            : assets(id).find(item => item.symbol !== 'SOL' && walletOf({ owner, mint: item.id, agent, server }).tokenAccount === body[0].accounts[0].address)?.id;
-        if (!mint)
-            return null;
-        const roles = { owner, mint, agent, server };
         const rebuilt = ownerStepsMessage(roles, steps, tag, parsed.blockhash);
         if (!equal(messageBytes(rebuilt), messageBytesIn))
             return null;
@@ -366,10 +387,44 @@ export async function delegateIsTheirs(network, roles, send) {
  * The owner steps that each action of the rail's runtime makes: one step, of one kind. A transaction under one of
  * these actions that does anything else is not that action.
  */
-const NATIVE_ACTIONS = { fund: 'approve', pause: 'stop', withdraw: 'recover', close: 'close' };
 /** Whether `facts` are the owner steps of the action `action` of the request. */
 export function stepsAre(facts, action) {
-    return Object.hasOwn(NATIVE_ACTIONS, action) && facts.steps.length === 1 && facts.steps[0].kind === NATIVE_ACTIONS[action];
+    const [first, second, third] = facts.steps;
+    const toOwner = (step) => step?.kind === 'recover' && step.to === associatedTokenAccount(facts.owner, facts.mint);
+    switch (action) {
+        case 'fund':
+        case 'resume': return facts.steps.length === 1 && first.kind === 'approve';
+        case 'pause': return facts.steps.length === 1 && (first.kind === 'pause' || first.kind === 'stop');
+        case 'return': return facts.steps.length === 1 && toOwner(first)
+            || facts.steps.length === 2 && first.kind === 'open_owner_token_account' && toOwner(second);
+        case 'withdraw': return facts.steps.length === 1 && first.kind === 'recover'
+            || facts.steps.length === 2 && first.kind === 'open_owner_token_account' && toOwner(second);
+        case 'close': return facts.steps.length === 1 && first.kind === 'close'
+            || facts.steps.length === 2 && toOwner(first) && second.kind === 'close'
+            || facts.steps.length === 3 && first.kind === 'open_owner_token_account' && toOwner(second) && third.kind === 'close';
+        default: return false;
+    }
+}
+/** Check the live allowance on the owner's endpoint just before a pause or resume signature. */
+export async function checkPauseAllowance(network, facts, action, send) {
+    const step = facts.steps[0];
+    if (step.kind !== 'pause' && action !== 'resume')
+        return;
+    if (step.kind !== 'pause' && step.kind !== 'approve')
+        throw new Error('This step does not preserve the allowance.');
+    const held = await account(network, facts.wallet, send);
+    const delegate = step.kind === 'pause' ? facts.delegate : pausedDelegateOf(facts);
+    if (!held || held.owner !== TOKEN_PROGRAM || !isTokenAccount(held.data, facts.mint, facts.owner)
+        || !equal(held.data.subarray(72, 76), Uint8Array.of(1, 0, 0, 0))
+        || base58(held.data.subarray(76, 108)) !== delegate || readU64(held.data, 121) !== step.allowance) {
+        throw new Error("The wallet's saved allowance changed. Prepare this step again.");
+    }
+    if (action === 'resume') {
+        const multisig = await account(network, facts.delegate, send);
+        if (!multisig || multisig.owner !== TOKEN_PROGRAM || !isDelegate(multisig.data, facts.agent, facts.server)) {
+            throw new Error("The wallet's multisig differs from its installed roles.");
+        }
+    }
 }
 export async function walletOnChain(network, wallet, send) {
     if (!address(wallet))
@@ -390,7 +445,7 @@ export async function walletOnChain(network, wallet, send) {
     const signers = await account(network, delegate, send);
     if (!signers || signers.owner !== TOKEN_PROGRAM || signers.data.length !== MULTISIG_LEN
         || signers.data[0] !== 2 || signers.data[1] !== 2 || signers.data[2] !== 1)
-        return none;
+        return { ...none, delegateAddress: delegate };
     const [agent, server] = [base58(signers.data.subarray(3, 35)), base58(signers.data.subarray(35, 67))];
     if (!canSign(agent) || !canSign(server) || agent === server)
         return none;

@@ -4,9 +4,31 @@ import test from 'node:test';
 import {base58, base64, hex, sha256, unbase58, unbase64, utf8} from '../dist/bytes.js';
 import {address, canSign, messageBytes, readMessage, readWire, verify} from '../dist/message.js';
 import {APPROVE_POLICY, SET_UP_WALLET, approvalHolds, approvalMessage, approvalSignedBy, approvalStep, canonical, messageHash,
-  policyApproval, prepareSetup, setupMessage, setupOf, signedSetupOf, walletConfiguration, walletOf, walletOwner} from '../dist/native-wallet.js';
+  associatedTokenAccount, ownerStepsMessage, ownerStepsOf, pausedDelegateOf, policyApproval, prepareSetup,
+  setupMessage, setupOf, signedSetupOf, stepsAre, walletConfiguration, walletOf, walletOwner} from '../dist/native-wallet.js';
 
 import {USDC, installation, found, node, roles, v} from './helpers.mjs';
+
+test('a Native pause keeps the allowance for the same installation and return pays the owner ATA', () => {
+  const read = steps => {
+    const message = ownerStepsMessage(roles, steps, 'owner-step', v.blockhash);
+    return ownerStepsOf(messageBytes(message), message, v.network);
+  };
+  assert.equal(canSign(pausedDelegateOf(roles)), false);
+  assert.notEqual(pausedDelegateOf(roles), pausedDelegateOf({...roles, server: v.recipient}));
+  const pause = {kind: 'pause', allowance: 2_500_000n, decimals: 6};
+  const parked = read([pause]);
+  assert.deepEqual(parked.steps, [pause]);
+  assert.equal(stepsAre(parked, 'pause'), true);
+  assert.equal(stepsAre(parked, 'resume'), false);
+  const resumed = read([{...pause, kind: 'approve'}]);
+  assert.equal(stepsAre(resumed, 'resume'), true);
+  const to = associatedTokenAccount(roles.owner, roles.mint);
+  const returned = read([{kind: 'open_owner_token_account'}, {kind: 'recover', amount: 5n, decimals: 6, to}]);
+  assert.equal(stepsAre(returned, 'return'), true);
+  assert.equal(stepsAre(returned, 'close'), false);
+  assert.equal(stepsAre(read([{kind: 'recover', amount: 5n, decimals: 6, to: v.recipient}]), 'return'), false);
+});
 
 test('base58 and base64 read only the one encoding of their bytes', () => {
   const key = address(v.owner);
