@@ -772,6 +772,36 @@ test('a vault step is shown in the words of its owner, only as the action and fo
   assert.equal(element('owner-sign', {network, step: {action: 'pause', payload: pause.message, hash: pause.hash, expiresAt: later}, summary: [], owner: v.agent, expected: stated}).textContent, invalid);
 });
 
+test('refuses_oversize_standard_update_before_signing', async () => {
+  const {vaultStepMessage} = await import('../dist/vault.js');
+  const {program, wallet, sourceHash, tag} = v.vault;
+  const shown = count => {
+    const destinations = Array.from({length: count}, (_, i) => base58(Uint8Array.from({length: 32}, () => i + 1)));
+    const policy = {sourceHash, checkProgram: '11111111111111111111111111111111', rules: [5],
+      params: [{type: 'addresses', value: destinations}]};
+    const step = {kind: 'update_params', version: 5, agent: v.agent, server: v.server, policy};
+    const bytes = messageBytes(vaultStepMessage({program, wallet, owner: v.owner, mint: v.mint}, step, tag, v.blockhash));
+    const size = wire([new Uint8Array(64)], bytes).length;
+    const expected = {wallet, agent: v.agent, server: v.server, kind: 'standard', sourceHash,
+      rules: ['destinations'], params: {destinations}};
+    const page = element('owner-sign', {network, owner: v.owner, expected, step: {
+      action: step.kind, payload: base64(bytes), hash: messageHash(bytes), expiresAt: Math.floor(Date.now() / 1000) + 60,
+    }});
+    return {page, size, messageSize: bytes.length};
+  };
+  const valid = shown(22);
+  assert.ok(valid.size <= 1_232);
+  assert.ok(valid.page.all('button').some(button => button.textContent === 'Sign in wallet'));
+  const over = shown(23);
+  assert.ok(over.messageSize <= 1_232 && over.size > 1_232);
+  const large = shown(30);
+  assert.equal(large.size, 1_457);
+  for (const {page} of [over, large]) {
+    assert.equal(page.textContent, 'This owner step is invalid.');
+    assert.ok(!page.all('button').some(button => button.textContent === 'Sign in wallet'));
+  }
+});
+
 test('a step of a Custom wallet is shown, and signed only for the code and the wallet that the network holds', async () => {
   const {UPGRADEABLE_LOADER, checkProgramOf, checkStateOf, customStepMessage, storedValues} = await import('../dist/custom.js');
   const {programAddress, vaultState} = await import('../dist/vault.js');

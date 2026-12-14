@@ -578,7 +578,8 @@ export function vaultStepHolds(facts, action, installation, expected) {
  * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
  * installation's, which the owner reads, unless the step is the update that writes them. A Simple vault takes no
  * rules, and the vault is of the reviewed `kind` when the host states one. An update on a Standard vault requires
- * the current rules and values of the installation. A creation needs no state. An unreadable node throws.
+ * the current rules and values of the installation and preserves the rule list in its stored order. A creation
+ * needs no state. An unreadable node throws.
  */
 export async function vaultStepRefusal(network, facts, installation, send, kind, expected) {
     if (facts.step.kind === 'create_wallet')
@@ -640,6 +641,10 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
             }
             if (!policyIsReviewed(live, expected.currentRules, expected.currentParams)) {
                 return "The wallet's rules or values on the network differ from the installation. Read the wallet again before updating.";
+            }
+            const nextRules = step.policy.rules;
+            if (nextRules.length !== live.rules.length || live.rules.some((rule, i) => rule !== nextRules[i])) {
+                return "A params update must keep the wallet's current rules in the same order.";
             }
         }
     }

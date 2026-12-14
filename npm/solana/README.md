@@ -167,7 +167,7 @@ finds the vault active and a resume finds it paused, a Simple vault takes no rul
 A funding step needs this most: it names only the vault's token account, which anyone can open while no vault exists.
 For a Standard params update, `data.expected.currentRules` and `data.expected.currentParams` give the installed
 rules and values before the change, in the same format as `rules` and `params`. The element checks these against
-the finalized vault state before signing, so a stale installation cannot restore earlier limits.
+the finalized vault state before signing. The update must keep the rule list in its stored order.
 
 The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
 each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple`,

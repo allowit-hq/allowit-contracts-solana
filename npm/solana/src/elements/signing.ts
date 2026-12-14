@@ -1,6 +1,6 @@
 import type {OwnerStep} from '@allowit/core';
 import {base64, unbase64} from '../bytes.js';
-import {address, canSign, readMessage, readWire} from '../message.js';
+import {MAX_TRANSACTION_BYTES, address, canSign, readMessage, readWire} from '../message.js';
 import {assets, canonicalNetwork} from '../networks.js';
 import {APPROVE_POLICY, SET_UP_WALLET, approvalMessage, delegateIsTheirs, installationOf, installationOnChain, messageHash, stepsAre, walletOnChain, ownerStepsOf, plainDecimal, policyApproval, setupOf, statesInstallation, stepsHold, type OwnerStepsFacts} from '../native-wallet.js';
 import {reviewAnswer} from '../review-answer.js';
@@ -35,8 +35,10 @@ export function ownerStep(value: unknown): OwnerStep | null {
  */
 export function stepMessage(step: OwnerStep): {bytes: Uint8Array; owner: string; parsed: NonNullable<ReturnType<typeof readMessage>>} | null {
   const bytes = unbase64(step.payload, 2_048);
-  const parsed = bytes ? readMessage(bytes) : null;
-  return bytes && parsed && parsed.signers === 1 && messageHash(bytes) === step.hash ? {bytes, owner: parsed.keys[0], parsed} : null;
+  // A one-signer transaction has a one-byte signature count and the owner's 64-byte signature.
+  if (!bytes || bytes.length + 1 + 64 > MAX_TRANSACTION_BYTES) return null;
+  const parsed = readMessage(bytes);
+  return parsed && parsed.signers === 1 && messageHash(bytes) === step.hash ? {bytes, owner: parsed.keys[0], parsed} : null;
 }
 
 /**

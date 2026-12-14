@@ -1,5 +1,5 @@
 import { base64, unbase64 } from '../bytes.js';
-import { address, canSign, readMessage, readWire } from '../message.js';
+import { MAX_TRANSACTION_BYTES, address, canSign, readMessage, readWire } from '../message.js';
 import { assets, canonicalNetwork } from '../networks.js';
 import { APPROVE_POLICY, SET_UP_WALLET, approvalMessage, delegateIsTheirs, installationOf, installationOnChain, messageHash, stepsAre, walletOnChain, ownerStepsOf, plainDecimal, policyApproval, setupOf, statesInstallation, stepsHold } from '../native-wallet.js';
 import { reviewAnswer } from '../review-answer.js';
@@ -27,8 +27,11 @@ export function ownerStep(value) {
  */
 export function stepMessage(step) {
     const bytes = unbase64(step.payload, 2_048);
-    const parsed = bytes ? readMessage(bytes) : null;
-    return bytes && parsed && parsed.signers === 1 && messageHash(bytes) === step.hash ? { bytes, owner: parsed.keys[0], parsed } : null;
+    // A one-signer transaction has a one-byte signature count and the owner's 64-byte signature.
+    if (!bytes || bytes.length + 1 + 64 > MAX_TRANSACTION_BYTES)
+        return null;
+    const parsed = readMessage(bytes);
+    return parsed && parsed.signers === 1 && messageHash(bytes) === step.hash ? { bytes, owner: parsed.keys[0], parsed } : null;
 }
 /**
  * What each owner step does, in the owner's words, for steps that `ownerStepsOf` read: every step acts on the wallet

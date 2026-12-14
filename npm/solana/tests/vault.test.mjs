@@ -42,35 +42,47 @@ test('refuses_invalid_standard_operation_name', () => {
   }
 });
 
+const standardUpdate = read(step('update_params').message).step;
+const standardPolicy = (cap, calls) => ({
+  ...standardUpdate.policy, rules: [0, 4],
+  params: [{type: 'amount', value: cap}, {type: 'count', value: calls}],
+});
+const standardUpdateMessage = policy => vaultStepMessage(ids, {...standardUpdate, policy}, vault.tag, v.blockhash);
+const standardState = cap => {
+  const head = new Uint8Array(312);
+  head.set([3, vault.bump, 2, 0, 4, 0, 0, 0]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
+  head.set(hexBytes(vault.sourceHash), 176);
+  const rulesAndParams = instructionsOf(standardUpdateMessage(standardPolicy(cap, 10n)))[0].data.subarray(133);
+  const data = concat(head, rulesAndParams);
+  return node({getAccountInfo: {value: {owner: vault.program, data: [base64(data), 'base64'], lamports: 2_000_000}}});
+};
+
 test('refuses_standard_update_from_stale_values', async () => {
-  const update = read(step('update_params').message);
-  const policy = (cap, calls) => ({
-    ...update.step.policy, rules: [0, 4],
-    params: [{type: 'amount', value: cap}, {type: 'count', value: calls}],
-  });
   const reviewed = {
     kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit', 'call_limit'],
     params: {payment_limit: '3000000', call_limit: '20'},
     currentRules: ['payment_limit', 'call_limit'], currentParams: {payment_limit: '3000000', call_limit: '10'},
   };
-  const prepared = vaultStepMessage(ids, {...update.step, policy: policy(3_000_000n, 20n)}, vault.tag, v.blockhash);
-  const facts = read(base64(messageBytes(prepared)));
-  const onChain = cap => {
-    const head = new Uint8Array(312);
-    head.set([3, vault.bump, 2, 0, 4, 0, 0, 0]);
-    [v.owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
-    head.set(hexBytes(vault.sourceHash), 176);
-    const message = vaultStepMessage(ids, {...update.step, policy: policy(cap, 10n)}, vault.tag, v.blockhash);
-    const rulesAndParams = instructionsOf(message)[0].data.subarray(133);
-    const data = concat(head, rulesAndParams);
-    return node({getAccountInfo: {value: {owner: vault.program, data: [base64(data), 'base64'], lamports: 2_000_000}}});
-  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(standardPolicy(3_000_000n, 20n)))));
   assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
-  const refusal = (cap, expected = reviewed) => vaultStepRefusal(v.network, facts, installation, onChain(cap), expected.kind, expected);
+  const refusal = (cap, expected = reviewed) => vaultStepRefusal(v.network, facts, installation, standardState(cap), expected.kind, expected);
   assert.match(await refusal(1_000_000n), /differ from the installation/);
   assert.match(await refusal(3_000_000n, {...reviewed, currentParams: undefined}), /requires the installation's current rules and values/);
   assert.match(await refusal(3_000_000n, {...reviewed, currentRules: ['call_limit', 'payment_limit']}), /differ from the installation/);
   assert.equal(await refusal(3_000_000n), null);
+});
+
+test('refuses_standard_update_that_drops_an_installed_rule', async () => {
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['call_limit'], params: {call_limit: '20'},
+    currentRules: ['payment_limit', 'call_limit'], currentParams: {payment_limit: '1000000', call_limit: '10'},
+  };
+  const policy = {...standardUpdate.policy, rules: [4], params: [{type: 'count', value: 20n}]};
+  const facts = read(base64(messageBytes(standardUpdateMessage(policy))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  assert.match(await vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n), reviewed.kind, reviewed),
+    /must keep the wallet's current rules/);
 });
 
 test('the addresses of a vault are the ones that the crate derives', () => {
