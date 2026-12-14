@@ -1366,78 +1366,112 @@ fn a_receipt_without_the_agents_and_the_servers_signatures_is_no_settlement() {
 }
 
 #[test]
-fn a_seller_whose_facilitator_key_is_its_own_address_is_not_paid() {
+fn authorization_history_refuses_a_carrier_missing_the_agent_signature() {
     let w = world();
     let server = w.server();
-    // The seller names its own address as its facilitator's key. The payment's check of the
-    // seller's account names that address, and the fee payer appears in no instruction of an
-    // `exact` payment: the offer is refused when it is read.
-    let own = Seller {
+    let request = "call-0802";
+    let (seller, challenge, outcome, signed) =
+        authorize(&w, &server, "quickfx.1.1800000000.4d4d4e", request, false);
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    let carrier = seller.settles(&w.f.chain, &w.facilitator, &proof);
+    {
+        let mut state = w.f.chain.0.lock().unwrap();
+        let wire = &mut state.finalized.get_mut(&carrier).unwrap().wire;
+        let message_at = 1 + 64 * usize::from(wire[0]);
+        let message = wincode::deserialize::<Message>(&wire[message_at..]).unwrap();
+        let agent_slot = message
+            .account_keys
+            .iter()
+            .position(|key| *key == address(&w.f.agent))
+            .unwrap();
+        assert!((1..3).contains(&agent_slot));
+        wire[1 + 64 * agent_slot..1 + 64 * (agent_slot + 1)].fill(0);
+    }
+
+    // Keep the apparent balance credit but make the client find the transaction through history.
+    server.claims_lapse.set(true);
+    let read = w
+        .client(&server, true)
+        .status(request, Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::SubmissionUnknown);
+    assert!(read.document.get("settlement").is_none());
+    assert!(journal_record(&w, request).get("settlement").is_none());
+    assert!(w.f.runtime.observe(&signed).is_err());
+    assert!(w.f.runtime.status(&signed).is_err());
+}
+
+#[test]
+fn status_keeps_validity_when_history_is_unavailable() {
+    let w = world();
+    let server = w.server();
+    let request = "call-0803";
+    authorize(&w, &server, "quickfx.1.1800000000.4d4d4f", request, false);
+    server.claims_lapse.set(true);
+    let reads_before = {
+        let mut state = w.f.chain.0.lock().unwrap();
+        state.stale_histories = 2;
+        state.history_reads
+    };
+    let client = w.client(&server, true);
+    let read = client.status(request, Duration::ZERO).unwrap();
+    assert_eq!(read.status, Status::SubmissionUnknown);
+    let valid_at = journal_record(&w, request)["validAt"].clone();
+    {
+        let mut state = w.f.chain.0.lock().unwrap();
+        assert_eq!(state.history_reads, reads_before + 2);
+        state.height = 1_151;
+        state.clock = NOW + 80;
+    }
+    let read = client.status(request, Duration::ZERO).unwrap();
+    assert_eq!(read.status, Status::Failed);
+    assert_eq!(read.document["lapsed"], true);
+    assert_eq!(valid_at, 1_000);
+}
+
+#[test]
+fn exact_offer_accepts_the_seller_as_fee_payer() {
+    let w = world();
+    let server = w.server();
+    let seller_key = signer(41);
+    w.f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .airdrop(&w.seller, 1_000_000_000)
+        .unwrap();
+    let seller = Seller {
         facilitator: Some(w.seller),
+        timeout: 75,
         ..w.seller("quickfx.1.1800000000.5c5c5c", true, false)
     };
-    let refused = own.challenge().err().unwrap();
-    assert!(
-        refused.message.contains("as the fee payer"),
-        "{}",
-        refused.message
-    );
-    // An authorization that names that key all the same is refused before the server
-    // prepares it: the check of the seller's account is in every purchase, and it would name
-    // the fee payer.
-    let seller = w.seller("quickfx.1.1800000000.5d5d5d", true, false);
+    let request = "call-1101";
     let challenge = seller.challenge().unwrap();
-    let named = Facilitator {
-        fee_payer: w.seller.to_string(),
-        ..facilitator_of(&challenge, "call-1101")
-    };
-    let refused = w
+    let outcome = w
         .client(&server, true)
         .pay_seller(
-            "call-1101",
+            request,
             &challenge.context(),
-            Some(named.clone()),
-            None,
+            Some(facilitator_of(&challenge, request)),
+            challenge.expires_at,
             Duration::ZERO,
         )
-        .err()
         .unwrap();
-    assert!(
-        refused.message.contains("as the facilitator"),
-        "{}",
-        refused.message
-    );
-    assert!(server.phases().is_empty(), "nothing was prepared");
-    // A server that is asked to prepare it refuses it too.
-    let mut body = serde_json::to_value(
-        allowit_solana::agent::purchase(
-            &w.profile,
-            "call-1103",
-            &challenge.context(),
-            Some(facilitator_of(&challenge, "call-1103")),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    body["purchase"]["settledBy"]["feePayer"] = json!(w.seller.to_string());
-    let (rt, i) = (&w.f.runtime, w.f.installed());
-    assert!(
-        rt.read_request(&i, &serde_json::to_vec(&body).unwrap())
-            .and_then(|packet| {
-                rt.prepare(
-                    &i,
-                    &packet,
-                    &Terms::default(),
-                    Some(&Accounting::default()),
-                    Validity {
-                        now: NOW,
-                        expires_at: NOW + 60,
-                    },
-                )
-            })
-            .is_err()
-    );
+    assert_eq!(outcome.status, Status::Submitted);
     assert_eq!(w.submissions(), 0);
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    let carrier = seller.settles(&w.f.chain, &seller_key, &proof);
+    assert_eq!(w.f.balance(&w.seller_account), PRICE);
+    let read = w
+        .client(&server, true)
+        .status(request, Duration::ZERO)
+        .unwrap();
+    assert_eq!(read.status, Status::Confirmed);
+    assert_eq!(
+        read.document["signature"],
+        bs58::encode(carrier).into_string()
+    );
 }
 
 #[test]
@@ -2014,7 +2048,7 @@ fn status_searches_history_when_the_named_carrier_lookup_fails() {
 }
 
 #[test]
-fn status_reads_journaled_carrier_during_backend_outage() {
+fn retained_exact_purchase_reproduces_its_proof_during_backend_outage() {
     use allowit_core::vendor::execution::Settlement;
     use allowit_solana::client::{Backend, STATUS_PATH, Sent};
 
@@ -2034,11 +2068,8 @@ fn status_reads_journaled_carrier_during_backend_outage() {
     let request = "call-1710";
     let (seller, challenge, outcome, _) =
         authorize(&w, &server, "quickfx.1.1800000000.8eaa21", request, false);
-    let carrier = seller.settles(
-        &w.f.chain,
-        &w.facilitator,
-        &x402::proof(&challenge, &outcome.document).unwrap(),
-    );
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    let carrier = seller.settles(&w.f.chain, &w.facilitator, &proof);
     let mut client = w.client(&server, true);
     let online = client.status(request, Duration::ZERO).unwrap();
     let signature = bs58::encode(carrier).into_string();
@@ -2055,7 +2086,15 @@ fn status_reads_journaled_carrier_during_backend_outage() {
     });
     client.backend = &Offline;
     client.chain = Some(&rpc);
-    let read = client.status(request, Duration::ZERO).unwrap();
+    let read = client
+        .pay_seller(
+            request,
+            &challenge.context(),
+            Some(facilitator_of(&challenge, request)),
+            challenge.expires_at,
+            Duration::ZERO,
+        )
+        .unwrap();
     assert_eq!(read.status, Status::Confirmed);
     assert_eq!(read.document["signature"], signature);
     assert!(read.document[Settlement::KEY].is_object());
@@ -2064,6 +2103,9 @@ fn status_reads_journaled_carrier_during_backend_outage() {
         online.document[Settlement::KEY]
     );
     assert_eq!(read.document["paidService"], online.document["paidService"]);
+    let recovered = x402::proof(&challenge, &read.document).unwrap();
+    assert_eq!(recovered.header, proof.header);
+    assert_eq!(recovered.value, proof.value);
 
     let unreadable = history_rpc(move |method, params| match method {
         "getTransaction" if params[0] == signature => Ok(json!(null)),

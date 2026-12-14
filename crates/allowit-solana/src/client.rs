@@ -42,6 +42,7 @@ use allowit_core::{
         typed_request::operation_nonce,
     },
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::time::{Duration, Instant};
@@ -388,13 +389,7 @@ impl Client<'_> {
             }
             signature = transaction.map(|signature| bs58::encode(signature).into_string());
             if transaction.is_none() {
-                // The record of the authorization, as the proof for the seller reads it: the
-                // signed bytes and the block heights that the server read for their blockhash.
-                authorization = Some(json!({
-                    "transaction": signed.wire,
-                    "lastValidBlockHeight": prepared.last_valid_block_height,
-                    "blockHeight": prepared.observed_height,
-                }));
+                authorization = Some(signed.wire.as_str());
             }
             let packet = packets::signed(signed)?;
             if let Some(chain) = self.chain {
@@ -436,7 +431,7 @@ impl Client<'_> {
         prepared: &PreparedDoc,
         backend_status: Status,
         mut signature: Option<String>,
-        authorization: Option<Value>,
+        authorization: Option<&str>,
         receipt: Option<ReceiptDoc>,
         lapsed: bool,
     ) -> Result<Outcome> {
@@ -479,8 +474,12 @@ impl Client<'_> {
             document[PAID_SERVICE_KEY] = serde_json::to_value(context)
                 .map_err(|_| Error::config("Cannot encode the purchase"))?;
         }
-        if let Some(authorization) = authorization {
-            document[crate::x402::AUTHORIZATION_KEY] = authorization;
+        if let Some(transaction) = authorization {
+            document[crate::x402::AUTHORIZATION_KEY] = json!({
+                "transaction": transaction,
+                "lastValidBlockHeight": prepared.last_valid_block_height,
+                "blockHeight": prepared.observed_height,
+            });
         }
         if let Some(receipt) = &receipt {
             let asset = AssetDisplay {
@@ -530,13 +529,20 @@ impl Client<'_> {
         let Some(receipt) = chain.observe_prepared_carrier(prepared, &carrier, &agent)? else {
             return Ok(None);
         };
+        let receipt: ReceiptDoc = packets::decode(&receipt.0)?;
+        let mut wire = STANDARD
+            .decode(&receipt.wire)
+            .map_err(|_| Error::config("Invalid transaction of the ledger"))?;
+        // The verified carrier adds the fee payer's signature to the seller's authorization.
+        wire[1..65].fill(0);
+        let authorization = STANDARD.encode(wire);
         Self::payment_outcome(
             record,
             prepared,
             Status::SubmissionUnknown,
             None,
-            None,
-            Some(packets::decode(&receipt.0)?),
+            Some(&authorization),
+            Some(receipt),
             false,
         )
         .map(Some)
@@ -549,9 +555,8 @@ impl Client<'_> {
     /// activity of the wallet's account does not hide it. Else, with `search`, the wallet's
     /// history is searched for it ([`Runtime::read_authorization`]). The journal keeps what the
     /// read showed: the transaction that carried it, a failed one too, and the bank at which
-    /// its blockhash was valid, which a later proof of its lapse needs. A read that decides
-    /// nothing gives neither, and neither does a read that fails, whatever the agent's RPC
-    /// answered: a node behind the bank, a refusal, no answer. The read is the agent's own
+    /// its blockhash was valid, which a later proof of its lapse needs. The bank observation
+    /// can be retained even when neither history read answers. The read is the agent's own
     /// check of the server's word, and no failure of it keeps the authorization from the
     /// caller, since only the seller can settle it. A read without `search` hands over a fresh
     /// authorization after checking its blockhash.

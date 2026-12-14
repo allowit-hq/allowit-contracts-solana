@@ -386,7 +386,6 @@ fn requirement(resource: &str, document: &Value, accepted: &Value) -> Result<Opt
         crate::native::LIGHTHOUSE_PROGRAM,
         crate::native::CLOCK_SYSVAR,
         associated_token_account(&recipient, &mint),
-        recipient,
     ]
     .contains(&named_fee_payer)
     {
@@ -903,11 +902,6 @@ pub(crate) fn transfer_with_guard(
     if signer_identity(&fee_payer.to_bytes()).is_err() || is_reserved(&fee_payer) {
         return Err(Error::usage(
             "The payment names no facilitator that can sign and pay its fee.",
-        ));
-    }
-    if pay_to == &fee_payer {
-        return Err(Error::usage(
-            "The payment challenge names the recipient as the facilitator.",
         ));
     }
     if [wallet.owner, wallet.agent, wallet.server].contains(&fee_payer) {
@@ -2104,13 +2098,11 @@ mod tests {
         if signer_identity(&parse_address(USDC_DEVNET).unwrap().to_bytes()).is_ok() {
             assert!(parse_challenge(&document(vec![mint_payer.clone()])).is_err());
         }
-        // The seller's own address too: the check of its account names it.
         let seller: Address = key(22).parse().unwrap();
         for fee_payer in [
             TOKEN_PROGRAM,
             MEMO_PROGRAM,
             associated_token_account(&seller, &USDC_DEVNET.parse().unwrap()),
-            seller,
         ] {
             let mut a = mint_payer.clone();
             a["extra"]["feePayer"] = json!(fee_payer.to_string());

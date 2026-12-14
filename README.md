@@ -56,7 +56,8 @@ request marks the purchase (`purchase`), and its payment then credits the associ
 and not the address itself. The rail refuses, before anyone signs, a seller without that account or with an account
 that another owner holds. Native purchases use a Lighthouse assertion to check the token account's owner on
 the ledger. The reference x402 facilitator accepts this assertion with `maxRequiredSignatures: 3`. The fee payer
-is isolated from the instructions.
+is isolated from the instruction accounts. The seller may pay the fee because the assertion places its wallet
+address in instruction data and reads its token account.
 
 A seller's offer may end (`expiresAt`). The agent checks that the offer is open and that the transaction enforces
 its deadline. A Native purchase adds a Lighthouse assertion on the Clock sysvar. A contract wallet enforces
@@ -70,7 +71,8 @@ with the authorization. The server then reads the wallet's history for the trans
 the authorization: its receipt settles the operation, and the facilitator paid its fee. Past the blockhash's last
 valid height, by the bank that its history read is of, with no such transaction, the authorization failed and moved
 nothing. A receipt of an authorization holds the facilitator's signature of its message and, in the other places,
-the agent's and the server's signatures. A client reads a named carrier by signature. A status read may also
+the agent's and the server's signatures. A client reads a named carrier by signature. If the backend is unavailable,
+a verified carrier from the journal restores the authorization for the same proof. A status read may also
 search the wallet's finalized address index for a carrier. Status and receipt reads can also find a carrier
 in finalized blocks. To prove lapse, the rail follows finalized parent slots and hashes through the signed
 blockhash's validity window, even if the address index is unavailable. The first eligible block follows the
@@ -83,8 +85,8 @@ authorization goes to the seller after a blockhash read, without searching histo
 The client independently checks that a finalized bank no longer accepts the hash and is later than a bank that
 accepted it. Without a validity observation, it uses a bank whose block time is at least ten minutes after the
 agent signed or, for older journals, after the first status read. It saves the first read's time before contacting
-either endpoint. The client records the carrier, including a failed transaction, and retains the validity
-observation for future reads.
+either endpoint. The client records the carrier, including a failed transaction, and retains a successful validity
+observation for future reads even when history is unavailable.
 
 Both offer forms use a digest of the accepted terms, including the deadline, as the local challenge ID. The
 hook caches the last 64 contexts with their offers. A new request needs the offer it names in the cache.

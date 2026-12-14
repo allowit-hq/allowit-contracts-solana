@@ -602,6 +602,20 @@ impl Runtime {
                 continue;
             }
             if carried_message == message {
+                let message_at = finalized.wire.len() - message.len();
+                let (signatures, _) = finalized.wire[1..message_at].as_chunks::<64>();
+                let verified = signatures.len() == usize::from(message[0])
+                    && payment::account_keys(message).is_ok_and(|keys| {
+                        keys.len() >= signatures.len()
+                            && keys.iter().zip(signatures).all(|(key, signature)| {
+                                payment::verify(key, message, signature).is_ok()
+                            })
+                    });
+                if !verified {
+                    // This answer can prove neither settlement nor absence.
+                    history.complete = false;
+                    continue;
+                }
                 return Carried {
                     finalized: Some(finalized),
                     history,
@@ -755,7 +769,16 @@ impl Runtime {
             });
         }
         let min_slot = bank.map_or(known.valid_at.unwrap_or(0), |bank| bank.slot);
-        let read = self.carried_at(&doc.prepared, min_slot, Some(valid_at.is_some()))?;
+        let read = match self.carried_at(&doc.prepared, min_slot, Some(valid_at.is_some())) {
+            Ok(read) => read,
+            Err(_) if valid_at.is_some() => {
+                return Ok(AuthorizationRead {
+                    valid_at,
+                    ..Default::default()
+                });
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(finalized) = read.finalized {
             let carrier: [u8; 64] = finalized
                 .wire
