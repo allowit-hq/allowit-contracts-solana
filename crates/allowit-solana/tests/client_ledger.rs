@@ -183,7 +183,7 @@ fn payee(w: &World) -> String {
 }
 
 #[test]
-fn native_limits_exclude_all_server_paid_fees() {
+fn native_receipts_exclude_all_server_paid_fees_from_wallet_charges() {
     struct Reporting<'a> {
         server: Server<'a>,
         legacy_fees: Cell<bool>,
@@ -245,19 +245,12 @@ fn native_limits_exclude_all_server_paid_fees() {
     let readback = client.status("second", Duration::ZERO).unwrap();
     for outcome in [receipt, readback] {
         assert_eq!(outcome.status, Status::Confirmed);
-        let limits = Limits::of(&outcome.document).unwrap();
         let charged = fee_charged(&outcome.document).unwrap();
         assert_eq!(
-            (
-                charged.units.as_str(),
-                charged.asset.symbol.as_str(),
-                limits[0].spent.units.as_str(),
-                limits[0].remaining.units.as_str(),
-            ),
-            ("0", "USDC", "4000000", "6000000"),
+            (charged.units.as_str(), charged.asset.symbol.as_str()),
+            ("0", "USDC"),
         );
-        assert_eq!(limits[1].spent.units, "4000000");
-        assert_eq!(limits[1].remaining.units, "26000000");
+        assert!(Limits::of(&outcome.document).is_none());
         assert_eq!(
             outcome.document["settlement"]["fee"]["asset"]["symbol"],
             "SOL"
@@ -275,7 +268,7 @@ fn native_limits_exclude_all_server_paid_fees() {
 }
 
 #[test]
-fn native_status_keeps_limits_of_the_preparation_day() {
+fn native_status_omits_unbound_limits_on_the_preparation_day() {
     struct Reporting<'a> {
         server: Server<'a>,
         spent: Cell<i128>,
@@ -319,9 +312,19 @@ fn native_status_keeps_limits_of_the_preparation_day() {
         .execute("historical", &payee(&w), 2 * TOKEN, Duration::ZERO)
         .unwrap();
     assert_eq!(receipt.status, Status::Confirmed);
-    let limits = Limits::of(&receipt.document).unwrap();
-    assert_eq!(limits[0].spent.units, "2000000");
-    assert_eq!(limits[0].remaining.units, "8000000");
+    server.spent.set(4_000_000);
+    let later = client
+        .execute("later", &payee(&w), 2 * TOKEN, Duration::ZERO)
+        .unwrap();
+    assert_eq!(later.status, Status::Confirmed);
+    let same_day = client.status("historical", Duration::ZERO).unwrap();
+    assert_eq!(same_day.status, Status::Confirmed);
+    assert_eq!(
+        same_day.document["settlement"],
+        receipt.document["settlement"]
+    );
+    assert!(Limits::of(&same_day.document).is_none());
+    assert!(Limits::of(&receipt.document).is_none());
 
     now.set(NOW + allowit_core::DAY);
     server.spent.set(0);

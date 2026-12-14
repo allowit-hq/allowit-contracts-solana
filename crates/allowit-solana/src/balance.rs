@@ -10,7 +10,7 @@ use crate::{
 };
 use allowit_core::{
     AllowitValue, CALL_LIMIT, DAILY_SPENDING_LIMIT, DAILY_VOLUME_LIMIT, DAY, EXPIRES_AT,
-    LIFETIME_SPENDING_LIMIT,
+    LIFETIME_SPENDING_LIMIT, PAYMENT_LIMIT,
     policy::PolicyValue,
     vendor::{kinds::STANDARD_PARAMS, plugin::RailPlugin as _},
 };
@@ -214,6 +214,7 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
         };
         for (&rule, param) in state.rules.iter().zip(&state.params) {
             let remaining = match (STANDARD_PARAMS.get(usize::from(rule)).copied(), param) {
+                (Some(PAYMENT_LIMIT), vault::Param::Amount(limit)) if *limit <= 0 => 0,
                 (Some(LIFETIME_SPENDING_LIMIT), vault::Param::Amount(limit)) => {
                     limit.saturating_sub(state.figures.spent)
                 }
@@ -706,6 +707,7 @@ mod tests {
         let call = allowit_core::CALL_LIMIT;
         let volume = allowit_core::DAILY_VOLUME_LIMIT;
         for (rule, limit, calls, day, day_total, available) in [
+            (allowit_core::PAYMENT_LIMIT, 0, 0, today, 0, "0"),
             (call, 2, 2, today, 0, "0"),
             (call, 2, 1, today, 0, "5000000"),
             (volume, 2_000_000, 0, today, 2_000_000, "0"),

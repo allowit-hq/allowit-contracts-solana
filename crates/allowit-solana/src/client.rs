@@ -25,7 +25,7 @@ use crate::networks;
 use crate::packets::{self, Facilitator, PACKETS, PreparedDoc, ReceiptDoc, Request, SignedDoc};
 use crate::runtime::{Bundle, Runtime};
 use allowit_core::{
-    DAY, PAYMENT_LIMIT,
+    PAYMENT_LIMIT,
     client::store::Store,
     transport::{
         http::{HttpClient, Method, Request as HttpRequest},
@@ -34,9 +34,7 @@ use allowit_core::{
     vendor::{
         RuntimeProvider as _,
         error::{Error, Result},
-        execution::{
-            EXPLORER_KEY, FEE_CHARGED_KEY, LimitReport, Limits, Outcome, Quantity, Settlement,
-        },
+        execution::{EXPLORER_KEY, FEE_CHARGED_KEY, LimitReport, Outcome, Quantity, Settlement},
         input::asset::AssetDisplay,
         paid_service::{PaidService, SettledBy},
         plugin::LinkKind,
@@ -151,8 +149,6 @@ struct Reply {
     /// What the server recorded that the operation pays for.
     #[serde(default)]
     paid_service: Option<Value>,
-    #[serde(flatten)]
-    accounting: Accounting,
 }
 #[derive(Deserialize)]
 struct Operation {
@@ -556,7 +552,9 @@ impl Client<'_> {
                 "The Allowit server returned a receipt without the signed payment.",
             ));
         }
-        let mut outcome = Self::payment_outcome(
+        // Execute and status can include the wallet's live counters alongside a receipt.
+        // Only the ledger receipt is bound to this operation's settlement.
+        Self::payment_outcome(
             record,
             &prepared,
             reply.operation.status.clone(),
@@ -564,16 +562,7 @@ impl Client<'_> {
             authorization,
             receipt,
             lapsed,
-        )?;
-        // Vault spending counters are enforced on chain. The server's Native report is
-        // undated and may reflect today's counters, so use it only on the preparation day.
-        if prepared.config.route == Route::Native
-            && (self.clock)().is_ok_and(|now| now / DAY == prepared.created_at / DAY)
-            && let Some(limits) = reply.accounting.limits(&wallet_asset(&prepared.config))
-        {
-            outcome.document[Limits::KEY] = json!(limits);
-        }
-        Ok(outcome)
+        )
     }
 
     /// Format the payment and its ledger evidence for both online and offline status reads.
