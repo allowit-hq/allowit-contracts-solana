@@ -296,14 +296,15 @@ comparison have one type, as Rust requires. A literal needs a typed operand on t
 operand's type. A plan can also express a `match` on the operation, whose
 arm for a transfer is the arm that Rust takes (the vault executes transfers only). `execute` ends with `Ok(())`. Any
 other statement, a guard, an attribute, an item inside `execute`, a suffixed literal, more than 64 conditions in all or
-a plan over 768 bytes has no plan: the wallet then takes a program of its own. A read of a param by a text key that no
-values can hold (not 1 to 32 ASCII letters, digits or underscores) makes no wallet at all.
+a plan over 768 bytes has no plan: the wallet then takes a program of its own. Duplicate constant declarations
+also have no plan. A read of a param by a text key that no values can hold (not 1 to 32 ASCII letters, digits or
+underscores) makes no wallet at all, including when a constant alias names the key.
 
-The translator is part of every wallet that it made a plan for: the rail derives the plan again from the source before
-each payment and compares the bytes with the check state (`check_values_ready`). Once a wallet of the shared program
-exists on a network, a change of the translator must give the same plan for every source that had one, and must not take
-the plan away from such a source; a change that cannot keep this needs a new plan version, under which the rail reads the
-plan of an existing wallet from its check state.
+The translator is part of every wallet that it made a plan for. Before each payment the rail derives the plan with
+the translator for the installation's rules deployment and compares the plan and values with the check state
+(`check_values_ready`). Wallets on the earlier Devnet rules deployment use its original translator. New wallets
+use the current translator and its source admission checks. When a deployed translator changes, preserve its
+plan bytes for existing wallets or keep that deployment's translator for payments.
 
 Stored form of a plan, little-endian: `version u8 = 1`, `count u8`, then the steps. A step is `0` a rule (its index in
 `payment_limit, lifetime_spending_limit, daily_spending_limit, daily_volume_limit, call_limit, destinations, tokens,

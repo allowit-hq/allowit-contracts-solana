@@ -60,6 +60,8 @@ export interface RulesCode {
 export declare const RULES_CODES: Readonly<Record<string, readonly RulesCode[]>>;
 /** Whether `program` is a known shared rules program, including a deployment for existing wallets. */
 export declare const isRulesProgram: (program: string) => boolean;
+/** Whether the digest identifies any registered shared rules executable. */
+export declare const isRulesCode: (codeHash: unknown) => boolean;
 /** Whether a known shared rules deployment at `rules` supports wallets of the vault program `program`. */
 export declare const rulesServe: (rules: string, program: string) => boolean;
 /** The shared rules program at `program` whose code is `codeHash` (hexadecimal SHA-256), or null for any other code. */

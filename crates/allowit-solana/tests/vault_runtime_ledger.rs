@@ -4052,6 +4052,21 @@ fn legacy_rules_wallet_can_pay_with_a_different_fallback_error() {
 }
 
 #[test]
+fn legacy_rules_wallet_pays_with_assert_eq_in_fallback() {
+    let source = PLAN_SOURCE.replace(
+        "_ => return Err(AllowitError::OperationNotAllowed)",
+        "_ => { assert_eq!(ctx.request.amount, 0); }",
+    );
+    let Some(f) = legacy_rules_fixture(&source, PLAN_SOURCE) else {
+        return;
+    };
+    let (_, payment) = f.signed(&f.installed(), 1, TOKEN);
+    f.runtime.broadcast(&payment, NOW).unwrap();
+    assert_eq!(f.runtime.status(&payment).unwrap(), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), TOKEN);
+}
+
+#[test]
 fn refuses_to_create_a_legacy_rules_wallet_before_funding() {
     let Some(vault_file) = earlier_program() else {
         return;

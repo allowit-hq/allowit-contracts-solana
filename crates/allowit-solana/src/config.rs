@@ -175,11 +175,32 @@ impl WalletConfig {
     /// the rules plan of its source before them ([`crate::custom_plan::values_blob`]). Values
     /// that lack a param that the plan reads are refused: every payment would stop.
     pub fn check_values(&self) -> Result<Vec<u8>> {
+        self.check_values_with(crate::custom_plan::plan)
+    }
+
+    /// The values and plan that payment preparation must read back from the installed wallet.
+    pub(crate) fn payment_check_values(&self) -> Result<Vec<u8>> {
+        if self.network == networks::DEVNET
+            && self.module_digest == vault::RULES_DEVNET_EARLIER_SHA256
+        {
+            return self.check_values_with(crate::custom_plan::earlier_plan);
+        }
+        self.check_values()
+    }
+
+    fn check_values_with(
+        &self,
+        plan: impl FnOnce(
+            &str,
+        ) -> Result<
+            std::result::Result<Vec<crate::custom_plan::Step>, crate::custom_plan::PlanRefusal>,
+        >,
+    ) -> Result<Vec<u8>> {
         let values = vault::check_values(&self.params)?;
         if self.vault()?.and_then(|vault| vault.rules).is_none() {
             return Ok(values);
         }
-        let steps = crate::custom_plan::plan(&self.policy_source)?.map_err(|refusal| {
+        let steps = plan(&self.policy_source)?.map_err(|refusal| {
             Error::usage(format!(
                 "The wallet names the shared rules program, and its policy has no rules plan: {}",
                 refusal.0

@@ -39,6 +39,32 @@ test('refuses_short_nonfinal_staging_part', () => {
 });
 
 const earlierRulesFile = process.env.EARLIER_RULES_SO;
+
+test('refuses_authored_creation_with_shared_rules_digest', () => {
+  const ids = facts(1);
+  const step = {...ids.step, deposit: 200_000n};
+  const create = read(base64(messageBytes(customStepMessage(ids, step, vault.tag, v.blockhash))));
+  assert.ok(create);
+  assert.equal(customStepHolds(create, 'create_wallet', installation, reviewed), true);
+  for (const {codeHash} of v.rules.codes) {
+    assert.equal(customStepHolds(create, 'create_wallet', installation, {...reviewed, codeHash}), false);
+  }
+});
+
+test('refuses_unchanged_custom_params_update', () => {
+  const {codeHash, plan, params, program: checkProgram, stored} = v.rules;
+  const ids = {...facts(6), checkProgram};
+  const step = {...ids.step, funding: 0n, write: {values: hexBytes(stored)}};
+  const update = read(base64(messageBytes(customStepMessage(ids, step, vault.tag, v.blockhash))));
+  assert.ok(update);
+  const currentParams = Object.fromEntries(Object.entries(params).reverse());
+  const expected = {...reviewed, codeHash, plan, params, currentParams};
+  assert.equal(customStepHolds(update, 'update_params', installation, {
+    ...expected, currentParams: {...currentParams, report_limit: {Int: '123'}},
+  }), true);
+  assert.equal(customStepHolds(update, 'update_params', installation, expected), false);
+});
+
 function rulesCloseNode(wallet, owner, state, file) {
   const rules = v.rules.program;
   const dataAt = programAddress([address(rules)], UPGRADEABLE_LOADER).address;
@@ -128,7 +154,8 @@ test('a step is held to the reviewed kind, roles, source, code hash and values',
   // The vectors' values are short: the rail writes them with the one instruction and stages only longer ones.
   const direct = new Set([0, 1, 2, 6]);
   custom.steps.forEach((_, at) => {
-    const expected = at === 1 ? {...reviewed, amount: '0'} : reviewed;
+    const expected = at === 1 ? {...reviewed, amount: '0'}
+      : at === 6 ? {...reviewed, currentParams: {...custom.params, flag: {Bool: !custom.params.flag.Bool}}} : reviewed;
     assert.equal(holds(at, actions[at], expected), direct.has(at), `step ${at}`);
   });
   // Another kind, no code hash, another source, another deposit, other roles, another wallet.
@@ -283,6 +310,12 @@ test('a step is signed only for the code and the wallet that the network holds',
   const withCode = {...reviewed, codeHash: hex(sha256(fits.held))};
   const deploy = (accounts, rent, expected = withCode) => customStepRefusal(v.network, deploying, installation, expected, 'create_wallet', ledger(accounts, rent));
   assert.equal(await deploy({[custom.buffer]: buffer(fits)}), null);
+  await t.test('refuses_custom_deployment_with_occupied_destination', async () => {
+    for (const at of [custom.checkProgram, dataAt]) {
+      const occupied = account('11111111111111111111111111111111', new Uint8Array(0), 1_000_000);
+      assert.match(await deploy({[custom.buffer]: buffer(fits), [at]: occupied}), /already holds an account/);
+    }
+  });
   assert.match(await deploy({}), /has not written/);
   assert.match(await deploy({[custom.buffer]: buffer({...fits, tag: 3})}), /has not written/);
   assert.match(await deploy({[custom.buffer]: buffer({...fits, holder: v.server})}), /buffer is not yours/);

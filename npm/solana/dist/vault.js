@@ -106,6 +106,8 @@ export const RULES_CODES = Object.freeze({
 });
 /** Whether `program` is a known shared rules program, including a deployment for existing wallets. */
 export const isRulesProgram = (program) => Object.values(RULES_CODES).some(codes => codes.some(code => code.program === program));
+/** Whether the digest identifies any registered shared rules executable. */
+export const isRulesCode = (codeHash) => Object.values(RULES_CODES).some(codes => codes.some(code => code.codeHash === codeHash));
 /** Whether a known shared rules deployment at `rules` supports wallets of the vault program `program`. */
 export const rulesServe = (rules, program) => Object.values(RULES_CODES).some(codes => codes.some(code => code.program === rules && code.vaults.includes(program)));
 /** The shared rules program at `program` whose code is `codeHash` (hexadecimal SHA-256), or null for any other code. */

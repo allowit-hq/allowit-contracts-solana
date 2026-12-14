@@ -369,7 +369,7 @@ impl Runtime {
                 "The owner has not written the wallet's values to the ledger yet: the wallet pays nothing before that",
             ));
         };
-        if held == config.check_values()? {
+        if held == config.payment_check_values()? {
             Ok(())
         } else if config.rules_program().is_some() {
             Err(Error::config(

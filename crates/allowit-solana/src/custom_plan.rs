@@ -40,6 +40,8 @@ use syn::{
     Type as SynType, UnOp,
 };
 
+mod earlier;
+
 /// The version of a plan's stored form.
 pub const VERSION: u8 = 1;
 /// The most steps of one plan, as the rules program reads them.
@@ -138,6 +140,11 @@ pub fn plan(source: &str) -> Result<std::result::Result<Vec<Step>, PlanRefusal>>
         ))),
         planned => Ok(planned),
     }
+}
+
+/// Translate a source that the earlier shared rules deployment already admitted.
+pub(crate) fn earlier_plan(source: &str) -> Result<std::result::Result<Vec<Step>, PlanRefusal>> {
+    Ok(earlier::plan_of_part(&onchain_part(source)?))
 }
 
 /// The start of the refusal of a read whose key no values hold.
@@ -283,21 +290,31 @@ fn unreadable_text_key(part: &str) -> Option<String> {
     scan(tokens.parse().ok()?)
 }
 
-/// Check constant keys in param calls and indexes, including constants declared later in the same block.
+/// Check constant keys and aliases in param calls and indexes. Items are visible throughout their block.
 fn unreadable_named_param_key(part: &str) -> Option<String> {
-    type Constants = BTreeMap<String, Option<String>>;
+    enum Constant {
+        Text(String),
+        Alias(String),
+        Other,
+    }
+    type Constants = BTreeMap<String, Constant>;
+    fn constant_name(expr: &Expr) -> Option<String> {
+        match unparenthesized(expr) {
+            Expr::Path(path) if path.qself.is_none() => {
+                Some(path.path.get_ident()?.unraw().to_string())
+            }
+            _ => None,
+        }
+    }
     fn constants<'a>(items: impl Iterator<Item = &'a Item>) -> Constants {
         items
             .filter_map(|item| {
                 let Item::Const(item) = item else { return None };
-                let text = match unparenthesized(&item.expr) {
-                    Expr::Lit(syn::ExprLit {
-                        lit: Lit::Str(text),
-                        ..
-                    }) => Some(text.value()),
-                    _ => None,
+                let value = match unparenthesized(&item.expr) {
+                    Expr::Lit(lit) if let Lit::Str(text) = &lit.lit => Constant::Text(text.value()),
+                    expr => constant_name(expr).map_or(Constant::Other, Constant::Alias),
                 };
-                Some((item.ident.unraw().to_string(), text))
+                Some((item.ident.unraw().to_string(), value))
             })
             .collect()
     }
@@ -306,19 +323,36 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
         unreadable: Option<String>,
     }
     impl Reads {
+        fn constant_text(&self, key: &str) -> Option<&str> {
+            let mut key = key;
+            let mut scopes = self.scopes.as_slice();
+            let mut seen = std::collections::BTreeSet::new();
+            loop {
+                let (depth, value) = scopes
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(depth, scope)| Some((depth, scope.get(key)?)))?;
+                if !seen.insert((depth, key)) {
+                    return None;
+                }
+                // An alias's initializer resolves names where the alias was declared.
+                scopes = &scopes[..=depth];
+                match value {
+                    Constant::Text(text) => return Some(text),
+                    Constant::Alias(name) => key = name,
+                    Constant::Other => return None,
+                }
+            }
+        }
+
         fn check_key(&mut self, arg: &Expr) {
             if self.unreadable.is_none()
-                && let Expr::Path(key) = unparenthesized(arg)
-                && key.qself.is_none()
-                && let Some(key) = key.path.get_ident()
-                && let Some(Some(text)) = self
-                    .scopes
-                    .iter()
-                    .rev()
-                    .find_map(|scope| scope.get(&key.unraw().to_string()))
+                && let Some(key) = constant_name(arg)
+                && let Some(text) = self.constant_text(&key)
                 && !readable_key(text)
             {
-                self.unreadable = Some(text.clone());
+                self.unreadable = Some(text.to_owned());
             }
         }
     }
@@ -470,7 +504,14 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
                 let Lit::Str(text) = &lit.lit else {
                     return Err(refuse("a constant of the source is not a text"));
                 };
-                constants.insert(item.ident.unraw().to_string(), text.value());
+                if constants
+                    .insert(item.ident.unraw().to_string(), text.value())
+                    .is_some()
+                {
+                    return Err(refuse(
+                        "a constant of the source is declared more than once",
+                    ));
+                }
             }
             Item::Fn(function) if function.sig.ident == "execute" => {
                 execute = Some(&function.block);
@@ -1426,6 +1467,54 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
 "#;
         assert!(plan(source).unwrap_err().message.contains("\"a-cap\""));
         assert!(matches!(plan(&source.replace("a-cap", "cap")), Ok(Err(_))));
+    }
+
+    #[test]
+    fn refuses_unreadable_parameter_key_through_constant_alias() {
+        let source = r#"
+use allowit::prelude::*;
+const CAP: &str = "a-cap";
+const KEY: &str = CAP;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let cap: i128 = ctx.params[KEY].ok();
+    assert!(ctx.request.amount <= cap);
+    Ok(())
+}
+"#;
+        assert!(plan(source).unwrap_err().message.contains("\"a-cap\""));
+        assert!(matches!(plan(&source.replace("a-cap", "cap")), Ok(Err(_))));
+        let shadowed = source
+            .replace(
+                "const KEY: &str = CAP;",
+                "const KEY: &str = NEXT;\nconst NEXT: &str = CAP;",
+            )
+            .replace(
+                "    let cap:",
+                "    const CAP: &str = \"local\";\n    let cap:",
+            );
+        assert!(plan(&shadowed).unwrap_err().message.contains("\"a-cap\""));
+        let cycle = source.replace("const CAP: &str = \"a-cap\";", "const CAP: &str = KEY;");
+        assert!(matches!(plan(&cycle), Ok(Err(_))));
+    }
+
+    #[test]
+    fn rejects_duplicate_parameter_key_constants() {
+        let source = r#"
+use allowit::prelude::*;
+const CAP: &str = "cap";
+const CAP: &str = "backup_cap";
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[CAP])?;
+    Ok(())
+}
+"#;
+        for name in ["CAP", "r#CAP"] {
+            let source = source.replace(
+                "const CAP: &str = \"backup_cap\"",
+                &format!("const {name}: &str = \"backup_cap\""),
+            );
+            assert!(plan(&source).unwrap().is_err(), "{name}");
+        }
     }
 
     #[test]

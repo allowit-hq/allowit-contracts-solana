@@ -113,6 +113,9 @@ export const RULES_CODES: Readonly<Record<string, readonly RulesCode[]>> = Objec
 /** Whether `program` is a known shared rules program, including a deployment for existing wallets. */
 export const isRulesProgram = (program: string): boolean =>
   Object.values(RULES_CODES).some(codes => codes.some(code => code.program === program));
+/** Whether the digest identifies any registered shared rules executable. */
+export const isRulesCode = (codeHash: unknown): boolean =>
+  Object.values(RULES_CODES).some(codes => codes.some(code => code.codeHash === codeHash));
 /** Whether a known shared rules deployment at `rules` supports wallets of the vault program `program`. */
 export const rulesServe = (rules: string, program: string): boolean =>
   Object.values(RULES_CODES).some(codes => codes.some(code => code.program === rules && code.vaults.includes(program)));

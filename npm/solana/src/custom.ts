@@ -17,7 +17,7 @@ import {address, compile, instructionsOf, messageBytes, withSeed, type AccountMe
 import {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} from './native-wallet.js';
 import {assets} from './networks.js';
 import {account, accounts, deposit as rentOf, type Send} from './rpc.js';
-import {ASSOCIATED_TOKEN_PROGRAM, MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER, VAULT_DECIMALS, associatedTokenAccount, isRulesProgram, programAddress, programDataOf, programRefusal, rulesCodeOf, rulesServe, vaultProgram, vaultPrograms, vaultState} from './vault.js';
+import {ASSOCIATED_TOKEN_PROGRAM, MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER, VAULT_DECIMALS, associatedTokenAccount, isRulesCode, isRulesProgram, programAddress, programDataOf, programRefusal, rulesCodeOf, rulesServe, vaultProgram, vaultPrograms, vaultState} from './vault.js';
 export {RULES_CODES, RULES_PROGRAMS, UPGRADEABLE_LOADER, isRulesProgram, rulesCodeOf, rulesServe} from './vault.js';
 const RENT_SYSVAR = 'SysvarRent111111111111111111111111111111111';
 const CLOCK_SYSVAR = 'SysvarC1ock11111111111111111111111111111111';
@@ -541,13 +541,17 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
   if (planned) {
     const code = rulesCodeOf(facts.checkProgram, expected.codeHash);
     if (!code || !code.writes || !code.vaults.includes(facts.program)) return false;
+  } else if (isRulesCode(expected.codeHash)) {
+    return false;
   }
   if (expected.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint) return false;
   if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash)) return false;
   const step = facts.step, reviewed = reviewedValues(expected), kept = keptBytes(expected, planned);
-  if ((action === 'update_params' || action === 'stage_params') && (!reviewed
-    || !reviewedValues({...expected, params: expected.currentParams})
-    || !keepsParamTypes(expected.currentParams as object, expected.params as object))) return false;
+  if (action === 'update_params' || action === 'stage_params') {
+    const current = reviewedValues({...expected, params: expected.currentParams});
+    if (!reviewed || !current || equal(current, reviewed)
+      || !keepsParamTypes(expected.currentParams as object, expected.params as object)) return false;
+  }
   // Values that no check state of the rail holds are no review, for any step that writes or stages them: the check
   // state holds the head, the values and the room of the policy's kept state.
   const stored = reviewed && kept !== null && CHECK_STATE_HEAD + reviewed.length + kept <= MAX_CHECK_STATE ? reviewed : null;
@@ -612,6 +616,8 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
     const held = buffer.data.subarray(BUFFER_HEAD);
     if (held.length > MAX_CODE || hex(sha256(held)) !== code) return otherCode;
     if (step.deployment.codeLength !== BigInt(held.length) || step.deployment.bufferDeposit !== buffer.lamports) return 'This step does not deploy the code as the network holds it.';
+    const destinations = await accounts(network, [facts.checkProgram, programDataOf(facts.checkProgram)], send);
+    if (destinations.some(held => held !== null)) return 'A destination for the check program already holds an account. Create the wallet from a new policy instance.';
     if (step.deployment.programDeposit !== await rentOf(network, PROGRAM_LEN, send)) return 'This step pays another deposit for the check program than the network asks.';
     return null;
   }
