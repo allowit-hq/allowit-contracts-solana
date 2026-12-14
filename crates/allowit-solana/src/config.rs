@@ -205,7 +205,7 @@ impl WalletConfig {
         })
     }
 
-    /// Validate the replacement values against the typed reads in the installed rules plan.
+    /// Validate values against the typed reads before creating a vault or writing its values.
     pub(crate) fn validate_custom_param_reads(&self) -> Result<()> {
         use crate::custom_plan::{Step, Type};
         use allowit_core::AllowitValue;

@@ -78,6 +78,49 @@ const MAX_PARAMS = 32, MAX_TEXT = 256, MAX_ITEMS = 64;
 const MAX_PARAM_BYTES = 16 * 1024, KEY_BYTES = 40, VALUE_BYTES = 80;
 /** A key of the values: 1 to 32 ASCII letters, digits or underscores, as Core and the check program read it. */
 const KEY = /^[A-Za-z0-9_]{1,32}$/;
+/** Read the key set of installed values without interpreting the values as policy inputs. */
+function storedKeys(bytes) {
+    const reader = new Reader(bytes);
+    const word = () => reader.byte() | reader.byte() << 8;
+    const skipValue = (depth) => {
+        switch (reader.byte()) {
+            case 0:
+                reader.take(16);
+                break;
+            case 1:
+                reader.take(1);
+                break;
+            case 2:
+                reader.take(word());
+                break;
+            case 3:
+                reader.take(reader.byte());
+                break;
+            case 4: {
+                const count = word();
+                if (depth === 4 || count > MAX_ITEMS)
+                    throw new Error('Invalid installed list.');
+                for (let i = 0; i < count; i++)
+                    skipValue(depth + 1);
+                break;
+            }
+            default: throw new Error('Invalid installed value.');
+        }
+    };
+    const count = word(), keys = new Set();
+    if (count > MAX_PARAMS)
+        throw new Error('Too many installed parameters.');
+    for (let i = 0; i < count; i++) {
+        const key = String.fromCharCode(...reader.take(reader.byte()));
+        if (!KEY.test(key) || keys.has(key))
+            throw new Error('Invalid installed parameter key.');
+        keys.add(key);
+        skipValue(0);
+    }
+    if (!reader.done)
+        throw new Error('Unexpected bytes after installed values.');
+    return keys;
+}
 /** One value in its stored form: a tag and its body, as the check program reads it. */
 function storedValue(value, depth, items) {
     if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 1)
@@ -434,7 +477,7 @@ function reviewedPlan(expected) {
  * The bytes that the owner writes to the check state for the review, or null when the host states none that this module
  * reads: the stored form of the params, and for a wallet of the shared rules program the plan's length and the plan before it.
  */
-function reviewedValues(expected, updating = false) {
+function reviewedValues(expected) {
     try {
         if (expected?.params === undefined || expected.params === null)
             return null;
@@ -449,7 +492,7 @@ function reviewedValues(expected, updating = false) {
         if (!plan || !planReads(plan).every(({ key, integer }) => {
             if (!keys.includes(key))
                 return false;
-            if (!updating || integer === undefined)
+            if (integer === undefined)
                 return true;
             const value = params[key]?.Int;
             if (typeof value !== 'string')
@@ -532,7 +575,7 @@ export function customStepHolds(facts, action, installation, expected) {
         return false;
     if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash))
         return false;
-    const step = facts.step, reviewed = reviewedValues(expected, action === 'update_params' || action === 'stage_params');
+    const step = facts.step, reviewed = reviewedValues(expected);
     // Values that no check state of the rail holds are no review, for any step that writes or stages them.
     const stored = reviewed && CHECK_STATE_HEAD + reviewed.length + KEPT_MIN <= MAX_CHECK_STATE ? reviewed : null;
     const part = (staged) => !!stored && stored.length > DIRECT_VALUES && staged.total === stored.length
@@ -654,12 +697,29 @@ export async function customStepRefusal(network, facts, installation, expected, 
             return 'This wallet has its values already: they change only by an update.';
         if ((step.kind === 'update_params' || action !== 'create_wallet') && !written)
             return 'The creation of this wallet is not complete: it has no values to update yet.';
-        // The shared rules program keeps a wallet's plan for its life: a write with another plan fails.
-        if (written && isRulesProgram(facts.checkProgram)) {
-            const plan = reviewedPlan(expected), at = CHECK_STATE_HEAD + 2;
-            const held = values.data.length >= at ? values.data.subarray(at, at + (values.data[CHECK_STATE_HEAD] | values.data[CHECK_STATE_HEAD + 1] << 8)) : null;
-            if (!plan || !held || !equal(held, plan))
-                return 'This wallet holds another rules plan than the one that was reviewed: a plan does not change.';
+        if (written) {
+            const end = CHECK_STATE_HEAD + (values.data[41] | values.data[42] << 8);
+            if (end > values.data.length)
+                return 'The installed parameter keys are unreadable.';
+            let at = CHECK_STATE_HEAD;
+            // The shared rules program keeps a wallet's plan for its life: a write with another plan fails.
+            if (isRulesProgram(facts.checkProgram)) {
+                const plan = reviewedPlan(expected);
+                const planEnd = at + 2 + (values.data[at] | values.data[at + 1] << 8);
+                if (!plan || at + 2 > end || planEnd > end || !equal(values.data.subarray(at + 2, planEnd), plan)) {
+                    return 'This wallet holds another rules plan than the one that was reviewed: a plan does not change.';
+                }
+                at = planEnd;
+            }
+            try {
+                const keys = storedKeys(values.data.subarray(at, end));
+                const next = Object.keys(expected.params);
+                if (next.length !== keys.size || next.some(key => !keys.has(key)))
+                    return 'An update must preserve the installed parameter keys.';
+            }
+            catch {
+                return 'The installed parameter keys are unreadable.';
+            }
         }
     }
     // A part that continues a staging, and a commit, act on the staging account as the network holds it: of this

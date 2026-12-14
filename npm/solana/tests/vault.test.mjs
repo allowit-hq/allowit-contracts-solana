@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {keccak_256} from '@noble/hashes/sha3';
-import {node, v} from './helpers.mjs';
+import {creationGuard, node, v} from './helpers.mjs';
 
 const {base64, concat, hex, u64, unbase64, utf8} = await import('../dist/bytes.js');
 const {address, compile, instructionsOf, messageBytes, readMessage} =await import('../dist/message.js');
@@ -70,7 +70,7 @@ test('every owner step of the crate is read back and made again byte for byte', 
     {kind: 'pause', version: 2},
     {kind: 'resume', version: 3, guards: fundGuards(installedVault(create.data.subarray(162), {version: 2, paused: true}))},
     {kind: 'withdraw', amount: 2_500_000n, to: v.recipient},
-    {kind: 'close', version: 4},
+    {kind: 'close', version: 4, creation: creationGuard(vault.wallet)},
     {kind: 'update_params', version: 5, agent: v.agent, server: v.server,
       policy: {sourceHash: vault.sourceHash, checkProgram: '11111111111111111111111111111111', rules: [2, 8], params: [
         {type: 'amount', value: 8_000_000n}, {type: 'operations', value: '*'}]}},
@@ -195,6 +195,7 @@ test('a step on an existing vault is signed only for the vault that the network 
     const data = asked === 'resume' && kind === 2 ? installedVault(create.data.subarray(162), {version, paused}) : new Uint8Array(200);
     data.set([abi, vault.bump, kind, paused ? 1 : 0, version, 0, 0, 0]);
     [owner, agent, server, mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
+    if (asked === 'close') data.set(u64(BigInt(v.rules.created)), 168);
     return node({getAccountInfo: {value: {lamports: 2_000_000, owner: program, data: [base64(data), 'base64']}}});
   };
   const facts = action => read(step(action).message);
@@ -348,31 +349,46 @@ test('the close of a wallet of the current program recovers the shares of every 
   assert.deepEqual(vault.knownVaults.map(shareMint), vault.shareMints);
   const close = step('close');
   const facts = read(close.message);
-  assert.deepEqual(facts.step, {kind: 'close', version: 4});
+  assert.deepEqual(facts.step, {kind: 'close', version: 4, creation: creationGuard(vault.wallet)});
   const ixs = instructionsOf(readMessage(unbase64(close.message)));
   // Per known vault: the wallet's share account opened, the owner's opened, both at the owner's cost, then RecoverShares
   // of the whole balance at execution; then the owner's token account, the Close and the memo.
-  assert.equal(ixs.length, 3 * vault.knownVaults.length + 3);
+  assert.equal(ixs.length, 3 * vault.knownVaults.length + 4);
   const [mint] = vault.shareMints;
   const walletShares = associatedTokenAccount(vault.wallet, mint), ownerShares = associatedTokenAccount(v.owner, mint);
-  assert.deepEqual(ixs[0].accounts.slice(0, 4).map(a => a.address), [v.owner, walletShares, vault.wallet, mint]);
-  assert.deepEqual(ixs[1].accounts.slice(0, 4).map(a => a.address), [v.owner, ownerShares, v.owner, mint]);
-  assert.equal(ixs[2].program, vault.program);
-  assert.deepEqual([...ixs[2].data], [8, 255, 255, 255, 255, 255, 255, 255, 255]);
+  assert.deepEqual(ixs[1].accounts.slice(0, 4).map(a => a.address), [v.owner, walletShares, vault.wallet, mint]);
+  assert.deepEqual(ixs[2].accounts.slice(0, 4).map(a => a.address), [v.owner, ownerShares, v.owner, mint]);
+  assert.equal(ixs[3].program, vault.program);
+  assert.deepEqual([...ixs[3].data], [8, 255, 255, 255, 255, 255, 255, 255, 255]);
   const said = describeVaultStep(facts, v.network);
   assert.match(said[0], new RegExp(`vault ${vault.knownVaults[0]} moves to your share account ${ownerShares}`));
   assert.ok(vaultStepHolds(facts, 'close', installation));
   // A close without the recovery, with a recovery of a part, of another vault, to another account, or twice: none is
   // the close of this wallet.
   const meta = (address, writable = false, signer = false) => ({address, signer, writable});
-  assert.equal(read(forged(close.message, ixs => {ixs.splice(0, 3);})), null);
-  assert.equal(read(forged(close.message, ixs => {ixs[2].data = Uint8Array.of(8, 1, 0, 0, 0, 0, 0, 0, 0);})), null);
-  assert.equal(read(forged(close.message, ixs => {ixs[2].accounts[2] = meta(v.mint);})), null);
-  assert.equal(read(forged(close.message, ixs => {ixs[2].accounts[4] = meta(associatedTokenAccount(v.recipient, mint), true);})), null);
-  assert.equal(read(forged(close.message, ixs => {ixs.splice(0, 0, ...ixs.slice(0, 3));})), null);
-  assert.equal(read(forged(close.message, ixs => {ixs.splice(0, 2);})), null);
+  assert.equal(read(forged(close.message, ixs => {ixs.splice(1, 3);})), null);
+  assert.equal(read(forged(close.message, ixs => {ixs[3].data = Uint8Array.of(8, 1, 0, 0, 0, 0, 0, 0, 0);})), null);
+  assert.equal(read(forged(close.message, ixs => {ixs[3].accounts[2] = meta(v.mint);})), null);
+  assert.equal(read(forged(close.message, ixs => {ixs[3].accounts[4] = meta(associatedTokenAccount(v.recipient, mint), true);})), null);
+  assert.equal(read(forged(close.message, ixs => {ixs.splice(1, 0, ...ixs.slice(1, 4));})), null);
+  assert.equal(read(forged(close.message, ixs => {ixs.splice(1, 2);})), null);
   // Only the close carries a recovery: a pause after one is no step.
-  assert.equal(read(forged(step('pause').message, ixs => {ixs.splice(0, 0, ...instructionsOf(readMessage(unbase64(close.message))).slice(0, 3));})), null);
+  assert.equal(read(forged(step('pause').message, ixs => {ixs.splice(0, 0, ...instructionsOf(readMessage(unbase64(close.message))).slice(1, 4));})), null);
+});
+
+test('browser_vault_close_requires_the_reviewed_creation', async () => {
+  const close = step('close');
+  assert.equal(read(forged(close.message, ixs => {ixs.shift();})), null);
+  const facts = read(close.message);
+  const state = new Uint8Array(240);
+  state.set([3, vault.bump, 2, 0, 3]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
+  const rpc = () => node({getAccountInfo: {value: {lamports: 2_000_000, owner: vault.program, data: [base64(state), 'base64']}}});
+  const created = BigInt(v.rules.created);
+  state.set(u64(created), 168);
+  assert.equal(await vaultStepRefusal(v.network, facts, installation, rpc(), 'standard'), null);
+  state.set(u64(created + 100n), 168);
+  assert.match(await vaultStepRefusal(v.network, facts, installation, rpc(), 'standard'), /another creation/);
 });
 
 test('a wallet of the earlier program keeps its steps, and its close recovers no shares', () => {
@@ -385,7 +401,8 @@ test('a wallet of the earlier program keeps its steps, and its close recovers no
     const bytes = unbase64(message);
     return vaultStepOf(bytes, readMessage(bytes), v.network, earlier.wallet);
   };
-  const expected = {close: {kind: 'close', version: 4}, pause: {kind: 'pause', version: 2}, withdraw: {kind: 'withdraw', amount: 2_500_000n, to: v.recipient}};
+  const expected = {close: {kind: 'close', version: 4, creation: creationGuard(earlier.wallet)},
+    pause: {kind: 'pause', version: 2}, withdraw: {kind: 'withdraw', amount: 2_500_000n, to: v.recipient}};
   for (const made of earlier.steps) {
     const facts = readEarlier(made.message);
     assert.ok(facts, made.action);
@@ -396,16 +413,16 @@ test('a wallet of the earlier program keeps its steps, and its close recovers no
     assert.equal(base64(messageBytes(vaultStepMessage(ids, facts.step, vault.tag, v.blockhash))), made.message);
   }
   const close = earlier.steps.find(made => made.action === 'close');
-  assert.equal(instructionsOf(readMessage(unbase64(close.message))).length, 3);
+  assert.equal(instructionsOf(readMessage(unbase64(close.message))).length, 4);
   assert.equal(describeVaultStep(readEarlier(close.message), v.network).length, 2);
   // The close of the current program's wallet is no step of the earlier one's, and the reverse; a close of the earlier
   // program with a recovery is no step either, nor is a step of a program that the network does not serve.
   assert.equal(readEarlier(step('close').message), null);
   assert.equal(read(close.message), null);
   const withRecovery = forged(close.message, ixs => {
-    const recovery = instructionsOf(readMessage(unbase64(step('close').message))).slice(0, 3);
+    const recovery = instructionsOf(readMessage(unbase64(step('close').message))).slice(1, 4);
     recovery[2].program = earlier.program;
-    ixs.splice(0, 0, ...recovery);
+    ixs.splice(1, 0, ...recovery);
   });
   assert.equal(readEarlier(withRecovery), null);
   assert.equal(readEarlier(forged(close.message, ixs => {ixs[1].program = v.recipient;})), null);

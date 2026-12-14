@@ -1077,11 +1077,14 @@ test('every step of a Custom wallet is signed through the element, only for the 
     state.set(Uint8Array.from(v.vault.sourceHash.match(/../g), byte => parseInt(byte, 16)), 176);
     return {[held]: account(program, state)};
   };
-  const valuesWritten = () => {
-    const values = new Uint8Array(43 + stored.length + 4);
+  const valuesWritten = (installed = stored) => {
+    const values = new Uint8Array(43 + installed.length + 4);
     values[0] = 3;
     values.set(address(held), 1);
     values[33] = 7;
+    values.set([installed.length & 0xff, installed.length >> 8], 41);
+    values.set(installed, 43);
+    values.set([2, 0, 0, 0], 43 + installed.length);
     return {[checkStateOf(held, checkProgram)]: account(checkProgram, values)};
   };
   const staged = (written, of = id) => {
@@ -1177,7 +1180,8 @@ test('every step of a Custom wallet is signed through the element, only for the 
   const small = {daily_spending_limit: {Int: '6000000'}};
   const direct = {...update, write: {values: storedValues(small)}};
   const smallReview = {...stated, params: small};
-  const {seen, signed} = await run(direct, 'update_params', live, smallReview);
+  const smallWallet = {...created, ...valuesWritten(storedValues({daily_spending_limit: {Int: '5000000'}}))};
+  const {seen, signed} = await run(direct, 'update_params', smallWallet, smallReview);
   assert.equal(seen[0]?.[0], 'allowit-signed', JSON.stringify(seen));
   assert.equal(signed.length, 1);
   await invalid(direct, 'update_params');

@@ -56,7 +56,7 @@ export function shareMint(state) {
  * The most instructions of one owner step of a vault: a close with the recovery of three per known vault, the owner's
  * token account, the pause and the check-state close of a wallet of the shared rules program, and the vault's close.
  */
-const MAX_BODY = 4 + 3 * Math.max(0, ...Object.values(SHARE_RECOVERY).map(states => states.length));
+const MAX_BODY = 5 + 3 * Math.max(0, ...Object.values(SHARE_RECOVERY).map(states => states.length));
 const EARLIER_RULES_DEVNET = '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx';
 /**
  * The shared rules program of custom-policy wallets on each network (`programs/check` built with the feature
@@ -282,9 +282,13 @@ function stepInstructions(ids, step) {
             // Open the owner's associated token account when it is not open: the idempotent creation.
             const open = openOwnerTokenAccount(ids.owner, ids.mint);
             const close = vault(concat([6], version(step.version)), ownerTransfer(ownerTokenAccount));
+            if (step.creation.account !== ids.wallet || step.creation.start !== 168 || step.creation.length !== 8) {
+                throw new Error('Close must bind the wallet creation slot.');
+            }
+            const guard = dataGuardInstruction(step.creation);
             if (!step.check)
-                return [...recovery, open, close];
-            return [...recovery, open, ...closeCheckInstructions(ids, step.check, step.version), close];
+                return [guard, ...recovery, open, close];
+            return [guard, ...recovery, open, ...closeCheckInstructions(ids, step.check, step.version), close];
         }
         case 'update_params': return [vault(concat([5], version(step.version), key(step.agent), key(step.server), writePolicy(step.policy)), [w(ids.wallet), ws(ids.owner), r(SYSTEM_PROGRAM)])];
         case 'recover_shares': {
@@ -355,7 +359,7 @@ function readStep(body, program) {
     // bytes of data, the first one 4), after its pause when it is not paused; before them the owner's token account
     // is opened, after the recovery of the shares that the vault's program names, if any. The caller rebuilds the
     // whole step, recovery and pause included, and compares.
-    if (body.length >= 2 && last.program === program && last.data[0] === 6) {
+    if (body.length >= 3 && first.program === LIGHTHOUSE_PROGRAM && last.program === program && last.data[0] === 6) {
         const reader = new Reader(last.data);
         reader.byte();
         const at = readSigned(reader.take(4));
@@ -372,7 +376,7 @@ function readStep(body, program) {
         const open = body.at(check ? (check.pause ? -4 : -3) : -2);
         if (!open || open.program !== ASSOCIATED_TOKEN_PROGRAM || open.accounts.length !== 6)
             return null;
-        return { step: { kind: 'close', version: Number(BigInt.asUintN(32, at)), ...(check ? { check } : {}) }, mint: open.accounts[3].address };
+        return { step: { kind: 'close', version: Number(BigInt.asUintN(32, at)), creation: readDataGuard(first), ...(check ? { check } : {}) }, mint: open.accounts[3].address };
     }
     if (first.program !== program || body.length > 2)
         return null;
@@ -568,6 +572,9 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
         }
     }
     if (step.kind === 'close') {
+        if (state.data.length < 176 || !dataGuardHolds(step.creation, facts.wallet, 168, state.data.subarray(168, 176))) {
+            return 'This close was prepared for another creation of the wallet.';
+        }
         if (state.data[2] === KIND_BYTES.custom && state.data.length >= 240) {
             return checkCloseRefusal(network, facts, step, state.data, codeHash, send);
         }
@@ -619,6 +626,10 @@ async function checkCloseRefusal(network, facts, step, data, codeHash, send) {
         return 'This close does not pause the wallet first: the check state of a wallet that is not paused does not close.';
     if (step.check?.pause && paused)
         return 'This wallet is paused already.';
+    // Until RULES_PROGRAMS is repinned, its Devnet address still names the immutable earlier executable.
+    if (program === EARLIER_RULES_DEVNET && facts.program !== EARLIER_VAULT_DEVNET) {
+        return 'The earlier shared rules deployment serves only the earlier vault program.';
+    }
     if (rulesServe(program, facts.program)) {
         return step.check ? null : 'This close leaves the deposit of the rules state of the wallet behind: it must close that state too.';
     }

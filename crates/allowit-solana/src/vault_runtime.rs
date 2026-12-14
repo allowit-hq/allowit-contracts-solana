@@ -430,6 +430,7 @@ impl Runtime {
         }
         // Values that the check state cannot hold are refused before the first transaction:
         // that one deploys the program and funds the vault, and the values come after it.
+        config.validate_custom_param_reads()?;
         vault::check_state_len(&config.policy_source, config.check_values()?.len())?;
         let vault = config.vault()?.expect("a vault document");
         let program = vault.check_program();
@@ -1378,6 +1379,7 @@ impl Runtime {
         vault: &vault::Vault,
         created: u64,
     ) -> Result<Vec<Instruction>> {
+        config.validate_custom_param_reads()?;
         let values = config.check_values()?;
         let roles = config.roles()?;
         let check_state = vault.check_state();
@@ -1516,7 +1518,6 @@ impl Runtime {
         if config.kind() != WalletKind::Custom {
             return Ok(vec![ix]);
         }
-        updated.validate_custom_param_reads()?;
         self.check_program_ready(config)?;
         // The one read of the vault gives the version that this update follows and the
         // creation that its write names: an update never pairs the version of a vault that its

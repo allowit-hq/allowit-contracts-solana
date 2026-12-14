@@ -960,7 +960,8 @@ impl Vault {
     }
 
     /// The owner's close of the vault whose next version is `version`, as one transaction carries
-    /// it before its memo. A vault of a program that runs vault operations first recovers every
+    /// it before its memo. A data assertion binds the vault's creation slot `created`.
+    /// A vault of a program that runs vault operations then recovers every
     /// share of each tokenized vault of `known`, in order, whatever the ledger holds when the step
     /// is prepared: the idempotent creation of the wallet's share account and of the owner's, both
     /// at the owner's cost, then `RecoverShares` of the whole balance at execution. An empty share
@@ -992,7 +993,11 @@ impl Vault {
         known: &[Address],
         close_check: bool,
     ) -> Result<Vec<Instruction>> {
-        let mut ixs = Vec::new();
+        let mut ixs = vec![crate::native::account_data_guard(
+            self.state(),
+            168,
+            &created.to_le_bytes(),
+        )];
         if runs_vault_ops(&self.program) {
             for state in known {
                 let share_mint = Tokenized::of(state, &self.mint).share_mint;
@@ -1717,17 +1722,18 @@ mod tests {
             crate::networks::TEST_VAULT_DEVNET
         );
         // The close recovers the shares of each known vault first; a wallet of the earlier
-        // program has none to recover. Without the shared rules program the creation slot and
-        // the pause change nothing.
+        // program has none to recover. Close is bound to the creation slot even without a
+        // check program. Only cleanup depends on whether the vault is paused.
         let known = [key(20), key(21)];
         let close = v.close_step(4, 9, false, &known).unwrap();
-        assert_eq!(close, v.close_step(4, 10, true, &known).unwrap());
-        assert_eq!(close.len(), 3 * known.len() + 2);
+        assert_eq!(close, v.close_step(4, 9, true, &known).unwrap());
+        assert_ne!(close[0], v.close_step(4, 10, true, &known).unwrap()[0]);
+        assert_eq!(close.len(), 3 * known.len() + 3);
         for (i, state) in known.iter().enumerate() {
             let shares = Tokenized::of(state, &v.mint).share_mint;
-            assert_eq!(close[3 * i], v.open_share_account(&v.owner, &shares));
-            assert_eq!(close[3 * i + 1], v.open_owner_share_account(&shares));
-            assert_eq!(close[3 * i + 2], v.recover_shares(&shares, u64::MAX));
+            assert_eq!(close[3 * i + 1], v.open_share_account(&v.owner, &shares));
+            assert_eq!(close[3 * i + 2], v.open_owner_share_account(&shares));
+            assert_eq!(close[3 * i + 3], v.recover_shares(&shares, u64::MAX));
         }
         assert_eq!(close[close.len() - 2], v.open_owner_token_account());
         assert_eq!(close[close.len() - 1], v.close(4));
@@ -1736,7 +1742,7 @@ mod tests {
             ..v
         };
         assert_eq!(
-            earlier.close_step(4, 9, false, &known).unwrap(),
+            earlier.close_step(4, 9, false, &known).unwrap()[1..],
             [earlier.open_owner_token_account(), earlier.close(4)]
         );
         // A wallet of the shared rules program closes its check state right before the vault:

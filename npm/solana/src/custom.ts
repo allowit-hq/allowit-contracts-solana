@@ -78,6 +78,37 @@ const MAX_PARAMS = 32, MAX_TEXT = 256, MAX_ITEMS = 64;
 const MAX_PARAM_BYTES = 16 * 1024, KEY_BYTES = 40, VALUE_BYTES = 80;
 /** A key of the values: 1 to 32 ASCII letters, digits or underscores, as Core and the check program read it. */
 const KEY = /^[A-Za-z0-9_]{1,32}$/;
+
+/** Read the key set of installed values without interpreting the values as policy inputs. */
+function storedKeys(bytes: Uint8Array): Set<string> {
+  const reader = new Reader(bytes);
+  const word = () => reader.byte() | reader.byte() << 8;
+  const skipValue = (depth: number) => {
+    switch (reader.byte()) {
+      case 0: reader.take(16); break;
+      case 1: reader.take(1); break;
+      case 2: reader.take(word()); break;
+      case 3: reader.take(reader.byte()); break;
+      case 4: {
+        const count = word();
+        if (depth === 4 || count > MAX_ITEMS) throw new Error('Invalid installed list.');
+        for (let i = 0; i < count; i++) skipValue(depth + 1);
+        break;
+      }
+      default: throw new Error('Invalid installed value.');
+    }
+  };
+  const count = word(), keys = new Set<string>();
+  if (count > MAX_PARAMS) throw new Error('Too many installed parameters.');
+  for (let i = 0; i < count; i++) {
+    const key = String.fromCharCode(...reader.take(reader.byte()));
+    if (!KEY.test(key) || keys.has(key)) throw new Error('Invalid installed parameter key.');
+    keys.add(key);
+    skipValue(0);
+  }
+  if (!reader.done) throw new Error('Unexpected bytes after installed values.');
+  return keys;
+}
 /** What Core counts of one value: the values nested in it so far, and the budget bytes of the params so far. */
 interface Counted {count: number; bytes: number}
 /** One value in its stored form: a tag and its body, as the check program reads it. */
@@ -431,7 +462,7 @@ function reviewedPlan(expected?: CustomExpected | null): Uint8Array | null {
  * The bytes that the owner writes to the check state for the review, or null when the host states none that this module
  * reads: the stored form of the params, and for a wallet of the shared rules program the plan's length and the plan before it.
  */
-function reviewedValues(expected?: CustomExpected | null, updating = false): Uint8Array | null {
+function reviewedValues(expected?: CustomExpected | null): Uint8Array | null {
   try {
     if (expected?.params === undefined || expected.params === null) return null;
     const values = storedValues(expected.params);
@@ -443,7 +474,7 @@ function reviewedValues(expected?: CustomExpected | null, updating = false): Uin
     const keys = Object.keys(params);
     if (!plan || !planReads(plan)!.every(({key, integer}) => {
       if (!keys.includes(key)) return false;
-      if (!updating || integer === undefined) return true;
+      if (integer === undefined) return true;
       const value = params[key]?.Int;
       if (typeof value !== 'string') return false;
       const units = BigInt(value);
@@ -518,7 +549,7 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
   if (planned !== isRulesProgram(facts.checkProgram) || (planned && !reviewedPlan(expected))) return false;
   if (expected.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint) return false;
   if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash)) return false;
-  const step = facts.step, reviewed = reviewedValues(expected, action === 'update_params' || action === 'stage_params');
+  const step = facts.step, reviewed = reviewedValues(expected);
   // Values that no check state of the rail holds are no review, for any step that writes or stages them.
   const stored = reviewed && CHECK_STATE_HEAD + reviewed.length + KEPT_MIN <= MAX_CHECK_STATE ? reviewed : null;
   const part = (staged: Extract<CustomStep, {kind: 'stage_values'}>) => !!stored && stored.length > DIRECT_VALUES && staged.total === stored.length
@@ -622,11 +653,26 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
     // An update needs them as a part under `stage_params` does: before the creation's own write there is nothing to update.
     if (step.kind !== 'update_params' && action === 'create_wallet' && written) return 'This wallet has its values already: they change only by an update.';
     if ((step.kind === 'update_params' || action !== 'create_wallet') && !written) return 'The creation of this wallet is not complete: it has no values to update yet.';
-    // The shared rules program keeps a wallet's plan for its life: a write with another plan fails.
-    if (written && isRulesProgram(facts.checkProgram)) {
-      const plan = reviewedPlan(expected), at = CHECK_STATE_HEAD + 2;
-      const held = values.data.length >= at ? values.data.subarray(at, at + (values.data[CHECK_STATE_HEAD] | values.data[CHECK_STATE_HEAD + 1] << 8)) : null;
-      if (!plan || !held || !equal(held, plan)) return 'This wallet holds another rules plan than the one that was reviewed: a plan does not change.';
+    if (written) {
+      const end = CHECK_STATE_HEAD + (values.data[41] | values.data[42] << 8);
+      if (end > values.data.length) return 'The installed parameter keys are unreadable.';
+      let at = CHECK_STATE_HEAD;
+      // The shared rules program keeps a wallet's plan for its life: a write with another plan fails.
+      if (isRulesProgram(facts.checkProgram)) {
+        const plan = reviewedPlan(expected);
+        const planEnd = at + 2 + (values.data[at] | values.data[at + 1] << 8);
+        if (!plan || at + 2 > end || planEnd > end || !equal(values.data.subarray(at + 2, planEnd), plan)) {
+          return 'This wallet holds another rules plan than the one that was reviewed: a plan does not change.';
+        }
+        at = planEnd;
+      }
+      try {
+        const keys = storedKeys(values.data.subarray(at, end));
+        const next = Object.keys(expected.params as object);
+        if (next.length !== keys.size || next.some(key => !keys.has(key))) return 'An update must preserve the installed parameter keys.';
+      } catch {
+        return 'The installed parameter keys are unreadable.';
+      }
     }
   }
   // A part that continues a staging, and a commit, act on the staging account as the network holds it: of this

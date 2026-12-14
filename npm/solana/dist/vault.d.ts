@@ -133,10 +133,12 @@ export type VaultStep =
  * account, opening both share accounts at the owner's cost; the wallet's emptied share account returns its deposit.
  * A Custom wallet with cleanup closes its check state and staging before the vault and returns their deposits.
  * Cleanup requires a paused wallet. The transaction pauses an active wallet first, one version before Close.
+ * A data assertion binds the creation slot before any of these instructions run.
  */
  | {
     kind: 'close';
     version: number;
+    creation: DataGuard;
     check?: CheckCleanup;
 }
 /** Replace the roles and the stored policy at `version`. */

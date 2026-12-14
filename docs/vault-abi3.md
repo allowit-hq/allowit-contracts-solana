@@ -430,17 +430,23 @@ is recovered too. An empty share account of the wallet is closed by RecoverShare
 owner; the owner's share account stays, as the owner's own. On Devnet the rail lists the three test vaults of the
 admin `FEEfPYaQ31HwrcAdoDtXg9SUVpMTbT7JotQDSkYivwuA`, in this order: `devnet-usdc`
 `523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM`, `devnet-usdc-b` `6F2a6aqKjhDdDCwxqHdvsxz3gm1DDBF7EnGGRZqt7RJS` and
-`devnet-usdc-c` `FffGEDRw6kdT4WZbWR2nDcmr7yiZPFUCK52868UwfMPD`. The close with all three is 929 bytes signed, within
-the 1,232 bytes of a packet; a ledger test builds, signs and runs it.
+`devnet-usdc-c` `FffGEDRw6kdT4WZbWR2nDcmr7yiZPFUCK52868UwfMPD`. The close with all three fits in a 1,232-byte packet.
+A ledger test builds, signs and runs it.
 
 The close is one step for every kind (`Vault::close_step`; `vault.ts` of the browser package builds and reads exactly
-it). A Custom wallet of the new program recovers the shares too: RecoverShares has no kind, and anyone can send
+it). The first instruction asserts the vault's creation slot, so a close signed for one creation fails for a later
+creation at the same address, even when its revision matches. A Custom wallet of the new program recovers the shares
+too: RecoverShares has no kind, and anyone can send
 shares to the wallet's share account. A wallet of the shared rules program adds, between the owner's token account
 and Close, the pause of a wallet that is not paused (`SetPause` at the next version) and the rules program's
 instruction `4`, which closes the check state and the staging account of the creation slot; Close is then at the
-version after the pause. With the three listed vaults and the pause that close is 14 instructions with the memo and
-1,052 bytes signed, within the 1,232 bytes of a packet; a rules wallet of the earlier program has no recovery, and
-its close is 5 instructions and 650 bytes. A ledger test builds, signs and runs each.
+version after the pause. With the three listed vaults and the pause that close is 15 instructions with the memo and
+fits in a 1,232-byte packet. A rules wallet of the earlier program has no recovery, so its close with the pause is six
+instructions. A ledger test builds, signs and runs each.
+
+To test recovery with the earlier immutable Devnet pair, set `EARLIER_VAULT_SO` and `EARLIER_RULES_SO` to the archived
+executables and run `cargo test --locked -p allowit-solana --test vault_runtime_ledger legacy_shared_rules_vault_closes -- --ignored --exact`.
+The test verifies both executable digests before running the close and checking the returned tokens and deposits.
 
 The owner recovers the shares of another vault of the same program with a step of its own (`recover_shares`) before
 the close. A share account that a close leaves behind stays the associated account of the state's address, which the

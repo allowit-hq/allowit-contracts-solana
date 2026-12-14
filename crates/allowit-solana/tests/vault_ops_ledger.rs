@@ -1317,7 +1317,11 @@ fn a_wallet_of_the_earlier_program_pays_withdraws_and_closes() {
         .decode(String::from_utf8(info.signing_payload).unwrap())
         .unwrap();
     let message: Message = wincode::deserialize(&bytes).unwrap();
-    assert_eq!(message.instructions.len(), 3, "open, close, memo");
+    assert_eq!(
+        message.instructions.len(),
+        4,
+        "assert creation, open, close, memo"
+    );
     assert_eq!(f.owner_step(&close), Status::Confirmed);
     assert!(!f.exists(&f.vault.state()));
     assert_eq!(f.balance(&f.vault.owner_token_account()), 8 * TOKEN);

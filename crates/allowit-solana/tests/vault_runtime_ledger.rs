@@ -854,6 +854,28 @@ fn vault_fund_refuses_changed_settings_at_execution() {
 }
 
 #[test]
+fn vault_close_refuses_recreated_vault() {
+    let f = vault_fixture(5 * TOKEN);
+    let reviewed = f.state();
+    assert_eq!(reviewed.created_slot, 500);
+    let close = f.runtime.prepare_close(&f.installed(), 5_000, NOW).unwrap();
+    {
+        let mut bank = f.chain.0.lock().unwrap();
+        bank.svm.warp_to_slot(601);
+        let mut account = bank.svm.get_account(&f.vault.state()).unwrap();
+        account.data = borsh::to_vec(&VaultState {
+            created_slot: 600,
+            ..reviewed
+        })
+        .unwrap();
+        bank.svm.set_account(f.vault.state(), account).unwrap();
+    }
+    assert_eq!(owner_step(&f, &close), Status::Failed);
+    assert_eq!(f.state().created_slot, 600);
+    assert_eq!(f.balance(&f.vault.token_account()), 5 * TOKEN);
+}
+
+#[test]
 fn vault_resume_requires_the_reviewed_creation_and_limit() {
     let f = vault_fixture(3 * TOKEN);
     send(&f.chain, &[f.vault.set_pause(true, 1)], &f.owner);
@@ -4319,9 +4341,9 @@ fn a_rules_wallet_is_created_pays_refuses_and_closes() -> VaultFixture {
     assert!(size <= 1_232, "{size} bytes");
     let decoded: Message = wincode::deserialize(&message).unwrap();
     let instructions = decoded.instructions.len();
-    // The recovery of three vaults, the owner's token account, the pause, the check state's
-    // close, the vault's close and the memo.
-    assert_eq!(instructions, if recovers { 3 * 3 + 5 } else { 5 });
+    // The creation assertion, the recovery of three vaults, the owner's token account,
+    // the pause, the check state's close, the vault's close and the memo.
+    assert_eq!(instructions, if recovers { 3 * 3 + 6 } else { 6 });
     assert_eq!(owner_step(&f, &close), Status::Confirmed);
     assert_eq!(lamports(&f.vault.check_state()), 0);
     assert_eq!(lamports(&staging), 0);
@@ -5288,10 +5310,23 @@ fn legacy_layout3_custom_vault_closes() {
 }
 
 #[test]
+#[ignore = "requires archived earlier vault and rules executables"]
 fn legacy_shared_rules_vault_closes() {
-    let Some(earlier) = earlier_program() else {
-        return;
+    let earlier = earlier_program().expect("Set EARLIER_VAULT_SO to the archived vault executable");
+    let archived = PathBuf::from(
+        std::env::var_os("EARLIER_RULES_SO")
+            .expect("Set EARLIER_RULES_SO to the archived rules executable"),
+    );
+    let file_digest = |file: &PathBuf| -> [u8; 32] {
+        Sha256::digest(std::fs::read(file).unwrap_or_else(|error| {
+            panic!(
+                "Cannot read archived executable {}: {error}",
+                file.display()
+            )
+        }))
+        .into()
     };
+    assert_eq!(file_digest(&earlier), vault::DEVNET_EARLIER_PROGRAM_SHA256);
     EARLIER.set(Some(earlier));
     SOURCE.set(PLAN_SOURCE);
     VALUES.set(false);
@@ -5303,21 +5338,12 @@ fn legacy_shared_rules_vault_closes() {
         "4d2301e91688f2616ed19cdc9469af7503854650a6d85e8a95c6ec59916e20b4",
     )
     .unwrap();
-    let archived = std::env::var_os("EARLIER_RULES_SO").map(PathBuf::from);
-    if let Some(file) = &archived {
-        let archived_digest: [u8; 32] = Sha256::digest(std::fs::read(file).unwrap()).into();
-        assert_eq!(archived_digest, digest);
-    }
+    assert_eq!(file_digest(&archived), digest);
     let mut held = f.state();
     held.check_program = program.to_bytes();
     {
         let mut bank = f.chain.0.lock().unwrap();
-        bank.svm
-            .add_program_from_file(
-                program,
-                archived.unwrap_or_else(|| deployed("allowit_rules.so")),
-            )
-            .unwrap();
+        bank.svm.add_program_from_file(program, archived).unwrap();
         bank.programs.insert(
             program,
             Some(Program {
@@ -5493,6 +5519,36 @@ fn hold_partial_check_write(f: &VaultFixture) {
             },
         )
         .unwrap();
+}
+
+#[test]
+fn custom_initial_values_refuse_out_of_range_u32() {
+    CHECK.set("allowit_rules.so");
+    VALUES.set(false);
+    SOURCE.set(PLAN_SOURCE);
+    let mut f = custom_fixture(3 * TOKEN);
+    f.config.params = plan_params(AllowitValue::Int(-1), &f.payee_owner);
+    let error = f.runtime.check_program_deployment(&f.config).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("\"deny_below\" must fit its U32 read")
+    );
+    let create = |f: &VaultFixture| {
+        f.runtime.prepare_owner(
+            &f.installed(),
+            OwnerAction::Create {
+                wasm: Vec::new(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            5_000,
+            NOW,
+        )
+    };
+    assert_eq!(create(&f).unwrap_err().message, error.message);
+    f.config.params = plan_params(AllowitValue::Int(1), &f.payee_owner);
+    create(&f).unwrap();
 }
 
 #[test]
