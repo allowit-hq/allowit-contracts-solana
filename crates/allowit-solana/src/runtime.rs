@@ -629,30 +629,47 @@ impl Runtime {
         if doc.validate()?.is_some() {
             return Err(not_carried());
         }
-        if doc.prepared.config.network != self.network {
+        self.observe_prepared_carrier(&doc.prepared, signature, &doc.agent_signature()?)
+    }
+
+    /// Verify a finalized carrier against the prepared payment and the agent's retained
+    /// signature. The carrier supplies the server's and the facilitator's signatures.
+    pub(crate) fn observe_prepared_carrier(
+        &self,
+        prepared: &PreparedDoc,
+        signature: &[u8; 64],
+        agent_signature: &[u8; 64],
+    ) -> Result<Option<Receipt>> {
+        if prepared.request.facilitator().is_none() {
+            return Err(Error::config("Only a payment authorization is carried"));
+        }
+        if prepared.config.network != self.network {
             return Err(Error::config("The payment belongs to another network"));
         }
+        let (wallet, message) = prepared.validate()?;
         let Some(finalized) = self.chain.transaction(signature)? else {
             return Ok(None);
         };
-        if finalized.wire.first() == Some(&0x81) {
-            return Ok(None);
-        }
-        let signatures = usize::from(*finalized.wire.first().unwrap_or(&0));
-        let message = finalized.wire.get(1 + 64 * signatures..).unwrap_or(&[]);
-        if finalized.wire.get(1..65) != Some(&signature[..])
-            || message_hash(message) != doc.prepared.transaction_hash
+        let places = crate::x402::MAX_SIGNATURES;
+        let message_at = 1 + 64 * places;
+        if finalized.wire.first().copied().map(usize::from) != Some(places)
+            || finalized.wire.get(1..65) != Some(&signature[..])
+            || finalized.wire.get(message_at..) != Some(message.as_slice())
         {
             return Ok(None);
         }
-        let wire = STANDARD
-            .decode(&doc.wire)
-            .map_err(|_| Error::config("Invalid signed payment"))?;
-        let wallet = doc.prepared.config.roles()?;
+        let keys = payment::account_keys(&message)?;
+        let (signatures, _) = finalized.wire[1..message_at].as_chunks::<64>();
+        for (key, signed) in keys.iter().zip(signatures) {
+            if *key == wallet.agent && signed != agent_signature {
+                return Ok(None);
+            }
+            payment::verify(key, &message, signed)?;
+        }
         self.receipt_of(
             &finalized,
-            Against::Message(&wire[193..]),
-            Some((&wallet, &doc.prepared.config, &doc.prepared.request)),
+            Against::Message(&message),
+            Some((&wallet, &prepared.config, &prepared.request)),
         )
         .map(Some)
     }

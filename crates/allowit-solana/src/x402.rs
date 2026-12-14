@@ -526,7 +526,17 @@ fn settled_requirement(resource: &str, accepted: &Value) -> Result<Option<Challe
 /// the first `exact` requirement of Solana Devnet that this rail can pay. Keep the selected
 /// offer for the operation that pays it.
 pub fn challenge(network: &str, resource: &str, reply: &SellerReply<'_>) -> Result<Challenge> {
-    let read = challenge_at(network, resource, reply, unix_now()?)?;
+    challenge_at(network, resource, reply, unix_now()?)
+}
+
+/// Read and retain the seller's challenge at the caller's Unix time.
+pub fn challenge_at(
+    network: &str,
+    resource: &str,
+    reply: &SellerReply<'_>,
+    now: u64,
+) -> Result<Challenge> {
+    let read = select_challenge(network, resource, reply, now)?;
     remember(&read);
     Ok(read)
 }
@@ -550,7 +560,7 @@ fn live(challenge: &Challenge, now: u64) -> Result<()> {
 
 /// [`challenge`] at the Unix time `now`: an offer whose `expiresAt` has passed gives way to the
 /// next one.
-fn challenge_at(
+fn select_challenge(
     network: &str,
     resource: &str,
     reply: &SellerReply<'_>,
@@ -1040,7 +1050,7 @@ pub fn remembered(
 }
 
 /// [`remembered`] at the Unix time `now`.
-fn remembered_at(
+pub(crate) fn remembered_at(
     context: &allowit_core::vendor::paid_service::PaidService,
     now: u64,
 ) -> Result<Option<Challenge>> {
@@ -1747,7 +1757,7 @@ mod tests {
     }
     fn parse_challenge(document: &Value) -> Result<Challenge> {
         let (headers, body) = reply_of(document);
-        challenge_at(
+        select_challenge(
             DEVNET,
             RESOURCE,
             &SellerReply {
@@ -1982,7 +1992,7 @@ mod tests {
     fn an_expired_offer_gives_way_to_a_live_one() {
         let at = |accepts: Vec<Value>, now: u64| {
             let (headers, body) = reply_of(&document(accepts));
-            challenge_at(
+            select_challenge(
                 DEVNET,
                 RESOURCE,
                 &SellerReply {

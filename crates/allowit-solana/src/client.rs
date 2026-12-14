@@ -367,7 +367,6 @@ impl Client<'_> {
                 "The Allowit server recorded another purchase than the agent's payment buys.",
             ));
         }
-        let network = prepared.config.network.clone();
         // The seller's facilitator settles the payment: the signed payment is an authorization.
         let seller_settles = prepared.request.facilitator().is_some();
         let mut signature = None;
@@ -420,11 +419,34 @@ impl Client<'_> {
                 "The Allowit server returned a receipt without the signed payment.",
             ));
         }
+        Self::payment_outcome(
+            record,
+            &prepared,
+            reply.operation.status.clone(),
+            signature,
+            authorization,
+            receipt,
+            lapsed,
+        )
+    }
+
+    /// Format the payment and its ledger evidence for both online and offline status reads.
+    fn payment_outcome(
+        record: &Record,
+        prepared: &PreparedDoc,
+        backend_status: Status,
+        mut signature: Option<String>,
+        authorization: Option<Value>,
+        receipt: Option<ReceiptDoc>,
+        lapsed: bool,
+    ) -> Result<Outcome> {
+        let network = &prepared.config.network;
+        let seller_settles = prepared.request.facilitator().is_some();
         // The transaction of a settled authorization is the facilitator's: its receipt names it.
         if let Some(receipt) = receipt.as_ref().filter(|_| signature.is_none()) {
             signature = Some(receipt.signature.clone());
         }
-        let status = match (&receipt, reply.operation.status.clone()) {
+        let status = match (&receipt, backend_status) {
             (Some(receipt), _) if receipt.failed => Status::Failed,
             (Some(_), _) => Status::Confirmed,
             // The lapse that the agent's own RPC proved: the bytes never ran and cannot run.
@@ -445,7 +467,7 @@ impl Client<'_> {
             "transactionHash": hex32::encode(&prepared.transaction_hash),
         });
         if let Some(text) = signature {
-            if let Some(link) = networks::explorer(&network, LinkKind::Transaction, &text) {
+            if let Some(link) = networks::explorer(network, LinkKind::Transaction, &text) {
                 document[EXPLORER_KEY] = link.into();
             }
             document["signature"] = text.into();
@@ -488,6 +510,38 @@ impl Client<'_> {
         Ok(Outcome { document, status })
     }
 
+    /// Read the carrier already recorded by this client when the backend cannot answer.
+    fn read_retained_carrier(&self, record: &Record) -> Result<Option<Outcome>> {
+        let (Some(chain), Some(prepared), Some(carrier), Some(agent)) = (
+            self.chain,
+            record.prepared.as_ref(),
+            record.settlement.as_deref(),
+            record.agent_signature.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        if prepared.config != self.profile.config || prepared.request != record.request {
+            return Ok(None);
+        }
+        let (Some(carrier), Some(agent)) = (decode_signature(carrier), decode_signature(agent))
+        else {
+            return Ok(None);
+        };
+        let Some(receipt) = chain.observe_prepared_carrier(prepared, &carrier, &agent)? else {
+            return Ok(None);
+        };
+        Self::payment_outcome(
+            record,
+            prepared,
+            Status::SubmissionUnknown,
+            None,
+            None,
+            Some(packets::decode(&receipt.0)?),
+            false,
+        )
+        .map(Some)
+    }
+
     /// The agent's own ledger read of the payment authorization `packet` of `record`: the
     /// receipt of the transaction that carried it, or whether it lapsed. A settled
     /// authorization is read by the signature of that transaction when the journal or the
@@ -516,8 +570,7 @@ impl Client<'_> {
                 .receipt
                 .as_ref()
                 .map(|claimed| claimed.signature.as_str()))
-            .and_then(|text| bs58::decode(text).into_vec().ok())
-            .and_then(|bytes| <[u8; 64]>::try_from(bytes).ok());
+            .and_then(decode_signature);
         let known = crate::runtime::AuthorizationKnown {
             carrier: named.as_ref(),
             valid_at: record.valid_at,
@@ -568,11 +621,17 @@ impl Client<'_> {
         } else {
             record
         };
-        let reply = self.call(
+        match self.call(
             STATUS_PATH,
             json!({"policyId": self.profile.policy_id, "requestId": record.request_id}),
-        )?;
-        self.outcome(record, &reply, search)
+        ) {
+            Ok(reply) => self.outcome(record, &reply, search),
+            Err(error) => self
+                .read_retained_carrier(record)
+                .ok()
+                .flatten()
+                .ok_or(error),
+        }
     }
 
     /// Read until the payment is final or `wait` is over.
@@ -649,7 +708,9 @@ impl Client<'_> {
             && (context.settled_by == SettledBy::Payer
                 || self.profile.config.route == crate::config::Route::Native)
         {
-            Some(crate::x402::remembered(context)?.ok_or_else(|| {
+            let now = (self.clock)()?;
+            let remembered = crate::x402::remembered_at(context, now)?;
+            Some(remembered.ok_or_else(|| {
                 Error::usage(
                     "The seller's offer is no longer at hand. Read the seller's offer again.",
                 )
@@ -833,6 +894,10 @@ impl Client<'_> {
         let outcome = self.read(&record, true)?;
         self.poll(&record, outcome, wait)
     }
+}
+
+fn decode_signature(text: &str) -> Option<[u8; 64]> {
+    bs58::decode(text).into_vec().ok()?.try_into().ok()
 }
 
 /// Check the expiry that the signed instructions enforce against the ledger's clock.

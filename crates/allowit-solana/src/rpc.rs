@@ -180,11 +180,29 @@ impl Rpc {
         let hash = hash.to_string();
         let issuing_height = (|| -> Result<Option<u64>> {
             for _ in 0..HISTORY_BLOCKS {
-                let block = self.call(
-                    "getBlock",
-                    json!([slot, {"commitment":"finalized","transactionDetails":"accounts",
-                        "rewards":false,"maxSupportedTransactionVersion":1}]),
-                )?;
+                let accounts = self
+                    .call(
+                        "getBlock",
+                        json!([slot, {"commitment":"finalized","transactionDetails":"accounts",
+                            "rewards":false,"maxSupportedTransactionVersion":1}]),
+                    )
+                    .ok()
+                    .filter(|block| {
+                        block["blockhash"].is_string() && block["blockHeight"].is_u64()
+                    });
+                // A header can establish issuance and link its parents even when the node
+                // cannot serve transaction accounts for this block.
+                let header;
+                let block = if let Some(block) = &accounts {
+                    block
+                } else {
+                    header = self.call(
+                        "getBlock",
+                        json!([slot, {"commitment":"finalized","transactionDetails":"none",
+                            "rewards":false,"maxSupportedTransactionVersion":1}]),
+                    )?;
+                    &header
+                };
                 let blockhash = block["blockhash"].as_str().ok_or_else(bad)?;
                 if block["blockHeight"].as_u64() != Some(height)
                     || expected_hash
@@ -198,7 +216,11 @@ impl Rpc {
                     return Ok(Some(height));
                 }
                 let transactions = (|| -> Result<()> {
-                    for row in block["transactions"].as_array().ok_or_else(bad)? {
+                    let rows = accounts
+                        .as_ref()
+                        .and_then(|block| block["transactions"].as_array())
+                        .ok_or_else(bad)?;
+                    for row in rows {
                         let transaction = &row["transaction"];
                         let keys = transaction["accountKeys"].as_array().ok_or_else(bad)?;
                         let mut names_address = false;

@@ -96,8 +96,7 @@ impl Seller {
     }
     /// The challenge that the rail's hook reads from the seller's 402.
     pub fn challenge(&self) -> Result<Challenge> {
-        use allowit_core::vendor::plugin::RailPlugin as _;
-        allowit_solana::PLUGIN.paid_service().unwrap().challenge(
+        x402::challenge_at(
             DEVNET,
             RESOURCE,
             &SellerReply {
@@ -105,6 +104,7 @@ impl Seller {
                 headers: &self.headers(),
                 body: b"",
             },
+            self.issued_at,
         )
     }
     /// The seller's check of the proof of a settled transfer, as the project's test sellers
@@ -258,8 +258,8 @@ pub struct Server<'a> {
     /// the payment that it prepares in place of the ones it read: a server that says the
     /// blockhash has no block left.
     pub reports_last_valid: std::cell::Cell<Option<u64>>,
-    /// How many seconds the server's clock is ahead of the ledger's and the agent's.
-    pub clock_ahead: std::cell::Cell<u64>,
+    /// The server's Unix time.
+    pub clock: std::cell::Cell<u64>,
     pub prepared: RefCell<BTreeMap<String, Prepared>>,
     pub signed: RefCell<BTreeMap<String, Signed>>,
     /// The receipts that the server read, which it keeps as the Allowit server does.
@@ -282,7 +282,7 @@ impl<'a> Server<'a> {
             claims_lapse: std::cell::Cell::new(false),
             reports_height: std::cell::Cell::new(None),
             reports_last_valid: std::cell::Cell::new(None),
-            clock_ahead: std::cell::Cell::new(0),
+            clock: std::cell::Cell::new(NOW),
             prepared: RefCell::default(),
             signed: RefCell::default(),
             receipts: RefCell::default(),
@@ -332,7 +332,7 @@ impl<'a> Server<'a> {
     }
     fn handle(&self, path: &str, body: &Value) -> Result<Value> {
         let (rt, i) = (self.runtime, &self.installation);
-        let now = NOW + self.clock_ahead.get();
+        let now = self.clock.get();
         let id = body["requestId"].as_str().unwrap().to_owned();
         assert_eq!(body["policyId"], "policy-1");
         if path == STATUS_PATH {

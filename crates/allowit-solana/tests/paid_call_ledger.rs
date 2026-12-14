@@ -1087,21 +1087,34 @@ fn a_settlement_in_the_newest_part_of_a_long_history_is_read_before_anyone_names
 
 #[test]
 fn an_expired_native_offer_is_refused_even_when_the_server_reports_no_blocks_left() {
+    let issued_at = 1_700_000_000;
+    let expires_at = issued_at + 1;
     let w = world();
     let server = w.server();
+    server.clock.set(issued_at);
+    w.f.chain.0.lock().unwrap().clock = issued_at;
     // The offer deadline is checked against the agent's time, regardless of the block height.
     server.reports_height.set(Some(1_150));
     let seller = Seller {
-        expires_at: NOW,
+        issued_at,
+        expires_at,
         ..w.seller("northwind.0.1800000000.3a3a3a", false, true)
     };
-    let refused = w
-        .client(&server, false)
+    let clock = || {
+        Ok(if server.prepared.borrow().is_empty() {
+            issued_at
+        } else {
+            expires_at
+        })
+    };
+    let mut client = w.client(&server, false);
+    client.clock = &clock;
+    let refused = client
         .pay_seller(
             "call-0401",
             &seller.challenge().unwrap().context(),
             None,
-            Some(NOW),
+            Some(expires_at),
             Duration::ZERO,
         )
         .err()
@@ -1112,6 +1125,7 @@ fn an_expired_native_offer_is_refused_even_when_the_server_reports_no_blocks_lef
         refused.message
     );
     assert_eq!(server.phases(), ["prepare"], "nothing was signed");
+    assert!(server.prepared.borrow().contains_key("call-0401"));
     assert_eq!(w.f.balance(&w.seller_account), 0);
 }
 
@@ -1432,7 +1446,7 @@ fn a_server_clock_ahead_hides_no_settlement_from_the_agents_read() {
     let server = w.server();
     // The server's clock is 12 minutes ahead: it dates the preparation 720 seconds after the
     // agent signs. The seller settles the authorization at once.
-    server.clock_ahead.set(720);
+    server.clock.set(NOW + 720);
     let (seller, challenge, outcome, signed) = authorize(
         &w,
         &server,
@@ -1999,6 +2013,71 @@ fn status_searches_history_when_the_named_carrier_lookup_fails() {
     status_finds_carrier(true);
 }
 
+#[test]
+fn status_reads_journaled_carrier_during_backend_outage() {
+    use allowit_core::vendor::execution::Settlement;
+    use allowit_solana::client::{Backend, STATUS_PATH, Sent};
+
+    struct Offline;
+    impl Backend for Offline {
+        fn origin(&self) -> &str {
+            "https://allowit.example"
+        }
+        fn post(&self, path: &str, _: &serde_json::Value) -> Result<Sent> {
+            assert_eq!(path, STATUS_PATH);
+            Ok(Sent::Unanswered)
+        }
+    }
+
+    let w = world();
+    let server = w.server();
+    let request = "call-1710";
+    let (seller, challenge, outcome, _) =
+        authorize(&w, &server, "quickfx.1.1800000000.8eaa21", request, false);
+    let carrier = seller.settles(
+        &w.f.chain,
+        &w.facilitator,
+        &x402::proof(&challenge, &outcome.document).unwrap(),
+    );
+    let mut client = w.client(&server, true);
+    let online = client.status(request, Duration::ZERO).unwrap();
+    let signature = bs58::encode(carrier).into_string();
+    assert_eq!(journal_record(&w, request)["settlement"], signature);
+
+    let transaction = history_transaction(&w.f.chain.0.lock().unwrap().finalized[&carrier]);
+    let rpc_signature = signature.clone();
+    let rpc = history_rpc(move |method, params| match method {
+        "getTransaction" if params[0] == rpc_signature => Ok(transaction.clone()),
+        "getEpochInfo" => Ok(json!({"absoluteSlot":1000,"blockHeight":1000})),
+        "getBlockTime" if params[0] == 1000 => Ok(json!(NOW)),
+        "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
+        _ => panic!("unexpected RPC request {method}"),
+    });
+    client.backend = &Offline;
+    client.chain = Some(&rpc);
+    let read = client.status(request, Duration::ZERO).unwrap();
+    assert_eq!(read.status, Status::Confirmed);
+    assert_eq!(read.document["signature"], signature);
+    assert!(read.document[Settlement::KEY].is_object());
+    assert_eq!(
+        read.document[Settlement::KEY],
+        online.document[Settlement::KEY]
+    );
+    assert_eq!(read.document["paidService"], online.document["paidService"]);
+
+    let unreadable = history_rpc(move |method, params| match method {
+        "getTransaction" if params[0] == signature => Ok(json!(null)),
+        _ => panic!("unexpected RPC request {method}"),
+    });
+    client.chain = Some(&unreadable);
+    let error = client.status(request, Duration::ZERO).err().unwrap();
+    assert!(
+        error
+            .message
+            .starts_with("The Allowit server did not answer.")
+    );
+}
+
 fn status_finds_carrier(named_lookup_fails: bool) {
     use allowit_solana::client::{Backend, STATUS_PATH, Sent};
 
@@ -2178,6 +2257,54 @@ fn lapse_does_not_require_an_address_index() {
         Status::Failed
     );
     assert!(rpc.lapsed(&server.prepared.borrow()[request]).unwrap());
+}
+
+#[test]
+fn lapse_accepts_a_header_only_issuing_block() {
+    let w = world();
+    let server = w.server();
+    let request = "call-1711";
+    authorize(&w, &server, "quickfx.1.1800000000.8eaa22", request, true);
+    let hash = prepared_blockhash(&server.prepared.borrow()[request]);
+    let blocks = |missing_accounts| {
+        let hash = hash.clone();
+        history_rpc(move |method, params| match method {
+            "isBlockhashValid" => Ok(json!({"context":{"slot":1151},"value":false})),
+            "getEpochInfo" => Ok(json!({"absoluteSlot":1151,"blockHeight":1151})),
+            "getSignaturesForAddress" => Err(Error::uncertain("address index unavailable")),
+            "getBlock" => {
+                let slot = params[0].as_u64().unwrap();
+                let details = &params[1]["transactionDetails"];
+                if (slot == 1000 || Some(slot) == missing_accounts) && details == "accounts" {
+                    return Err(Error::uncertain("block transaction accounts unavailable"));
+                }
+                let mut block = history_block(slot, &hash, json!([]));
+                if details == "none" {
+                    block.as_object_mut().unwrap().remove("transactions");
+                }
+                Ok(block)
+            }
+            "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
+            _ => panic!("unexpected RPC request {method}"),
+        })
+    };
+    let rpc = blocks(None);
+    server.claims_lapse.set(true);
+    let mut client = w.client(&server, false);
+    client.chain = Some(&rpc);
+    let outcome = client.status(request, Duration::ZERO).unwrap();
+    assert_eq!(outcome.status, Status::Failed);
+    assert_eq!(outcome.document["lapsed"], true);
+    assert_eq!(
+        rpc.status(&server.signed.borrow()[request]).unwrap(),
+        Status::Failed
+    );
+
+    let incomplete = blocks(Some(1001));
+    client.chain = Some(&incomplete);
+    let outcome = client.status(request, Duration::ZERO).unwrap();
+    assert_eq!(outcome.status, Status::SubmissionUnknown);
+    assert!(outcome.document.get("lapsed").is_none());
 }
 
 #[test]
