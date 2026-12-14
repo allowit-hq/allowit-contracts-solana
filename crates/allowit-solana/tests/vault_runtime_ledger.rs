@@ -337,6 +337,7 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
         submissions: 0,
         finalized: BTreeMap::new(),
         token_balances: BTreeMap::new(),
+        settled_proofs: BTreeMap::new(),
         named: BTreeMap::new(),
         programs,
         heights: BTreeMap::new(),

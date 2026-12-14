@@ -272,6 +272,7 @@ fn fixture_of(
         submissions: 0,
         finalized: BTreeMap::new(),
         token_balances: BTreeMap::new(),
+        settled_proofs: BTreeMap::new(),
         named: BTreeMap::new(),
         programs: BTreeMap::new(),
         heights: BTreeMap::new(),

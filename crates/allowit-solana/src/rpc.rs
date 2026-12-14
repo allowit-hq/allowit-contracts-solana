@@ -193,6 +193,10 @@ impl Rpc {
                 {
                     return Ok(None);
                 }
+                // A transaction can use this blockhash only after this block was produced.
+                if blockhash == hash {
+                    return Ok(Some(height));
+                }
                 let transactions = (|| -> Result<()> {
                     for row in block["transactions"].as_array().ok_or_else(bad)? {
                         let transaction = &row["transaction"];
@@ -213,9 +217,6 @@ impl Rpc {
                 })();
                 if transactions.is_err() {
                     oldest_unreadable = Some(height);
-                }
-                if blockhash == hash {
-                    return Ok(Some(height));
                 }
                 let (Some(parent), Some(parent_hash), Some(parent_height)) = (
                     block["parentSlot"].as_u64().filter(|&parent| parent < slot),

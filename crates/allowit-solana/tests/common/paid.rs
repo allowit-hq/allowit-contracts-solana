@@ -141,7 +141,7 @@ impl Seller {
                 .ok()
                 .and_then(|bytes| bytes.try_into().ok())
                 .ok_or("invalid transaction signature")?;
-        let state = chain.0.lock().unwrap();
+        let mut state = chain.0.lock().unwrap();
         let Some(finalized) = state.finalized.get(&signature) else {
             return Err("the Solana RPC knows no finalized transaction of this signature".into());
         };
@@ -167,6 +167,13 @@ impl Seller {
         let credited = total(after) - total(before);
         if credited < i128::from(self.units) {
             return Err(format!("credited {credited} of {}", self.units));
+        }
+        let challenge = state
+            .settled_proofs
+            .entry(signature)
+            .or_insert(self.challenge_id);
+        if *challenge != self.challenge_id {
+            return Err("transaction already used".into());
         }
         Ok(())
     }

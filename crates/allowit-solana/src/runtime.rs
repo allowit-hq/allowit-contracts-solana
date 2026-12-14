@@ -94,7 +94,8 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     /// keeps what it read and says that the history is not complete, which proves no absence.
     fn history(&self, address: &Address, start: HistoryStart, min_slot: u64) -> Result<History>;
     /// Read a blockhash's validity window. The prepared height is an optional search hint for
-    /// the ledger's implementation. Completeness must come from the finalized blocks.
+    /// the ledger's implementation. A complete read covers all finalized blocks where the
+    /// hash could be used and is taken from a bank past that window.
     fn authorization_history(
         &self,
         address: &Address,
@@ -150,6 +151,7 @@ pub struct History {
 struct Carried {
     finalized: Option<Finalized>,
     history: History,
+    lapsed: bool,
 }
 
 /// The absence of a transaction in a history that the read did not reach to the end.
@@ -529,15 +531,14 @@ impl Runtime {
         Ok(read.finalized)
     }
 
-    /// Search the address index for a carrier, then read finalized blocks when the hash
-    /// expired or the index was incomplete. The block scan can both find a carrier and
-    /// prove its absence. The client uses its own validity read when available. Other callers
-    /// use the prepared height to decide when a scan is needed.
+    /// Search the address index for a carrier, then read finalized blocks unless a complete
+    /// index search found no carrier while the signed hash is still valid. The prepared
+    /// height only helps locate archived blocks.
     fn carried_at(
         &self,
         doc: &PreparedDoc,
         min_slot: u64,
-        expired: Option<bool>,
+        blockhash_live: Option<bool>,
     ) -> Result<Carried> {
         let message = STANDARD
             .decode(&doc.message)
@@ -547,25 +548,29 @@ impl Runtime {
             .chain
             .history(&account, HistoryStart::Time(0), min_slot)
             .map(|history| self.find_carrier(&message, history));
-        let scan_from = match &index {
-            Ok(read)
-                if read.finalized.is_some()
-                    || read.history.complete
-                        && !expired
-                            .unwrap_or(read.history.height > doc.last_valid_block_height) =>
-            {
-                return index;
-            }
-            Ok(read) => read.history.slot,
-            Err(_) => min_slot,
-        };
+        if index.as_ref().is_ok_and(|read| read.finalized.is_some()) {
+            return index;
+        }
+        let blockhash = payment::blockhash(&message)?;
+        let scan_from = index.as_ref().map_or(min_slot, |read| read.history.slot);
+        if index.as_ref().is_ok_and(|read| read.history.complete)
+            && blockhash_live.unwrap_or_else(|| {
+                self.chain
+                    .blockhash_valid(&blockhash, scan_from)
+                    .is_ok_and(|bank| bank.valid)
+            })
+        {
+            return index;
+        }
         let window = self.chain.authorization_history(
             &account,
-            payment::blockhash(&message)?,
+            blockhash,
             doc.last_valid_block_height,
             scan_from,
         )?;
-        Ok(self.find_carrier(&message, window))
+        let mut read = self.find_carrier(&message, window);
+        read.lapsed = read.finalized.is_none() && read.history.complete;
+        Ok(read)
     }
 
     fn find_carrier(&self, message: &[u8], mut history: History) -> Carried {
@@ -600,12 +605,14 @@ impl Runtime {
                 return Carried {
                     finalized: Some(finalized),
                     history,
+                    lapsed: false,
                 };
             }
         }
         Carried {
             finalized: None,
             history,
+            lapsed: false,
         }
     }
 
@@ -658,12 +665,11 @@ impl Runtime {
     /// before that height, and proves no lapse.
     fn authorization_status(&self, doc: &PreparedDoc) -> Result<Status> {
         let read = self.carried_at(doc, 0, None)?;
-        let past = read.history.height > doc.last_valid_block_height;
         Ok(match read.finalized {
             Some(finalized) if finalized.failed => Status::Failed,
             Some(_) => Status::Confirmed,
             None if !read.history.complete => return Err(incomplete()),
-            None if past => {
+            None if read.lapsed => {
                 // The heights and the history of another network's endpoint prove no lapse.
                 self.endpoint_network()?;
                 Status::Failed
@@ -682,7 +688,7 @@ impl Runtime {
     ///
     /// Without a transaction that carried it, the authorization lapsed when a finalized bank
     /// no longer takes its blockhash, that bank is past the bank that gave the blockhash, and
-    /// the history of that bank, read to the agent's signature, holds no transaction of it:
+    /// the finalized history of its validity window holds no transaction of it:
     /// the blockhash then expired, and every transaction that could carry the payment is in
     /// that history. The bank must be later than the slot where the agent found the
     /// blockhash valid. Without that observation, it needs a block time at least
@@ -732,7 +738,7 @@ impl Runtime {
             });
         }
         let min_slot = bank.map_or(known.valid_at.unwrap_or(0), |bank| bank.slot);
-        let read = self.carried_at(&doc.prepared, min_slot, bank.map(|bank| !bank.valid))?;
+        let read = self.carried_at(&doc.prepared, min_slot, Some(valid_at.is_some()))?;
         if let Some(finalized) = read.finalized {
             let carrier: [u8; 64] = finalized
                 .wire
@@ -757,7 +763,7 @@ impl Runtime {
                 ..Default::default()
             });
         };
-        let lapsed = read.history.complete
+        let lapsed = read.lapsed
             && match (known.valid_at, known.signed_at.or(known.legacy_read_at)) {
                 (Some(valid_at), _) => bank.slot > valid_at,
                 (None, Some(signed_by)) => self.chain.block_time(bank.slot).is_some_and(|time| {
@@ -1783,18 +1789,18 @@ impl RuntimeProvider for Runtime {
         if doc.config.network != self.network {
             return Err(Error::config("The payment belongs to another network"));
         }
-        // The height is that of the bank that the history is of: a node that did not finalize
-        // a transaction of the payment yet is also before it.
         let read = self.carried_at(&doc, 0, None)?;
-        if read.history.height <= doc.last_valid_block_height || read.finalized.is_some() {
+        if read.finalized.is_some() {
             return Ok(false);
         }
         if !read.history.complete {
             return Err(incomplete());
         }
-        // The heights and the history of another network's endpoint prove no lapse.
-        self.endpoint_network()?;
-        Ok(true)
+        if read.lapsed {
+            // The heights and the history of another network's endpoint prove no lapse.
+            self.endpoint_network()?;
+        }
+        Ok(read.lapsed)
     }
 
     /// The settlements of the payment authorizations among `prepared`: for each one that the

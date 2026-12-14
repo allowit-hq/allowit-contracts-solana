@@ -73,16 +73,18 @@ nothing. A receipt of an authorization holds the facilitator's signature of its 
 the agent's and the server's signatures. A client reads a named carrier by signature. A status read may also
 search the wallet's finalized address index for a carrier. Status and receipt reads can also find a carrier
 in finalized blocks. To prove lapse, the rail follows finalized parent slots and hashes through the signed
-blockhash's validity window, even if the address index is unavailable. For an older authorization, the
-reported height can locate the archived window. If the hint misses it, the rail follows finalized headers
-to find the signed hash and then reads the transaction blocks of its window. Missing coverage or an unreadable
-transaction leaves lapse unresolved. A receipt can establish settlement when the blockhash validity RPC is
-unavailable. A fresh authorization goes to the seller after a blockhash read, without searching history.
+blockhash's validity window, even if the address index is unavailable. The first eligible block follows the
+block that issued the hash. For an older authorization, the reported height is a search hint for the archived
+window. If the hint misses it, the rail follows finalized headers to find the signed hash and then reads the
+transaction blocks of its window. Missing coverage or an unreadable transaction in that window leaves lapse
+unresolved. A receipt can establish settlement when the blockhash validity RPC is unavailable. A fresh
+authorization goes to the seller after a blockhash read, without searching history.
 
 The client independently checks that a finalized bank no longer accepts the hash and is later than a bank that
 accepted it. Without a validity observation, it uses a bank whose block time is at least ten minutes after the
-agent signed or, for older journals, after the first status read. The client records the carrier, including a
-failed transaction, and retains the validity observation for future reads.
+agent signed or, for older journals, after the first status read. It saves the first read's time before contacting
+either endpoint. The client records the carrier, including a failed transaction, and retains the validity
+observation for future reads.
 
 Both offer forms use a digest of the accepted terms, including the deadline, as the local challenge ID. The
 hook caches the last 64 contexts with their offers. A new request needs the offer it names in the cache.

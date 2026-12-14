@@ -518,15 +518,11 @@ impl Client<'_> {
                 .map(|claimed| claimed.signature.as_str()))
             .and_then(|text| bs58::decode(text).into_vec().ok())
             .and_then(|bytes| <[u8; 64]>::try_from(bytes).ok());
-        let mut legacy_read_at = record.legacy_read_at;
-        if search && record.signed_at.is_none() && record.valid_at.is_none() {
-            legacy_read_at = legacy_read_at.or_else(|| (self.clock)().ok());
-        }
         let known = crate::runtime::AuthorizationKnown {
             carrier: named.as_ref(),
             valid_at: record.valid_at,
             signed_at: record.signed_at,
-            legacy_read_at,
+            legacy_read_at: record.legacy_read_at,
         };
         let Ok(read) = chain.read_authorization(packet, known, search) else {
             return Ok((None, false));
@@ -546,7 +542,6 @@ impl Client<'_> {
         let next = Record {
             settlement: carrier.or_else(|| kept.settlement.clone()),
             valid_at: kept.valid_at.or(read.valid_at),
-            legacy_read_at: kept.legacy_read_at.or(legacy_read_at),
             ..kept.clone()
         };
         if next != kept {
@@ -556,6 +551,23 @@ impl Client<'_> {
     }
 
     fn read(&self, record: &Record, search: bool) -> Result<Outcome> {
+        // Save the first status-read time before contacting either endpoint.
+        let mut updated;
+        let record = if search
+            && record.request.facilitator().is_some()
+            && record.agent_signature.is_some()
+            && record.signed_at.is_none()
+            && record.valid_at.is_none()
+            && record.legacy_read_at.is_none()
+            && let Ok(now) = (self.clock)()
+        {
+            updated = record.clone();
+            updated.legacy_read_at = Some(now);
+            self.save(&updated)?;
+            &updated
+        } else {
+            record
+        };
         let reply = self.call(
             STATUS_PATH,
             json!({"policyId": self.profile.policy_id, "requestId": record.request_id}),

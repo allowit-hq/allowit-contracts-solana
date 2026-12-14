@@ -92,6 +92,8 @@ pub struct State {
     pub submissions: usize,
     pub finalized: BTreeMap<[u8; 64], Finalized>,
     pub token_balances: BTreeMap<[u8; 64], [Vec<Option<TokenAccountBalance>>; 2]>,
+    /// The first seller challenge paid by each settled transaction.
+    pub settled_proofs: BTreeMap<[u8; 64], &'static str>,
     /// Each account's finalized transactions, in the order the ledger took them.
     pub named: BTreeMap<Address, Vec<[u8; 64]>>,
     /// What a test states of a program in place of the ledger's own accounts: the program,
@@ -352,7 +354,7 @@ impl Chain for Svm {
             }
             return Ok(allowit_solana::runtime::History {
                 signatures: Vec::new(),
-                complete: true,
+                complete: matches!(start, HistoryStart::Time(_)),
                 slot: 0,
                 height: 0,
             });
@@ -492,6 +494,7 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
         submissions: 0,
         finalized: BTreeMap::new(),
         token_balances: BTreeMap::new(),
+        settled_proofs: BTreeMap::new(),
         named: BTreeMap::new(),
         programs: BTreeMap::new(),
         heights: BTreeMap::new(),
