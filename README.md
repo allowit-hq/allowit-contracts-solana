@@ -26,8 +26,8 @@ deployment in [`docs/vault-abi3.md`](docs/vault-abi3.md); [`sbf-tests`](sbf-test
   `policy withdraw`, and `policy close` manage a wallet.
 - `wallet show` reads the wallet's finalized token balance and the server's counted spending limits where
   available. A Native balance shows the amount within its active delegate's allowance and the total held.
-  A vault balance shows the amount held in its token account. `policy show` inspects the policy, and
-  `policy generate` prepares a draft.
+  A vault balance includes frozen holdings. The display omits a vault's per-payment cap when the imported
+  profile is its only source. `policy show` inspects the policy, and `policy generate` prepares a draft.
 - `exec` transfers from every wallet kind. Simple and Standard can also deposit into and redeem from an
   approved tokenized vault. Use `exec --build-only` to print the request and `status` to read a submitted
   request. The server adds the fee counted against the policy and its counted limits when available.
@@ -35,6 +35,10 @@ deployment in [`docs/vault-abi3.md`](docs/vault-abi3.md); [`sbf-tests`](sbf-test
   funding pool. A recipient opens the required token account before payment and pays its deposit.
   The rail refuses a missing account before signing. A direct Native transfer names the recipient's token
   account. A vault transfer or a paid call names the recipient's wallet address.
+
+Policies call `solana::balance` with a portable list containing the holder address and either the asset
+symbol or its mint address. The result is a list containing the holder, mint, balance and total in base units,
+decimals, the finalized block time in Unix seconds and the source identifying the finalized slot.
 
 The server's runtime runs an owner-signed step in passes through the caller's journal (Core's `run_owner_step`):
 a pass records the step as possibly sent before the bytes leave, sends it and reads its receipt. At its send cutoff a

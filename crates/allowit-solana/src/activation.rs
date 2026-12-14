@@ -215,8 +215,16 @@ pub fn draft_params(
         .iter()
         .find(|t| mint.is_some() && t.issuer == mint && Some(t.code) == symbol)
         .ok_or_else(|| invalid("its token is not a token that the rail lists"))?;
+    // A public vault profile attests to the owner's original params. The owner can change
+    // the vault's per-payment cap after export, and the limits hook carries only counters.
+    let vault_profile = document.get("consent").is_some()
+        && document.pointer("/config/route").and_then(Value::as_str) == Some("vault");
     Ok(allowit_core::vendor::plugin::DraftParams {
-        params: params.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        params: params
+            .iter()
+            .filter(|(key, _)| !vault_profile || key.as_str() != allowit_core::PAYMENT_LIMIT)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
         asset: allowit_core::vendor::input::asset::AssetDisplay {
             symbol: token.code.into(),
             decimals: token.decimals,

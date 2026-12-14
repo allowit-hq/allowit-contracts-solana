@@ -1240,6 +1240,70 @@ fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
 }
 
 #[test]
+fn wallet_show_does_not_display_a_superseded_vault_cap() {
+    use allowit_core::{PAYMENT_LIMIT, vendor::plugin::RailPlugin as _};
+
+    let f = vault_fixture(10 * TOKEN);
+    let profile: serde_json::Value = serde_json::from_slice(&f.bundle()).unwrap();
+    let installed = &profile["config"];
+    let read = |document| {
+        allowit_solana::PLUGIN
+            .draft_params(DEVNET, document)
+            .unwrap()
+    };
+    assert_eq!(
+        read(installed).params,
+        vec![(PAYMENT_LIMIT.into(), serde_json::json!({"Int": "5000000"}))],
+    );
+    // An owner update may change the cap without re-exporting the agent's profile.
+    assert!(read(&profile).params.is_empty());
+    let (description, _) = allowit_solana::PLUGIN
+        .decode_profile(DEVNET, &f.bundle())
+        .unwrap();
+    assert!(!description.params.contains_key(PAYMENT_LIMIT));
+}
+
+#[test]
+fn vault_payment_cannot_fund_a_missing_payee_account() {
+    let f = vault_fixture(10 * TOKEN);
+    let i = f.installed();
+    let agent = address(&f.agent);
+    let agent_lamports = 1_000_000_000;
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .airdrop(&agent, agent_lamports)
+        .unwrap();
+    let (_, signed) = f.signed(&i, 1, TOKEN);
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .set_account(f.payee, Account::default())
+        .unwrap();
+
+    f.runtime.broadcast(&signed, NOW).unwrap();
+    assert_eq!(f.runtime.status(&signed).unwrap(), Status::Failed);
+    let receipt = f.runtime.observe(&signed).unwrap().unwrap();
+    let info = receipt.0.provider().receipt_info(&receipt.0).unwrap();
+    assert!(info.debits.is_empty());
+    let state = f.chain.0.lock().unwrap();
+    assert!(
+        state
+            .svm
+            .get_account(&f.payee)
+            .is_none_or(|account| account.lamports == 0)
+    );
+    assert_eq!(state.svm.get_balance(&agent), Some(agent_lamports));
+    drop(state);
+    assert_eq!(f.balance(&f.vault.token_account()), 10 * TOKEN);
+    assert_eq!(f.state().nonce, 0);
+}
+
+#[test]
 fn a_signed_vault_payment_fails_on_the_ledger_when_the_payee_no_longer_owns_its_account() {
     let f = vault_fixture(10 * TOKEN);
     let i = f.installed();
@@ -4945,12 +5009,8 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
             rt.sign(&i, &prepared, &f.server, NOW).unwrap(),
         ];
         let signed = rt.authorize(&i, &prepared, &signatures, NOW).unwrap();
-        {
-            let mut state = f.chain.0.lock().unwrap();
-            let mut clock = state.svm.get_sysvar::<solana_clock::Clock>();
-            clock.unix_timestamp = (NOW + 30) as i64;
-            state.svm.set_sysvar(&clock);
-        }
+        // The harness sets the Clock from its ledger time when Lighthouse runs.
+        f.chain.0.lock().unwrap().clock = NOW + 30;
         rt.broadcast(&signed, NOW).unwrap();
         assert_eq!(rt.status(&signed).unwrap(), Status::Failed);
         assert_eq!(f.balance(&f.payee), 2 * PRICE);

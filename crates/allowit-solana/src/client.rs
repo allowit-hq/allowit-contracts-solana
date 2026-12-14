@@ -439,11 +439,10 @@ impl Client<'_> {
     /// read that hands the authorization over does not.
     fn outcome(&self, record: &Record, reply: &Reply, search: bool) -> Result<Outcome> {
         // The prepared payment is the agent's request, whatever the backend says about it.
-        let (prepared, _) = agent::check_prepared(
+        let (prepared, _) = agent::check_retained_prepared(
             self.profile,
             &record.request,
             reply.prepared.get().as_bytes(),
-            0,
         )?;
         if record
             .prepared

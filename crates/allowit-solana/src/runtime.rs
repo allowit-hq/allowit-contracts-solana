@@ -870,7 +870,7 @@ impl Runtime {
     ) -> Result<(PreparedDoc, Wallet, Vec<u8>)> {
         let (config, _) = self.config(i)?;
         let doc: PreparedDoc = decode(&p.0)?;
-        let (wallet, message) = doc.validate()?;
+        let (wallet, message) = doc.validate_for_signing()?;
         if doc.config != config {
             return Err(Error::config(
                 "The prepared payment belongs to another installation",
@@ -1727,7 +1727,7 @@ impl RuntimeProvider for Runtime {
 
     fn validate_signed(&self, p: &Signed, now: u64) -> Result<()> {
         let doc = SignedPacket::read(&p.0)?;
-        doc.validate()?;
+        doc.validate_for_submission()?;
         if doc.network() != self.network {
             return Err(Error::config("The payment belongs to another network"));
         }

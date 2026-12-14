@@ -377,6 +377,11 @@ impl RailPlugin for Plugin {
             ));
         }
         let c = &bundle.config;
+        let mut params = c.params.clone();
+        if c.route == Route::Vault {
+            // The exported cap is an approval snapshot. Wallet inspection shows current limits.
+            params.remove(allowit_core::PAYMENT_LIMIT);
+        }
         let description = Description {
             network: c.network.clone(),
             wallet: c.wallet.clone(),
@@ -389,7 +394,7 @@ impl RailPlugin for Plugin {
             source: c.policy_source.clone(),
             source_hash: crate::config::hex32::encode(&c.source_hash),
             module_digest: crate::config::hex32::encode(&c.module_digest),
-            params: c.params.clone(),
+            params,
         };
         Ok((description, Box::new(bundle)))
     }

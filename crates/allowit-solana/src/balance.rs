@@ -8,13 +8,16 @@ use crate::{
     rpc::Rpc,
     vault::{self, Vault, VaultState},
 };
-use allowit_core::vendor::plugin::RailPlugin as _;
+use allowit_core::{AllowitValue, policy::PolicyValue, vendor::plugin::RailPlugin as _};
 use serde_json::{Value, json};
 use solana_address::Address;
 
 pub const FUNCTION: &str = "balance";
 
 /// Read a listed SPL mint. The host supplies the RPC and may bind the network.
+/// A policy passes a portable list of holder address and asset symbol (or mint address).
+/// Its result is a portable list of holder, mint, available units, total units, decimals,
+/// observed Unix seconds and source. The CLI uses named JSON fields for the same observation.
 pub fn balance(args: &Value, facts: &Value) -> Result<Value, String> {
     let requested = args["network"].as_str();
     let network = facts["network"]
@@ -24,23 +27,89 @@ pub fn balance(args: &Value, facts: &Value) -> Result<Value, String> {
     if requested.is_some_and(|asked| asked != network) {
         return Err("A balance observation is for the network of its policy".into());
     }
+    let portable = args.get("List").is_some();
+    let (holder, asset) = if portable {
+        let invalid = "A balance observation needs a portable list of holder address and asset";
+        let PolicyValue(AllowitValue::List(fields)) =
+            serde_json::from_value(args.clone()).map_err(|_| invalid)?
+        else {
+            return Err(invalid.into());
+        };
+        let [AllowitValue::Addr(holder), asset] = fields.as_slice() else {
+            return Err(invalid.into());
+        };
+        let asset = match asset {
+            AllowitValue::Str(symbol) => symbol.as_str(),
+            AllowitValue::Addr(mint) => mint.as_str(),
+            _ => return Err(invalid.into()),
+        };
+        (holder.as_str().to_owned(), asset.to_owned())
+    } else {
+        let holder = args["holder"]
+            .as_str()
+            .ok_or("A balance observation needs `holder`")?;
+        let asset = args["asset"]
+            .as_str()
+            .ok_or("A balance observation needs `asset`")?;
+        (holder.to_owned(), asset.to_owned())
+    };
     networks::network(network).map_err(|error| error.to_string())?;
     let endpoint = facts["rpc"].as_str().unwrap_or(PUBLIC_DEVNET_RPC);
     let rpc = Rpc(PLUGIN
         .connect(network, endpoint)
         .map_err(|e| e.to_string())?);
-    observe(&rpc, network, args)
+    let observation = observe(&rpc, network, &holder, &asset)?;
+    if portable {
+        serde_json::to_value(PolicyValue(AllowitValue::List(
+            vec![
+                AllowitValue::Addr(allowit_core::Address::new(observation.holder.to_string())),
+                AllowitValue::Addr(allowit_core::Address::new(observation.mint.to_owned())),
+                AllowitValue::Int(observation.balance.into()),
+                AllowitValue::Int(observation.total.into()),
+                AllowitValue::Int(observation.decimals.into()),
+                AllowitValue::Int(observation.observed_at.into()),
+                AllowitValue::Str(observation.source().into()),
+            ]
+            .into(),
+        )))
+        .map_err(|error| error.to_string())
+    } else {
+        Ok(observation.json())
+    }
 }
 
-fn observe(rpc: &Rpc, network: &str, args: &Value) -> Result<Value, String> {
-    let holder: Address = args["holder"]
-        .as_str()
-        .ok_or("A balance observation needs `holder`")?
+struct Observation {
+    holder: Address,
+    mint: &'static str,
+    balance: u64,
+    total: u64,
+    decimals: u8,
+    observed_at: u64,
+    slot: u64,
+}
+
+impl Observation {
+    fn source(&self) -> String {
+        format!("Solana finalized slot {}", self.slot)
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "holder": self.holder.to_string(),
+            "asset": self.mint,
+            "balance": self.balance.to_string(),
+            "total": self.total.to_string(),
+            "decimals": self.decimals,
+            "observedAt": self.observed_at,
+            "source": self.source(),
+        })
+    }
+}
+
+fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observation, String> {
+    let holder: Address = holder
         .parse()
         .map_err(|_| "The balance holder must be a Solana address")?;
-    let asset = args["asset"]
-        .as_str()
-        .ok_or("A balance observation needs `asset`")?;
     let token = networks::tokens(network)
         .iter()
         .find(|token| {
@@ -115,29 +184,30 @@ fn observe(rpc: &Rpc, network: &str, args: &Value) -> Result<Value, String> {
         .block_time(slot)
         .map_err(|e| e.to_string())?
         .ok_or("The RPC did not date the finalized balance observation")?;
-    Ok(json!({
-        "holder": holder.to_string(),
-        "asset": mint_text,
-        "balance": balance.to_string(),
-        "total": total.to_string(),
-        "decimals": token.decimals,
-        "observedAt": observed_at,
-        "source": format!("Solana finalized slot {slot}"),
-    }))
+    Ok(Observation {
+        holder,
+        mint: mint_text,
+        balance,
+        total,
+        decimals: token.decimals,
+        observed_at,
+        slot,
+    })
 }
 
 fn token_data<'a>(
     account: Option<&'a Account>,
     mint: &Address,
-    owner: Option<&Address>,
+    vault_owner: Option<&Address>,
 ) -> Result<&'a [u8], String> {
     account
         .filter(|account| {
             account.owner == TOKEN_PROGRAM
                 && account.data.len() == TOKEN_ACCOUNT_LEN as usize
                 && &account.data[..32] == mint.as_ref()
-                && account.data[108] == 1
-                && owner.is_none_or(|owner| &account.data[32..64] == owner.as_ref())
+                // A frozen vault account still holds tokens. Native allowance needs a live account.
+                && (account.data[108] == 1 || (vault_owner.is_some() && account.data[108] == 2))
+                && vault_owner.is_none_or(|owner| &account.data[32..64] == owner.as_ref())
         })
         .map(|account| account.data.as_slice())
         .ok_or_else(|| "The holder has no initialized token account of the requested mint".into())
@@ -249,8 +319,9 @@ mod tests {
             .chain([time])
             .collect();
         let rpc = Arc::new(FakeRpc(Mutex::new(exchanges)));
-        let args = json!({"holder": holder.to_string(), "asset": USDC_DEVNET});
-        let observed = observe(&Rpc(rpc.clone()), DEVNET, &args).unwrap();
+        let observed = observe(&Rpc(rpc.clone()), DEVNET, &holder.to_string(), USDC_DEVNET)
+            .unwrap()
+            .json();
         assert!(rpc.0.lock().unwrap().is_empty());
         assert_eq!(observed["decimals"], 6);
         assert_eq!(observed["observedAt"], 1_800_000_000_u64);
@@ -301,7 +372,99 @@ mod tests {
     }
 
     #[test]
-    fn vault_balance_reads_its_token_account_at_the_state_slot() {
+    fn solana_balance_observation_round_trips_through_the_policy_host() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+        };
+
+        let wallet = Wallet {
+            owner: key(1).identity().parse().unwrap(),
+            agent: key(2).identity().parse().unwrap(),
+            server: key(3).identity().parse().unwrap(),
+            mint: USDC_DEVNET.parse().unwrap(),
+        };
+        let holder = wallet.token_account();
+        let delegate = wallet.delegate();
+        let ata = vault::associated_token_account(&holder, &wallet.mint);
+        let mut data = token(wallet.owner, 3_000_000);
+        data[72..76].copy_from_slice(&1_u32.to_le_bytes());
+        data[76..108].copy_from_slice(delegate.as_ref());
+        data[121..129].copy_from_slice(&2_000_000_u64.to_le_bytes());
+        let holding = account(TOKEN_PROGRAM, &data);
+        let mut multisig = vec![0; MULTISIG_LEN as usize];
+        multisig[..3].copy_from_slice(&[2, 2, 1]);
+        multisig[3..35].copy_from_slice(wallet.agent.as_ref());
+        multisig[35..67].copy_from_slice(wallet.server.as_ref());
+        let exchanges = [
+            (
+                "getGenesisHash",
+                json!([]),
+                json!(DEVNET.trim_start_matches("solana:")),
+            ),
+            bank(10, holder, ata, [holding.clone(), Value::Null]),
+            bank(
+                10,
+                holder,
+                delegate,
+                [holding, account(TOKEN_PROGRAM, &multisig)],
+            ),
+            ("getBlockTime", json!([10]), json!(1_800_000_000)),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (method, params, result) in exchanges {
+                let (stream, _) = listener.accept().unwrap();
+                let mut request = BufReader::new(stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(request.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                request.read_exact(&mut body).unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["method"], method);
+                assert_eq!(body["params"], params);
+                let reply =
+                    json!({"jsonrpc": "2.0", "id": body["id"], "result": result}).to_string();
+                write!(request.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+        });
+        let (_, function) = PLUGIN
+            .policy_functions()
+            .iter()
+            .find(|(name, _)| *name == FUNCTION)
+            .unwrap();
+        let args = json!({"List": [{"Addr": holder.to_string()}, {"Str": "USDC"}]});
+        let facts = json!({"network": DEVNET, "rpc": endpoint});
+        let reply = function(&args, &facts).unwrap();
+        server.join().unwrap();
+        let PolicyValue(AllowitValue::List(fields)) = serde_json::from_value(reply).unwrap() else {
+            panic!("expected a portable observation");
+        };
+        assert_eq!(
+            fields.as_slice(),
+            &[
+                AllowitValue::Addr(allowit_core::Address::new(holder.to_string())),
+                AllowitValue::Addr(allowit_core::Address::new(USDC_DEVNET.to_owned())),
+                AllowitValue::Int(2_000_000),
+                AllowitValue::Int(3_000_000),
+                AllowitValue::Int(6),
+                AllowitValue::Int(1_800_000_000),
+                AllowitValue::Str("Solana finalized slot 10".into()),
+            ],
+        );
+    }
+
+    fn vault_holding_at_the_state_slot(status: u8) -> Value {
         let vault = Vault {
             program: vault::DEVNET_EARLIER_PROGRAM,
             owner: key(1).identity().parse().unwrap(),
@@ -329,15 +492,29 @@ mod tests {
             rules: vec![],
             params: vec![],
         };
+        let mut holding = token(holder, 5_000_000);
+        holding[108] = status;
         let accounts = [
             account(vault.program, &borsh::to_vec(&state).unwrap()),
-            account(TOKEN_PROGRAM, &token(holder, 5_000_000)),
+            account(TOKEN_PROGRAM, &holding),
         ];
-        let observed = read(
+        read(
             holder,
             [bank(10, holder, vault.token_account(), accounts)],
             10,
-        );
+        )
+    }
+
+    #[test]
+    fn vault_balance_reads_its_token_account_at_the_state_slot() {
+        let observed = vault_holding_at_the_state_slot(1);
+        assert_eq!(observed["balance"], "5000000");
+        assert_eq!(observed["total"], "5000000");
+    }
+
+    #[test]
+    fn vault_balance_reports_frozen_token_holdings() {
+        let observed = vault_holding_at_the_state_slot(2);
         assert_eq!(observed["balance"], "5000000");
         assert_eq!(observed["total"], "5000000");
     }

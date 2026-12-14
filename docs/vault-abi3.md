@@ -65,12 +65,10 @@ Owner instructions never call the check program. Agent and server never act alon
 ## What the program does not bind, and how the rail's transactions bind it
 - Execute binds the destination token account by its address, in the signed message, and reads the account's
   owner when it runs. SPL Token lets the holder of a token account give it another owner, so the owner at
-  execution can differ from the owner that a policy evaluated before signing. The rail's payment therefore
-  carries, before Execute, the Associated Token Account program's idempotent creation for the payee's wallet
-  address and the mint. For an account that exists, that instruction moves nothing and fails unless the
-  account is the associated account of that address, of the mint, and owned by that address; the payment fails
-  with it. Its funder is the agent, whose key holds no lamports: a missing account is not opened, the payment
-  fails.
+  execution can differ from the owner that a policy evaluated before signing. The rail derives the payee's
+  associated token account and uses a Lighthouse assertion before Execute to check that the payee owns it.
+  Execute checks the mint. A missing account fails the assertion and the payee pays the deposit when opening
+  the account separately.
 - A deposit is an SPL Token transfer into the vault's token account, which the program does not see. The
   rail's deposit therefore carries, before the transfer, `Recover { amount: 0 }` to the owner's token
   account: the program loads the state of this owner and instance, takes the owner's signature and moves

@@ -730,17 +730,8 @@ impl Vault {
         )
     }
 
-    /// The check that ties a payment to the wallet address that its policy evaluated: the
-    /// Associated Token Account program's idempotent creation of `payee`'s account of the mint.
-    /// For an account that exists the program moves nothing and fails unless the account sits
-    /// at the associated address, holds the mint and is owned by `payee`. In one transaction
-    /// with the vault's `Execute` it therefore proves, at execution, that the credited account
-    /// belongs to the payee: a finalized read before signing proves it only for that read.
-    ///
-    /// `funder` would pay the deposit of an account that does not exist. The rail names the
-    /// agent, whose key holds no lamports, so the check never opens an account for the payee at
-    /// the server's cost: the transaction fails instead.
-    pub fn payee_owns(&self, funder: &Address, payee: &Address) -> Instruction {
+    /// Reconstruct the ATA creation instruction in historical vault payment packets.
+    pub(crate) fn legacy_payee_guard(&self, funder: &Address, payee: &Address) -> Instruction {
         Instruction::new_with_bytes(
             ASSOCIATED_TOKEN_PROGRAM,
             &[1],
