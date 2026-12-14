@@ -211,13 +211,23 @@ export type OwnerStepFact =
   | {kind: 'stop'}
   | {kind: 'open_owner_token_account'}
   /** Move `amount` from the wallet to the token account `to`. */
-  | {kind: 'recover'; to: string; amount: bigint; decimals: number}
+  | {kind: 'recover'; to: string; amount: bigint; decimals: number; all?: true}
   /** Close the empty wallet; its deposit returns to the owner. */
   | {kind: 'close'};
 /** The most owner steps in one transaction. */
 const MAX_OWNER_STEPS = 4;
 /** The memo of owner steps: it names the agent and the server of the wallet, then the step's own tag. */
 const STEPS_TAG = /^allowit:steps:([1-9A-HJ-NP-Za-km-z]{32,44}):([1-9A-HJ-NP-Za-km-z]{32,44}):([\s\S]+)$/;
+
+/** Require the token balance to equal the quoted amount in the transaction's execution bank. */
+export function tokenBalanceGuard(account: string, amount: bigint): Instruction {
+  return {program: LIGHTHOUSE_PROGRAM, accounts: [r(account)], data: concat([9, 0, 2], u64(amount), [0])};
+}
+
+export function isTokenBalanceGuard(ix: Instruction | undefined): boolean {
+  return !!ix && ix.program === LIGHTHOUSE_PROGRAM && ix.data.length === 12
+    && ix.data[0] === 9 && ix.data[1] === 0 && ix.data[2] === 2 && ix.data[11] === 0;
+}
 
 /**
  * The message of owner steps, as the crate's `Wallet::owner_steps_tagged` makes it: each step on the wallet of
@@ -246,10 +256,13 @@ export function ownerStepsMessage(roles: Roles, steps: readonly OwnerStepFact[],
       }
       case 'stop': return token(5, [w(own.tokenAccount), rs(roles.owner)]);
       case 'open_owner_token_account': return openOwnerTokenAccount(roles.owner, roles.mint);
-      case 'recover':
+      case 'recover': {
         if (!address(step.to) || step.to === own.tokenAccount) throw new Error("A recovery goes to another account than the wallet's own.");
+        if (step.all && step.to !== associatedTokenAccount(roles.owner, roles.mint)) throw new Error("The full balance returns to the owner's associated token account.");
         if (step.amount <= 0n) throw new Error('A recovery moves a positive amount.');
-        return token(12, [w(own.tokenAccount), r(roles.mint), w(step.to), rs(roles.owner)], checked(step.amount, step.decimals));
+        const transfer = token(12, [w(own.tokenAccount), r(roles.mint), w(step.to), rs(roles.owner)], checked(step.amount, step.decimals));
+        return step.all ? [tokenBalanceGuard(own.tokenAccount, step.amount), transfer] : transfer;
+      }
       case 'close': return token(9, [w(own.tokenAccount), w(roles.owner), rs(roles.owner)]);
     }
   });
@@ -292,16 +305,19 @@ export function ownerStepsOf(messageBytesIn: Uint8Array, parsed: Message, networ
     const paused = pausedDelegateOf(roles);
     const guarded = body.length === 3 && body[0].program === LIGHTHOUSE_PROGRAM && body[1].program === LIGHTHOUSE_PROGRAM
       && body[2].program === TOKEN_PROGRAM && body[2].data[0] === 13;
-    const steps = (guarded ? body.slice(2) : body).map((ix, index): OwnerStepFact | null => {
+    const recoveryGuard = body.findIndex(isTokenBalanceGuard);
+    if (recoveryGuard >= 0 && (recoveryGuard > 1 || body.length !== recoveryGuard + 2)) return null;
+    const steps = (guarded ? body.slice(2) : body.filter((_, i) => i !== recoveryGuard)).map((ix, index, steps): OwnerStepFact | null => {
       const [kind, length] = [ix.data[0], ix.data.length];
-      if (ix.program === ASSOCIATED_TOKEN_PROGRAM && index === 0 && body[index + 1]?.data[0] === 12) return {kind: 'open_owner_token_account'};
+      if (ix.program === ASSOCIATED_TOKEN_PROGRAM && index === 0 && steps[1]?.data[0] === 12) return {kind: 'open_owner_token_account'};
       if (ix.program !== TOKEN_PROGRAM) return null;
       if (kind === 13 && length === 10) {
         const approval = ix.accounts[2]?.address === paused ? 'pause' : guarded ? 'resume' : 'approve';
         return {kind: approval, allowance: readU64(ix.data, 1), decimals: ix.data[9]};
       }
       if (kind === 5 && length === 1) return {kind: 'stop'};
-      if (kind === 12 && length === 10 && ix.accounts.length === 4) return {kind: 'recover', to: ix.accounts[2].address, amount: readU64(ix.data, 1), decimals: ix.data[9]};
+      if (kind === 12 && length === 10 && ix.accounts.length === 4) return {kind: 'recover', to: ix.accounts[2].address,
+        amount: readU64(ix.data, 1), decimals: ix.data[9], ...(recoveryGuard === index ? {all: true as const} : {})};
       if (kind === 9 && length === 1) return {kind: 'close'};
       return null;
     });

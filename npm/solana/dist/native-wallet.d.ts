@@ -126,11 +126,15 @@ export type OwnerStepFact =
     to: string;
     amount: bigint;
     decimals: number;
+    all?: true;
 }
 /** Close the empty wallet; its deposit returns to the owner. */
  | {
     kind: 'close';
 };
+/** Require the token balance to equal the quoted amount in the transaction's execution bank. */
+export declare function tokenBalanceGuard(account: string, amount: bigint): Instruction;
+export declare function isTokenBalanceGuard(ix: Instruction | undefined): boolean;
 /**
  * The message of owner steps, as the crate's `Wallet::owner_steps_tagged` makes it: each step on the wallet of
  * `roles`, then a memo that names the agent and the server. Only the owner signs, and the owner pays the fee.

@@ -124,6 +124,12 @@ pub enum OwnerStep {
         amount: u64,
         decimals: u8,
     },
+    /// Return the full quoted balance, failing if the balance changes before execution.
+    RecoverAll {
+        to: Address,
+        amount: u64,
+        decimals: u8,
+    },
     /// Open the owner's associated token account before a return.
     OpenOwnerTokenAccount,
     /// Close the empty token account; its deposit returns to the owner.
@@ -522,6 +528,11 @@ impl Wallet {
                     to,
                     amount,
                     decimals,
+                }
+                | OwnerStep::RecoverAll {
+                    to,
+                    amount,
+                    decimals,
                 } => {
                     if to == self.token_account() {
                         return Err(Error::usage(
@@ -530,6 +541,9 @@ impl Wallet {
                     }
                     if amount == 0 {
                         return Err(Error::usage("A recovery moves a positive amount"));
+                    }
+                    if matches!(step, OwnerStep::RecoverAll { .. }) {
+                        ixs.push(token_balance_guard(self.token_account(), amount));
                     }
                     token_ix(
                         12,
@@ -701,6 +715,14 @@ pub(crate) fn seller_owner_guard(token_account: &Address, owner: &Address) -> In
     data.extend_from_slice(owner.as_ref());
     data.push(0);
     Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(*token_account)])
+}
+
+/// AssertTokenAccount with silent logging, Amount and IntegerOperator::Equal.
+pub(crate) fn token_balance_guard(account: Address, amount: u64) -> Instruction {
+    let mut data = vec![9, 0, 2];
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.push(0);
+    Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(account)])
 }
 
 /// Test the delegate and the exact remaining allowance in the bank that executes the approval.

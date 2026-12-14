@@ -55,7 +55,8 @@ export function describe(facts: OwnerStepsFacts, network: string): string[] {
       case 'open_owner_token_account': return 'Open your associated token account if needed. You pay its account deposit.';
       case 'stop': return `Stop the wallet ${facts.wallet}: the agent and the server can pay nothing until you approve an allowance again.`;
       // The destination is the one that the request named; this page cannot tell whose account it is.
-      case 'recover': return `Move ${amount(step.amount, step.decimals)} from the wallet ${facts.wallet} to the token account ${step.to}.`;
+      case 'recover': return `Move ${amount(step.amount, step.decimals)} from the wallet ${facts.wallet} to the token account ${step.to}.`
+        + (step.all ? ' The return fails if the wallet balance has changed.' : '');
       case 'close': return `Close the empty wallet ${facts.wallet}. Its deposit returns to your account.`;
     }
   }), 'A note that names this request.'];
@@ -275,9 +276,9 @@ export function ownerSignElement() {
           if (step.action === 'return' || step.action === 'withdraw') {
             const amount = expected?.amount;
             const recipient = step.action === 'withdraw' ? expected?.recipient : undefined;
-            if (!steps.steps.some(step => step.kind === 'recover'
-              && (amount == null || step.amount === statedUnits(amount))
-              && (recipient == null || step.to === recipient))) {invalid(); return;}
+            if (!steps.steps.some(recover => recover.kind === 'recover'
+              && (amount == null ? recover.all : recover.amount === statedUnits(amount))
+              && (recipient == null || recover.to === recipient))) {invalid(); return;}
           }
           const check = given ? ownedBy(steps.wallet, steps.agent, steps.server, steps.mint, false) : heldBy(steps.wallet, steps.agent, steps.server, steps.mint);
           before = async signer => {

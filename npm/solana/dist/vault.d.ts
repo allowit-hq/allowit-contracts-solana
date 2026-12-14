@@ -115,6 +115,7 @@ export type VaultStep =
     amount: bigint;
     to: string;
     opens?: boolean;
+    all?: true;
 }
 /**
  * Open the owner's token account when it is not open, move the balance there and close the vault. A wallet of a
@@ -215,7 +216,7 @@ export declare function vaultStepHolds(facts: VaultStepFacts, action: string, in
 export declare function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {
     agent: string;
     server: string;
-}, send?: Send, kind?: unknown, codeHash?: unknown, review?: CustomExpected | null): Promise<string | null>;
+}, send?: Send, kind?: unknown, codeHash?: unknown, review?: (VaultExpected & CustomExpected) | null): Promise<string | null>;
 /** The rules that a policy stores, one line each: the standard param and its value as the vault will read it. */
 export declare function policyLines(policy: StoredPolicy, symbol: string): string[];
 /**

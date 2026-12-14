@@ -368,7 +368,8 @@ test('an owner step is shown only when every instruction acts on the wallet that
   const pauseMessage = ownerStepsMessage(roles, [{kind: 'pause', allowance: 3_000_000n, decimals: 6}], 'allowit:owner:pause', v.blockhash);
   const pause = shown(base64(messageBytes(pauseMessage)), installation, 'pause');
   assert.equal(shown(v.ownerSteps[0].message, installation, 'pause'), invalid);
-  const [recover, close] = v.ownerSteps.slice(1, 3).map((step, i) => shown(step.message, installation, actions[i + 1]));
+  const recover = shown(v.ownerSteps[1].message, {...installation, amount: '2500000'}, 'withdraw');
+  const close = shown(v.ownerSteps[2].message, installation, 'close');
   for (const step of v.ownerSteps.slice(0, 3)) assert.equal(shown(step.message), invalid);
   assert.equal(shown((await forgedRefill()), installation, 'withdraw'), invalid);
   assert.equal(shown((await forgedRefill()), installation, 'refill'), invalid);
@@ -419,18 +420,21 @@ test('an owner step is shown only for the wallet, the agent and the server of th
 });
 
 test('native_return_checks_requested_amount', () => {
-  const payload = base64(messageBytes(ownerStepsMessage(roles, [
-    {kind: 'open_owner_token_account'},
-    {kind: 'recover', amount: 7n, to: associatedTokenAccount(v.owner, v.mint), decimals: 6},
-  ], 'allowit:owner:return', v.blockhash)));
-  const step = {action: 'return', payload, hash: messageHash(unbase64(payload)), expiresAt: Math.floor(Date.now() / 1000) + 60};
-  const shown = expected => element('owner-sign', {network, step, summary: [], owner: v.owner, expected}).textContent;
+  const shown = (expected, all) => {
+    const payload = base64(messageBytes(ownerStepsMessage(roles, [
+      {kind: 'open_owner_token_account'},
+      {kind: 'recover', amount: 7n, to: associatedTokenAccount(v.owner, v.mint), decimals: 6, all},
+    ], 'allowit:owner:return', v.blockhash)));
+    const step = {action: 'return', payload, hash: messageHash(unbase64(payload)), expiresAt: Math.floor(Date.now() / 1000) + 60};
+    return element('owner-sign', {network, step, summary: [], owner: v.owner, expected}).textContent;
+  };
   const invalid = 'This owner step is invalid.';
   assert.equal(shown({...installation, amount: '10'}), invalid);
   assert.equal(shown({amount: '10'}), invalid);
   assert.equal(shown({...installation, amount: 'invalid'}), invalid);
   assert.notEqual(shown({...installation, amount: '7'}), invalid);
-  assert.notEqual(shown(installation), invalid);
+  assert.equal(shown(installation), invalid);
+  assert.match(shown(installation, true), /fails if the wallet balance has changed/);
 });
 
 async function nativeRecovery({authority, closeAuthority, guard = true, action = 'return', destination = associatedTokenAccount(owner, v.mint)}) {
@@ -485,6 +489,40 @@ test('native_withdraw_requires_owner_token_authority', async () => {
 
 test('native_return_accepts_owner_ata_with_separate_close_authority', async () => {
   const accepted = await nativeRecovery({authority: owner, closeAuthority: v.recipient});
+  assert.equal(accepted.seen[0][0], 'allowit-signed');
+  assert.equal(accepted.signed, 1);
+});
+
+test('browser_standard_resume_refuses_stale_payment_limit', async () => {
+  const {vaultState, vaultStepMessage} = await import('../dist/vault.js');
+  const {concat, u32, u64} = await import('../dist/bytes.js');
+  const instance = Uint8Array.from(Buffer.from(v.vault.instance, 'hex'));
+  const program = v.vault.program, held = vaultState(program, owner, instance);
+  const head = new Uint8Array(312);
+  head.set([3, v.vault.bump, 2, 1, ...u32(7)]);
+  [owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
+  head.set(instance, 136);
+  head.set(Buffer.from(v.vault.sourceHash, 'hex'), 176);
+  const bytes = messageBytes(vaultStepMessage({program, wallet: held, owner, mint: v.mint}, {kind: 'resume', version: 8}, v.vault.tag, v.blockhash));
+  const step = {action: 'resume', payload: base64(bytes), hash: messageHash(bytes), expiresAt: Math.floor(Date.now() / 1000) + 60};
+  const run = async limit => {
+    const state = concat(head, u32(1), [0], u32(1), [0], u64(limit), u64(0n));
+    const page = wallet(), original = globalThis.fetch;
+    globalThis.fetch = node({getAccountInfo: {value: {lamports: 2_000_000, owner: program, data: [base64(state), 'base64']}}});
+    try {
+      const expected = {wallet: held, agent: v.agent, server: v.server, kind: 'standard', sourceHash: v.vault.sourceHash,
+        rules: ['payment_limit'], params: {payment_limit: '1000000'}};
+      const made = element('owner-sign', {network, step, summary: [], owner, expected});
+      const seen = events(made, 'allowit-signed', 'allowit-error');
+      await click(made, 'Sign in wallet');
+      return {seen, signed: page.asked.filter(([kind]) => kind === 'transaction').length};
+    } finally {globalThis.fetch = original; page.remove();}
+  };
+  const stale = await run(5_000_000n);
+  assert.equal(stale.seen[0][1].code, 'wallet_mismatch');
+  assert.match(stale.seen[0][1].message, /policy.*reviewed/);
+  assert.equal(stale.signed, 0);
+  const accepted = await run(1_000_000n);
   assert.equal(accepted.seen[0][0], 'allowit-signed');
   assert.equal(accepted.signed, 1);
 });
@@ -856,6 +894,7 @@ test('a vault step is shown in the words of its owner, only as the action and fo
       params: {payment_limit: '100000', call_limit: '25', destinations: [v.recipient, v.agent], expires_at: '1900000000', operations: ['transfer']}}],
     [simple, {kind: 'simple', amount: '0', rules: [], params: {}}],
     [fund, {amount: '1500000'}],
+    [withdraw, {amount: '2500000'}],
     [update, {rules: ['daily_spending_limit', 'operations'], params: {daily_spending_limit: '8000000', operations: '*'}}],
   ]);
   const stated = installed;

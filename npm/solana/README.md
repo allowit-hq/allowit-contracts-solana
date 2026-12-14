@@ -150,7 +150,10 @@ owner signs and pays it alone. `owner-sign` shows such a step only when all of t
 - its policy is one that the vault takes: no check program and no Custom kind (a Custom wallet's creation and
   update are read by `custom.ts`, see below), no rules on a Simple wallet, and each rule a standard param, named
   once, with a value of its type;
-- a withdrawal goes to `data.expected.recipient` and moves `data.expected.amount` when the host states them;
+- a withdrawal moves `data.expected.amount` when supplied and goes to `data.expected.recipient` when supplied.
+  Without an amount, it returns the wallet balance to the owner's associated token account and includes a
+  Lighthouse balance assertion. The transaction fails if the balance changes before it runs. The same
+  assertion is used for a Native wallet's full return;
 - the step is in the token `data.expected.mint` when the host states one.
 
 A funding step is two instructions: the vault program's return of nothing to the owner's token account, then the
@@ -164,6 +167,7 @@ step's owner and token, of the Simple or Standard kind, whose agent and server a
 them and is not held to the stored ones). A step that names a version must be for the vault's next version, a pause
 finds the vault active and a resume finds it paused, a Simple vault takes no rules, and the vault is of the kind
 `data.expected.kind` when the host states one. A node that cannot be read is an error, and nothing is signed.
+Resuming a Standard wallet also compares its installed source hash, rules and values with the review.
 A funding step needs this most: it names only the vault's token account, which anyone can open while no vault exists.
 
 The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and

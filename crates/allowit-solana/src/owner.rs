@@ -251,8 +251,17 @@ fn identity(wallet: &Wallet, request: &Request) -> [u8; 32] {
                         to,
                         amount,
                         decimals,
+                    }
+                    | OwnerStep::RecoverAll {
+                        to,
+                        amount,
+                        decimals,
                     } => {
-                        hash.update([2]);
+                        hash.update([if matches!(step, OwnerStep::RecoverAll { .. }) {
+                            7
+                        } else {
+                            2
+                        }]);
                         hash.update(to.as_ref());
                         hash.update(amount.to_le_bytes());
                         hash.update([*decimals]);

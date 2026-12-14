@@ -210,6 +210,7 @@ fn fixture(tier: Tier, balance: u64) -> VaultFixture {
 /// Custom wallet no check program.
 fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
     let mut svm = LiteSVM::new();
+    lighthouse::install(&mut svm);
     svm.add_program_from_file(vault::DEVNET_PROGRAM, program_file())
         .unwrap();
     let earlier = EARLIER.with_borrow(Clone::clone);
@@ -5210,6 +5211,69 @@ fn custom_resume_refuses_stale_installed_values() {
         .prepare_owner(&installed, action(), 5_000, NOW)
         .unwrap_err();
     assert!(error.message.contains("values on the ledger"));
+}
+
+#[test]
+fn custom_fund_refuses_stale_installed_values() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_solana::owner_client::steps::fund_on;
+
+    let f = custom_fixture(10 * TOKEN);
+    let mut reviewed = f.config.clone();
+    reviewed.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+    );
+    let book = Book::default();
+    let error = fund_on(&f.runtime, &book, &f.owner, &reviewed, "fund", 10 * TOKEN).unwrap_err();
+    assert!(
+        error.message.contains("values on the ledger"),
+        "{}",
+        error.message
+    );
+    assert!(book.load("fund").unwrap().is_none());
+    assert_eq!(f.chain.0.lock().unwrap().submissions, 0);
+}
+
+#[test]
+fn return_all_refuses_a_stale_balance() {
+    let f = vault_fixture(7 * TOKEN);
+    let prepare = |now| {
+        f.runtime
+            .prepare_owner(
+                &f.installed(),
+                OwnerAction::Recover {
+                    units: None,
+                    recipient: None,
+                },
+                5_000,
+                now,
+            )
+            .unwrap()
+    };
+    let packet = prepare(NOW);
+    let token = f.vault.token_account();
+    {
+        let mut bank = f.chain.0.lock().unwrap();
+        let mut held = bank.svm.get_account(&token).unwrap();
+        held.data[64..72].copy_from_slice(&(10 * TOKEN).to_le_bytes());
+        bank.svm.set_account(token, held).unwrap();
+    }
+    assert_eq!(owner_step(&f, &packet), Status::Failed);
+    assert_eq!(f.balance(&token), 10 * TOKEN);
+    assert!(
+        f.chain
+            .0
+            .lock()
+            .unwrap()
+            .svm
+            .get_account(&f.vault.owner_token_account())
+            .is_none()
+    );
+    assert_eq!(owner_step(&f, &prepare(NOW + 1)), Status::Confirmed);
+    assert_eq!(f.balance(&token), 0);
+    assert_eq!(f.balance(&f.vault.owner_token_account()), 10 * TOKEN);
+    assert!(!f.state().paused);
 }
 
 #[test]

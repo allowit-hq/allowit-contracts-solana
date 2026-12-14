@@ -391,6 +391,17 @@ impl Runtime {
         }
     }
 
+    fn require_installed_custom_values(&self, config: &WalletConfig, created: u64) -> Result<()> {
+        if config.kind() == WalletKind::Custom {
+            self.check_program_ready(config)?;
+            let values = self
+                .check_state_of(config, created)?
+                .map(|(values, _)| values);
+            Self::require_check_values(config, values)?;
+        }
+        Ok(())
+    }
+
     /// `config` is an installation of this runtime's network. The addresses of a wallet's buffer
     /// and check program are the same on every network, so what another network's ledger holds
     /// there says nothing of this wallet.
@@ -1165,6 +1176,7 @@ impl Runtime {
         match action {
             OwnerAction::Fund { units } => {
                 let amount = positive(units)?;
+                self.require_installed_custom_values(config, held.state.created_slot)?;
                 Ok((
                     "fund",
                     vec![vault.holds_state(), vault.deposit(amount)],
@@ -1179,12 +1191,8 @@ impl Runtime {
                         "The wallet is not paused"
                     }));
                 }
-                if !paused && config.kind() == WalletKind::Custom {
-                    self.check_program_ready(config)?;
-                    let values = self
-                        .check_state_of(config, held.state.created_slot)?
-                        .map(|(values, _)| values);
-                    Self::require_check_values(config, values)?;
+                if !paused {
+                    self.require_installed_custom_values(config, held.state.created_slot)?;
                 }
                 Ok((
                     if paused { "pause" } else { "resume" },
@@ -1193,6 +1201,7 @@ impl Runtime {
                 ))
             }
             OwnerAction::Recover { units, recipient } => {
+                let all = units.is_none();
                 let amount = match units {
                     Some(units) => positive(units)?,
                     None if held.balance == 0 => {
@@ -1213,9 +1222,20 @@ impl Runtime {
                         Error::usage("The recipient is not a token account address")
                     })?,
                 };
+                if all && to != owner_ata {
+                    return Err(Error::usage(
+                        "The full balance must return to the owner's associated token account",
+                    ));
+                }
                 let mut ixs = Vec::new();
                 if to == owner_ata {
                     ixs.push(vault.open_owner_token_account());
+                }
+                if all {
+                    ixs.push(crate::native::token_balance_guard(
+                        vault.token_account(),
+                        amount,
+                    ));
                 }
                 ixs.push(vault.recover(amount, &to));
                 Ok(("withdraw", ixs, Some(amount)))

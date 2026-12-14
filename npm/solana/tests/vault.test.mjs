@@ -18,7 +18,7 @@ const reviewed = {sourceHash: vault.sourceHash, kind: 'standard', amount: '20000
   params: {payment_limit: '100000', call_limit: '25', destinations: [v.recipient, v.agent], expires_at: '1900000000', operations: ['transfer']}};
 const reviewedSimple = {sourceHash: vault.sourceHash, kind: 'simple', amount: '0', rules: [], params: {}};
 const reviewedUpdate = {sourceHash: vault.sourceHash, rules: ['daily_spending_limit', 'operations'], params: {daily_spending_limit: '8000000', operations: '*'}};
-const reviews = [reviewed, reviewedSimple, {amount: '1500000'}, null, null, null, null, reviewedUpdate];
+const reviews = [reviewed, reviewedSimple, {amount: '1500000'}, null, null, {amount: '2500000'}, null, reviewedUpdate];
 const hexBytes = text => Uint8Array.from(text.match(/../g), byte => parseInt(byte, 16));
 const read = (message, wallet = vault.wallet) => {
   const bytes = unbase64(message);
@@ -31,10 +31,16 @@ test('return can open the owner ATA and leaves the vault open', () => {
   const msg = vaultStepMessage(ids, step, stepTag(), v.blockhash);
   const facts = vaultStepOf(messageBytes(msg), msg, v.network, ids.wallet, ids.mint);
   assert.deepEqual(facts.step, step);
-  assert.equal(vaultStepHolds(facts, 'return', installation), true);
+  assert.equal(vaultStepHolds(facts, 'return', installation), false);
   assert.equal(vaultStepHolds(facts, 'return', installation, {amount: '7'}), true);
   assert.equal(vaultStepHolds(facts, 'return', installation, {amount: '10'}), false);
   assert.equal(vaultStepHolds(facts, 'close', installation), false);
+  const all = {...step, all: true};
+  const guarded = vaultStepMessage(ids, all, stepTag(), v.blockhash);
+  const readGuarded = vaultStepOf(messageBytes(guarded), guarded, v.network, ids.wallet, ids.mint);
+  assert.deepEqual(readGuarded.step, all);
+  assert.equal(vaultStepHolds(readGuarded, 'return', installation), true);
+  assert.equal(vaultStepHolds(readGuarded, 'withdraw', installation), true);
   const other = vaultStepMessage(ids, {...step, to: v.recipient, opens: false}, stepTag(), v.blockhash);
   assert.equal(vaultStepHolds(vaultStepOf(messageBytes(other), other, v.network, ids.wallet), 'return', installation), false);
   function stepTag() { return `allowit:owner:${'ab'.repeat(32)}`; }
@@ -97,9 +103,9 @@ test('a step holds only for its action, its wallet and the roles of the installa
   }
   // A withdrawal goes to the recipient of the request when the host states one.
   const withdraw = read(step('withdraw').message);
-  assert.ok(vaultStepHolds(withdraw, 'withdraw', installation));
-  assert.ok(vaultStepHolds(withdraw, 'withdraw', installation, {recipient: v.recipient}));
-  assert.ok(!vaultStepHolds(withdraw, 'withdraw', installation, {recipient: v.agent}));
+  assert.ok(!vaultStepHolds(withdraw, 'withdraw', installation));
+  assert.ok(vaultStepHolds(withdraw, 'withdraw', installation, {recipient: v.recipient, amount: '2500000'}));
+  assert.ok(!vaultStepHolds(withdraw, 'withdraw', installation, {recipient: v.agent, amount: '2500000'}));
 });
 
 test('bytes that are not exactly a step of the wallet of the request are no step', () => {
@@ -180,7 +186,7 @@ test('a step on an existing vault is signed only for the vault that the network 
   let asked = 'fund';
   const state = ({abi = 3, kind = 2, owner = v.owner, agent = v.agent, server = v.server, mint = v.mint, program = vault.program,
     version = versions[asked] ?? 1, paused = asked === 'resume'} = {}) => {
-    const data = new Uint8Array(200);
+    const data = new Uint8Array(asked === 'resume' && kind === 2 ? 320 : 200);
     data.set([abi, vault.bump, kind, paused ? 1 : 0, version, 0, 0, 0]);
     [owner, agent, server, mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
     return node({getAccountInfo: {value: {lamports: 2_000_000, owner: program, data: [base64(data), 'base64']}}});
@@ -188,7 +194,8 @@ test('a step on an existing vault is signed only for the vault that the network 
   const facts = action => read(step(action).message);
   const refusal = (action, make) => {
     asked = action;
-    return vaultStepRefusal(v.network, facts(action), installation, typeof make === 'function' && make.length === 0 ? make() : make);
+    return vaultStepRefusal(v.network, facts(action), installation, typeof make === 'function' && make.length === 0 ? make() : make,
+      undefined, undefined, {sourceHash: '00'.repeat(32), rules: [], params: {}});
   };
   for (const action of ['fund', 'pause', 'resume', 'withdraw', 'close', 'update_params']) assert.equal(await refusal(action, () => state()), null, action);
   // A step for another version than the vault's next one, a pause of a paused vault and a resume of an active one.

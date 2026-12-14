@@ -846,6 +846,67 @@ fn native_pause_preserves_only_unspent_allowance() {
 }
 
 #[test]
+fn return_all_refuses_a_stale_balance() {
+    let f = fixture(20 * TOKEN, 7 * TOKEN);
+    let installed = f.installed();
+    let prepare = |now| {
+        f.runtime
+            .prepare_owner(
+                &installed,
+                OwnerAction::Recover {
+                    units: None,
+                    recipient: None,
+                },
+                5_000,
+                now,
+            )
+            .unwrap()
+    };
+    let run = |step: &allowit_core::vendor::runtime::OwnerPacket, now| {
+        let message = STANDARD
+            .decode(step.info().unwrap().signing_payload)
+            .unwrap();
+        let mut wire = vec![1u8];
+        wire.extend(f.owner.sign_bytes(&message).unwrap());
+        wire.extend(message);
+        let signed = f
+            .runtime
+            .read_owner_signed(step, STANDARD.encode(wire).as_bytes())
+            .unwrap();
+        f.runtime
+            .broadcast_owner(&signed, Some(&installed), now)
+            .unwrap();
+        f.runtime
+            .observe_owner(&signed)
+            .unwrap()
+            .unwrap()
+            .info()
+            .unwrap()
+            .status
+    };
+    let packet = prepare(NOW);
+    let token_account = f.wallet.token_account();
+    {
+        let mut bank = f.chain.0.lock().unwrap();
+        let mut held = bank.svm.get_account(&token_account).unwrap();
+        held.data[64..72].copy_from_slice(&(10 * TOKEN).to_le_bytes());
+        bank.svm.set_account(token_account, held).unwrap();
+    }
+    let owner_ata =
+        allowit_solana::vault::associated_token_account(&f.wallet.owner, &f.wallet.mint);
+    assert_eq!(run(&packet, NOW), Status::Failed);
+    {
+        let bank = f.chain.0.lock().unwrap();
+        assert_eq!(amount_of(&bank.svm, &token_account).unwrap().1, 10 * TOKEN);
+        assert!(bank.svm.get_account(&owner_ata).is_none());
+    }
+    assert_eq!(run(&prepare(NOW + 1), NOW + 1), Status::Confirmed);
+    let bank = f.chain.0.lock().unwrap();
+    assert_eq!(amount_of(&bank.svm, &token_account).unwrap().1, 0);
+    assert_eq!(amount_of(&bank.svm, &owner_ata).unwrap().1, 10 * TOKEN);
+}
+
+#[test]
 fn native_withdraw_refuses_another_server_installation() {
     use allowit_core::vendor::owner::{WalletStep, WalletStepAction::*};
     use allowit_solana::owner_client::steps::wallet_step_on;

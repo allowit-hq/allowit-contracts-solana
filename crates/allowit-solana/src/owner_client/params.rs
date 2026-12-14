@@ -546,6 +546,7 @@ struct UpdateRecord {
     done: Option<Value>,
     revision: Option<u64>,
     confirmed_approval: Option<String>,
+    confirmed_revision: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -597,7 +598,12 @@ impl Pending {
         Some(hex32::encode(&Sha256::digest(message.as_bytes()).into()))
     }
 
-    fn check_confirmation(&self, id: &str, result: &Value, native: bool) -> Result<Option<String>> {
+    fn check_confirmation(
+        &self,
+        id: &str,
+        result: &Value,
+        native_revision: Option<u64>,
+    ) -> Result<Option<String>> {
         if result["status"] != "confirmed" {
             return Err(Error::uncertain(
                 "The update has not confirmed. Run it again with the same request ID.",
@@ -609,9 +615,9 @@ impl Pending {
                 "The server returned another update. The signed step remains retained.",
             ));
         }
-        if !native {
+        let Some(revision) = native_revision else {
             return Ok(None);
-        }
+        };
         let hash = self
             .approval_hash()
             .filter(|hash| result["update"]["approval"] == *hash)
@@ -621,6 +627,14 @@ impl Pending {
                 )
                 .with_details(result.clone())
             })?;
+        if result["update"]["revision"].as_u64() != Some(revision)
+            || result["revision"].as_u64() != Some(revision)
+        {
+            return Err(Error::uncertain(
+                "The server returned inconsistent revisions for the signed approval. Run the update again with the same request ID.",
+            )
+            .with_details(result.clone()));
+        }
         Ok(Some(hash))
     }
 }
@@ -693,6 +707,10 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
             return record.with_ledger_revision(done);
         }
         if let Some(hash) = &record.confirmed_approval
+            && let Some(revision) = record.confirmed_revision
+            && record.revision.and_then(|base| base.checked_add(1)) == Some(revision)
+            && done["paramsRevision"].as_u64() == Some(revision)
+            && done["revision"].as_u64() == Some(revision)
             && Some(hash)
                 == record
                     .pending
@@ -702,7 +720,7 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
         {
             return Ok(done);
         }
-        // An older client could mark a Native update done without checking its receipt.
+        // Older clients could mark a Native update done without checking its receipt revision.
     }
     let runtime = Runtime::new(
         &config.network,
@@ -811,7 +829,17 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
             other => other?,
         };
         let pending = record.pending.as_ref().expect("a submitted step");
-        let confirmed_approval = pending.check_confirmation(&id, &result, native)?;
+        let native_revision = native
+            .then(|| {
+                record
+                    .revision
+                    .and_then(|base| base.checked_add(1))
+                    .ok_or_else(|| {
+                        Error::config("The retained Native update has no valid base revision")
+                    })
+            })
+            .transpose()?;
+        let confirmed_approval = pending.check_confirmation(&id, &result, native_revision)?;
         if let (Some(hash), Some(signature)) = (&pending.hash, &pending.signature) {
             let signature: [u8; 64] = bs58::decode(signature)
                 .into_vec()
@@ -848,13 +876,14 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
             let mut done = json!({
                 "policyId": id, "requestId": r.request_id, "network": config.network, "wallet": config.wallet,
                 "action": UPDATE_PARAMS, "status": "confirmed", "configuration": updated,
-                "revision": result["revision"].as_u64().or_else(|| record.revision.and_then(|n| n.checked_add(1))),
                 "transactions": record.transactions,
             });
-            if native {
+            if let Some(revision) = native_revision {
                 done["policy"] = policy;
-                done["paramsRevision"] = done["revision"].clone();
+                done["revision"] = revision.into();
+                done["paramsRevision"] = revision.into();
                 record.confirmed_approval = confirmed_approval;
+                record.confirmed_revision = Some(revision);
             } else {
                 done = record.with_ledger_revision(done)?;
             }
@@ -1301,11 +1330,23 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
 
     #[test]
     fn check_custom_update_refuses_removal_of_required_param() {
+        check_custom_update_refuses_invalid_params(BTreeMap::new(), "installed param keys");
+    }
+
+    #[test]
+    fn check_custom_update_refuses_param_type_change() {
+        check_custom_update_refuses_invalid_params(
+            BTreeMap::from([("cap".into(), PolicyValue(AllowitValue::Bool(true)))]),
+            "another type",
+        );
+    }
+
+    fn check_custom_update_refuses_invalid_params(params: Values, reason: &str) {
         let config = config();
         let (node, state) = custom_node(&config);
         let runtime = Runtime::new(crate::DEVNET, Arc::new(Rpc(Arc::new(node)))).unwrap();
         let mut updated = config.clone();
-        updated.params.clear();
+        updated.params = params;
         let vault = config.vault().unwrap().unwrap();
         let roles = config.roles().unwrap();
         let instructions = [
@@ -1332,7 +1373,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             transaction.message_bytes(),
         )
         .unwrap_err();
-        assert!(refused.message.contains("installed param keys"));
+        assert!(refused.message.contains(reason), "{}", refused.message);
     }
 
     #[test]
@@ -1458,18 +1499,49 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             signature: None,
         };
         let mut reply = json!({"policyId": "policy-1", "action": UPDATE_PARAMS, "status": "confirmed",
-            "update": {"approval": hash("Approve the cap of 5 USDC")}});
+            "revision": 8, "update": {"revision": 8, "approval": hash("Approve the cap of 5 USDC")}});
         assert!(
             pending
-                .check_confirmation("policy-1", &reply, true)
+                .check_confirmation("policy-1", &reply, Some(8))
                 .is_err()
         );
         reply["update"]["approval"] = json!(hash(message));
         assert_eq!(
             pending
-                .check_confirmation("policy-1", &reply, true)
+                .check_confirmation("policy-1", &reply, Some(8))
                 .unwrap(),
             Some(hash(message))
+        );
+    }
+
+    #[test]
+    fn native_update_refuses_conflicting_receipt_revision() {
+        let pending = Pending {
+            body: json!({"policyId": "policy-1", "payload": "Approve the cap of 1 USDC", "sourceApproval": []}),
+            action: UPDATE_PARAMS.into(),
+            hash: None,
+            signature: None,
+        };
+        let mut reply = json!({"policyId": "policy-1", "action": UPDATE_PARAMS, "status": "confirmed",
+            "revision": 9, "update": {"approval": pending.approval_hash(), "revision": 8}});
+        assert!(
+            pending
+                .check_confirmation("policy-1", &reply, Some(8))
+                .is_err()
+        );
+        reply["update"]["revision"] = 9.into();
+        assert!(
+            pending
+                .check_confirmation("policy-1", &reply, Some(8))
+                .is_err()
+        );
+        reply["revision"] = 8.into();
+        reply["update"]["revision"] = 8.into();
+        assert_eq!(
+            pending
+                .check_confirmation("policy-1", &reply, Some(8))
+                .unwrap(),
+            pending.approval_hash()
         );
     }
 

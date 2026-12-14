@@ -14,7 +14,7 @@ import { address, compile, instructionsOf, messageBytes, programAddress, wire } 
 import { DEVNET, assets, canonicalNetwork } from './networks.js';
 import { account, call } from './rpc.js';
 import { checkProgramDigest, checkProgramOf } from './check-program.js';
-import { ASSOCIATED_TOKEN_PROGRAM, MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM, associatedTokenAccount, openOwnerTokenAccount } from './native-wallet.js';
+import { ASSOCIATED_TOKEN_PROGRAM, MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM, associatedTokenAccount, isTokenBalanceGuard, openOwnerTokenAccount, tokenBalanceGuard } from './native-wallet.js';
 export { ASSOCIATED_TOKEN_PROGRAM, associatedTokenAccount, programAddress };
 /**
  * The immutable vault programs of each network that serves one (`docs/vault-abi3.md`, "Devnet deployment"): the
@@ -180,9 +180,12 @@ function readParam(reader) {
 }
 function readPolicy(reader) {
     const sourceHash = hex(reader.take(32)), checkProgram = base58(reader.take(32));
+    return { sourceHash, checkProgram, ...readPolicyValues(reader) };
+}
+function readPolicyValues(reader) {
     const rules = Array.from(reader.take(readLength(reader)));
     const params = Array.from({ length: readLength(reader) }, () => readParam(reader));
-    return { sourceHash, checkProgram, rules, params };
+    return { rules, params };
 }
 /** The type of the value that the vault stores for the rule of each index. */
 const RULE_TYPES = ['amount', 'amount', 'amount', 'amount', 'count', 'addresses', 'addresses', 'expiry', 'operations'];
@@ -234,9 +237,12 @@ function stepInstructions(ids, step) {
             if (step.to === tokenAccount)
                 throw new Error("A withdrawal goes to another account than the wallet's own.");
             key(step.to);
+            if (step.all && step.to !== ownerTokenAccount)
+                throw new Error("The full balance returns to the owner's associated token account.");
             if (step.opens && step.to !== ownerTokenAccount)
                 throw new Error("The return opens only the owner's associated token account.");
             return [...(step.opens ? [openOwnerTokenAccount(ids.owner, ids.mint)] : []),
+                ...(step.all ? [tokenBalanceGuard(tokenAccount, step.amount)] : []),
                 vault(concat([4], u64(step.amount)), ownerTransfer(step.to))];
         case 'close': {
             // The recovery of the shares of each known tokenized vault, whatever the ledger holds: the idempotent creation
@@ -305,9 +311,13 @@ function readStep(body, program) {
     if (body.length === 2 && first.program === program && first.data.length === 9 && first.data[0] === 4 && first.data.subarray(1).every(byte => byte === 0)
         && first.accounts.length === 6 && isDeposit(second))
         return { step: { kind: 'fund', amount: amountOf(second) }, mint: second.accounts[1].address };
-    if (body.length === 2 && first.program === ASSOCIATED_TOKEN_PROGRAM && second.program === program
-        && second.data[0] === 4 && second.data.length === 9 && second.accounts.length === 6) {
-        return { step: { kind: 'withdraw', amount: amountOf(second), to: second.accounts[4].address, opens: true }, mint: second.accounts[2].address };
+    const opens = first.program === ASSOCIATED_TOKEN_PROGRAM;
+    const all = isTokenBalanceGuard(body[opens ? 1 : 0]);
+    const recover = body[(opens ? 1 : 0) + (all ? 1 : 0)];
+    if (recover === body.at(-1) && recover?.program === program
+        && recover.data[0] === 4 && recover.data.length === 9 && recover.accounts.length === 6) {
+        return { step: { kind: 'withdraw', amount: amountOf(recover), to: recover.accounts[4].address,
+                ...(opens ? { opens: true } : {}), ...(all ? { all: true } : {}) }, mint: recover.accounts[2].address };
     }
     // A share recovery: RecoverShares last, after the opening of the owner's share account or alone.
     const last = body.at(-1);
@@ -360,11 +370,6 @@ function readStep(body, program) {
             read = { step: { kind: paused === 1 ? 'pause' : 'resume', version: u32At() }, mint: null };
             break;
         }
-        case 4:
-            if (first.accounts.length !== 6)
-                return null;
-            read = { step: { kind: 'withdraw', amount: BigInt.asUintN(64, readSigned(reader.take(8))), to: first.accounts[4].address }, mint: first.accounts[2].address };
-            break;
         case 5: {
             const at = u32At(), agent = base58(reader.take(32)), server = base58(reader.take(32)), policy = readPolicy(reader);
             if (!policyFits(null, policy))
@@ -485,7 +490,7 @@ export function vaultStepHolds(facts, action, installation, expected) {
     if (step.kind === 'withdraw')
         return (action === 'return' ? step.to === facts.ownerTokenAccount
             : !stated(expected?.recipient) || expected?.recipient === step.to)
-            && (!stated(expected?.amount) || statedUnits(expected?.amount) === step.amount);
+            && (stated(expected?.amount) ? statedUnits(expected?.amount) === step.amount : step.all === true);
     return true;
 }
 /**
@@ -545,6 +550,23 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
         if (state.data[2] === KIND_BYTES.custom) {
             const { customResumeRefusal } = await import('./custom.js');
             return customResumeRefusal(network, facts, state.data, review, send);
+        }
+        if (state.data[2] === KIND_BYTES.standard) {
+            // In ABI 3 the source and check program precede the nonce and figures. The rules and values follow them.
+            try {
+                const reader = new Reader(state.data);
+                reader.take(176);
+                const sourceHash = hex(reader.take(32)), checkProgram = base58(reader.take(32));
+                reader.take(8 + 64);
+                const policy = { sourceHash, checkProgram, ...readPolicyValues(reader) };
+                if (reader.done && policyFits('standard', policy) && sourceHash === review?.sourceHash
+                    && policyIsReviewed(policy, review.rules, review.params))
+                    return null;
+            }
+            catch {
+                return 'The installed Standard policy is unreadable.';
+            }
+            return 'The installed Standard policy differs from the one reviewed.';
         }
     }
     return null;
@@ -642,6 +664,7 @@ export function describeVaultStep(facts, network) {
             'A payment that was prepared before this step is refused by the wallet.'];
         // The vault moves tokens only to a token account that its owner owns; this page cannot read whose account it is.
         case 'withdraw': return [`Move ${tokens(step.amount)} ${symbol} from the wallet ${facts.wallet} to the token account ${step.to}. The wallet refuses an account that you do not own.`,
+            ...(step.all ? ['The return fails if the wallet balance has changed.'] : []),
             ...(step.opens ? [`Open ${step.to} if needed. You pay its account deposit.`] : [])];
         case 'close': return [
             ...closeRecovers(facts.program).map(state => `First every share that the wallet holds of the vault ${state} moves to your share account ${associatedTokenAccount(facts.owner, shareMint(state))}. This step opens that account and the wallet's share account if they are not open, and you pay their deposits; the wallet's emptied share account returns its deposit to you.`),

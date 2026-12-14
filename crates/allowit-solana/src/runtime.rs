@@ -2400,6 +2400,7 @@ impl Runtime {
                 units: amount,
                 recipient,
             } => {
+                let all = amount.is_none() && !close;
                 let amount = amount.map(units).transpose()?.unwrap_or(held.balance);
                 if amount == 0 {
                     return Err(Error::coded(
@@ -2418,14 +2419,27 @@ impl Runtime {
                         Error::usage("The recipient is not a token account address")
                     })?,
                 };
+                if all && to != owner_ata {
+                    return Err(Error::usage(
+                        "The full balance must return to the owner's associated token account",
+                    ));
+                }
                 let mut steps = Vec::new();
                 if to == owner_ata {
                     steps.push(OwnerStep::OpenOwnerTokenAccount);
                 }
-                steps.push(OwnerStep::Recover {
-                    to,
-                    amount,
-                    decimals,
+                steps.push(if all {
+                    OwnerStep::RecoverAll {
+                        to,
+                        amount,
+                        decimals,
+                    }
+                } else {
+                    OwnerStep::Recover {
+                        to,
+                        amount,
+                        decimals,
+                    }
                 });
                 if close {
                     steps.push(OwnerStep::Close);

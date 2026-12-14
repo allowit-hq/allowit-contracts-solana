@@ -27,7 +27,7 @@ use allowit_core::{
         owner::{Context, Deploy},
         owner_session,
         profiles::Description,
-        runtime::{PolicyInstallation, Tier},
+        runtime::{ParamsUpdate, PolicyInstallation, Tier},
         wallet::Signer,
     },
 };
@@ -358,6 +358,17 @@ pub fn check_custom_update(
             "The update must preserve the installed param keys. Nothing was signed.",
         ));
     }
+    ParamsUpdate {
+        policy_id: String::new(),
+        expected_revision: None,
+        changes: updated
+            .params
+            .iter()
+            .filter(|(key, value)| config.params.get(*key) != Some(*value))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    }
+    .apply(&config.params)?;
     let held = runtime
         .vault_held(config)?
         .ok_or_else(|| Error::usage("The wallet's vault is closed"))?;

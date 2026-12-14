@@ -1,4 +1,4 @@
-//! Runs paid-call ledger tests with the deployed program when provided, or a local stand-in.
+//! Runs ledger tests with the deployed assertion program when provided, or a local stand-in.
 
 use allowit_solana::native::{LIGHTHOUSE_PROGRAM, TOKEN_PROGRAM};
 use litesvm::LiteSVM;
@@ -22,6 +22,10 @@ declare_process_instruction!(Assertion, 2_000, |invoke_context| {
         [9, 0, 1, owner @ .., 0] if owner.len() == 32 => {
             let account = instruction.try_borrow_instruction_account(0)?;
             account.get_owner() == &TOKEN_PROGRAM && account.get_data().get(32..64) == Some(owner)
+        }
+        [9, 0, 2, amount @ .., 0] if amount.len() == 8 => {
+            let account = instruction.try_borrow_instruction_account(0)?;
+            account.get_owner() == &TOKEN_PROGRAM && account.get_data().get(64..72) == Some(amount)
         }
         [9, 0, 3, 1, delegate @ .., 0] if delegate.len() == 32 => {
             let account = instruction.try_borrow_instruction_account(0)?;
