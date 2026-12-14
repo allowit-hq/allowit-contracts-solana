@@ -20,11 +20,12 @@
 //! `submitted`: the client presents it to the seller and does not wait. The status of the same
 //! request id later reads the settlement.
 use crate::agent;
-use crate::config::hex32;
+use crate::config::{Route, hex32};
 use crate::networks;
 use crate::packets::{self, Facilitator, PACKETS, PreparedDoc, ReceiptDoc, Request, SignedDoc};
 use crate::runtime::{Bundle, Runtime};
 use allowit_core::{
+    DAILY_SPENDING_LIMIT, LIFETIME_SPENDING_LIMIT,
     client::store::Store,
     transport::{
         http::{HttpClient, Method, Request as HttpRequest},
@@ -175,7 +176,7 @@ fn wallet_asset(config: &crate::config::WalletConfig) -> AssetDisplay {
     }
 }
 
-fn reported_quantity(value: &Value, asset: &AssetDisplay) -> Option<Quantity> {
+fn reported_units(value: &Value, asset: &AssetDisplay) -> Option<i128> {
     let stated: Quantity = serde_json::from_value(value.clone()).ok()?;
     if stated.asset.symbol != asset.symbol
         || stated.asset.decimals != asset.decimals
@@ -183,13 +184,16 @@ fn reported_quantity(value: &Value, asset: &AssetDisplay) -> Option<Quantity> {
     {
         return None;
     }
-    let units = stated
+    stated
         .units
         .parse::<i128>()
         .ok()
-        .filter(|units| *units >= 0)?;
+        .filter(|units| *units >= 0)
+}
+
+fn reported_quantity(value: &Value, asset: &AssetDisplay) -> Option<Quantity> {
     // Keep display text under the rail's control.
-    Some(Quantity::new(units, asset.clone()))
+    Some(Quantity::new(reported_units(value, asset)?, asset.clone()))
 }
 
 impl Accounting {
@@ -218,23 +222,67 @@ impl Accounting {
             .collect()
     }
 
-    fn display(&self, outcome: &mut Outcome, asset: &AssetDisplay) {
-        if let Some(fee) = self
-            .fee_charged
-            .as_ref()
-            .and_then(|fee| reported_quantity(fee, asset))
-        {
-            outcome.document[FEE_CHARGED_KEY] = json!(fee);
+    fn display_limits(
+        &self,
+        outcome: &mut Outcome,
+        prepared: &PreparedDoc,
+        clock: &dyn Fn() -> Result<u64>,
+    ) {
+        let asset = wallet_asset(&prepared.config);
+        let Some(mut limits) = self.limits(&asset) else {
+            return;
+        };
+        if let Some(fee) = &self.fee_charged {
+            let Some(fee) = reported_units(fee, &asset) else {
+                return;
+            };
+            if fee > 0 {
+                if prepared.config.route != Route::Native
+                    || !matches!(outcome.status, Status::Confirmed | Status::Failed)
+                {
+                    return;
+                }
+                // A Native reply can include the reported charge in its spending counters.
+                // The daily counter covers the current UTC day, and the charge belongs to
+                // the day of preparation. Omit a row if we cannot reconcile the amounts.
+                let same_day =
+                    clock().is_ok_and(|now| now / 86_400 == prepared.created_at / 86_400);
+                let debit = if outcome.status == Status::Confirmed {
+                    i128::from(prepared.request.units)
+                } else {
+                    0
+                };
+                limits.retain_mut(|row| {
+                    match row.param.as_str() {
+                        DAILY_SPENDING_LIMIT if same_day => {}
+                        LIFETIME_SPENDING_LIMIT => {}
+                        _ => return false,
+                    }
+                    let spent = row.spent.units.parse::<i128>().expect("validated quantity") - fee;
+                    if spent < debit {
+                        return false;
+                    }
+                    let limit = row.limit.units.parse::<i128>().expect("validated quantity");
+                    row.spent = Quantity::new(spent, asset.clone());
+                    row.remaining = Quantity::new((limit - spent).max(0), asset.clone());
+                    true
+                });
+                if limits.is_empty() {
+                    return;
+                }
+            }
         }
-        if let Some(limits) = self.limits(asset) {
-            outcome.document[Limits::KEY] = json!(limits);
-        }
+        outcome.document[Limits::KEY] = json!(limits);
     }
 }
 
 /// Core's limits hook carries counted limits. The server reports per-payment caps separately
 /// because those caps have no spent or remaining amount.
 pub(crate) fn limits(backend: &dyn Backend, profile: &Bundle) -> Result<Option<Vec<LimitReport>>> {
+    // Vault figures come from installed on-chain state. This route reads server accounting.
+    if profile.config.route == Route::Vault {
+        return Ok(None);
+    }
     let (status, body) = match backend.post(LIMITS_PATH, &json!({"policyId": profile.policy_id}))? {
         Sent::Reply(status, body) => (status, body),
         Sent::Unanswered => {
@@ -537,7 +585,7 @@ impl Client<'_> {
         )?;
         reply
             .accounting
-            .display(&mut outcome, &wallet_asset(&prepared.config));
+            .display_limits(&mut outcome, &prepared, self.clock);
         Ok(outcome)
     }
 
@@ -595,6 +643,8 @@ impl Client<'_> {
         }
         if let Some(receipt) = &receipt {
             let asset = wallet_asset(&prepared.config);
+            // The server or the seller's facilitator pays the network fee in SOL.
+            document[FEE_CHARGED_KEY] = json!(Quantity::new(0, asset.clone()));
             let settlement = Settlement {
                 height: receipt.slot,
                 fee: Quantity::new(i128::from(receipt.fee_lamports), networks::native_display()),
@@ -1175,6 +1225,42 @@ mod tests {
         let backend = HttpBackend::new(&origin, &agent, &clock).unwrap();
         assert_eq!(limits(&backend, &profile).unwrap(), None);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn wallet_show_omits_unverified_vault_counters() {
+        use allowit_core::vendor::{plugin::RailPlugin as _, runtime::Tier};
+        use allowit_core::{AllowitValue, DAILY_SPENDING_LIMIT, policy::PolicyValue};
+
+        struct Reporting(LimitReport);
+        impl Backend for Reporting {
+            fn origin(&self) -> &str {
+                "https://allowit.example"
+            }
+
+            fn post(&self, path: &str, _: &Value) -> Result<Sent> {
+                assert_eq!(path, LIMITS_PATH);
+                let body = json!({"limits": [&self.0]});
+                Ok(Sent::Reply(200, serde_json::to_vec(&body).unwrap()))
+            }
+        }
+
+        let fixtures = (crate::PLUGIN.test_support().fixtures)();
+        let mut profile: Bundle = serde_json::from_slice(&fixtures.public_profile).unwrap();
+        profile.config.route = Route::Vault;
+        profile.config.tier = Some(Tier::Standard);
+        profile.config.params.insert(
+            DAILY_SPENDING_LIMIT.into(),
+            PolicyValue(AllowitValue::Int(2_000_000)),
+        );
+        let asset = wallet_asset(&profile.config);
+        let backend = Reporting(LimitReport {
+            param: DAILY_SPENDING_LIMIT.into(),
+            limit: Quantity::new(10_000_000, asset.clone()),
+            spent: Quantity::new(1_000_000, asset.clone()),
+            remaining: Quantity::new(9_000_000, asset),
+        });
+        assert_eq!(limits(&backend, &profile).unwrap(), None);
     }
 
     #[test]

@@ -128,7 +128,7 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
     let account = accounts[0]
         .as_ref()
         .ok_or("The balance holder has no finalized account")?;
-    let (balance, total) = if account.owner == TOKEN_PROGRAM {
+    let (balance, total, expiry) = if account.owner == TOKEN_PROGRAM {
         let data = token_data(Some(account), &mint, None)?;
         let total = units_at(data, 64);
         let active_delegate = if data[108] == 1 {
@@ -159,7 +159,7 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
             }
             _ => (total, 0),
         };
-        (total.min(allowance), total)
+        (total.min(allowance), total, None)
     } else {
         let programs = vault::programs(network).map_err(|e| e.to_string())?;
         if !programs
@@ -188,12 +188,21 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
         } else {
             total
         };
-        (available, total)
+        let expiry = state.params.iter().find_map(|param| match param {
+            vault::Param::Expiry(end) if state.kind == vault::STANDARD => Some(*end),
+            _ => None,
+        });
+        (available, total, expiry)
     };
     let observed_at = rpc
         .block_time(slot)
         .map_err(|e| e.to_string())?
         .ok_or("The RPC did not date the finalized balance observation")?;
+    let balance = if expiry.is_some_and(|end| i128::from(end) <= i128::from(observed_at)) {
+        0
+    } else {
+        balance
+    };
     Ok(Observation {
         holder,
         mint: mint_text,
@@ -521,7 +530,9 @@ mod tests {
         );
     }
 
-    fn vault_holding_at_the_state_slot(paused: bool, status: u8) -> Value {
+    fn vault_holding_at_the_state_slot(paused: bool, status: u8, expiry: Option<i64>) -> Value {
+        use allowit_core::EXPIRES_AT;
+
         let vault = Vault {
             program: vault::DEVNET_EARLIER_PROGRAM,
             owner: key(1).identity().parse().unwrap(),
@@ -530,6 +541,17 @@ mod tests {
             rules: None,
         };
         let (holder, bump) = vault.state_and_bump();
+        let (rules, params) = expiry.map_or_else(Default::default, |end| {
+            vault::standard_policy(
+                &[EXPIRES_AT.into()],
+                &[(
+                    EXPIRES_AT.into(),
+                    PolicyValue(AllowitValue::Int(end.into())),
+                )]
+                .into(),
+            )
+            .unwrap()
+        });
         let state = VaultState {
             abi: vault::ABI,
             bump,
@@ -546,8 +568,8 @@ mod tests {
             check_program: [0; 32],
             nonce: 0,
             figures: vault::Figures::default(),
-            rules: vec![],
-            params: vec![],
+            rules,
+            params,
         };
         let mut holding = token(holder, 5_000_000);
         holding[108] = status;
@@ -564,22 +586,35 @@ mod tests {
 
     #[test]
     fn vault_balance_reads_its_token_account_at_the_state_slot() {
-        let observed = vault_holding_at_the_state_slot(false, 1);
+        let observed = vault_holding_at_the_state_slot(false, 1, None);
         assert_eq!(observed["balance"], "5000000");
         assert_eq!(observed["total"], "5000000");
     }
 
     #[test]
     fn vault_balance_reports_zero_available_when_the_vault_is_paused() {
-        let observed = vault_holding_at_the_state_slot(true, 1);
+        let observed = vault_holding_at_the_state_slot(true, 1, None);
         assert_eq!(observed["balance"], "0");
         assert_eq!(observed["total"], "5000000");
     }
 
     #[test]
     fn vault_balance_reports_zero_available_when_the_token_account_is_frozen() {
-        let observed = vault_holding_at_the_state_slot(false, 2);
+        let observed = vault_holding_at_the_state_slot(false, 2, None);
         assert_eq!(observed["balance"], "0");
         assert_eq!(observed["total"], "5000000");
+    }
+
+    #[test]
+    fn expired_standard_vault_reports_zero_available() {
+        for (expiry, available) in [
+            (1_799_999_999, "0"),
+            (1_800_000_000, "0"),
+            (1_800_000_001, "5000000"),
+        ] {
+            let observed = vault_holding_at_the_state_slot(false, 1, Some(expiry));
+            assert_eq!(observed["balance"], available, "expiry {expiry}");
+            assert_eq!(observed["total"], "5000000");
+        }
     }
 }

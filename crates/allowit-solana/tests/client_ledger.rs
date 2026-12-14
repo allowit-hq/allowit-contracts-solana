@@ -11,6 +11,7 @@ use allowit_core::vendor::{
     runtime::{Prepared, Signature as RoleSignature, Signed},
     typed_request::operation_nonce,
 };
+use allowit_core::{DAILY_SPENDING_LIMIT, LIFETIME_SPENDING_LIMIT};
 use allowit_solana::client::{Backend, Client, EXECUTE_PATH, Records, STATUS_PATH, Sent};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -182,7 +183,7 @@ fn payee(w: &World) -> String {
 }
 
 #[test]
-fn a_receipt_displays_server_accounting_alongside_its_verified_network_fee() {
+fn server_paid_native_transfer_counts_only_the_debit() {
     struct Reporting<'a>(Server<'a>);
     impl Backend for Reporting<'_> {
         fn origin(&self) -> &str {
@@ -202,20 +203,30 @@ fn a_receipt_displays_server_accounting_alongside_its_verified_network_fee() {
                 )
             };
             reply["feeCharged"] = json!(amount(1_000));
-            reply["limits"] = json!([LimitReport {
-                param: "daily_spending_limit".into(),
-                limit: amount(10_000_000),
-                spent: amount(2_001_000),
-                remaining: amount(7_999_000),
-            }]);
+            reply["limits"] = json!([
+                LimitReport {
+                    param: DAILY_SPENDING_LIMIT.into(),
+                    limit: amount(10_000_000),
+                    spent: amount(2_001_000),
+                    remaining: amount(7_999_000),
+                },
+                LimitReport {
+                    param: LIFETIME_SPENDING_LIMIT.into(),
+                    limit: amount(30_000_000),
+                    spent: amount(4_001_000),
+                    remaining: amount(25_999_000),
+                },
+            ]);
             Ok(Sent::Reply(200, serde_json::to_vec(&reply).unwrap()))
         }
     }
 
     let w = world();
     let server = Reporting(Server::new(&w.f));
+    let now = Cell::new(NOW);
     let client = Client {
         backend: &server,
+        clock: &|| Ok(now.get()),
         ..w.client(&server.0, true)
     };
     let receipt = client
@@ -224,15 +235,30 @@ fn a_receipt_displays_server_accounting_alongside_its_verified_network_fee() {
     let readback = client.status("with-accounting", Duration::ZERO).unwrap();
     for outcome in [receipt, readback] {
         assert_eq!(outcome.status, Status::Confirmed);
-        assert_eq!(fee_charged(&outcome.document).unwrap().units, "1000");
         let limits = Limits::of(&outcome.document).unwrap();
-        assert_eq!(limits[0].spent.units, "2001000");
-        assert_eq!(limits[0].remaining.units, "7999000");
+        let charged = fee_charged(&outcome.document).unwrap();
+        assert_eq!(
+            (
+                charged.units.as_str(),
+                charged.asset.symbol.as_str(),
+                limits[0].spent.units.as_str(),
+                limits[0].remaining.units.as_str(),
+            ),
+            ("0", "USDC", "2000000", "8000000"),
+        );
+        assert_eq!(limits[1].spent.units, "4000000");
+        assert_eq!(limits[1].remaining.units, "26000000");
         assert_eq!(
             outcome.document["settlement"]["fee"]["asset"]["symbol"],
             "SOL"
         );
     }
+    now.set(NOW + 86_400);
+    let readback = client.status("with-accounting", Duration::ZERO).unwrap();
+    let limits = Limits::of(&readback.document).unwrap();
+    assert_eq!(limits.len(), 1);
+    assert_eq!(limits[0].param, LIFETIME_SPENDING_LIMIT);
+    assert_eq!(limits[0].spent.units, "4000000");
 }
 
 #[test]
