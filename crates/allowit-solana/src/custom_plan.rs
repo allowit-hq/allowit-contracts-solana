@@ -160,7 +160,7 @@ fn readable_key(key: &str) -> bool {
 /// and no map of a policy holds such a key, so the read stops wherever it runs. The tokens are
 /// read, not the syntax, so a read inside any macro counts, whatever the macro's own syntax.
 /// Parentheses and a block around the text are taken away. A text is the same key in every
-/// scope. Named arguments to `allowit::param` are checked against the source's constants separately.
+/// scope. Named keys are checked against the source's constants separately.
 fn unreadable_text_key(part: &str) -> Option<String> {
     use proc_macro2::{Delimiter, TokenStream, TokenTree};
     use syn::ext::IdentExt;
@@ -283,7 +283,7 @@ fn unreadable_text_key(part: &str) -> Option<String> {
     scan(tokens.parse().ok()?)
 }
 
-/// Check constant keys passed to the binding, including constants declared later in the same block.
+/// Check constant keys in param calls and indexes, including constants declared later in the same block.
 fn unreadable_named_param_key(part: &str) -> Option<String> {
     type Constants = BTreeMap<String, Option<String>>;
     fn constants<'a>(items: impl Iterator<Item = &'a Item>) -> Constants {
@@ -304,6 +304,23 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
     struct Reads {
         scopes: Vec<Constants>,
         unreadable: Option<String>,
+    }
+    impl Reads {
+        fn check_key(&mut self, arg: &Expr) {
+            if self.unreadable.is_none()
+                && let Expr::Path(key) = unparenthesized(arg)
+                && key.qself.is_none()
+                && let Some(key) = key.path.get_ident()
+                && let Some(Some(text)) = self
+                    .scopes
+                    .iter()
+                    .rev()
+                    .find_map(|scope| scope.get(&key.unraw().to_string()))
+                && !readable_key(text)
+            {
+                self.unreadable = Some(text.clone());
+            }
+        }
     }
     impl<'ast> Visit<'ast> for Reads {
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
@@ -362,28 +379,20 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
             self.scopes.pop();
         }
         fn visit_expr_call(&mut self, call: &'ast ExprCall) {
-            if self.unreadable.is_some() {
-                return;
-            }
             if let Expr::Path(function) = unparenthesized(&call.func)
                 && function.qself.is_none()
                 && function.path.segments.len() == 2
                 && function.path.segments[0].ident.unraw() == "allowit"
                 && function.path.segments[1].ident.unraw() == "param"
                 && let Some(arg) = call.args.get(1)
-                && let Expr::Path(key) = unparenthesized(arg)
-                && key.qself.is_none()
-                && let Some(key) = key.path.get_ident()
-                && let Some(Some(text)) = self
-                    .scopes
-                    .iter()
-                    .rev()
-                    .find_map(|scope| scope.get(&key.unraw().to_string()))
-                && !readable_key(text)
             {
-                self.unreadable = Some(text.clone());
+                self.check_key(arg);
             }
             syn::visit::visit_expr_call(self, call);
+        }
+        fn visit_expr_index(&mut self, index: &'ast ExprIndex) {
+            self.check_key(&index.index);
+            syn::visit::visit_expr_index(self, index);
         }
     }
     let file = syn::parse_file(part).ok()?;
@@ -595,13 +604,21 @@ impl Reader {
                     if init.diverge.is_some() {
                         return refuse("a `let ... else`");
                     }
+                    let pattern = match &local.pat {
+                        Pat::Type(typed) => &*typed.pat,
+                        pattern => pattern,
+                    };
+                    let Some(bound) = plain_name(pattern) else {
+                        return refuse("a `let` that does not bind a plain name");
+                    };
+                    if bound == "ctx" {
+                        return refuse("a `let` shadows the policy context");
+                    }
+                    // Rust resolves a plain identifier that names a constant as a pattern.
+                    if self.constants.contains_key(&bound) {
+                        return refuse("a `let` uses a constant as a pattern");
+                    }
                     if let Pat::Type(typed) = &local.pat {
-                        let Some(bound) = plain_name(&typed.pat) else {
-                            return refuse("a param read bound by a pattern");
-                        };
-                        if bound == "ctx" {
-                            return refuse("a param read shadows the policy context");
-                        }
                         let key = self.typed_read(&init.expr)?;
                         self.rule_amounts.remove(&bound);
                         self.addresses.remove(&bound);
@@ -628,12 +645,6 @@ impl Reader {
                     let step = self.rule(&tried.expr)?;
                     // The name now holds the rule's result: no earlier read or operation of the
                     // same name is read through it.
-                    let Some(bound) = plain_name(&local.pat) else {
-                        return refuse("a rule's result bound by a pattern");
-                    };
-                    if bound == "ctx" {
-                        return refuse("a rule's result shadows the policy context");
-                    }
                     self.reads.remove(&bound);
                     self.addresses.remove(&bound);
                     self.rule_amounts.remove(&bound);
@@ -1088,7 +1099,26 @@ fn fixed_operation_result(result: &Expr) -> bool {
         && path.leading_colon.is_none()
         && path.segments.len() == 2
         && path.segments[0].ident == "AllowitError"
-        && path.segments[1].ident == "OperationNotAllowed"
+        // A discarded arm may return any unit variant of the policy binding's AllowitError.
+        && matches!(
+            path.segments[1].ident.unraw().to_string().as_str(),
+            "MissingParam"
+                | "PaymentLimitExceeded"
+                | "LifetimeSpendingLimitExceeded"
+                | "DailySpendingLimitExceeded"
+                | "DailyVolumeLimitExceeded"
+                | "CallLimitExceeded"
+                | "DestinationNotAllowed"
+                | "TokenNotAllowed"
+                | "Expired"
+                | "Unpriced"
+                | "InvalidParam"
+                | "InvalidState"
+                | "Overflow"
+                | "Unsupported"
+                | "OperationNotAllowed"
+                | "Panicked"
+        )
         && path.segments.iter().all(|part| part.arguments.is_none())
 }
 
@@ -1252,19 +1282,6 @@ pub fn values_blob(steps: &[Step], values: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Read the params beside an installed rules plan without deriving the plan from source.
-pub(crate) fn params_after_plan(blob: &[u8]) -> Option<&[u8]> {
-    let len = usize::from(u16::from_le_bytes(blob.get(..2)?.try_into().ok()?));
-    let plan = blob.get(2..2 + len)?;
-    if !(2..=MAX_PLAN_BYTES).contains(&len)
-        || plan[0] != VERSION
-        || usize::from(plan[1]) > MAX_STEPS
-    {
-        return None;
-    }
-    blob.get(2 + len..)
-}
-
 /// The keys of the owner's params that `steps` read, which the values must hold: a step whose
 /// key the values lack stops every payment.
 pub fn missing_keys<'a>(steps: &'a [Step], keys: &[&str]) -> Vec<&'a str> {
@@ -1368,11 +1385,47 @@ mod tests {
             "{ missing(); () }",
             "{ return Ok(()); let bad: i128 = \"text\"; }",
             "{ let bad: u64 = ctx.params[\"count\"].ok(); assert!(bad < ctx.request.amount); }",
+            "return Err(AllowitError::UnknownError)",
         ] {
             assert!(plan_of_part(&source(invalid)).is_err(), "{invalid}");
         }
         let steps = plan_of_part(&source("()")).unwrap();
         assert_eq!(steps, [rule("operations", "operations")]);
+    }
+
+    #[test]
+    fn rejects_constant_used_as_integer_binding() {
+        let source = r#"
+use allowit::prelude::*;
+const CAP: &str = "cap";
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[CAP].ok())?;
+    let CAP: i128 = ctx.params["ceiling"].ok();
+    Ok(())
+}
+"#;
+        for name in ["CAP", "r#CAP"] {
+            let source = source.replace("let CAP:", &format!("let {name}:"));
+            assert!(matches!(plan(&source), Ok(Err(_))), "{name}");
+        }
+        assert!(matches!(
+            plan(&source.replace("let CAP:", "let ceiling:")),
+            Ok(Ok(_))
+        ));
+    }
+
+    #[test]
+    fn refuses_unreadable_constant_index_in_assert_eq() {
+        let source = r#"
+use allowit::prelude::*;
+const CAP: &str = "a-cap";
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    assert_eq!(ctx.params[CAP], AllowitValue::Int(1));
+    Ok(())
+}
+"#;
+        assert!(plan(source).unwrap_err().message.contains("\"a-cap\""));
+        assert!(matches!(plan(&source.replace("a-cap", "cap")), Ok(Err(_))));
     }
 
     #[test]

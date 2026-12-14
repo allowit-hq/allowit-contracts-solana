@@ -358,8 +358,8 @@ impl Runtime {
 
     /// A Custom vault's check program reads the owner's values from the wallet's check state.
     /// A payment is prepared and signed only while the ledger holds there exactly the values
-    /// of the installation: the server evaluates the policy with those. Before the owner wrote
-    /// them the wallet pays nothing. Other kinds keep their values in the vault.
+    /// of the installation and, for a shared rules wallet, the plan of its reviewed source.
+    /// Before the owner wrote them the wallet pays nothing. Other kinds keep their values in the vault.
     pub(crate) fn check_values_ready(&self, config: &WalletConfig) -> Result<()> {
         if config.kind() != WalletKind::Custom {
             return Ok(());
@@ -369,16 +369,12 @@ impl Runtime {
                 "The owner has not written the wallet's values to the ledger yet: the wallet pays nothing before that",
             ));
         };
-        let matches = if config.rules_program().is_some_and(|rules| !rules.writes) {
-            // The earlier immutable program runs the plan that the owner installed. The vault
-            // still pins the source and program, and we check the params after that stored plan.
-            let params = vault::check_values(&config.params)?;
-            crate::custom_plan::params_after_plan(&held) == Some(params.as_slice())
-        } else {
-            held == config.check_values()?
-        };
-        if matches {
+        if held == config.check_values()? {
             Ok(())
+        } else if config.rules_program().is_some() {
+            Err(Error::config(
+                "The wallet's rules plan or values on the ledger differ from the reviewed installation",
+            ))
         } else {
             Err(Error::config(
                 "The wallet's values on the ledger are not the values that the installation names",

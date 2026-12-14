@@ -3912,12 +3912,11 @@ fn a_rules_wallet_of_the_earlier_vault_program_pays_refuses_and_closes() {
     assert_eq!(f.vault.program, vault::DEVNET_EARLIER_PROGRAM);
 }
 
-/// Run with `EARLIER_RULES_SO` pointing to the deployed rules program's earlier bytes.
-#[test]
-fn legacy_rules_wallet_can_pay_with_a_different_fallback_error() {
+/// A wallet on the earlier deployment with the owner's reviewed source and the setup's plan.
+fn legacy_rules_fixture(source: &str, plan_source: &str) -> Option<VaultFixture> {
     let Some(rules_file) = std::env::var_os("EARLIER_RULES_SO") else {
         eprintln!("Set EARLIER_RULES_SO to exercise the earlier rules deployment");
-        return;
+        return None;
     };
     let vault_file = earlier_program().expect("the earlier rules program needs the earlier vault");
     let code = std::fs::read(rules_file).unwrap();
@@ -3926,10 +3925,7 @@ fn legacy_rules_wallet_can_pay_with_a_different_fallback_error() {
     EARLIER.set(Some(vault_file));
     SOURCE.set(PLAN_SOURCE);
     let mut f = fixture_of(Tier::Custom, 0, false);
-    f.config.policy_source = PLAN_SOURCE.replace(
-        "_ => return Err(AllowitError::OperationNotAllowed)",
-        "_ => return Err(AllowitError::PaymentLimitExceeded)",
-    );
+    f.config.policy_source = source.to_owned();
     f.config.source_hash = source_hash(&f.config.policy_source);
     f.vault.rules = Some(vault::RULES_DEVNET_EARLIER);
     f.config.module_digest = digest;
@@ -3963,7 +3959,7 @@ fn legacy_rules_wallet_can_pay_with_a_different_fallback_error() {
         &f.owner,
     );
     mint_to_vault(&f.chain, &f.vault, &f.owner, 10 * TOKEN);
-    let steps = allowit_solana::custom_plan::plan(PLAN_SOURCE)
+    let steps = allowit_solana::custom_plan::plan(plan_source)
         .unwrap()
         .unwrap();
     let params = vault::check_values(&f.config.params).unwrap();
@@ -3979,6 +3975,50 @@ fn legacy_rules_wallet_can_pay_with_a_different_fallback_error() {
     send(&f.chain, &[fund, write], &f.owner);
     let stored = account_on_the_ledger(&f, &check_state).unwrap();
     assert_eq!(stored.data[0], vault::EARLIER_CHECK_STATE_LAYOUT);
+    Some(f)
+}
+
+#[test]
+fn legacy_rules_wallet_refuses_a_plan_for_a_different_limit() {
+    let other = PLAN_SOURCE.replace(
+        "&ctx.params[REPORT_LIMIT]",
+        "&ctx.params[\"payment_limit\"]",
+    );
+    let Some(f) = legacy_rules_fixture(PLAN_SOURCE, &other) else {
+        return;
+    };
+    let installation = f.installed();
+    let accounting = Accounting::default();
+    let action = Action::Transfer {
+        recipient: f.payee_owner.to_string(),
+        units: i128::from(TOKEN),
+    };
+    let request = f
+        .runtime
+        .request(&installation, [1; 32], action, Some(&accounting))
+        .unwrap();
+    let result = f.runtime.prepare(
+        &installation,
+        &request,
+        &Terms::default(),
+        Some(&accounting),
+        f.validity(),
+    );
+    assert!(result.is_err_and(|error| error.message.contains("rules plan")));
+}
+
+/// Run with `EARLIER_RULES_SO` pointing to the deployed rules program's earlier bytes.
+#[test]
+fn legacy_rules_wallet_can_pay_with_a_different_fallback_error() {
+    let source = PLAN_SOURCE.replace(
+        "_ => return Err(AllowitError::OperationNotAllowed)",
+        "_ => return Err(AllowitError::PaymentLimitExceeded)",
+    );
+    let Some(f) = legacy_rules_fixture(&source, PLAN_SOURCE) else {
+        return;
+    };
+    let roles = f.config.roles().unwrap();
+    let check_state = f.vault.check_state();
 
     let installation = f.installed();
     assert!(f.runtime.resources(&installation).unwrap().wallet_present);
