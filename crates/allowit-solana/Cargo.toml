@@ -30,7 +30,8 @@ serde_json = "1"
 serde_json_canonicalizer = "0.3"
 # The rules plan of a custom-policy wallet reads the on-chain part that Core derived.
 proc-macro2 = { version = "1", default-features = false }
-syn = { version = "2", default-features = false, features = ["full", "parsing", "visit"] }
+quote = { version = "1", default-features = false }
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "visit", "visit-mut"] }
 zeroize = "1"
 
 [dev-dependencies]

@@ -296,12 +296,18 @@ async function find(network, at, length, ready, what, send) {
         return 'ready';
     throw new Error(`The ${what} address holds another account. Nothing was signed.`);
 }
-/** Whether `data` is the wallet's token account: the mint, the owner, initialized, not frozen, closable by the owner. */
+/** Whether this initialized, unfrozen account holds the mint under the owner's token authority. */
+function ownerTokenAccount(data, mint, owner) {
+    return data.length === TOKEN_ACCOUNT_LEN && data[108] === 1
+        && equal(data.subarray(0, 32), address(mint)) && equal(data.subarray(32, 64), address(owner));
+}
+/** Whether `data` is the wallet's token account, which the owner must also be able to close. */
 export function isTokenAccount(data, mint, owner) {
-    const [m, o] = [address(mint), address(owner)];
-    const none = data.length === TOKEN_ACCOUNT_LEN && equal(data.subarray(129, 133), Uint8Array.of(0, 0, 0, 0));
-    const own = data.length === TOKEN_ACCOUNT_LEN && equal(data.subarray(129, 133), Uint8Array.of(1, 0, 0, 0)) && equal(data.subarray(133, 165), o);
-    return data.length === TOKEN_ACCOUNT_LEN && equal(data.subarray(0, 32), m) && equal(data.subarray(32, 64), o) && data[108] === 1 && (none || own);
+    if (!ownerTokenAccount(data, mint, owner))
+        return false;
+    const close = data.subarray(129, 133);
+    return equal(close, Uint8Array.of(0, 0, 0, 0))
+        || (equal(close, Uint8Array.of(1, 0, 0, 0)) && equal(data.subarray(133, 165), address(owner)));
 }
 /** Whether `data` is the wallet's delegate: an initialized multisig of exactly the agent and the server, two of two. */
 function isDelegate(data, agent, server) {
@@ -421,14 +427,16 @@ export function stepsAre(facts, action) {
         default: return false;
     }
 }
-/** Refuse a return to an occupied ATA that cannot receive tokens for this owner. */
+/** Check the token authority of the recovery destination. A guarded return may create the owner's ATA. */
 export async function checkReturnAccount(network, facts, send) {
-    if (facts.steps[0].kind !== 'open_owner_token_account')
+    const recover = facts.steps.find(step => step.kind === 'recover');
+    if (!recover)
         return;
-    const held = await account(network, associatedTokenAccount(facts.owner, facts.mint), send);
-    if (!held || (held.owner === SYSTEM_PROGRAM && held.data.length === 0))
+    const held = await account(network, recover.to, send);
+    if (facts.steps[0].kind === 'open_owner_token_account'
+        && (!held || (held.owner === SYSTEM_PROGRAM && held.data.length === 0)))
         return;
-    if (held.owner !== TOKEN_PROGRAM || !isTokenAccount(held.data, facts.mint, facts.owner)) {
+    if (!held || held.owner !== TOKEN_PROGRAM || !ownerTokenAccount(held.data, facts.mint, facts.owner)) {
         throw Object.assign(new Error("The destination token account does not belong to this owner. Nothing was signed."), { code: 'wallet_mismatch' });
     }
 }

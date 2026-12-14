@@ -353,6 +353,11 @@ pub fn check_custom_update(
             "The update changes more of the installation than its params. Nothing was signed.",
         ));
     }
+    if !config.params.keys().eq(updated.params.keys()) {
+        return Err(Error::usage(
+            "The update must preserve the installed param keys. Nothing was signed.",
+        ));
+    }
     let held = runtime
         .vault_held(config)?
         .ok_or_else(|| Error::usage("The wallet's vault is closed"))?;

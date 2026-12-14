@@ -152,7 +152,7 @@ export interface OwnerStepsFacts extends Roles {
 export declare function ownerStepsOf(messageBytesIn: Uint8Array, parsed: Message, network: string): OwnerStepsFacts | null;
 /** Decimal text of base units as a person writes it: no trailing zeros. */
 export declare function plainDecimal(value: bigint, decimals: number): string;
-/** Whether `data` is the wallet's token account: the mint, the owner, initialized, not frozen, closable by the owner. */
+/** Whether `data` is the wallet's token account, which the owner must also be able to close. */
 export declare function isTokenAccount(data: Uint8Array, mint: string, owner: string): boolean;
 /** The roles and allowance of a wallet's setup. */
 export interface SetupInput {
@@ -264,7 +264,7 @@ export declare function delegateIsTheirs(network: string, roles: Roles, send?: S
  */
 /** Whether `facts` are the owner steps of the action `action` of the request. */
 export declare function stepsAre(facts: OwnerStepsFacts, action: string): boolean;
-/** Refuse a return to an occupied ATA that cannot receive tokens for this owner. */
+/** Check the token authority of the recovery destination. A guarded return may create the owner's ATA. */
 export declare function checkReturnAccount(network: string, facts: OwnerStepsFacts, send?: Send): Promise<void>;
 /** Check the allowance on the owner's endpoint just before a pause or resume signature. */
 export declare function checkPauseAllowance(network: string, facts: OwnerStepsFacts, action: string, send?: Send): Promise<void>;

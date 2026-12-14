@@ -143,6 +143,7 @@ dependencies = [
  "five8_core 0.1.2",
  "litesvm",
  "proc-macro2",
+ "quote",
  "serde",
  "serde_json",
  "serde_json_canonicalizer",

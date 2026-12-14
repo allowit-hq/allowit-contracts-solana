@@ -31,10 +31,12 @@
 //! compiled source runs, in its order, on the same values.
 use crate::custom_build::onchain_part;
 use allowit_core::vendor::error::{Error, Result};
+use quote::ToTokens as _;
 use std::collections::BTreeMap;
 use syn::ext::IdentExt as _;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
+use syn::visit_mut::VisitMut;
 use syn::{
     Arm, BinOp, Block, Expr, ExprCall, ExprIndex, ExprMatch, Item, Lit, Pat, Stmt, Token,
     Type as SynType, UnOp,
@@ -342,6 +344,36 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
         ));
     }
     Ok(reader.steps)
+}
+
+/// The native source for a part with a shared plan. The program executes only transfers.
+pub(crate) fn transfer_source(part: &str) -> Result<String> {
+    struct Transfers(bool);
+    impl VisitMut for Transfers {
+        fn visit_expr_match_mut(&mut self, matched: &mut ExprMatch) {
+            if let Ok(index) = transfer_arm(matched) {
+                self.0 = true;
+                let mut arm = matched.arms.remove(index);
+                arm.pat = syn::parse_quote!("transfer");
+                self.visit_expr_mut(&mut arm.body);
+                matched.arms = vec![
+                    arm,
+                    syn::parse_quote!(_ => return Err(AllowitError::OperationNotAllowed),),
+                ];
+            }
+        }
+    }
+
+    let mut file = syn::parse_file(part).map_err(|error| {
+        Error::usage(format!("Cannot read the on-chain policy source: {error}"))
+    })?;
+    let mut transfers = Transfers(false);
+    transfers.visit_file_mut(&mut file);
+    Ok(if transfers.0 {
+        file.into_token_stream().to_string()
+    } else {
+        part.to_owned()
+    })
 }
 
 struct Reader {
@@ -716,25 +748,7 @@ impl Reader {
         if !is_name(&matched.expr, operation) {
             return refuse("a `match` on another value than the operation");
         }
-        // The arm that Rust takes for a transfer: the first whose pattern matches it. Every
-        // arm before it must be texts that are not the transfer, and no arm up to it may have a
-        // guard: anything else could take the transfer, or refuse it, where a plan would not.
-        let mut taken = None;
-        for arm in &matched.arms {
-            if arm.guard.is_some() {
-                return refuse("an arm of the operation's `match` has a guard");
-            }
-            let Some(names) = pattern_texts(&arm.pat) else {
-                return refuse("an arm of the operation's `match` is not a list of texts");
-            };
-            if names.iter().any(|name| name == TRANSFER) {
-                taken = Some(arm);
-                break;
-            }
-        }
-        let Some(Arm { body, .. }) = taken else {
-            return refuse("the policy has no rules for a transfer");
-        };
+        let Arm { body, .. } = &matched.arms[transfer_arm(matched)?];
         let Expr::Block(block) = &**body else {
             return refuse("the transfer arm is not a block");
         };
@@ -745,6 +759,25 @@ impl Reader {
         self.operation = operation;
         Ok(())
     }
+}
+
+// Rust takes the first matching arm. Each preceding pattern must be a list of text literals,
+// and no arm up to and including the transfer may have a guard.
+fn transfer_arm(matched: &ExprMatch) -> std::result::Result<usize, PlanRefusal> {
+    for (index, arm) in matched.arms.iter().enumerate() {
+        if arm.guard.is_some() {
+            return Err(PlanRefusal(
+                "an arm of the operation's `match` has a guard".into(),
+            ));
+        }
+        let names = pattern_texts(&arm.pat).ok_or_else(|| {
+            PlanRefusal("an arm of the operation's `match` is not a list of texts".into())
+        })?;
+        if names.iter().any(|name| name == TRANSFER) {
+            return Ok(index);
+        }
+    }
+    Err(PlanRefusal("the policy has no rules for a transfer".into()))
 }
 
 /// The integer type that a typed read names.

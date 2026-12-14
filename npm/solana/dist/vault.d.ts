@@ -11,6 +11,7 @@
 import { type CanonicalFunctionName } from '@allowit/core';
 import { programAddress, type Message } from './message.js';
 import { type Send } from './rpc.js';
+import type { CustomExpected } from './custom.js';
 import { ASSOCIATED_TOKEN_PROGRAM, associatedTokenAccount } from './native-wallet.js';
 export { ASSOCIATED_TOKEN_PROGRAM, associatedTokenAccount, programAddress };
 /** The vault program of new wallets on a network, or null when the rail serves none there. */
@@ -214,7 +215,7 @@ export declare function vaultStepHolds(facts: VaultStepFacts, action: string, in
 export declare function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {
     agent: string;
     server: string;
-}, send?: Send, kind?: unknown, codeHash?: unknown): Promise<string | null>;
+}, send?: Send, kind?: unknown, codeHash?: unknown, review?: CustomExpected | null): Promise<string | null>;
 /** The rules that a policy stores, one line each: the standard param and its value as the vault will read it. */
 export declare function policyLines(policy: StoredPolicy, symbol: string): string[];
 /**

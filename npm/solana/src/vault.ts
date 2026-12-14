@@ -14,6 +14,7 @@ import {address, compile, instructionsOf, messageBytes, programAddress, wire, ty
 import {DEVNET, assets, canonicalNetwork} from './networks.js';
 import {account, call, type Send} from './rpc.js';
 import {checkProgramDigest, checkProgramOf} from './check-program.js';
+import type {CustomExpected} from './custom.js';
 import {ASSOCIATED_TOKEN_PROGRAM, MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM, associatedTokenAccount, openOwnerTokenAccount} from './native-wallet.js';
 export {ASSOCIATED_TOKEN_PROGRAM, associatedTokenAccount, programAddress};
 /**
@@ -538,7 +539,7 @@ export function vaultStepHolds(facts: VaultStepFacts, action: string, installati
  * rules, and the vault is of the reviewed `kind` when the host states one. A creation needs no state and is not checked. An unreadable node throws: nothing is signed then.
  */
 export async function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {agent: string; server: string}, send?: Send, kind?: unknown,
-  codeHash?: unknown): Promise<string | null> {
+  codeHash?: unknown, review?: CustomExpected | null): Promise<string | null> {
   if (facts.step.kind === 'create_wallet') return null;
   const state = await account(network, facts.wallet, send);
   // The state's fixed head: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
@@ -570,7 +571,13 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
     if (step.check || state.data[2] === KIND_BYTES.custom) return 'This close names another check program or another creation of the wallet than the network holds.';
   }
   if (step.kind === 'pause' && paused) return 'This wallet is paused already.';
-  if (step.kind === 'resume' && !paused) return 'This wallet is not paused.';
+  if (step.kind === 'resume') {
+    if (!paused) return 'This wallet is not paused.';
+    if (state.data[2] === KIND_BYTES.custom) {
+      const {customResumeRefusal} = await import('./custom.js');
+      return customResumeRefusal(network, facts, state.data, review, send);
+    }
+  }
   return null;
 }
 

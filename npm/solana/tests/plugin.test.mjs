@@ -433,38 +433,109 @@ test('native_return_checks_requested_amount', () => {
   assert.notEqual(shown(installation), invalid);
 });
 
-test('native_guarded_return_checks_the_destination_token_authority_before_signing', async () => {
+async function nativeRecovery({authority, closeAuthority, guard = true, action = 'return', destination = associatedTokenAccount(owner, v.mint)}) {
   const mine = {...roles, owner};
-  const destination = associatedTokenAccount(owner, v.mint);
   const recover = {kind: 'recover', amount: 7n, decimals: 6, to: destination};
   const original = globalThis.fetch;
   const source = ledger(mine);
-  const run = async (authority, guard = true) => {
-    const page = wallet();
+  const page = wallet();
+  try {
+    const data = new Uint8Array(165);
+    data.set(address(v.mint), 0);
+    data.set(address(authority), 32);
+    data[108] = 1;
+    if (closeAuthority) {
+      data[129] = 1;
+      data.set(address(closeAuthority), 133);
+    }
+    const answer = {value: {lamports: 2_039_280, owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', data: [base64(data), 'base64']}};
+    const destinationRpc = node({getAccountInfo: answer});
+    globalThis.fetch = (url, init) => (JSON.parse(init.body).params[0] === destination ? destinationRpc : source)(url, init);
+    const instructions = guard ? [{kind: 'open_owner_token_account'}, recover] : [recover];
+    const bytes = messageBytes(ownerStepsMessage(mine, instructions, `allowit:owner:${action}`, v.blockhash));
+    const step = {action, payload: base64(bytes), hash: messageHash(bytes), expiresAt: Math.floor(Date.now() / 1000) + 60};
+    const expected = {wallet: walletOf(mine).tokenAccount, agent: v.agent, server: v.server, amount: '7', recipient: destination};
+    const elementNode = element('owner-sign', {network, step, summary: [], owner, expected});
+    if (elementNode.textContent === 'This owner step is invalid.') return {invalid: true};
+    const seen = events(elementNode, 'allowit-signed', 'allowit-error');
+    await click(elementNode, 'Sign in wallet');
+    return {seen, signed: page.asked.filter(([kind]) => kind === 'transaction').length};
+  } finally {globalThis.fetch = original; page.remove();}
+}
+
+test('native_guarded_return_checks_the_destination_token_authority_before_signing', async () => {
+  assert.deepEqual(await nativeRecovery({authority: v.recipient, guard: false}), {invalid: true});
+  const refused = await nativeRecovery({authority: v.recipient});
+  assert.equal(refused.seen[0][1].code, 'wallet_mismatch');
+  assert.equal(refused.signed, 0);
+  const accepted = await nativeRecovery({authority: owner});
+  assert.equal(accepted.seen[0][0], 'allowit-signed');
+  assert.equal(accepted.signed, 1);
+});
+
+test('native_withdraw_requires_owner_token_authority', async () => {
+  const withdraw = {action: 'withdraw', guard: false, destination: v.recipient};
+  const refused = await nativeRecovery({...withdraw, authority: v.agent});
+  assert.equal(refused.seen[0][1].code, 'wallet_mismatch');
+  assert.equal(refused.signed, 0);
+  const accepted = await nativeRecovery({...withdraw, authority: owner});
+  assert.equal(accepted.seen[0][0], 'allowit-signed');
+  assert.equal(accepted.signed, 1);
+});
+
+test('native_return_accepts_owner_ata_with_separate_close_authority', async () => {
+  const accepted = await nativeRecovery({authority: owner, closeAuthority: v.recipient});
+  assert.equal(accepted.seen[0][0], 'allowit-signed');
+  assert.equal(accepted.signed, 1);
+});
+
+test('browser_custom_resume_refuses_stale_settings', async () => {
+  const {checkProgramOf, checkStateOf, storedValues, UPGRADEABLE_LOADER} = await import('../dist/custom.js');
+  const {programAddress, vaultState, vaultStepMessage} = await import('../dist/vault.js');
+  const {concat, hex, sha256, u32, u64} = await import('../dist/bytes.js');
+  const hashBytes = hash => Uint8Array.from(Buffer.from(hash, 'hex'));
+  const instance = hashBytes(v.vault.instance);
+  const program = v.vault.program, held = vaultState(program, owner, instance), check = checkProgramOf(owner, instance);
+  const dataAt = programAddress([address(check)], UPGRADEABLE_LOADER).address;
+  const code = Uint8Array.of(1, 2, 3);
+  const state = new Uint8Array(240);
+  state.set([3, 255, 3, 1, ...u32(7)]);
+  [owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
+  state.set(instance, 136);
+  state.set(u64(6n), 168);
+  state.set(hashBytes(v.vault.sourceHash), 176);
+  state.set(address(check), 208);
+  const params = amount => ({cap: {Int: amount}});
+  const rpcAccount = (owner, bytes) => ({value: {lamports: 2_000_000, owner, data: [base64(bytes), 'base64']}});
+  const bytes = messageBytes(vaultStepMessage({program, wallet: held, owner, mint: v.mint}, {kind: 'resume', version: 8}, v.vault.tag, v.blockhash));
+  const step = {action: 'resume', payload: base64(bytes), hash: messageHash(bytes), expiresAt: Math.floor(Date.now() / 1000) + 60};
+  const run = async (installed, codeHash = hex(sha256(code))) => {
+    const values = storedValues(params(installed));
+    const accounts = {
+      [held]: rpcAccount(program, state),
+      [check]: rpcAccount(UPGRADEABLE_LOADER, concat(u32(2), address(dataAt))),
+      [dataAt]: rpcAccount(UPGRADEABLE_LOADER, concat(u32(3), u64(0n), new Uint8Array(33), code)),
+      [checkStateOf(held, check)]: rpcAccount(check, concat([3], address(held), u64(6n), [values.length, 0], values, [2, 0, 0, 0])),
+    };
+    const page = wallet(), original = globalThis.fetch;
+    globalThis.fetch = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}});
     try {
-      const data = new Uint8Array(165);
-      data.set(address(v.mint), 0);
-      data.set(address(authority), 32);
-      data[108] = 1;
-      const answer = {value: {lamports: 2_039_280, owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', data: [base64(data), 'base64']}};
-      const ata = node({getAccountInfo: answer});
-      globalThis.fetch = (url, init) => (JSON.parse(init.body).params[0] === destination ? ata : source)(url, init);
-      const instructions = guard ? [{kind: 'open_owner_token_account'}, recover] : [recover];
-      const bytes = messageBytes(ownerStepsMessage(mine, instructions, 'allowit:owner:return', v.blockhash));
-      const step = {action: 'return', payload: base64(bytes), hash: messageHash(bytes), expiresAt: Math.floor(Date.now() / 1000) + 60};
-      const expected = {wallet: walletOf(mine).tokenAccount, agent: v.agent, server: v.server, amount: '7'};
-      const elementNode = element('owner-sign', {network, step, summary: [], owner, expected});
-      if (elementNode.textContent === 'This owner step is invalid.') return {invalid: true};
-      const seen = events(elementNode, 'allowit-signed', 'allowit-error');
-      await click(elementNode, 'Sign in wallet');
+      const expected = {wallet: held, agent: v.agent, server: v.server, kind: 'custom', sourceHash: v.vault.sourceHash, codeHash, params: params('1000000')};
+      const made = element('owner-sign', {network, step, summary: [], owner, expected});
+      const seen = events(made, 'allowit-signed', 'allowit-error');
+      await click(made, 'Sign in wallet');
       return {seen, signed: page.asked.filter(([kind]) => kind === 'transaction').length};
     } finally {globalThis.fetch = original; page.remove();}
   };
-  assert.deepEqual(await run(v.recipient, false), {invalid: true});
-  const refused = await run(v.recipient);
-  assert.equal(refused.seen[0][1].code, 'wallet_mismatch');
-  assert.equal(refused.signed, 0);
-  const accepted = await run(owner);
+  const stale = await run('5000000');
+  assert.equal(stale.seen[0][1].code, 'wallet_mismatch');
+  assert.match(stale.seen[0][1].message, /values.*reviewed/);
+  assert.equal(stale.signed, 0);
+  const otherCode = await run('1000000', '00'.repeat(32));
+  assert.equal(otherCode.seen[0][1].code, 'wallet_mismatch');
+  assert.match(otherCode.seen[0][1].message, /code that was reviewed/);
+  assert.equal(otherCode.signed, 0);
+  const accepted = await run('1000000');
   assert.equal(accepted.seen[0][0], 'allowit-signed');
   assert.equal(accepted.signed, 1);
 });

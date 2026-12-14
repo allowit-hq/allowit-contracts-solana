@@ -236,7 +236,7 @@ pub(crate) fn paired_export(network: &str, bytes: &[u8]) -> Result<PairedExport>
             )?),
             None => crate::custom_plan::plan(&export.host.source)?.ok(),
         };
-        if let Some(plan) = plan {
+        export.native.source = Some(if let Some(plan) = plan {
             export.native.rules = plan
                 .into_iter()
                 .filter_map(|step| match step {
@@ -244,13 +244,14 @@ pub(crate) fn paired_export(network: &str, bytes: &[u8]) -> Result<PairedExport>
                     _ => None,
                 })
                 .collect();
+            crate::custom_plan::transfer_source(&part)?
         } else {
             let calls = allowit_core::policy_source::source_calls(&part).map_err(|error| {
                 Error::usage(format!("Cannot read the on-chain policy source: {error}"))
             })?;
             export.native.rules = calls.rules;
-        }
-        export.native.source = Some(part);
+            part
+        });
     }
     if kind == WalletKind::Standard {
         export
@@ -544,6 +545,7 @@ struct UpdateRecord {
     transactions: Vec<Value>,
     done: Option<Value>,
     revision: Option<u64>,
+    confirmed_approval: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -578,6 +580,48 @@ impl UpdateRecord {
         self.revision
             .and_then(|n| n.checked_add(1))
             .ok_or_else(|| Error::config("The retained vault update has no valid base revision"))
+    }
+
+    fn with_ledger_revision(&self, mut done: Value) -> Result<Value> {
+        let revision = json!(self.ledger_revision()?);
+        done["revision"] = revision.clone();
+        done["ledgerRevision"] = revision;
+        Ok(done)
+    }
+}
+
+impl Pending {
+    fn approval_hash(&self) -> Option<String> {
+        self.body.get("sourceApproval")?;
+        let message = self.body["payload"].as_str()?;
+        Some(hex32::encode(&Sha256::digest(message.as_bytes()).into()))
+    }
+
+    fn check_confirmation(&self, id: &str, result: &Value, native: bool) -> Result<Option<String>> {
+        if result["status"] != "confirmed" {
+            return Err(Error::uncertain(
+                "The update has not confirmed. Run it again with the same request ID.",
+            )
+            .with_details(result.clone()));
+        }
+        if result["policyId"] != id || result["action"] != self.action {
+            return Err(Error::uncertain(
+                "The server returned another update. The signed step remains retained.",
+            ));
+        }
+        if !native {
+            return Ok(None);
+        }
+        let hash = self
+            .approval_hash()
+            .filter(|hash| result["update"]["approval"] == *hash)
+            .ok_or_else(|| {
+                Error::uncertain(
+                    "The server did not confirm the signed approval. Run the update again with the same request ID.",
+                )
+                .with_details(result.clone())
+            })?;
+        Ok(Some(hash))
     }
 }
 
@@ -644,11 +688,21 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
     if record.identity != identity {
         return Err(Error::usage("This request ID names another params update"));
     }
-    if let Some(mut done) = record.done.clone() {
+    if let Some(done) = record.done.clone() {
         if !native {
-            done["ledgerRevision"] = json!(record.ledger_revision()?);
+            return record.with_ledger_revision(done);
         }
-        return Ok(done);
+        if let Some(hash) = &record.confirmed_approval
+            && Some(hash)
+                == record
+                    .pending
+                    .as_ref()
+                    .and_then(Pending::approval_hash)
+                    .as_ref()
+        {
+            return Ok(done);
+        }
+        // An older client could mark a Native update done without checking its receipt.
     }
     let runtime = Runtime::new(
         &config.network,
@@ -757,17 +811,7 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
             other => other?,
         };
         let pending = record.pending.as_ref().expect("a submitted step");
-        if result["status"] != "confirmed" {
-            return Err(Error::uncertain(
-                "The update has not confirmed. Run it again with the same request ID.",
-            )
-            .with_details(result));
-        }
-        if result["policyId"] != id || result["action"] != pending.action {
-            return Err(Error::uncertain(
-                "The server returned another update. The signed step remains retained.",
-            ));
-        }
+        let confirmed_approval = pending.check_confirmation(&id, &result, native)?;
         if let (Some(hash), Some(signature)) = (&pending.hash, &pending.signature) {
             let signature: [u8; 64] = bs58::decode(signature)
                 .into_vec()
@@ -810,8 +854,9 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
             if native {
                 done["policy"] = policy;
                 done["paramsRevision"] = done["revision"].clone();
+                record.confirmed_approval = confirmed_approval;
             } else {
-                done["ledgerRevision"] = json!(record.ledger_revision()?);
+                done = record.with_ledger_revision(done)?;
             }
             record.done = Some(done.clone());
             store.save(&name, &record)?;
@@ -1255,6 +1300,42 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     }
 
     #[test]
+    fn check_custom_update_refuses_removal_of_required_param() {
+        let config = config();
+        let (node, state) = custom_node(&config);
+        let runtime = Runtime::new(crate::DEVNET, Arc::new(Rpc(Arc::new(node)))).unwrap();
+        let mut updated = config.clone();
+        updated.params.clear();
+        let vault = config.vault().unwrap().unwrap();
+        let roles = config.roles().unwrap();
+        let instructions = [
+            vault.update_policy(
+                8,
+                &roles.agent,
+                &roles.server,
+                &updated.stored_policy().unwrap(),
+            ),
+            vault.set_check_values(state.created_slot, &updated.check_values().unwrap()),
+            solana_instruction::Instruction::new_with_bytes(
+                crate::native::MEMO_PROGRAM,
+                format!("allowit:owner:{}", "01".repeat(32)).as_bytes(),
+                vec![],
+            ),
+        ];
+        let transaction =
+            crate::native::Prepared::new(&instructions, &roles.owner, solana_hash::Hash::default())
+                .unwrap();
+        let refused = crate::vault_client::check_custom_update(
+            &runtime,
+            &config,
+            &updated,
+            transaction.message_bytes(),
+        )
+        .unwrap_err();
+        assert!(refused.message.contains("installed param keys"));
+    }
+
+    #[test]
     fn verify_rejects_mixed_revision_and_check_values() {
         let ledger = config();
         let (mut node, mut state) = custom_node(&ledger);
@@ -1354,14 +1435,42 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     }
 
     #[test]
-    fn vault_update_reports_the_confirmed_ledger_revision() {
+    fn vault_update_revision_fields_agree_with_confirmed_transaction() {
         let record = UpdateRecord {
             revision: Some(7),
             ..Default::default()
         };
-        let reply = json!({"revision": 9});
-        assert_ne!(json!(record.ledger_revision().unwrap()), reply["revision"]);
-        assert_eq!(record.ledger_revision().unwrap(), 8);
+        let done = record
+            .with_ledger_revision(json!({"revision": 9, "status": "confirmed"}))
+            .unwrap();
+        assert_eq!(done["revision"], 8);
+        assert_eq!(done["ledgerRevision"], 8);
+    }
+
+    #[test]
+    fn native_update_refuses_confirmation_for_another_approval() {
+        let message = "Approve the cap of 1 USDC";
+        let hash = |text: &str| hex32::encode(&Sha256::digest(text.as_bytes()).into());
+        let pending = Pending {
+            body: json!({"policyId": "policy-1", "payload": message, "sourceApproval": []}),
+            action: UPDATE_PARAMS.into(),
+            hash: None,
+            signature: None,
+        };
+        let mut reply = json!({"policyId": "policy-1", "action": UPDATE_PARAMS, "status": "confirmed",
+            "update": {"approval": hash("Approve the cap of 5 USDC")}});
+        assert!(
+            pending
+                .check_confirmation("policy-1", &reply, true)
+                .is_err()
+        );
+        reply["update"]["approval"] = json!(hash(message));
+        assert_eq!(
+            pending
+                .check_confirmation("policy-1", &reply, true)
+                .unwrap(),
+            Some(hash(message))
+        );
     }
 
     #[test]
@@ -1412,9 +1521,11 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         assert!(export.host.rules.iter().any(|name| name == "call_limit"));
         assert_eq!(export.native.rules, ["operations", "payment_limit"]);
         let native_source = export.native.source.unwrap();
+        assert!(!native_source.contains("swap"));
+        assert!(!native_source.to_ascii_lowercase().contains("call_limit"));
         assert_eq!(
-            native_source,
-            crate::custom_build::onchain_part(code).unwrap()
+            crate::custom_plan::plan(&native_source).unwrap().unwrap(),
+            crate::custom_plan::plan(code).unwrap().unwrap()
         );
     }
 

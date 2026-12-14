@@ -496,7 +496,7 @@ export function vaultStepHolds(facts, action, installation, expected) {
  * installation's, which the owner reads, unless the step is the update that writes them. A Simple vault takes no
  * rules, and the vault is of the reviewed `kind` when the host states one. A creation needs no state and is not checked. An unreadable node throws: nothing is signed then.
  */
-export async function vaultStepRefusal(network, facts, installation, send, kind, codeHash) {
+export async function vaultStepRefusal(network, facts, installation, send, kind, codeHash, review) {
     if (facts.step.kind === 'create_wallet')
         return null;
     const state = await account(network, facts.wallet, send);
@@ -539,8 +539,14 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
     }
     if (step.kind === 'pause' && paused)
         return 'This wallet is paused already.';
-    if (step.kind === 'resume' && !paused)
-        return 'This wallet is not paused.';
+    if (step.kind === 'resume') {
+        if (!paused)
+            return 'This wallet is not paused.';
+        if (state.data[2] === KIND_BYTES.custom) {
+            const { customResumeRefusal } = await import('./custom.js');
+            return customResumeRefusal(network, facts, state.data, review, send);
+        }
+    }
     return null;
 }
 async function checkCloseRefusal(network, facts, step, data, codeHash, send) {

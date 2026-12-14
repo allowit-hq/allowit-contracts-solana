@@ -448,6 +448,40 @@ function reviewedValues(expected) {
         return null;
     }
 }
+function checkStateNamesVault(data, wallet, creation) {
+    return data.length >= CHECK_STATE_HEAD && data[0] === CHECK_STATE_LAYOUT
+        && base58(data.subarray(1, 33)) === wallet && equal(data.subarray(33, 41), creation);
+}
+/** Check the executable and the installed values of a paused Custom vault before enabling spending. */
+export async function customResumeRefusal(network, facts, state, expected, send) {
+    if (state.length < 240)
+        return 'The Custom wallet state is unreadable.';
+    if (expected?.sourceHash !== hex(state.subarray(176, 208)))
+        return 'This wallet runs another policy than the one that was reviewed.';
+    const program = base58(state.subarray(208, 240)), shared = isRulesProgram(program);
+    if (shared ? !rulesServe(program, facts.program) : checkProgramOf(facts.owner, state.subarray(136, 168)) !== program) {
+        return 'This wallet pins another check program than the one that was reviewed.';
+    }
+    const executable = await checkProgramDigest(network, program, send);
+    if (executable === 'absent' || executable === 'unreadable')
+        return 'The check program of this wallet is not on the network.';
+    if (executable === 'mutable')
+        return 'The code of the check program can still change: it has an upgrade authority.';
+    if (executable.digest !== expected?.codeHash)
+        return 'The check program on the network is not the code that was reviewed.';
+    const reviewed = reviewedValues(expected);
+    const held = await wholeAccount(network, checkStateOf(facts.wallet, program), send);
+    if (!held || held.owner !== program || !checkStateNamesVault(held.data, facts.wallet, state.subarray(168, 176))) {
+        return 'The wallet has no installed values for this creation.';
+    }
+    const { data } = held;
+    const end = CHECK_STATE_HEAD + (data[41] | data[42] << 8);
+    if (!reviewed || shared !== (expected?.plan != null) || end + 2 > data.length
+        || end + 2 + (data[end] | data[end + 1] << 8) > data.length || !equal(data.subarray(CHECK_STATE_HEAD, end), reviewed)) {
+        return 'The installed values are not the values that were reviewed.';
+    }
+    return null;
+}
 /** Whether a write of the values writes exactly `stored`: the bytes themselves, or the commit of their id. */
 const writes = (write, stored) => 'values' in write
     ? stored.length <= DIRECT_VALUES && equal(write.values, stored)
@@ -592,9 +626,8 @@ export async function customStepRefusal(network, facts, installation, expected, 
         // vault's address, the slot). The check state of a vault at this address that its owner
         // closed names another slot: it is not this wallet's, and the check program refuses it.
         const values = await wholeAccount(network, checkStateOf(facts.wallet, facts.checkProgram), send);
-        const written = !!values && values.owner === facts.checkProgram && values.data.length >= CHECK_STATE_HEAD
-            && values.data[0] === CHECK_STATE_LAYOUT && base58(values.data.subarray(1, 33)) === facts.wallet
-            && equal(values.data.subarray(33, 41), state.data.subarray(168, 176));
+        const written = !!values && values.owner === facts.checkProgram
+            && checkStateNamesVault(values.data, facts.wallet, state.data.subarray(168, 176));
         // An update needs them as a part under `stage_params` does: before the creation's own write there is nothing to update.
         if (step.kind !== 'update_params' && action === 'create_wallet' && written)
             return 'This wallet has its values already: they change only by an update.';
