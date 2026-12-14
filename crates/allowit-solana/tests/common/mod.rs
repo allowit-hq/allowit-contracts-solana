@@ -453,6 +453,7 @@ pub struct Fixture {
 /// A Devnet USDC wallet that its owner set up with `allowance` and that holds `balance`.
 pub fn fixture(allowance: u64, balance: u64) -> Fixture {
     let mut svm = LiteSVM::new();
+    lighthouse::install(&mut svm);
     let (owner, agent, server) = (signer(1), signer(2), signer(3));
     for s in [&owner, &server] {
         svm.airdrop(&address(s), 10_000_000_000).unwrap();

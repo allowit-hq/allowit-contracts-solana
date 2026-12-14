@@ -4974,3 +4974,141 @@ fn a_simple_vault_updates_its_version_and_keeps_policy_values_on_the_server() {
     assert!(state.params.is_empty());
     assert_eq!(f.balance(&f.vault.token_account()), 3 * TOKEN);
 }
+
+#[test]
+fn legacy_custom_vault_closes_without_calling_check_program() {
+    CHECK.set("authored_policy.so");
+    let f = custom_fixture(3 * TOKEN);
+    let check = f.vault.check_state();
+    let created = f.state().created_slot;
+    let (before, vault_rent) = {
+        let mut bank = f.chain.0.lock().unwrap();
+        let mut account = bank.svm.get_account(&check).unwrap();
+        account.data[0] = 2;
+        bank.svm.set_account(check, account).unwrap();
+        bank.svm.warp_to_slot(created + 1);
+        let rent = bank.svm.get_balance(&f.vault.state()).unwrap()
+            + bank.svm.get_balance(&f.vault.token_account()).unwrap();
+        (bank.svm.get_balance(&f.vault.owner).unwrap(), rent)
+    };
+    let close = f.runtime.prepare_close(&f.installed(), 5_000, NOW).unwrap();
+    let info = close.info().unwrap();
+    let message: Message =
+        wincode::deserialize(&STANDARD.decode(info.signing_payload).unwrap()).unwrap();
+    assert!(!message.account_keys.contains(&f.vault.check_program()));
+    assert_eq!(owner_step(&f, &close), Status::Confirmed);
+    assert_eq!(f.balance(&f.vault.owner_token_account()), 3 * TOKEN);
+    let bank = f.chain.0.lock().unwrap();
+    assert!(bank.svm.get_account(&f.vault.state()).is_none());
+    assert!(bank.svm.get_account(&f.vault.token_account()).is_none());
+    let owner_accounts = 1 + allowit_solana::networks::test_vault_states(DEVNET).len();
+    let opened = owner_accounts as u64 * bank.svm.minimum_balance_for_rent_exemption(165);
+    assert_eq!(
+        bank.svm.get_balance(&f.vault.owner).unwrap() + opened + 5_000,
+        before + vault_rent
+    );
+}
+
+#[test]
+fn custom_close_recovers_staging_created_after_preparation() {
+    CHECK.set("authored_policy.so");
+    VALUES.set(false);
+    let f = custom_fixture(3 * TOKEN);
+    let staging = f.vault.check_staging();
+    assert!(f.chain.account(&staging).unwrap().is_none());
+    assert!(f.chain.account(&f.vault.check_state()).unwrap().is_none());
+    let created = f.state().created_slot;
+    f.chain.0.lock().unwrap().svm.warp_to_slot(created + 1);
+    let close = f.runtime.prepare_close(&f.installed(), 5_000, NOW).unwrap();
+    {
+        let mut bank = f.chain.0.lock().unwrap();
+        let mut data = vec![0; vault::CHECK_STAGING_HEAD + 200];
+        data[..8].copy_from_slice(&created.to_le_bytes());
+        data[8..40].fill(8);
+        data[40..42].copy_from_slice(&200u16.to_le_bytes());
+        data[42..44].copy_from_slice(&64u16.to_le_bytes());
+        data[44..108].fill(9);
+        let lamports = bank.svm.minimum_balance_for_rent_exemption(data.len());
+        bank.svm
+            .set_account(
+                staging,
+                Account {
+                    lamports,
+                    data,
+                    owner: f.vault.check_program(),
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(owner_step(&f, &close), Status::Confirmed);
+    assert!(f.chain.account(&staging).unwrap().is_none());
+}
+
+#[test]
+fn custom_update_rejects_stale_installed_values() {
+    use allowit_core::{policy::PolicyValue, vendor::runtime::ParamsUpdate};
+    use allowit_solana::vault_client::check_custom_update;
+    CHECK.set("authored_policy.so");
+    let f = custom_fixture(3 * TOKEN);
+    let mut reviewed = f.config.clone();
+    reviewed.params.insert(
+        "note".into(),
+        PolicyValue(AllowitValue::Str("before".into())),
+    );
+    hold_values(&f.chain, &f.vault, &reviewed);
+    let update = ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: None,
+        changes: BTreeMap::from([(
+            "note".into(),
+            PolicyValue(AllowitValue::Str("after".into())),
+        )]),
+    };
+    let installed = Installation {
+        config: serde_json::value::to_raw_value(&reviewed).unwrap(),
+        ..f.installed()
+    };
+    let step = f
+        .runtime
+        .prepare_params_update(&installed, &update, 5_000, NOW)
+        .unwrap();
+    let message = STANDARD
+        .decode(step.info().unwrap().signing_payload)
+        .unwrap();
+    let updated = allowit_solana::config::with_params_of(&reviewed, &update).unwrap();
+    let mut ledger = reviewed.clone();
+    ledger.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+    );
+    hold_values(&f.chain, &f.vault, &ledger);
+    let error = check_custom_update(&f.runtime, &reviewed, &updated, &message).unwrap_err();
+    assert!(error.message.contains("installed values changed"));
+}
+
+#[test]
+fn verify_reads_custom_values_and_counters_from_ledger() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_solana::owner_client::params::verify_on;
+    let f = custom_fixture(10 * TOKEN);
+    let i = f.installed();
+    for nonce in [1, 2] {
+        let (_, signed) = f.signed(&i, nonce, TOKEN);
+        f.runtime.broadcast(&signed, NOW).unwrap();
+        assert_eq!(f.runtime.status(&signed).unwrap(), Status::Confirmed);
+    }
+    let mut ledger = f.config.clone();
+    ledger.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+    );
+    hold_values(&f.chain, &f.vault, &ledger);
+    let verification = verify_on(&f.runtime, &f.config, &serde_json::Value::Null).unwrap();
+    assert!(!verification.matches);
+    assert_eq!(verification.state.params, ledger.params);
+    assert_eq!(verification.state.counters_from, "ledger");
+    let counters = verification.state.counters.unwrap();
+    assert_eq!((counters.calls, counters.nonce), (2, 2));
+}

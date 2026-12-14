@@ -262,7 +262,8 @@ impl Step<'_> {
                     )?;
                     let amount = steps.iter().find_map(|step| match step {
                         OwnerStep::Approve { allowance, .. }
-                        | OwnerStep::Pause { allowance, .. } => Some(*allowance),
+                        | OwnerStep::Pause { allowance, .. }
+                        | OwnerStep::Resume { allowance, .. } => Some(*allowance),
                         OwnerStep::Recover { amount, .. } => Some(*amount),
                         _ => None,
                     });

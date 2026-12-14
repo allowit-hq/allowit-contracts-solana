@@ -489,10 +489,9 @@ export function vaultStepHolds(facts, action, installation, expected) {
     // A share recovery holds for the tokenized vault that the request names: its share mint is the step's.
     if (step.kind === 'recover_shares')
         return typeof expected?.vault === 'string' && shareMint(expected.vault) === step.shareMint;
-    if (step.kind === 'withdraw' && action === 'return')
-        return step.to === facts.ownerTokenAccount;
     if (step.kind === 'withdraw')
-        return (!stated(expected?.recipient) || expected?.recipient === step.to)
+        return (action === 'return' ? step.to === facts.ownerTokenAccount
+            : !stated(expected?.recipient) || expected?.recipient === step.to)
             && (!stated(expected?.amount) || statedUnits(expected?.amount) === step.amount);
     return true;
 }

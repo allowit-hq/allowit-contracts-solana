@@ -10,6 +10,8 @@
 //! - The owner alone stops (`Revoke`), recovers (a transfer of its own), refills (a new approval) and
 //!   closes (`CloseAccount`, whose deposit returns to the owner). SPL Token closes no multisig, so its
 //!   deposit stays, and a later wallet of the same agent and server reuses it.
+//! - Pause and Resume replace the delegate without changing its remaining allowance. Lighthouse
+//!   checks the old delegate and allowance in the same transaction as the replacement.
 //!
 //! The module builds exactly these transactions, as [`Prepared`] values: each is sized and checked
 //! when it is built, and the caller signs and sends it. The encodings follow the SPL Token, System,
@@ -112,6 +114,8 @@ pub enum OwnerStep {
     Approve { allowance: u64, decimals: u8 },
     /// Park the unused allowance at the non-signing address of this installation.
     Pause { allowance: u64, decimals: u8 },
+    /// Restore the allowance from the non-signing address to the wallet's multisig.
+    Resume { allowance: u64, decimals: u8 },
     /// Revoke the delegate: no payment can follow.
     Stop,
     /// Move `amount` to the owner's token account `to`.
@@ -487,7 +491,7 @@ impl Wallet {
         }
         let mut ixs = Vec::with_capacity(steps.len());
         for step in steps {
-            ixs.push(match *step {
+            let ix = match *step {
                 OwnerStep::Approve {
                     allowance,
                     decimals,
@@ -495,16 +499,24 @@ impl Wallet {
                 OwnerStep::Pause {
                     allowance,
                     decimals,
-                } => token_ix(
-                    13,
-                    vec![
-                        w(self.token_account()),
-                        r(self.mint),
-                        r(self.paused_delegate()),
-                        rs(self.owner),
-                    ],
-                    &amount_and_decimals(allowance, decimals),
-                ),
+                }
+                | OwnerStep::Resume {
+                    allowance,
+                    decimals,
+                } => {
+                    let token = self.token_account();
+                    let (from, to) = if matches!(step, OwnerStep::Pause { .. }) {
+                        (self.delegate(), self.paused_delegate())
+                    } else {
+                        (self.paused_delegate(), self.delegate())
+                    };
+                    ixs.extend(allowance_guards(token, from, allowance));
+                    token_ix(
+                        13,
+                        vec![w(token), r(self.mint), r(to), rs(self.owner)],
+                        &amount_and_decimals(allowance, decimals),
+                    )
+                }
                 OwnerStep::Stop => token_ix(5, vec![w(self.token_account()), rs(self.owner)], &[]),
                 OwnerStep::Recover {
                     to,
@@ -533,7 +545,8 @@ impl Wallet {
                     vec![w(self.token_account()), w(self.owner), rs(self.owner)],
                     &[],
                 ),
-            });
+            };
+            ixs.push(ix);
         }
         Ok(ixs)
     }
@@ -688,6 +701,19 @@ pub(crate) fn seller_owner_guard(token_account: &Address, owner: &Address) -> In
     data.extend_from_slice(owner.as_ref());
     data.push(0);
     Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(*token_account)])
+}
+
+/// Test the delegate and the exact remaining allowance in the bank that executes the approval.
+/// Lighthouse AssertTokenAccount uses silent logging, Borsh Some for Delegate, and Equal.
+fn allowance_guards(token: Address, delegate: Address, allowance: u64) -> [Instruction; 2] {
+    let mut expected_delegate = vec![9, 0, 3, 1];
+    expected_delegate.extend_from_slice(delegate.as_ref());
+    expected_delegate.push(0);
+    let mut expected_allowance = vec![9, 0, 6];
+    expected_allowance.extend_from_slice(&allowance.to_le_bytes());
+    expected_allowance.push(0);
+    [expected_delegate, expected_allowance]
+        .map(|data| Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(token)]))
 }
 
 pub(crate) fn seller_expiry_guard(expires_at: u64) -> Result<Instruction> {

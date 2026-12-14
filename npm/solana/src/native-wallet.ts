@@ -40,6 +40,7 @@ export function openOwnerTokenAccount(owner: string, mint: string): Instruction 
 }
 /** SPL Memo, the version that x402 facilitators accept. */
 export const MEMO_PROGRAM = 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr';
+const LIGHTHOUSE_PROGRAM = 'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95';
 /** The size of an SPL Token account and of an SPL Token multisig. */
 export const TOKEN_ACCOUNT_LEN = 165;
 export const MULTISIG_LEN = 355;
@@ -205,7 +206,7 @@ export type OwnerStepFact =
   /** Approve `allowance` to the wallet's delegate: the refill, which replaces the earlier allowance. */
   | {kind: 'approve'; allowance: bigint; decimals: number}
   /** Park the remaining allowance with the owner while the multisig is paused. */
-  | {kind: 'pause'; allowance: bigint; decimals: number}
+  | {kind: 'pause' | 'resume'; allowance: bigint; decimals: number}
   /** Revoke the delegate: no payment can follow. */
   | {kind: 'stop'}
   | {kind: 'open_owner_token_account'}
@@ -229,10 +230,20 @@ export function ownerStepsMessage(roles: Roles, steps: readonly OwnerStepFact[],
     if (value < 0n || value > MAX_ALLOWANCE || !Number.isInteger(decimals) || decimals < 0 || decimals > 255) throw new Error('The amount is out of range.');
     return concat(u64(value), [decimals]);
   };
-  const ixs = steps.map((step): Instruction => {
+  const ixs = steps.flatMap((step): Instruction | Instruction[] => {
     switch (step.kind) {
       case 'approve': return token(13, [w(own.tokenAccount), r(roles.mint), r(own.delegate), rs(roles.owner)], checked(step.allowance, step.decimals));
-      case 'pause': return token(13, [w(own.tokenAccount), r(roles.mint), r(pausedDelegateOf(roles)), rs(roles.owner)], checked(step.allowance, step.decimals));
+      case 'pause': case 'resume': {
+        const paused = pausedDelegateOf(roles);
+        const [from, to] = step.kind === 'pause' ? [own.delegate, paused] : [paused, own.delegate];
+        const value = checked(step.allowance, step.decimals);
+        // AssertTokenAccount compares the delegate and allowance before the approval that replaces them.
+        return [
+          {program: LIGHTHOUSE_PROGRAM, accounts: [r(own.tokenAccount)], data: concat([9, 0, 3, 1], address(from)!, [0])},
+          {program: LIGHTHOUSE_PROGRAM, accounts: [r(own.tokenAccount)], data: concat([9, 0, 6], u64(step.allowance), [0])},
+          token(13, [w(own.tokenAccount), r(roles.mint), r(to), rs(roles.owner)], value),
+        ];
+      }
       case 'stop': return token(5, [w(own.tokenAccount), rs(roles.owner)]);
       case 'open_owner_token_account': return openOwnerTokenAccount(roles.owner, roles.mint);
       case 'recover':
@@ -279,11 +290,16 @@ export function ownerStepsOf(messageBytesIn: Uint8Array, parsed: Message, networ
     if (!mint) return null;
     const roles = {owner, mint, agent, server};
     const paused = pausedDelegateOf(roles);
-    const steps = body.map((ix, index): OwnerStepFact | null => {
+    const guarded = body.length === 3 && body[0].program === LIGHTHOUSE_PROGRAM && body[1].program === LIGHTHOUSE_PROGRAM
+      && body[2].program === TOKEN_PROGRAM && body[2].data[0] === 13;
+    const steps = (guarded ? body.slice(2) : body).map((ix, index): OwnerStepFact | null => {
       const [kind, length] = [ix.data[0], ix.data.length];
       if (ix.program === ASSOCIATED_TOKEN_PROGRAM && index === 0 && body[index + 1]?.data[0] === 12) return {kind: 'open_owner_token_account'};
       if (ix.program !== TOKEN_PROGRAM) return null;
-      if (kind === 13 && length === 10) return {kind: ix.accounts[2]?.address === paused ? 'pause' : 'approve', allowance: readU64(ix.data, 1), decimals: ix.data[9]};
+      if (kind === 13 && length === 10) {
+        const approval = ix.accounts[2]?.address === paused ? 'pause' : guarded ? 'resume' : 'approve';
+        return {kind: approval, allowance: readU64(ix.data, 1), decimals: ix.data[9]};
+      }
       if (kind === 5 && length === 1) return {kind: 'stop'};
       if (kind === 12 && length === 10 && ix.accounts.length === 4) return {kind: 'recover', to: ix.accounts[2].address, amount: readU64(ix.data, 1), decimals: ix.data[9]};
       if (kind === 9 && length === 1) return {kind: 'close'};
@@ -479,8 +495,8 @@ export function stepsAre(facts: OwnerStepsFacts, action: string): boolean {
   const toOwner = (step: OwnerStepFact | undefined) =>
     step?.kind === 'recover' && step.to === associatedTokenAccount(facts.owner, facts.mint);
   switch (action) {
-    case 'fund': case 'resume': return facts.steps.length === 1 && first.kind === 'approve';
-    case 'pause': return facts.steps.length === 1 && (first.kind === 'pause' || first.kind === 'stop');
+    case 'fund': return facts.steps.length === 1 && first.kind === 'approve';
+    case 'pause': case 'resume': return facts.steps.length === 1 && first.kind === action;
     case 'return': return facts.steps.length === 1 && toOwner(first)
       || facts.steps.length === 2 && first.kind === 'open_owner_token_account' && toOwner(second);
     case 'withdraw': return facts.steps.length === 1 && first.kind === 'recover'
@@ -492,23 +508,22 @@ export function stepsAre(facts: OwnerStepsFacts, action: string): boolean {
   }
 }
 
-/** Check the live allowance on the owner's endpoint just before a pause or resume signature. */
+/** Check the allowance on the owner's endpoint just before a pause or resume signature. */
 export async function checkPauseAllowance(network: string, facts: OwnerStepsFacts, action: string, send?: Send): Promise<void> {
   const step = facts.steps[0];
-  if (step.kind !== 'pause' && action !== 'resume') return;
-  if (step.kind !== 'pause' && step.kind !== 'approve') throw new Error('This step does not preserve the allowance.');
+  if (action !== 'pause' && action !== 'resume') return;
+  if (step.kind !== action) throw new Error('This step does not preserve the allowance.');
   const held = await account(network, facts.wallet, send);
-  const delegate = step.kind === 'pause' ? facts.delegate : pausedDelegateOf(facts);
+  const delegate = action === 'pause' ? facts.delegate : pausedDelegateOf(facts);
   if (!held || held.owner !== TOKEN_PROGRAM || !isTokenAccount(held.data, facts.mint, facts.owner)
     || !equal(held.data.subarray(72, 76), Uint8Array.of(1, 0, 0, 0))
     || base58(held.data.subarray(76, 108)) !== delegate || readU64(held.data, 121) !== step.allowance) {
     throw new Error("The wallet's saved allowance changed. Prepare this step again.");
   }
-  if (action === 'resume') {
-    const multisig = await account(network, facts.delegate, send);
-    if (!multisig || multisig.owner !== TOKEN_PROGRAM || !isDelegate(multisig.data, facts.agent, facts.server)) {
-      throw new Error("The wallet's multisig differs from its installed roles.");
-    }
+  if (action === 'pause') return;
+  const multisig = await account(network, facts.delegate, send);
+  if (!multisig || multisig.owner !== TOKEN_PROGRAM || !isDelegate(multisig.data, facts.agent, facts.server)) {
+    throw new Error("The wallet's multisig differs from its installed roles.");
   }
 }
 export async function walletOnChain(network: string, wallet: string, send?: Send): Promise<HeldWallet> {

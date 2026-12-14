@@ -267,6 +267,14 @@ fn identity(wallet: &Wallet, request: &Request) -> [u8; 32] {
                         hash.update([*decimals]);
                     }
                     OwnerStep::OpenOwnerTokenAccount => hash.update([5]),
+                    OwnerStep::Resume {
+                        allowance,
+                        decimals,
+                    } => {
+                        hash.update([6]);
+                        hash.update(allowance.to_le_bytes());
+                        hash.update([*decimals]);
+                    }
                 }
             }
         }

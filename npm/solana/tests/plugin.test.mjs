@@ -364,13 +364,16 @@ test('an owner step is shown only when every instruction acts on the wallet that
   // Each step is shown under the action that the rail's runtime gives it, and under no other: a return of tokens is
   // never signed as a refill. The runtime makes one step for an action, so several steps in one are no action here.
   const actions = ['pause', 'withdraw', 'close'];
-  const [stop, recover, close] = v.ownerSteps.slice(0, 3).map((step, i) => shown(step.message, installation, actions[i]));
+  const pauseMessage = ownerStepsMessage(roles, [{kind: 'pause', allowance: 3_000_000n, decimals: 6}], 'allowit:owner:pause', v.blockhash);
+  const pause = shown(base64(messageBytes(pauseMessage)), installation, 'pause');
+  assert.equal(shown(v.ownerSteps[0].message, installation, 'pause'), invalid);
+  const [recover, close] = v.ownerSteps.slice(1, 3).map((step, i) => shown(step.message, installation, actions[i + 1]));
   for (const step of v.ownerSteps.slice(0, 3)) assert.equal(shown(step.message), invalid);
   assert.equal(shown((await forgedRefill()), installation, 'withdraw'), invalid);
   assert.equal(shown((await forgedRefill()), installation, 'refill'), invalid);
   for (const action of ['fund', ...actions]) assert.equal(shown(v.ownerSteps[3].message, installation, action), invalid);
-  for (const text of [stop, recover, close]) assert.ok(text.includes(v.tokenAccount) && text.includes(v.agent), text);
-  assert.match(stop, /Stop the wallet/);
+  for (const text of [pause, recover, close]) assert.ok(text.includes(v.tokenAccount) && text.includes(v.agent), text);
+  assert.match(pause, /remaining allowance of 3 USDC/);
   assert.match(recover, new RegExp(`Move 2\.5 USDC from the wallet ${v.tokenAccount} to the token account ${v.recipient}\.`));
   assert.doesNotMatch(recover, /your token account/);
   assert.match(close, /Close the empty wallet/);

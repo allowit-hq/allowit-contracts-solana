@@ -2359,7 +2359,7 @@ impl Runtime {
                 self.check_native_delegate(wallet)?;
                 (
                     "resume",
-                    OwnerStep::Approve {
+                    OwnerStep::Resume {
                         allowance,
                         decimals,
                     },

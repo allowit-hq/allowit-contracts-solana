@@ -23,6 +23,17 @@ declare_process_instruction!(Assertion, 2_000, |invoke_context| {
             let account = instruction.try_borrow_instruction_account(0)?;
             account.get_owner() == &TOKEN_PROGRAM && account.get_data().get(32..64) == Some(owner)
         }
+        [9, 0, 3, 1, delegate @ .., 0] if delegate.len() == 32 => {
+            let account = instruction.try_borrow_instruction_account(0)?;
+            account.get_owner() == &TOKEN_PROGRAM
+                && account.get_data().get(72..76) == Some(&[1, 0, 0, 0])
+                && account.get_data().get(76..108) == Some(delegate)
+        }
+        [9, 0, 6, allowance @ .., 0] if allowance.len() == 8 => {
+            let account = instruction.try_borrow_instruction_account(0)?;
+            account.get_owner() == &TOKEN_PROGRAM
+                && account.get_data().get(121..129) == Some(allowance)
+        }
         [15, 0, 4, time @ .., 3] if time.len() == 8 => {
             let expires_at = i64::from_le_bytes(time.try_into().unwrap());
             invoke_context

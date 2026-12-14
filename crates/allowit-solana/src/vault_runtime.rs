@@ -301,17 +301,22 @@ impl Runtime {
             return Ok(());
         }
         let vault = config.vault()?.expect("a vault document");
-        let earlier = self
-            .chain
-            .account(&vault.check_state())?
-            .filter(|account| account.owner == vault.check_program())
-            .is_some_and(|account| account.data.first() != Some(&vault::CHECK_STATE_LAYOUT));
-        if earlier {
+        if self.legacy_check_state(&vault)? {
             return Err(Error::config(
                 "A wallet of an earlier build was at this address, and its check program is not served. Create the wallet from a new policy instance",
             ));
         }
         Ok(())
+    }
+
+    fn legacy_check_state(&self, vault: &vault::Vault) -> Result<bool> {
+        Ok(self
+            .chain
+            .account(&vault.check_state())?
+            .is_some_and(|account| {
+                account.owner == vault.check_program()
+                    && account.data.first() != Some(&vault::CHECK_STATE_LAYOUT)
+            }))
     }
 
     fn check_state_unread() -> Error {
@@ -1106,43 +1111,22 @@ impl Runtime {
             .checked_add(1)
             .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
         if close {
-            let mut ixs = vault.close_step(
+            let close_check = vault.rules.is_some()
+                || (config.kind() == WalletKind::Custom
+                    && !self.legacy_check_state(&vault)?
+                    && self
+                        .chain
+                        .program(&vault.check_program())?
+                        .is_some_and(|program| {
+                            program.immutable && program.digest == config.module_digest
+                        }));
+            let ixs = vault.close_step_with_check(
                 next,
                 held.state.created_slot,
                 held.state.paused,
                 &known_vaults(self.network),
+                close_check,
             )?;
-            if config.kind() == WalletKind::Custom
-                && vault.rules.is_none()
-                && self
-                    .chain
-                    .program(&vault.check_program())?
-                    .is_some_and(|program| {
-                        program.immutable && program.digest == config.module_digest
-                    })
-                && (self
-                    .chain
-                    .account(&vault.check_state())?
-                    .is_some_and(|a| a.owner == vault.check_program())
-                    || self
-                        .chain
-                        .account(&vault.check_staging())?
-                        .is_some_and(|a| a.owner == vault.check_program()))
-            {
-                self.check_state_served(config)?;
-                let last = ixs.len() - 1;
-                if !held.state.paused {
-                    let closing = next
-                        .checked_add(1)
-                        .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
-                    ixs[last] = vault.close(closing);
-                    ixs.insert(last, vault.set_pause(true, next));
-                }
-                ixs.insert(
-                    ixs.len() - 1,
-                    vault.close_check_values(held.state.created_slot),
-                );
-            }
             return Ok(("close", ixs, None));
         }
         match action {
@@ -1473,9 +1457,14 @@ impl Runtime {
         // creation that its write names: an update never pairs the version of a vault that its
         // owner closed with the creation of the vault that is there now.
         let created = held.created_slot;
-        if self.check_state_of(config, created)?.is_none() {
+        let Some((values, _)) = self.check_state_of(config, created)? else {
             return Err(Error::usage(
                 "The wallet's creation is not complete: the owner has not written its values to the ledger yet",
+            ));
+        };
+        if values != config.check_values()? {
+            return Err(Error::usage(
+                "The wallet's installed values changed. Read the current installation and prepare the update again.",
             ));
         }
         let mut ixs = self.check_values_write_of(updated, &vault, created)?;

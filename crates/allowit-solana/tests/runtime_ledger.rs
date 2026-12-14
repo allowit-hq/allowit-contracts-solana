@@ -790,6 +790,62 @@ fn a_transaction_is_looked_up_by_its_signed_packet() {
 }
 
 #[test]
+fn native_pause_preserves_only_unspent_allowance() {
+    let f = fixture(3 * TOKEN, 5 * TOKEN);
+    let installed = f.installed();
+    let prepare = |paused, now| {
+        f.runtime
+            .prepare_owner(&installed, OwnerAction::SetPause { paused }, 5_000, now)
+            .unwrap()
+    };
+    let run = |step: &allowit_core::vendor::runtime::OwnerPacket, now| {
+        let message = STANDARD
+            .decode(step.info().unwrap().signing_payload)
+            .unwrap();
+        let mut wire = vec![1u8];
+        wire.extend(f.owner.sign_bytes(&message).unwrap());
+        wire.extend(message);
+        let signed = f
+            .runtime
+            .read_owner_signed(step, STANDARD.encode(wire).as_bytes())
+            .unwrap();
+        f.runtime
+            .broadcast_owner(&signed, Some(&installed), now)
+            .unwrap();
+        f.runtime
+            .observe_owner(&signed)
+            .unwrap()
+            .unwrap()
+            .info()
+            .unwrap()
+            .status
+    };
+    let stale = prepare(true, NOW);
+    // Model a payment that settled after the owner read the allowance.
+    {
+        let mut bank = f.chain.0.lock().unwrap();
+        let at = f.wallet.token_account();
+        let mut held = bank.svm.get_account(&at).unwrap();
+        held.data[64..72].copy_from_slice(&(4 * TOKEN).to_le_bytes());
+        held.data[121..129].copy_from_slice(&(2 * TOKEN).to_le_bytes());
+        bank.svm.set_account(at, held).unwrap();
+    }
+    assert_eq!(run(&stale, NOW), Status::Failed);
+    assert_eq!(
+        owner::remaining(f.chain.as_ref(), &f.wallet).unwrap(),
+        2 * TOKEN
+    );
+    assert_eq!(run(&prepare(true, NOW + 1), NOW + 1), Status::Confirmed);
+    let stale_resume = prepare(false, NOW + 2);
+    assert_eq!(run(&prepare(false, NOW + 3), NOW + 3), Status::Confirmed);
+    assert_eq!(run(&stale_resume, NOW + 4), Status::Failed);
+    assert_eq!(
+        owner::remaining(f.chain.as_ref(), &f.wallet).unwrap(),
+        2 * TOKEN
+    );
+}
+
+#[test]
 fn native_owner_steps_save_the_remaining_allowance_and_return_to_the_owners_ata() {
     use allowit_core::vendor::owner::{WalletStep, WalletStepAction::*};
     use allowit_solana::owner_client::steps::wallet_step_on;

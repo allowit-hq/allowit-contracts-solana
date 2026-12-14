@@ -922,6 +922,17 @@ impl Vault {
         paused: bool,
         known: &[Address],
     ) -> Result<Vec<Instruction>> {
+        self.close_step_with_check(version, created, paused, known, self.rules.is_some())
+    }
+
+    pub(crate) fn close_step_with_check(
+        &self,
+        version: u32,
+        created: u64,
+        paused: bool,
+        known: &[Address],
+        close_check: bool,
+    ) -> Result<Vec<Instruction>> {
         let mut ixs = Vec::new();
         if runs_vault_ops(&self.program) {
             for state in known {
@@ -933,7 +944,7 @@ impl Vault {
         }
         ixs.push(self.open_owner_token_account());
         let mut version = version;
-        if self.rules.is_some() {
+        if close_check {
             if !paused {
                 ixs.push(self.set_pause(true, version));
                 version = version
@@ -1220,6 +1231,26 @@ pub fn check_values(params: &BTreeMap<String, PolicyValue>) -> Result<Vec<u8>> {
         put_check_value(&mut out, key, &value.0, 0)?;
     }
     Ok(out)
+}
+
+/// Read the canonical values written to a Custom wallet's check state.
+pub(crate) fn read_check_values(bytes: &[u8]) -> Result<BTreeMap<String, PolicyValue>> {
+    fn read(mut rest: &[u8]) -> Option<BTreeMap<String, PolicyValue>> {
+        let count = u16::from_le_bytes(take(&mut rest, 2)?.try_into().ok()?);
+        let mut values = BTreeMap::new();
+        for _ in 0..count {
+            let len = usize::from(take(&mut rest, 1)?[0]);
+            let key = std::str::from_utf8(take(&mut rest, len)?).ok()?;
+            let value = get_check_value(&mut rest, 0)?;
+            if values.insert(key.to_owned(), PolicyValue(value)).is_some() {
+                return None;
+            }
+        }
+        rest.is_empty().then_some(values)
+    }
+    read(bytes)
+        .filter(|values| check_values(values).is_ok_and(|canonical| canonical == bytes))
+        .ok_or_else(|| Error::config("The wallet's check values are unreadable"))
 }
 
 fn put_check_value(out: &mut Vec<u8>, key: &str, value: &AllowitValue, depth: u8) -> Result<()> {

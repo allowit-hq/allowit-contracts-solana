@@ -42,6 +42,7 @@ export function describe(facts, network) {
             switch (step.kind) {
                 case 'approve': return `Let the wallet's agent and the server spend up to ${amount(step.allowance, step.decimals)} from the wallet ${facts.wallet}. This replaces the earlier allowance and moves no tokens.`;
                 case 'pause': return `Pause the wallet ${facts.wallet}. Keep the remaining allowance of ${amount(step.allowance, step.decimals)} with the owner for Resume.`;
+                case 'resume': return `Resume the wallet ${facts.wallet} with its saved allowance of ${amount(step.allowance, step.decimals)}.`;
                 case 'open_owner_token_account': return 'Open your associated token account if needed. You pay its account deposit.';
                 case 'stop': return `Stop the wallet ${facts.wallet}: the agent and the server can pay nothing until you approve an allowance again.`;
                 // The destination is the one that the request named; this page cannot tell whose account it is.

@@ -32,6 +32,8 @@ test('return can open the owner ATA and leaves the vault open', () => {
   const facts = vaultStepOf(messageBytes(msg), msg, v.network, ids.wallet, ids.mint);
   assert.deepEqual(facts.step, step);
   assert.equal(vaultStepHolds(facts, 'return', installation), true);
+  assert.equal(vaultStepHolds(facts, 'return', installation, {amount: '7'}), true);
+  assert.equal(vaultStepHolds(facts, 'return', installation, {amount: '10'}), false);
   assert.equal(vaultStepHolds(facts, 'close', installation), false);
   const other = vaultStepMessage(ids, {...step, to: v.recipient, opens: false}, stepTag(), v.blockhash);
   assert.equal(vaultStepHolds(vaultStepOf(messageBytes(other), other, v.network, ids.wallet), 'return', installation), false);

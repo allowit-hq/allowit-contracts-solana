@@ -907,6 +907,13 @@ pub fn values_blob(steps: &[Step], values: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The Custom values that follow a shared plan.
+pub(crate) fn stored_values(blob: &[u8]) -> Option<&[u8]> {
+    let len = usize::from(u16::from_le_bytes(blob.get(..2)?.try_into().ok()?));
+    (1..=MAX_PLAN_BYTES).contains(&len).then_some(())?;
+    blob.get(2 + len..)
+}
+
 /// The keys of the owner's params that `steps` read, which the values must hold: a step whose
 /// key the values lack stops every payment.
 pub fn missing_keys<'a>(steps: &'a [Step], keys: &[&str]) -> Vec<&'a str> {

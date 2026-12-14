@@ -110,7 +110,7 @@ export type OwnerStepFact =
 }
 /** Park the remaining allowance with the owner while the multisig is paused. */
  | {
-    kind: 'pause';
+    kind: 'pause' | 'resume';
     allowance: bigint;
     decimals: number;
 }
@@ -264,7 +264,7 @@ export declare function delegateIsTheirs(network: string, roles: Roles, send?: S
  */
 /** Whether `facts` are the owner steps of the action `action` of the request. */
 export declare function stepsAre(facts: OwnerStepsFacts, action: string): boolean;
-/** Check the live allowance on the owner's endpoint just before a pause or resume signature. */
+/** Check the allowance on the owner's endpoint just before a pause or resume signature. */
 export declare function checkPauseAllowance(network: string, facts: OwnerStepsFacts, action: string, send?: Send): Promise<void>;
 export declare function walletOnChain(network: string, wallet: string, send?: Send): Promise<HeldWallet>;
 /** Whether owner steps act on the wallet of `installation`, with its agent and server: their delegate is then its delegate. */

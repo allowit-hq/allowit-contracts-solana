@@ -100,6 +100,14 @@ fn vectors() -> Value {
         vec![recover],
         vec![OwnerStep::Close],
         vec![OwnerStep::Stop, recover, OwnerStep::Close],
+        vec![OwnerStep::Pause {
+            allowance: 2_500_000,
+            decimals: 6,
+        }],
+        vec![OwnerStep::Resume {
+            allowance: 2_500_000,
+            decimals: 6,
+        }],
     ]
     .iter()
     .map(|steps| {

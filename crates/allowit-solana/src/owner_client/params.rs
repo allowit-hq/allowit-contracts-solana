@@ -155,12 +155,15 @@ pub(crate) fn edit(cx: &Context<'_>, r: EditParams<'_>) -> Result<Value> {
 
 pub(crate) fn revise(cx: &Context<'_>, r: Revise<'_>) -> Result<Value> {
     let draft = json_document(r.draft)?;
-    if !(5..=3000).contains(&r.instruction.trim().len()) {
+    let body = revise_payload(&draft, r.instruction)?;
+    revise_with(cx, &draft, "/api/micro/revise", &body, None)
+}
+
+fn revise_payload(draft: &Value, instruction: &str) -> Result<Value> {
+    if !(5..=3000).contains(&instruction.trim().chars().count()) {
         return Err(Error::usage("Describe the change in 5 to 3000 characters"));
     }
-    let body =
-        json!({"id": text(&draft, "id")?, "revision": draft["revision"], "prompt": r.instruction});
-    revise_with(cx, &draft, "/api/micro/revise", &body, None)
+    Ok(json!({"id": text(draft, "id")?, "revision": draft["revision"], "prompt": instruction}))
 }
 
 fn policy_id(document: &Value, config: &WalletConfig) -> String {
@@ -173,16 +176,18 @@ fn policy_id(document: &Value, config: &WalletConfig) -> String {
 pub(crate) fn paired_export(network: &str, bytes: &[u8]) -> Result<PairedExport> {
     let network = crate::networks::network(network)?.id;
     let document = json_document(bytes)?;
-    let (id, kind, code, hash, params) = if let Ok(config) = installation_of(bytes) {
+    let (id, kind, code, hash, params, pinned_rules) = if let Ok(config) = installation_of(bytes) {
         if config.network != network {
             return Err(Error::config("The installation belongs to another network"));
         }
+        let pinned_rules = config.vault()?.map(|vault| vault.rules.is_some());
         (
             policy_id(&document, &config),
             config.kind(),
             config.policy_source,
             hex32::encode(&config.source_hash),
             config.params,
+            pinned_rules,
         )
     } else {
         let policy = document.get("policy").unwrap_or(&document);
@@ -193,6 +198,7 @@ pub(crate) fn paired_export(network: &str, bytes: &[u8]) -> Result<PairedExport>
             code.into(),
             hash,
             values(&portable(policy)["params"])?,
+            None,
         )
     };
     let calls = allowit_core::policy_source::source_calls(&code)
@@ -217,11 +223,34 @@ pub(crate) fn paired_export(network: &str, bytes: &[u8]) -> Result<PairedExport>
         params,
     );
     if let Some(part) = part {
-        let calls = allowit_core::policy_source::source_calls(&part).map_err(|error| {
-            Error::usage(format!("Cannot read the on-chain policy source: {error}"))
-        })?;
-        export.native.rules = calls.rules;
-        export.native.source = Some(part);
+        let plan = match pinned_rules {
+            Some(false) => None,
+            Some(true) => Some(crate::custom_plan::plan(&export.host.source)?.map_err(
+                |refusal| {
+                    Error::config(format!(
+                        "The installation names the shared rules program but has no plan: {}",
+                        refusal.0
+                    ))
+                },
+            )?),
+            None => crate::custom_plan::plan(&export.host.source)?.ok(),
+        };
+        if let Some(plan) = plan {
+            export.native.rules = plan
+                .into_iter()
+                .filter_map(|step| match step {
+                    crate::custom_plan::Step::Rule { rule, .. } => Some(rule.to_owned()),
+                    _ => None,
+                })
+                .collect();
+            export.native.source = None;
+        } else {
+            let calls = allowit_core::policy_source::source_calls(&part).map_err(|error| {
+                Error::usage(format!("Cannot read the on-chain policy source: {error}"))
+            })?;
+            export.native.rules = calls.rules;
+            export.native.source = Some(part);
+        }
     }
     if kind == WalletKind::Standard {
         export
@@ -342,8 +371,8 @@ pub fn verify_on(
                             .map(|values| hex32::encode(&Sha256::digest(values).into()))
                     ),
                 );
-                if check_values.as_ref() == Some(&expected) {
-                    readback.params = config.params.clone();
+                if let Some(bytes) = check_values.as_deref() {
+                    readback.params = custom_values(bytes, vault.rules.is_some())?;
                 }
             } else {
                 compare("rules", json!(policy.rules), json!(state.rules));
@@ -354,16 +383,16 @@ pub fn verify_on(
                     .map(|key| (key.clone(), config.params[key].clone()))
                     .collect();
                 compare("params", json!(expected), json!(readback.params));
-                if config.kind() == WalletKind::Standard {
-                    readback.counters_from = "ledger".into();
-                    readback.counters = Some(Counters {
-                        spent_total: state.figures.spent,
-                        spent_daily: state.figures.day_spent,
-                        spent_day: state.figures.day,
-                        calls: state.figures.calls,
-                        nonce: state.nonce,
-                    });
-                }
+            }
+            if matches!(config.kind(), WalletKind::Standard | WalletKind::Custom) {
+                readback.counters_from = "ledger".into();
+                readback.counters = Some(Counters {
+                    spent_total: state.figures.spent,
+                    spent_daily: state.figures.day_spent,
+                    spent_day: state.figures.day,
+                    calls: state.figures.calls,
+                    nonce: state.nonce,
+                });
             }
         }
     } else {
@@ -407,6 +436,16 @@ pub fn verify_on(
         facts,
         readback,
     ))
+}
+
+fn custom_values(bytes: &[u8], shared: bool) -> Result<Values> {
+    let values = if shared {
+        crate::custom_plan::stored_values(bytes)
+            .ok_or_else(|| Error::config("The wallet's stored rules plan is unreadable"))?
+    } else {
+        bytes
+    };
+    vault::read_check_values(values)
 }
 
 fn standard_values(state: &vault::VaultState) -> Result<Values> {
@@ -537,6 +576,16 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
     let chain = runtime.chain.as_ref();
     owner::endpoint_network(chain, runtime.network)?;
     let session = sign_in(cx)?;
+    let check_simple = |expected: &WalletConfig| {
+        let policies: Value = session.owner_request(
+            Method::Get,
+            "/api/micro/policies",
+            None,
+            (cx.clock)()?,
+            false,
+        )?;
+        check_simple_params(&policies, &id, expected)
+    };
     for _ in 0..32 {
         if record.pending.is_none() {
             let mut body = json!({"policyId": id, "action": UPDATE_PARAMS, "params": r.changes});
@@ -560,6 +609,11 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
                 return Err(Error::usage(
                     "The server prepared another wallet's params update",
                 ));
+            }
+            if config.kind() == WalletKind::Simple {
+                // The Simple transaction advances a vault revision but carries no policy
+                // values. Verify the server's base values before signing a partial edit.
+                check_simple(&config)?;
             }
             let pending = if let Some(approval) = &approval {
                 let now = (cx.clock)()?;
@@ -667,6 +721,15 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
             ));
         }
         if pending.action == UPDATE_PARAMS {
+            if config.kind() == WalletKind::Simple {
+                check_simple(&updated).map_err(|error| {
+                    Error::uncertain(format!(
+                        "The transaction confirmed but the server's installed values could not be verified: {}",
+                        error.message
+                    ))
+                    .with_details(result.clone())
+                })?;
+            }
             let mut done = json!({
                 "policyId": id, "requestId": r.request_id, "network": config.network, "wallet": config.wallet,
                 "action": UPDATE_PARAMS, "status": "confirmed", "configuration": updated,
@@ -689,6 +752,28 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
     Err(Error::uncertain(
         "The update needs another staged transaction. Run it again with the same request ID.",
     ))
+}
+
+fn check_simple_params(policies: &Value, id: &str, config: &WalletConfig) -> Result<()> {
+    let stale = || {
+        Error::usage(
+            "The Simple wallet's saved policy differs from this installation. Read the current installation before updating its params.",
+        )
+    };
+    let policy = policies["policies"]
+        .as_array()
+        .and_then(|policies| policies.iter().find(|policy| policy["id"] == id))
+        .ok_or_else(stale)?;
+    let (code, _) = source(policy, &config.network).map_err(|_| stale())?;
+    if policy["status"] != "active"
+        || kind(policy).map_err(|_| stale())? != WalletKind::Simple
+        || policy["runtime"]["instanceBinding"]["wallet"] != config.wallet
+        || code != config.policy_source
+        || values(&portable(policy)["params"]).map_err(|_| stale())? != config.params
+    {
+        return Err(stale());
+    }
+    Ok(())
 }
 
 fn native_policy(document: &Value) -> Result<Value> {
@@ -815,4 +900,86 @@ fn checked_update_transaction(
         hash: Some(hash),
         signature: Some(bs58::encode(signature).into_string()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use allowit_core::vendor::runtime::Tier;
+
+    fn policy(tier: &str, code: &str, params: &Values) -> Value {
+        let hash = hex32::encode(&crate::config::source_hash(code));
+        json!({
+            "id": "policy-1", "status": "active", "network": crate::DEVNET, "code": code,
+            "sourceHash": hash, "runtime": {"instanceBinding": {
+                "route": "policyWallet", "tier": tier, "wallet": "wallet-1",
+                "portable": {"sourceHash": hash, "params": params}
+            }}
+        })
+    }
+
+    #[test]
+    fn simple_update_preserves_current_unedited_values() {
+        let code = "pub fn execute(ctx: &AllowitContext) -> allowit::Result { Ok(()) }";
+        let params = |daily| {
+            BTreeMap::from([
+                (
+                    "daily_spending_limit".into(),
+                    PolicyValue(AllowitValue::Int(daily)),
+                ),
+                ("payment_limit".into(), PolicyValue(AllowitValue::Int(3))),
+            ])
+        };
+        let document = WalletConfig {
+            network: crate::DEVNET.into(),
+            wallet: "wallet-1".into(),
+            owner: String::new(),
+            agent: String::new(),
+            server: String::new(),
+            mint: crate::USDC_DEVNET.into(),
+            asset_symbol: "USDC".into(),
+            decimals: 6,
+            route: Route::Vault,
+            tier: Some(Tier::Simple),
+            rules: vec![],
+            policy_instance: [0; 32],
+            policy_source: code.into(),
+            source_hash: crate::config::source_hash(code),
+            module_digest: vault::DEVNET_PROGRAM_SHA256,
+            params: params(10),
+            max_fee_lamports: 5_000,
+        };
+        let listed = |daily| json!({"policies": [policy("simple", code, &params(daily))]});
+        check_simple_params(&listed(10), "policy-1", &document).unwrap();
+        assert!(check_simple_params(&listed(4), "policy-1", &document).is_err());
+    }
+
+    #[test]
+    fn paired_export_reports_only_rules_in_shared_plan() {
+        let code = r#"use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS].ok())?;
+    match op {
+        "transfer" => { allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?; }
+        "swap" => { allowit::call_limit(ctx, &ctx.params[allowit::CALL_LIMIT].ok())?; }
+        _ => return Err(AllowitError::OperationNotAllowed),
+    }
+    Ok(())
+}"#;
+        let draft = serde_json::to_vec(&policy("custom", code, &Values::new())).unwrap();
+        let export = paired_export(crate::DEVNET, &draft).unwrap();
+        assert!(export.host.rules.iter().any(|name| name == "call_limit"));
+        assert_eq!(export.native.rules, ["operations", "payment_limit"]);
+        assert!(export.native.source.is_none());
+    }
+
+    #[test]
+    fn revise_counts_characters_in_multibyte_prompts() {
+        let draft = json!({"id": "policy-1", "revision": 1});
+        let prompt = "界".repeat(1001);
+        assert_eq!(revise_payload(&draft, &prompt).unwrap()["prompt"], prompt);
+        assert!(revise_payload(&draft, &"界".repeat(3000)).is_ok());
+        assert!(revise_payload(&draft, &"界".repeat(3001)).is_err());
+        assert!(revise_payload(&draft, "界界界界").is_err());
+    }
 }
