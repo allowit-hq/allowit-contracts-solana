@@ -178,7 +178,8 @@ export declare function customStepHolds(facts: CustomStepFacts, action: string, 
  * a commit requires the complete reviewed blob. A creation is not
  * signed where a check program of an earlier build left a check state in another layout. The
  * lamports that a step sends to the staging account or to the check state are exactly what its deposit lacks for
- * its size: the staged values, or the head, the values and the room of the state keys that the review states.
+ * its size: the staged values, or the head, the values and the kept-state reserve. An update checks that reserve
+ * against the live allocation.
  */
 export declare function customStepRefusal(network: string, facts: CustomStepFacts, installation: {
     agent: string;

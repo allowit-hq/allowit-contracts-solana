@@ -11,6 +11,7 @@
  * reads the buffer or the deployed program and compares its code with the code hash that the host reviewed, and
  * every deposit with what the network asks. `tests/vectors.json` holds what the crate makes.
  */
+import {canonicalFunctions} from '@allowit/core';
 import {Reader, base58, concat, equal, hex, readU32, readU64, sha256, u32, u64, utf8} from './bytes.js';
 import {address, compile, instructionsOf, messageBytes, withSeed, type AccountMeta, type Instruction, type Message} from './message.js';
 import {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} from './native-wallet.js';
@@ -281,7 +282,8 @@ function readStep(body: Instruction[], program: string): {step: CustomStep; chec
   if (vaultAt >= 0 && first.data[0] === 0) {
     // A creation: the deployment's four instructions or none, the vault's creation, then its deposit or none.
     const reader = new Reader(first.data.subarray(1));
-    const instance = hex(reader.take(32));
+    const instance = reader.take(32);
+    if (instance.every(byte => byte === 0)) return null;
     if (reader.byte() !== CUSTOM_KIND) return null;
     const agent = base58(reader.take(32)), server = base58(reader.take(32)), policy = readCustomPolicy(reader);
     const after = body.slice(vaultAt + 1);
@@ -294,7 +296,7 @@ function readStep(body: Instruction[], program: string): {step: CustomStep; chec
       if (create.program !== SYSTEM_PROGRAM || create.data.length !== 124 || deploy.program !== UPGRADEABLE_LOADER || deploy.data.length !== 12 || !isTransfer(back)) return null;
       deployment = {programDeposit: readU64(create.data, 76), codeLength: readU64(deploy.data, 4), bufferDeposit: readU64(back.data, 4)};
     }
-    return {step: {kind: 'create_wallet', instance, agent, server, sourceHash: policy.sourceHash, deposit: paid ? readU64(paid.data, 1) : 0n, deployment},
+    return {step: {kind: 'create_wallet', instance: hex(instance), agent, server, sourceHash: policy.sourceHash, deposit: paid ? readU64(paid.data, 1) : 0n, deployment},
       checkProgram: policy.checkProgram, mint: first.accounts[2].address};
   }
   // Every other step: the owner's lamports for the account that the step writes, or none; then the step.
@@ -485,6 +487,17 @@ function reviewedValues(expected?: CustomExpected | null): Uint8Array | null {
     return null;
   }
 }
+/** Both maps have been encoded by `reviewedValues`. An update keeps the installed keys and their storage types. */
+function keepsParamTypes(current: object, next: object): boolean {
+  const before = Object.entries(current), after = Object.fromEntries(Object.entries(next));
+  return before.length === Object.keys(after).length && before.every(([key, value]) => {
+    if (!Object.hasOwn(after, key)) return false;
+    const [oldType] = Object.keys(value), [newType] = Object.keys(after[key]);
+    if (oldType === newType) return true;
+    const types = canonicalFunctions.find(fn => fn.name === key)?.parameter.storageTypes;
+    return !!types && types.some(type => type === oldType) && types.some(type => type === newType);
+  });
+}
 /**
  * The bytes of a check state after the values, for the review: the kept state's length, its count and the room of each
  * state key at its bound, as the check program allocates them. Null when the host states no keys that this module
@@ -531,8 +544,10 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
   }
   if (expected.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint) return false;
   if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash)) return false;
-  if ((action === 'update_params' || action === 'stage_params') && !reviewedValues({...expected, params: expected.currentParams})) return false;
   const step = facts.step, reviewed = reviewedValues(expected), kept = keptBytes(expected, planned);
+  if ((action === 'update_params' || action === 'stage_params') && (!reviewed
+    || !reviewedValues({...expected, params: expected.currentParams})
+    || !keepsParamTypes(expected.currentParams as object, expected.params as object))) return false;
   // Values that no check state of the rail holds are no review, for any step that writes or stages them: the check
   // state holds the head, the values and the room of the policy's kept state.
   const stored = reviewed && kept !== null && CHECK_STATE_HEAD + reviewed.length + kept <= MAX_CHECK_STATE ? reviewed : null;
@@ -583,7 +598,8 @@ const wholeAccount = (network: string, at: string, send?: Send) => account(netwo
  * a commit requires the complete reviewed blob. A creation is not
  * signed where a check program of an earlier build left a check state in another layout. The
  * lamports that a step sends to the staging account or to the check state are exactly what its deposit lacks for
- * its size: the staged values, or the head, the values and the room of the state keys that the review states.
+ * its size: the staged values, or the head, the values and the kept-state reserve. An update checks that reserve
+ * against the live allocation.
  */
 export async function customStepRefusal(network: string, facts: CustomStepFacts, installation: {agent: string; server: string}, expected: CustomExpected, action: string, send?: Send): Promise<string | null> {
   const step = facts.step, code = typeof expected.codeHash === 'string' ? expected.codeHash : '';
@@ -638,6 +654,8 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
   if (typeof source !== 'string' || hex(state.data.subarray(176, 208)) !== source) return 'This wallet runs another policy than the one that was reviewed.';
   // The check program takes the step only for the vault of the creation that the step names.
   if (step.created !== readU64(state.data, 168)) return 'This step was prepared for another creation of this wallet than the network holds now.';
+  const shared = isRulesProgram(facts.checkProgram);
+  const kept = keptBytes(expected, shared);
   {
     // The check state is an account of the check program once the owner's values are written.
     // It names the vault and the slot of the vault's creation (layout 4: the layout byte, the
@@ -650,7 +668,7 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
     if (step.kind !== 'update_params' && action === 'create_wallet' && written) return 'This wallet has its values already: they change only by an update.';
     if ((step.kind === 'update_params' || action !== 'create_wallet') && !written) return 'The creation of this wallet is not complete: it has no values to update yet.';
     // The shared rules program keeps a wallet's plan for its life: a write with another plan fails.
-    if (written && isRulesProgram(facts.checkProgram)) {
+    if (written && shared) {
       const plan = reviewedPlan(expected), at = CHECK_STATE_HEAD + 2;
       const held = values.data.length >= at ? values.data.subarray(at, at + (values.data[CHECK_STATE_HEAD] | values.data[CHECK_STATE_HEAD + 1] << 8)) : null;
       if (!plan || !held || !equal(held, plan)) return 'This wallet holds another rules plan than the one that was reviewed: a plan does not change.';
@@ -661,10 +679,11 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
       if (!current || end + KEPT_MIN > values.data.length || !equal(values.data.subarray(CHECK_STATE_HEAD, end), current)) {
         return "The wallet's values on the network differ from the installation's current values. Read the wallet again before updating it.";
       }
+      if (values.data.length - end !== kept) return "The wallet's kept state reserve on the network differs from the one reviewed.";
     }
   }
   // Only a prefix of the reviewed blob, for this creation and id, counts as progress.
-  const reviewed = reviewedValues(expected), kept = keptBytes(expected, isRulesProgram(facts.checkProgram));
+  const reviewed = reviewedValues(expected);
   if (commit !== null || step.kind === 'stage_values') {
     const head = staged && staged.owner === facts.checkProgram && staged.data.length >= STAGING_HEAD ? staged.data : null;
     const total = head ? head[40] | head[41] << 8 : -1, written = head ? head[42] | head[43] << 8 : -1;
@@ -678,7 +697,7 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
     if (!holds) return 'The values that are prepared on the network are not the ones that this step goes on with.';
   }
   // The owner's lamports stay in the account that the step writes: exactly what its deposit lacks, for its size. The
-  // size of a check state is the head, the values and the room of the state keys that the review states.
+  // size of a check state is the head, the values and the kept-state reserve.
   const shortfall = async (held: bigint, len: number) => {
     const deposit = await rentOf(network, len, send);
     return deposit > held ? deposit - held : 0n;

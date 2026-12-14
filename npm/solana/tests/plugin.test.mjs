@@ -888,12 +888,13 @@ test('every step of a Custom wallet is signed through the element, only for the 
   // The Custom wallet of the page's own account, with values that take more than one transaction.
   const instance = Uint8Array.from(v.vault.instance.match(/../g), byte => parseInt(byte, 16));
   const program = v.vault.program, held = vaultState(program, owner, instance), checkProgram = checkProgramOf(owner, instance);
-  const params = {daily_spending_limit: {Int: '5000000'}, ...Object.fromEntries([0, 1, 2, 3].map(i => [`note_${i}`, {Str: 'n'.repeat(225)}]))};
+  const notes = length => Object.fromEntries([0, 1, 2, 3].map(i => [`note_${i}`, {Str: 'n'.repeat(length)}]));
+  const params = {daily_spending_limit: {Int: '5000000'}, ...notes(225)};
   const stored = storedValues(params), id = hex(sha256(stored)), half = 760;
   assert.ok(stored.length > half && stored.length < 2 * half);
   const code = Uint8Array.from({length: 300}, (_, i) => i % 251);
   const ids = {program, wallet: held, owner, mint: v.mint, checkProgram};
-  const currentParams = {daily_spending_limit: {Int: '4000000'}};
+  const currentParams = {...params, daily_spending_limit: {Int: '4000000'}};
   const stated = {wallet: held, agent: v.agent, server: v.server, kind: 'custom', sourceHash: v.vault.sourceHash, codeHash: hex(sha256(code)), params, currentParams, stateKeys: [], amount: '1000000'};
   const later = Math.floor(Date.now() / 1000) + 60;
   const RENT = 20_000_000;
@@ -1020,7 +1021,7 @@ test('every step of a Custom wallet is signed through the element, only for the 
   await invalid(update, 'stage_params');
   await invalid(update, 'update_params', {...stated, agent: v.recipient});
   // An update of values that fit one instruction writes them directly.
-  const small = {daily_spending_limit: {Int: '6000000'}};
+  const small = {daily_spending_limit: {Int: '6000000'}, ...notes(20)};
   const direct = {...update, write: {values: storedValues(small)}};
   const smallReview = {...stated, params: small};
   const {seen, signed} = await run(direct, 'update_params', live, smallReview);

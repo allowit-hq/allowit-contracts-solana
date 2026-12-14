@@ -8,7 +8,7 @@ const {base64, concat, hex, sha256, u32, unbase64} = await import('../dist/bytes
 const {address, compile, instructionsOf, messageBytes, readMessage} = await import('../dist/message.js');
 const {UPGRADEABLE_LOADER, checkBufferOf, checkProgramOf, checkStagingOf, checkStateOf, customStepHolds, customStepMessage, customStepOf,
   customStepRefusal, describeCustomStep, planKeys, storedValues} = await import('../dist/custom.js');
-const {programAddress} = await import('../dist/vault.js');
+const {programAddress, vaultState} = await import('../dist/vault.js');
 
 const vault = v.vault, custom = v.custom;
 const hexBytes = text => Uint8Array.from(text.match(/../g), byte => parseInt(byte, 16));
@@ -149,12 +149,44 @@ test('a step is held to the reviewed kind, roles, source, code hash and values',
   assert.equal(holds(6, 'create_wallet'), false);
 });
 
+test('refuses_custom_update_that_changes_installed_param_type', () => {
+  const rules = v.rules;
+  const plan = concat([1, 1, 1, 0, 3], new TextEncoder().encode('cap'));
+  const currentParams = {cap: {Int: '1000000'}};
+  const holds = (params, action = 'update_params', stage = false) => {
+    const expected = {...reviewed, codeHash: rules.codeHash, plan: hex(plan), currentParams, params};
+    const values = concat(u16(plan.length), plan, storedValues(params));
+    const step = stage ? {...facts(8).step, total: values.length, offset: 0, id: hex(sha256(values)), part: values.subarray(0, 760)}
+      : {...facts(6).step, write: {values}};
+    const ids = {...facts(6), checkProgram: rules.program};
+    const update = read(base64(messageBytes(customStepMessage(ids, step, vault.tag, v.blockhash))));
+    assert.ok(update);
+    return customStepHolds(update, action, installation, expected);
+  };
+  assert.equal(holds({cap: {Int: '2000000'}}), true);
+  assert.equal(holds({cap: {Bool: true}}), false);
+  assert.equal(holds({cap: {Int: '2000000'}, extra: {Bool: true}}), false);
+  currentParams.operations = {Str: '*'};
+  assert.equal(holds({...currentParams, operations: {List: [{Str: 'transfer'}]}}), true);
+  Object.assign(currentParams, notes(3, 256));
+  assert.equal(holds({...currentParams, cap: {Bool: true}}, 'stage_params', true), false);
+  assert.equal(holds({...currentParams, cap: {Int: '2000000'}}, 'stage_params', true), true);
+});
+
+test('refuses_custom_creation_with_zero_instance', () => {
+  const zero = new Uint8Array(32);
+  const wallet = vaultState(vault.program, v.owner, zero);
+  const ids = {...facts(1), wallet, checkProgram: checkProgramOf(v.owner, zero)};
+  const creation = {...facts(1).step, instance: '00'.repeat(32), deposit: 200_000n};
+  assert.equal(read(base64(messageBytes(customStepMessage(ids, creation, vault.tag, v.blockhash))), wallet), null);
+});
+
 test('values that do not fit one instruction are held part by part and by the id of their commit', () => {
   const ids = {program: vault.program, wallet: vault.wallet, owner: v.owner, mint: v.mint, checkProgram: custom.checkProgram};
   const params = {...custom.params, ...notes(4, 225)};
   const long = storedValues(params), id = hex(sha256(long));
   assert.ok(long.length > 760 && long.length < 1_520);
-  const expected = {...reviewed, params};
+  const expected = {...reviewed, params, currentParams: {...custom.params, ...notes(4, 224)}};
   const made = (step, action, review = expected) => {
     const bytes = messageBytes(customStepMessage(ids, step, vault.tag, v.blockhash));
     const facts = customStepOf(bytes, readMessage(bytes), v.network, vault.wallet);
@@ -281,6 +313,26 @@ test('a step is signed only for the code and the wallet that the network holds',
     return {[custom.staging]: account(custom.checkProgram, data, lamports)};
   };
   const half = staging(), full = staging({written: stored.length});
+  await t.test('refuses_authored_update_with_inflated_rent', async () => {
+    const currentParams = {note: {Str: 'before'}};
+    const current = storedValues(currentParams);
+    const valueAccount = checkState({bytes: current, lamports: 10 * (47 + current.length + 4)});
+    const readAccount = ([at]) => whole({[custom.checkState]: valueAccount})[at] ?? {value: null};
+    const send = node({getAccountInfo: readAccount, getMultipleAccounts: snapshot(readAccount),
+      getMinimumBalanceForRentExemption: ([length]) => 10 * length});
+    const refusal = (note, funding, stateKeys = []) => {
+      const expected = {...reviewed, currentParams, params: {note: {Str: note}}, stateKeys};
+      const write = {...facts(6).step, funding, write: {values: storedValues(expected.params)}};
+      const ids = {...facts(6), program: vault.program};
+      const update = read(base64(messageBytes(customStepMessage(ids, write, vault.tag, v.blockhash))));
+      assert.ok(customStepHolds(update, 'update_params', installation, expected));
+      return customStepRefusal(v.network, update, installation, expected, 'update_params', send);
+    };
+    assert.match(await refusal('edited', 800n, ['counter']), /state reserve/);
+    assert.equal(await refusal('edited', 0n), null);
+    assert.equal(await refusal('longer!', 10n), null);
+    assert.match(await refusal('longer!', 0n), /deposit lacks/);
+  });
   await t.test('refuses_custom_update_from_stale_values', async () => {
     const currentParams = {cap: {Int: '3'}, note: {Str: 'before'}};
     const expected = {...reviewed, currentParams, params: {...currentParams, note: {Str: 'after'}}};

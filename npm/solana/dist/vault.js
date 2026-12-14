@@ -269,7 +269,7 @@ const operationName = (name) => OPERATION_NAMES.has(name)
 function policyFits(kind, policy) {
     if (kind === 'custom' || policy.checkProgram !== NO_CHECK_PROGRAM || policy.rules.length !== policy.params.length)
         return false;
-    if (kind === 'simple' && policy.rules.length !== 0)
+    if ((kind === 'simple' && policy.rules.length !== 0) || (kind === 'standard' && policy.rules.length === 0))
         return false;
     // The vault refuses negative limits and times and names outside Core's operations grammar.
     const sane = (param) => param.type === 'amount' || param.type === 'expiry' ? param.value >= 0n
@@ -421,11 +421,11 @@ function readStep(body, program) {
     let read;
     switch (variant) {
         case 0: {
-            const instance = hex(reader.take(32)), walletKind = kindOf(reader.byte());
+            const instance = reader.take(32), walletKind = kindOf(reader.byte());
             const agent = base58(reader.take(32)), server = base58(reader.take(32)), policy = readPolicy(reader);
-            if (!walletKind || !policyFits(walletKind, policy) || first.accounts.length !== 7 || (body.length === 2 && !isDeposit(second)))
+            if (instance.every(byte => byte === 0) || !walletKind || !policyFits(walletKind, policy) || first.accounts.length !== 7 || (body.length === 2 && !isDeposit(second)))
                 return null;
-            read = { step: { kind: 'create_wallet', walletKind, instance, agent, server, policy, deposit: body.length === 2 ? amountOf(second) : 0n },
+            read = { step: { kind: 'create_wallet', walletKind, instance: hex(instance), agent, server, policy, deposit: body.length === 2 ? amountOf(second) : 0n },
                 mint: first.accounts[2].address };
             break;
         }
@@ -576,7 +576,7 @@ export function vaultStepHolds(facts, action, installation, expected) {
  * before the wallet signs. The state must be an ABI 3 state that the vault program holds, of the step's owner and
  * token; a deposit names only the vault's token account, which anyone can open while no vault exists, and a deposit
  * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
- * installation's, which the owner reads, unless the step is the update that writes them. A Simple vault takes no
+ * installation's, which the owner reads. A Simple vault takes no
  * rules, and the vault is of the reviewed `kind` when the host states one. An update on a Standard vault requires
  * the current rules and values of the installation and preserves the rule list in its stored order. A creation
  * needs no state. An unreadable node throws.
@@ -600,7 +600,7 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
         return 'This wallet belongs to another owner.';
     if (at(104) !== facts.mint)
         return 'This wallet holds another token than this step names.';
-    if (facts.step.kind !== 'update_params' && (at(40) !== installation.agent || at(72) !== installation.server))
+    if (at(40) !== installation.agent || at(72) !== installation.server)
         return 'The agent or the server of this wallet on the network differs from the ones shown.';
     if (facts.step.kind === 'update_params' && state.data[2] === KIND_BYTES.simple && facts.step.policy.rules.length !== 0)
         return 'A Simple wallet stores no rules.';

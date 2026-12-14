@@ -85,6 +85,35 @@ test('refuses_standard_update_that_drops_an_installed_rule', async () => {
     /must keep the wallet's current rules/);
 });
 
+test('refuses_standard_update_that_replaces_agent', async () => {
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit', 'call_limit'],
+    params: {payment_limit: '2000000', call_limit: '10'},
+    currentRules: ['payment_limit', 'call_limit'], currentParams: {payment_limit: '1000000', call_limit: '10'},
+  };
+  for (const role of ['agent', 'server']) {
+    const other = {...installation, [role]: v.recipient};
+    const update = {...standardUpdate, [role]: other[role], policy: standardPolicy(2_000_000n, 10n)};
+    const facts = read(base64(messageBytes(vaultStepMessage(ids, update, vault.tag, v.blockhash))));
+    assert.ok(vaultStepHolds(facts, 'update_params', other, reviewed));
+    assert.match(await vaultStepRefusal(v.network, facts, other, standardState(1_000_000n), reviewed.kind, reviewed), /agent or the server/);
+  }
+});
+
+test('refuses_standard_creation_without_rules', () => {
+  const standard = read(step('create_wallet').message).step;
+  const empty = {...standard, policy: {...standard.policy, rules: [], params: []}};
+  assert.equal(read(base64(messageBytes(vaultStepMessage(ids, empty, vault.tag, v.blockhash)))), null);
+});
+
+test('refuses_creation_with_zero_instance', () => {
+  const zero = new Uint8Array(32);
+  const wallet = vaultState(vault.program, v.owner, zero);
+  const simple = read(step('create_wallet', 1).message).step;
+  const creation = {...simple, instance: '00'.repeat(32), deposit: 200_000n};
+  assert.equal(read(base64(messageBytes(vaultStepMessage({...ids, wallet}, creation, vault.tag, v.blockhash))), wallet), null);
+});
+
 test('the addresses of a vault are the ones that the crate derives', () => {
   assert.equal(vaultProgram(v.network), vault.program);
   assert.equal(vaultProgram('solana:mainnet'), null);
@@ -264,8 +293,8 @@ test('a step on an existing vault is signed only for the vault that the network 
   assert.match(await refusal('update_params', () => state({mint: v.recipient})), /another token/);
   assert.match(await refusal('resume', () => state({agent: v.recipient})), /differs from the ones shown/);
   assert.match(await refusal('resume', () => state({server: v.recipient})), /differs from the ones shown/);
-  // The update writes the roles, so it is not held to the stored ones; a Simple vault takes no rules.
-  assert.equal(await refusal('update_params', () => state({agent: v.recipient})), null);
+  // An update keeps the installed roles. A Simple vault takes no rules.
+  assert.match(await refusal('update_params', () => state({agent: v.recipient})), /differs from the ones shown/);
   assert.match(await refusal('update_params', () => state({kind: 1})), /stores no rules/);
   // An update keeps the wallet's source: one that was reviewed for another policy is not signed for this vault, at
   // the expected version or not, nor for a state too short to say.

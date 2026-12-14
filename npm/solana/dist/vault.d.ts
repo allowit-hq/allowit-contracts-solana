@@ -243,7 +243,7 @@ export declare function vaultStepHolds(facts: VaultStepFacts, action: string, in
  * before the wallet signs. The state must be an ABI 3 state that the vault program holds, of the step's owner and
  * token; a deposit names only the vault's token account, which anyone can open while no vault exists, and a deposit
  * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
- * installation's, which the owner reads, unless the step is the update that writes them. A Simple vault takes no
+ * installation's, which the owner reads. A Simple vault takes no
  * rules, and the vault is of the reviewed `kind` when the host states one. An update on a Standard vault requires
  * the current rules and values of the installation and preserves the rule list in its stored order. A creation
  * needs no state. An unreadable node throws.
