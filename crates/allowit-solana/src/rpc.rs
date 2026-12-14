@@ -115,7 +115,7 @@ impl Rpc {
             .ok_or_else(bad)?;
         let accounts = values
             .iter()
-            .map(|value| account_of(value, method))
+            .map(|value| account_of(value, method, true))
             .collect::<Result<_>>()?;
         Ok((slot, accounts))
     }
@@ -354,27 +354,37 @@ impl Rpc {
 }
 
 /// One account of an RPC answer; `None` for a null value.
-fn account_of(value: &Value, method: &str) -> Result<Option<Account>> {
+fn account_of(value: &Value, method: &str, include_program_data: bool) -> Result<Option<Account>> {
     let bad = || malformed(method);
     if value.is_null() {
         return Ok(None);
     }
+    let owner = value["owner"]
+        .as_str()
+        .and_then(|owner| owner.parse().ok())
+        .ok_or_else(bad)?;
+    let max_bytes = if include_program_data && owner == UPGRADEABLE_LOADER {
+        MAX_PROGRAM_BYTES
+    } else {
+        MAX_ACCOUNT_BYTES
+    };
     let data = value["data"].as_array().ok_or_else(bad)?;
     let encoded = data
         .first()
         .and_then(Value::as_str)
-        .filter(|text| text.len() <= MAX_ACCOUNT_BYTES.div_ceil(3) * 4)
+        .filter(|text| text.len() <= max_bytes.div_ceil(3) * 4)
         .ok_or_else(bad)?;
     if data.get(1).and_then(Value::as_str) != Some("base64") {
         return Err(bad());
     }
+    let bytes = STANDARD.decode(encoded).map_err(|_| bad())?;
+    if bytes.len() > max_bytes {
+        return Err(bad());
+    }
     Ok(Some(Account {
         lamports: value["lamports"].as_u64().ok_or_else(bad)?,
-        owner: value["owner"]
-            .as_str()
-            .and_then(|owner| owner.parse().ok())
-            .ok_or_else(bad)?,
-        data: STANDARD.decode(encoded).map_err(|_| bad())?,
+        owner,
+        data: bytes,
     }))
 }
 
@@ -387,7 +397,7 @@ impl Rpc {
             "getAccountInfo",
             json!([address.to_string(), {"encoding":"base64","commitment":"finalized"}]),
         )?;
-        let account = account_of(reply.get("value").ok_or_else(bad)?, "getAccountInfo")?;
+        let account = account_of(reply.get("value").ok_or_else(bad)?, "getAccountInfo", false)?;
         Ok((reply, account))
     }
 }

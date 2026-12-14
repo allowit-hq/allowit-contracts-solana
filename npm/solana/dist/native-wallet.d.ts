@@ -28,6 +28,7 @@ export declare function associatedTokenAccount(holder: string, mint: string): st
 export declare function openOwnerTokenAccount(owner: string, mint: string): Instruction;
 /** SPL Memo, the version that x402 facilitators accept. */
 export declare const MEMO_PROGRAM = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+export declare const LIGHTHOUSE_PROGRAM = "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95";
 /** The size of an SPL Token account and of an SPL Token multisig. */
 export declare const TOKEN_ACCOUNT_LEN = 165;
 export declare const MULTISIG_LEN = 355;
@@ -156,6 +157,8 @@ export interface OwnerStepsFacts extends Roles {
 export declare function ownerStepsOf(messageBytesIn: Uint8Array, parsed: Message, network: string): OwnerStepsFacts | null;
 /** Decimal text of base units as a person writes it: no trailing zeros. */
 export declare function plainDecimal(value: bigint, decimals: number): string;
+/** Whether this initialized, unfrozen account holds the mint under the owner's token authority. */
+export declare function ownerTokenAccount(data: Uint8Array, mint: string, owner: string): boolean;
 /** Whether `data` is the wallet's token account, which the owner must also be able to close. */
 export declare function isTokenAccount(data: Uint8Array, mint: string, owner: string): boolean;
 /** The roles and allowance of a wallet's setup. */

@@ -87,6 +87,12 @@ interface CheckCleanup {
     pause?: true;
 }
 /** What one owner step does to the vault. */
+interface DataGuard {
+    account: string;
+    start: number;
+    length: number;
+    digest: string;
+}
 export type VaultStep = 
 /** Create the vault and its token account, then move `deposit` in from the owner's token account when it is positive. */
 {
@@ -99,12 +105,12 @@ export type VaultStep =
     deposit: bigint;
 }
 /**
- * Move `amount` from the owner's token account into the vault. The transaction first has the vault's program read
- * the vault's state (a return of nothing to the owner), so the deposit fails when the vault is closed.
+ * Move `amount` from the owner's token account into the vault if the vault exists and its settings match.
  */
  | {
     kind: 'fund';
     amount: bigint;
+    guards: DataGuard[];
 } | {
     kind: 'pause' | 'resume';
     version: number;

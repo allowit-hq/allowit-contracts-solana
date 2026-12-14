@@ -443,9 +443,9 @@ function checkStateNamesVault(data: Uint8Array, wallet: string, creation: Uint8A
     && base58(data.subarray(1, 33)) === wallet && equal(data.subarray(33, 41), creation);
 }
 
-/** Check the executable and the installed values of a paused Custom vault before enabling spending. */
-export async function customResumeRefusal(network: string, facts: VaultStepFacts, state: Uint8Array,
-  expected?: CustomExpected | null, send?: Send): Promise<string | null> {
+/** Check the reviewed executable and values before resuming or funding a Custom vault. */
+export async function customInstalledPolicyRefusal(network: string, facts: VaultStepFacts, state: Uint8Array,
+  expected?: CustomExpected | null, send?: Send, bindsValues?: (account: string, prefix: Uint8Array) => boolean): Promise<string | null> {
   if (state.length < 240) return 'The Custom wallet state is unreadable.';
   if (expected?.sourceHash !== hex(state.subarray(176, 208))) return 'This wallet runs another policy than the one that was reviewed.';
   const program = base58(state.subarray(208, 240)), shared = isRulesProgram(program);
@@ -457,7 +457,8 @@ export async function customResumeRefusal(network: string, facts: VaultStepFacts
   if (executable === 'mutable') return 'The code of the check program can still change: it has an upgrade authority.';
   if (executable.digest !== expected?.codeHash) return 'The check program on the network is not the code that was reviewed.';
   const reviewed = reviewedValues(expected);
-  const held = await wholeAccount(network, checkStateOf(facts.wallet, program), send);
+  const checkAccount = checkStateOf(facts.wallet, program);
+  const held = await wholeAccount(network, checkAccount, send);
   if (!held || held.owner !== program || !checkStateNamesVault(held.data, facts.wallet, state.subarray(168, 176))) {
     return 'The wallet has no installed values for this creation.';
   }
@@ -466,6 +467,9 @@ export async function customResumeRefusal(network: string, facts: VaultStepFacts
   if (!reviewed || shared !== (expected?.plan != null) || end + 2 > data.length
     || end + 2 + (data[end] | data[end + 1] << 8) > data.length || !equal(data.subarray(CHECK_STATE_HEAD, end), reviewed)) {
     return 'The installed values are not the values that were reviewed.';
+  }
+  if (bindsValues && !bindsValues(checkAccount, data.subarray(0, end))) {
+    return 'This deposit was prepared for different Custom values. Prepare it again.';
   }
   return null;
 }

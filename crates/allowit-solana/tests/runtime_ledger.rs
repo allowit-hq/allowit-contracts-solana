@@ -532,12 +532,13 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
         run(OwnerAction::SetPause { paused: true }, NOW + 6).unwrap(),
         Status::Confirmed
     );
-    let home = f.payee.to_string();
+    let home = paid::open_account(&f.chain, &address(&f.agent));
+    paid::hand_over(&f.chain, &home, &f.wallet.owner);
     assert_eq!(
         run(
             OwnerAction::Recover {
                 units: Some(4 * TOKEN as i128),
-                recipient: Some(home.clone())
+                recipient: Some(home.to_string())
             },
             NOW + 1
         )
@@ -555,7 +556,7 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
         .unwrap(),
         Status::Confirmed
     );
-    assert_eq!(f.balance(&f.payee), 4 * TOKEN);
+    assert_eq!(f.balance(&home), 4 * TOKEN);
     let ata = allowit_solana::vault::associated_token_account(&f.wallet.owner, &f.wallet.mint);
     assert_eq!(f.balance(&ata), 6 * TOKEN);
     // The wallet is present for a caller that knows it at the bank's height or before. A read
@@ -842,6 +843,56 @@ fn native_pause_preserves_only_unspent_allowance() {
     assert_eq!(
         owner::remaining(f.chain.as_ref(), &f.wallet).unwrap(),
         2 * TOKEN
+    );
+}
+
+#[test]
+fn native_withdraw_refuses_changed_destination_authority() {
+    let f = fixture(20 * TOKEN, 7 * TOKEN);
+    let installed = f.installed();
+    let destination = paid::open_account(&f.chain, &address(&f.agent));
+    paid::hand_over(&f.chain, &destination, &f.wallet.owner);
+    let packet = f
+        .runtime
+        .prepare_owner(
+            &installed,
+            OwnerAction::Recover {
+                units: Some(7),
+                recipient: Some(destination.to_string()),
+            },
+            5_000,
+            NOW,
+        )
+        .unwrap();
+    let message = STANDARD
+        .decode(packet.info().unwrap().signing_payload)
+        .unwrap();
+    let mut wire = vec![1u8];
+    wire.extend(f.owner.sign_bytes(&message).unwrap());
+    wire.extend(message);
+    let signed = f
+        .runtime
+        .read_owner_signed(&packet, STANDARD.encode(wire).as_bytes())
+        .unwrap();
+    paid::hand_over(&f.chain, &destination, &address(&f.agent));
+    f.runtime
+        .broadcast_owner(&signed, Some(&installed), NOW)
+        .unwrap();
+    assert_eq!(
+        f.runtime
+            .observe_owner(&signed)
+            .unwrap()
+            .unwrap()
+            .info()
+            .unwrap()
+            .status,
+        Status::Failed
+    );
+    let bank = f.chain.0.lock().unwrap();
+    assert_eq!(amount_of(&bank.svm, &destination).unwrap().1, 0);
+    assert_eq!(
+        amount_of(&bank.svm, &f.wallet.token_account()).unwrap().1,
+        7 * TOKEN
     );
 }
 

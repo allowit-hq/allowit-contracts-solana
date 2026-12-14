@@ -146,29 +146,32 @@ owner signs and pays it alone. `owner-sign` shows such a step only when all of t
   source, not what the vault stores of it, so the hash alone is not enough;
 - a creation is of the reviewed kind, `data.expected.kind` (`simple` or `standard`), and deposits the reviewed amount,
   `data.expected.amount` in base units (`0` for none);
-- a deposit moves `data.expected.amount`, and carries the vault's own check of its state (see below);
+- a deposit moves `data.expected.amount` and carries assertions for the vault's installed settings;
 - its policy is one that the vault takes: no check program and no Custom kind (a Custom wallet's creation and
   update are read by `custom.ts`, see below), no rules on a Simple wallet, and each rule a standard param, named
   once, with a value of its type;
 - a withdrawal moves `data.expected.amount` when supplied and goes to `data.expected.recipient` when supplied.
   Without an amount, it returns the wallet balance to the owner's associated token account and includes a
   Lighthouse balance assertion. The transaction fails if the balance changes before it runs. The same
-  assertion is used for a Native wallet's full return;
+  assertion is used for a Native wallet's full return. A vault withdrawal to the owner's associated token account
+  must include its creation when the account is missing. Native withdrawals to other token accounts assert the
+  destination's authority in the execution bank;
 - the step is in the token `data.expected.mint` when the host states one.
 
-A funding step is two instructions: the vault program's return of nothing to the owner's token account, then the
-SPL Token transfer into the vault's token account. The first one loads the vault's state at the address of this owner
-and instance and fails when no such state exists, so the network refuses the whole deposit for a vault that closed
-after the owner reviewed it. A token transfer alone is not read as a funding step.
+A funding step first loads the vault's state with a zero-amount return. Lighthouse assertions check the vault's
+creation, revision, roles and policy before the SPL Token transfer. For Custom wallets, a further assertion checks
+the installed values. These assertions exclude the payment counters and Custom kept state, which can change during
+normal use. The whole deposit fails if the vault closes or its reviewed settings change before execution.
 
 Right before the wallet signs a step on an existing vault, the element reads the vault's state from the finalized bank
 (`vaultStepRefusal`). It refuses with `wallet_mismatch` unless the vault program holds an ABI 3 state there of the
-step's owner and token, of the Simple or Standard kind, whose agent and server are the ones shown (an update writes
+step's owner and token, of a supported kind, whose agent and server are the ones shown (an update writes
 them and is not held to the stored ones). A step that names a version must be for the vault's next version, a pause
 finds the vault active and a resume finds it paused, a Simple vault takes no rules, and the vault is of the kind
 `data.expected.kind` when the host states one. A node that cannot be read is an error, and nothing is signed.
-Resuming a Standard wallet also compares its installed source hash, rules and values with the review.
-A funding step needs this most: it names only the vault's token account, which anyone can open while no vault exists.
+Funding or resuming a Standard wallet compares its installed source hash, rules and values with the review.
+Funding or resuming a Custom wallet compares its installed executable and values with the review. Funding also
+checks that every signed assertion covers the installed settings.
 
 The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
 each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple`,

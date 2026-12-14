@@ -9,14 +9,15 @@
  * holds what the crate makes, and the tests compare every byte.
  */
 import {canonicalFunctions, type CanonicalFunctionName} from '@allowit/core';
-import {Reader, base58, base64, concat, equal, hex, sha256, statedUnits, u32, u64, utf8} from './bytes.js';
+import {keccak_256} from '@noble/hashes/sha3';
+import {Reader, base58, base64, compact, concat, equal, hex, sha256, statedUnits, u32, u64, utf8} from './bytes.js';
 import {address, compile, instructionsOf, messageBytes, programAddress, wire, type AccountMeta, type Instruction, type Message} from './message.js';
 import {DEVNET, assets, canonicalNetwork} from './networks.js';
 import {account, call, type Send} from './rpc.js';
 import {checkProgramDigest, checkProgramOf} from './check-program.js';
 import type {CustomExpected} from './custom.js';
-import {ASSOCIATED_TOKEN_PROGRAM, MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM,
-  associatedTokenAccount, isTokenBalanceGuard, openOwnerTokenAccount, tokenBalanceGuard} from './native-wallet.js';
+import {ASSOCIATED_TOKEN_PROGRAM, LIGHTHOUSE_PROGRAM, MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM,
+  associatedTokenAccount, isTokenBalanceGuard, openOwnerTokenAccount, ownerTokenAccount, tokenBalanceGuard} from './native-wallet.js';
 export {ASSOCIATED_TOKEN_PROGRAM, associatedTokenAccount, programAddress};
 /**
  * The immutable vault programs of each network that serves one (`docs/vault-abi3.md`, "Devnet deployment"): the
@@ -121,14 +122,15 @@ const kindOf = (byte: number): VaultKind | null => (Object.keys(KIND_BYTES) as V
 interface CheckCleanup {program: string; created: bigint; pause?: true}
 
 /** What one owner step does to the vault. */
+interface DataGuard {account: string; start: number; length: number; digest: string}
+
 export type VaultStep =
   /** Create the vault and its token account, then move `deposit` in from the owner's token account when it is positive. */
   | {kind: 'create_wallet'; walletKind: VaultKind; instance: string; agent: string; server: string; policy: StoredPolicy; deposit: bigint}
   /**
-   * Move `amount` from the owner's token account into the vault. The transaction first has the vault's program read
-   * the vault's state (a return of nothing to the owner), so the deposit fails when the vault is closed.
+   * Move `amount` from the owner's token account into the vault if the vault exists and its settings match.
    */
-  | {kind: 'fund'; amount: bigint}
+  | {kind: 'fund'; amount: bigint; guards: DataGuard[]}
   | {kind: 'pause' | 'resume'; version: number}
   /** Move `amount` from the vault to the token account `to`, which the vault requires the owner to own. */
   | {kind: 'withdraw'; amount: bigint; to: string; opens?: boolean; all?: true}
@@ -257,6 +259,26 @@ function depositInstruction(ids: VaultIds, amount: bigint): Instruction {
     accounts: [w(associatedTokenAccount(ids.owner, ids.mint)), r(ids.mint), w(associatedTokenAccount(ids.wallet, ids.mint)), rs(ids.owner)]};
 }
 
+const DATA_GUARD = [5, 0, 8]; // Lighthouse AssertAccountInfo, silent logging, VerifyDatahash.
+
+function dataGuardInstruction({account, start, length, digest}: DataGuard): Instruction {
+  return {program: LIGHTHOUSE_PROGRAM, accounts: [r(account)], data: concat(DATA_GUARD, hash32(digest), compact(start), compact(length))};
+}
+
+function readDataGuard(ix: Instruction): DataGuard {
+  if (ix.program !== LIGHTHOUSE_PROGRAM || ix.accounts.length !== 1 || !equal(ix.data.subarray(0, 3), Uint8Array.from(DATA_GUARD))) {
+    throw new Error('Expected a wallet settings assertion.');
+  }
+  const reader = new Reader(ix.data.subarray(3));
+  const guard = {account: ix.accounts[0].address, digest: hex(reader.take(32)), start: reader.compact(), length: reader.compact()};
+  if (!reader.done || guard.length === 0) throw new Error('Invalid wallet settings assertion.');
+  return guard;
+}
+
+function dataGuardHolds(guard: DataGuard, account: string, start: number, bytes: Uint8Array): boolean {
+  return guard.account === account && guard.start === start && guard.length === bytes.length && guard.digest === hex(keccak_256(bytes));
+}
+
 /** The instructions of `step` on the vault of `ids`, as the crate's `Vault` and its runtime make them. */
 function stepInstructions(ids: VaultIds, step: VaultStep): Instruction[] {
   const tokenAccount = associatedTokenAccount(ids.wallet, ids.mint), ownerTokenAccount = associatedTokenAccount(ids.owner, ids.mint);
@@ -270,9 +292,8 @@ function stepInstructions(ids: VaultIds, step: VaultStep): Instruction[] {
         [w(ids.wallet), ws(ids.owner), r(ids.mint), w(tokenAccount), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM), r(ASSOCIATED_TOKEN_PROGRAM)]);
       return step.deposit === 0n ? [create] : [create, depositInstruction(ids, step.deposit)];
     }
-    // The vault's program sees no token transfer. Its return of nothing to the owner's token account loads the state
-    // of this owner and instance and moves nothing: with it the deposit fails when the vault closed before it runs.
-    case 'fund': return [vault(concat([4], u64(0n)), ownerTransfer(ownerTokenAccount)), depositInstruction(ids, step.amount)];
+    case 'fund': return [vault(concat([4], u64(0n)), ownerTransfer(ownerTokenAccount)),
+      ...step.guards.map(dataGuardInstruction), depositInstruction(ids, step.amount)];
     case 'pause': case 'resume': return [vault(concat([2], [step.kind === 'pause' ? 1 : 0], version(step.version)), [w(ids.wallet), rs(ids.owner)])];
     case 'withdraw':
       if (step.amount <= 0n) throw new Error('A withdrawal moves a positive amount.');
@@ -352,10 +373,13 @@ function readStep(body: Instruction[], program: string): {step: VaultStep; mint:
   const isDeposit = (ix: Instruction | undefined) => !!ix && ix.program === TOKEN_PROGRAM && ix.data.length === 10 && ix.data[0] === 12
     && ix.data[9] === VAULT_DECIMALS && ix.accounts.length === 4;
   const amountOf = (ix: Instruction) => BigInt.asUintN(64, readSigned(ix.data.subarray(1, 9)));
-  // A deposit alone is no step: it would land in the token account of a vault that closed. A funding step is the
-  // vault's return of nothing, then the deposit.
-  if (body.length === 2 && first.program === program && first.data.length === 9 && first.data[0] === 4 && first.data.subarray(1).every(byte => byte === 0)
-    && first.accounts.length === 6 && isDeposit(second)) return {step: {kind: 'fund', amount: amountOf(second)}, mint: second.accounts[1].address};
+  // Funding checks the vault and asserts its settings before the deposit. The Custom check
+  // state, when present, contributes a third assertion.
+  const deposit = body.at(-1)!;
+  if ((body.length === 4 || body.length === 5) && first.program === program && first.data.length === 9
+    && first.data[0] === 4 && first.data.subarray(1).every(byte => byte === 0) && first.accounts.length === 6 && isDeposit(deposit)) {
+    return {step: {kind: 'fund', amount: amountOf(deposit), guards: body.slice(1, -1).map(readDataGuard)}, mint: deposit.accounts[1].address};
+  }
   const opens = first.program === ASSOCIATED_TOKEN_PROGRAM;
   const all = isTokenBalanceGuard(body[opens ? 1 : 0]);
   const recover = body[(opens ? 1 : 0) + (all ? 1 : 0)];
@@ -570,6 +594,12 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
     if (step.version !== stored + moves) return 'This step was prepared for another state of the wallet than the network holds now.';
   }
   const paused = state.data[3] === 1;
+  if (step.kind === 'withdraw' && step.to === facts.ownerTokenAccount && !step.opens) {
+    const destination = await account(network, facts.ownerTokenAccount, send);
+    if (!destination || destination.owner !== TOKEN_PROGRAM || !ownerTokenAccount(destination.data, facts.mint, facts.owner)) {
+      return "The withdrawal needs your associated token account to be open.";
+    }
+  }
   if (step.kind === 'close') {
     if (state.data[2] === KIND_BYTES.custom && state.data.length >= 240) {
       return checkCloseRefusal(network, facts, step, state.data, codeHash, send);
@@ -577,27 +607,32 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
     if (step.check || state.data[2] === KIND_BYTES.custom) return 'This close names another check program or another creation of the wallet than the network holds.';
   }
   if (step.kind === 'pause' && paused) return 'This wallet is paused already.';
-  if (step.kind === 'resume') {
-    if (!paused) return 'This wallet is not paused.';
-    if (state.data[2] === KIND_BYTES.custom) {
-      const {customResumeRefusal} = await import('./custom.js');
-      return customResumeRefusal(network, facts, state.data, review, send);
+  if (step.kind === 'resume' && !paused) return 'This wallet is not paused.';
+  if (step.kind !== 'resume' && step.kind !== 'fund') return null;
+  const custom = state.data[2] === KIND_BYTES.custom;
+  if (state.data[2] === KIND_BYTES.standard) {
+    // In ABI 3 the source and check program precede the nonce and figures. The rules and values follow them.
+    try {
+      const reader = new Reader(state.data);
+      reader.take(176);
+      const sourceHash = hex(reader.take(32)), checkProgram = base58(reader.take(32));
+      reader.take(8 + 64);
+      const policy = {sourceHash, checkProgram, ...readPolicyValues(reader)};
+      if (!reader.done || !policyFits('standard', policy) || sourceHash !== review?.sourceHash
+        || !policyIsReviewed(policy, review.rules, review.params)) return 'The installed Standard policy differs from the one reviewed.';
+    } catch {
+      return 'The installed Standard policy is unreadable.';
     }
-    if (state.data[2] === KIND_BYTES.standard) {
-      // In ABI 3 the source and check program precede the nonce and figures. The rules and values follow them.
-      try {
-        const reader = new Reader(state.data);
-        reader.take(176);
-        const sourceHash = hex(reader.take(32)), checkProgram = base58(reader.take(32));
-        reader.take(8 + 64);
-        const policy = {sourceHash, checkProgram, ...readPolicyValues(reader)};
-        if (reader.done && policyFits('standard', policy) && sourceHash === review?.sourceHash
-          && policyIsReviewed(policy, review.rules, review.params)) return null;
-      } catch {
-        return 'The installed Standard policy is unreadable.';
-      }
-      return 'The installed Standard policy differs from the one reviewed.';
-    }
+  }
+  if (step.kind === 'fund' && (step.guards.length !== (custom ? 3 : 2)
+    || !dataGuardHolds(step.guards[0], facts.wallet, 0, state.data.subarray(0, 240))
+    || !dataGuardHolds(step.guards[1], facts.wallet, 312, state.data.subarray(312)))) {
+    return 'This deposit was prepared for different wallet settings. Prepare it again.';
+  }
+  if (custom) {
+    const {customInstalledPolicyRefusal} = await import('./custom.js');
+    return customInstalledPolicyRefusal(network, facts, state.data, review, send,
+      step.kind === 'fund' ? (at, prefix) => dataGuardHolds(step.guards[2], at, 0, prefix) : undefined);
   }
   return null;
 }

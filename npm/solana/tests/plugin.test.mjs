@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {ed25519} from '@noble/curves/ed25519';
 import {base58, base64, unbase64, utf8} from '../dist/bytes.js';
-import {compile, messageBytes, readWire, verify, wire} from '../dist/message.js';
+import {compile, instructionsOf, messageBytes, readWire, verify, wire} from '../dist/message.js';
 import {approvalStep, canonical, installationOnChain, messageHash, ownerStepsMessage, ownerStepsOf, prepareSetup, walletOf} from '../dist/native-wallet.js';
 import {address} from '../dist/message.js';
 import {signatureOf} from '../dist/signatures.js';
@@ -437,7 +437,8 @@ test('native_return_checks_requested_amount', () => {
   assert.match(shown(installation, true), /fails if the wallet balance has changed/);
 });
 
-async function nativeRecovery({authority, closeAuthority, guard = true, action = 'return', destination = associatedTokenAccount(owner, v.mint)}) {
+async function nativeRecovery({authority, closeAuthority, guard = true, executionGuard = true, action = 'return',
+  destination = associatedTokenAccount(owner, v.mint)}) {
   const mine = {...roles, owner};
   const recover = {kind: 'recover', amount: 7n, decimals: 6, to: destination};
   const original = globalThis.fetch;
@@ -456,7 +457,8 @@ async function nativeRecovery({authority, closeAuthority, guard = true, action =
     const destinationRpc = node({getAccountInfo: answer});
     globalThis.fetch = (url, init) => (JSON.parse(init.body).params[0] === destination ? destinationRpc : source)(url, init);
     const instructions = guard ? [{kind: 'open_owner_token_account'}, recover] : [recover];
-    const bytes = messageBytes(ownerStepsMessage(mine, instructions, `allowit:owner:${action}`, v.blockhash));
+    const transaction = ownerStepsMessage(mine, instructions, `allowit:owner:${action}`, v.blockhash);
+    const bytes = messageBytes(executionGuard ? transaction : compile(instructionsOf(transaction).slice(1), owner, v.blockhash));
     const step = {action, payload: base64(bytes), hash: messageHash(bytes), expiresAt: Math.floor(Date.now() / 1000) + 60};
     const expected = {wallet: walletOf(mine).tokenAccount, agent: v.agent, server: v.server, amount: '7', recipient: destination};
     const elementNode = element('owner-sign', {network, step, summary: [], owner, expected});
@@ -479,6 +481,7 @@ test('native_guarded_return_checks_the_destination_token_authority_before_signin
 
 test('native_withdraw_requires_owner_token_authority', async () => {
   const withdraw = {action: 'withdraw', guard: false, destination: v.recipient};
+  assert.deepEqual(await nativeRecovery({...withdraw, authority: owner, executionGuard: false}), {invalid: true});
   const refused = await nativeRecovery({...withdraw, authority: v.agent});
   assert.equal(refused.seen[0][1].code, 'wallet_mismatch');
   assert.equal(refused.signed, 0);

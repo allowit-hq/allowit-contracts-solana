@@ -2,10 +2,10 @@
 use super::{installation_of, network, sign_in, steps::checked_installation, transport};
 use crate::config::{Route, WalletConfig, hex32};
 use crate::generation::selected;
-use crate::owner;
 use crate::rpc::Rpc;
 use crate::runtime::Runtime;
 use crate::vault;
+use crate::{loader, owner};
 use allowit_core::{
     AllowitValue,
     policy::PolicyValue,
@@ -161,7 +161,7 @@ pub(crate) fn revise(cx: &Context<'_>, r: Revise<'_>) -> Result<Value> {
 }
 
 fn revise_payload(draft: &Value, instruction: &str) -> Result<Value> {
-    if !(5..=3000).contains(&instruction.trim().chars().count()) {
+    if !(5..=3000).contains(&instruction.chars().count()) {
         return Err(Error::usage("Describe the change in 5 to 3000 characters"));
     }
     Ok(json!({"id": text(draft, "id")?, "revision": draft["revision"], "prompt": instruction}))
@@ -299,10 +299,19 @@ pub fn verify_on(
     if let Some(vault) = config.vault()? {
         let wallet_state = vault.state();
         let token_account = vault.token_account();
-        let mut addresses = vec![wallet_state, token_account];
-        if config.kind() == WalletKind::Custom {
-            addresses.push(vault.check_state());
-        }
+        let addresses_for = |check: Option<Address>| {
+            let mut addresses = vec![wallet_state, token_account];
+            if let Some(check) = check {
+                addresses.extend([
+                    vault::check_state_address(&wallet_state, &check),
+                    check,
+                    loader::program_data(&check),
+                ]);
+            }
+            addresses
+        };
+        let addresses =
+            addresses_for((config.kind() == WalletKind::Custom).then(|| vault.check_program()));
         let (height, accounts) = chain.accounts_at(&addresses)?;
         if accounts.len() != addresses.len() {
             return Err(Error::uncertain(
@@ -313,6 +322,8 @@ pub fn verify_on(
         let account = accounts.next().flatten();
         let mut token = accounts.next().flatten();
         let mut check_state = accounts.next().flatten();
+        let mut executable = accounts.next().flatten();
+        let mut program_data = accounts.next().flatten();
         readback.observed_height = height;
         compare(
             "program",
@@ -327,17 +338,17 @@ pub fn verify_on(
             if observed_kind == WalletKind::Custom
                 && (config.kind() != observed_kind || check_program != vault.check_program())
             {
-                // Read the check account of the observed program with the vault and token
-                // again, keeping the params and vault revision in the same finalized bank.
-                let (height, observed) = chain.accounts_at(&[
-                    wallet_state,
-                    token_account,
-                    vault::check_state_address(&wallet_state, &check_program),
-                ])?;
-                let [vault_again, observed_token, observed_check] = <[_; 3]>::try_from(observed)
-                    .map_err(|_| {
-                        Error::uncertain("The ledger returned an incomplete wallet read")
-                    })?;
+                // Reread the vault with the observed program's accounts in one finalized bank.
+                let (height, observed) = chain.accounts_at(&addresses_for(Some(check_program)))?;
+                let [
+                    vault_again,
+                    observed_token,
+                    observed_check,
+                    observed_executable,
+                    observed_data,
+                ] = <[_; 5]>::try_from(observed).map_err(|_| {
+                    Error::uncertain("The ledger returned an incomplete wallet read")
+                })?;
                 if height < readback.observed_height
                     || !vault_again
                         .is_some_and(|a| a.owner == account.owner && a.data == account.data)
@@ -349,6 +360,8 @@ pub fn verify_on(
                 readback.observed_height = height;
                 token = observed_token;
                 check_state = observed_check;
+                executable = observed_executable;
+                program_data = observed_data;
             }
             readback.wallet_kind = Some(observed_kind);
             compare("walletKind", json!(config.kind()), json!(observed_kind));
@@ -396,14 +409,20 @@ pub fn verify_on(
                     readback.params = custom_values(bytes, shared)?;
                 }
                 if config.kind() == observed_kind {
-                    let check = chain.program(&check_program)?;
+                    let check = executable
+                        .filter(|account| account.owner == vault::UPGRADEABLE_LOADER)
+                        .and_then(|account| loader::program_data_of(&account.data))
+                        .filter(|address| *address == loader::program_data(&check_program))
+                        .and(program_data)
+                        .filter(|account| account.owner == vault::UPGRADEABLE_LOADER)
+                        .and_then(|account| loader::program_code(&account.data));
                     compare(
                         "executable",
                         json!(hex32::encode(&config.module_digest)),
                         json!(
                             check
-                                .filter(|c| c.immutable)
-                                .map(|c| hex32::encode(&c.digest))
+                                .filter(|(immutable, _)| *immutable)
+                                .map(|(_, digest)| hex32::encode(&digest))
                         ),
                     );
                     let expected = config.check_values()?;
@@ -1128,6 +1147,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                 }
                 "getMultipleAccounts" => {
                     assert_eq!(params[1]["commitment"], "finalized");
+                    self.vault_reads.fetch_add(1, Ordering::Relaxed);
                     let accounts: Vec<_> = params[0].as_array().unwrap().iter().map(at).collect();
                     Ok(json!({"context": {"slot": 70}, "value": accounts}))
                 }
@@ -1186,7 +1206,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         let mut data = vec![0; PROGRAM_DATA_HEAD];
         data[0] = 3;
         data.extend_from_slice(b"check program fixture");
-        let data_address = Address::new_from_array([12; 32]);
+        let data_address = loader::program_data(&vault.check_program());
         let mut program = vec![2, 0, 0, 0];
         program.extend_from_slice(data_address.as_ref());
         let accounts = BTreeMap::from([
@@ -1398,6 +1418,54 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         assert_eq!(result.state.revision, 7);
         assert_eq!(result.state.observed_height, 70);
         assert_eq!(result.state.params, ledger.params);
+    }
+
+    #[test]
+    fn verify_rejects_mixed_check_program_and_vault_state() {
+        let reviewed = config();
+        let (stable, _) = custom_node(&reviewed);
+        let runtime = Runtime::new(crate::DEVNET, Arc::new(Rpc(Arc::new(stable)))).unwrap();
+        let verified = verify_on(&runtime, &reviewed, &json!({"ledgerRevision": 7})).unwrap();
+        assert!(verified.matches);
+        assert_eq!(verified.state.observed_height, 70);
+
+        let (mut node, mut state) = custom_node(&reviewed);
+        let vault = reviewed.vault().unwrap().unwrap();
+        let code_address = loader::program_data(&vault.check_program()).to_string();
+        let immutable = node.accounts[&code_address].clone();
+        let mut mutable = STANDARD
+            .decode(immutable["data"][0].as_str().unwrap())
+            .unwrap();
+        mutable[12] = 1;
+        node.accounts.insert(
+            code_address.clone(),
+            account(vault::UPGRADEABLE_LOADER, &mutable),
+        );
+        node.later.insert(code_address, immutable);
+        state.version = 8;
+        node.later.insert(
+            reviewed.wallet.clone(),
+            account(vault.program, &borsh::to_vec(&state).unwrap()),
+        );
+        let mut updated = reviewed.clone();
+        updated.params = cap(1_000_000);
+        node.later.insert(
+            vault.check_state().to_string(),
+            check_account(&vault, &state, &updated),
+        );
+        let runtime = Runtime::new(crate::DEVNET, Arc::new(Rpc(Arc::new(node)))).unwrap();
+        assert!(
+            !verify_on(&runtime, &reviewed, &json!({"ledgerRevision": 7}))
+                .unwrap()
+                .matches
+        );
+    }
+
+    #[test]
+    fn revise_counts_the_submitted_prompt() {
+        let draft = json!({"id": "draft", "revision": 1});
+        assert_eq!(revise_payload(&draft, " cap?").unwrap()["prompt"], " cap?");
+        assert!(revise_payload(&draft, &format!(" {}", "界".repeat(3000))).is_err());
     }
 
     fn policy(tier: &str, code: &str, params: &Values) -> Value {

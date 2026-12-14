@@ -124,8 +124,8 @@ export interface CustomExpected {
  * the crate: version, step count, then each step; at most 32 steps, conditions 8 deep and 64 in all).
  */
 export declare function planKeys(plan: Uint8Array): string[] | null;
-/** Check the executable and the installed values of a paused Custom vault before enabling spending. */
-export declare function customResumeRefusal(network: string, facts: VaultStepFacts, state: Uint8Array, expected?: CustomExpected | null, send?: Send): Promise<string | null>;
+/** Check the reviewed executable and values before resuming or funding a Custom vault. */
+export declare function customInstalledPolicyRefusal(network: string, facts: VaultStepFacts, state: Uint8Array, expected?: CustomExpected | null, send?: Send, bindsValues?: (account: string, prefix: Uint8Array) => boolean): Promise<string | null>;
 /**
  * Whether the step is the one that the request asked for: its action, and what the host states of the request in
  * `expected`. Nothing here is optional:

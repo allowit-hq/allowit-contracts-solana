@@ -183,6 +183,25 @@ fn vectors() -> Value {
         rules: vec![],
         params: vec![],
     };
+    let standard_state = vault::VaultState {
+        abi: vault::ABI,
+        bump: held.state_and_bump().1,
+        kind: vault::STANDARD,
+        paused: false,
+        version: 1,
+        owner: held.owner.to_bytes(),
+        agent: address(&agent).to_bytes(),
+        server: address(&server).to_bytes(),
+        mint: held.mint.to_bytes(),
+        instance_id: held.instance,
+        created_slot: 0,
+        source_hash: standard.source_hash,
+        check_program: standard.check_program,
+        nonce: 0,
+        figures: vault::Figures::default(),
+        rules: standard.rules.clone(),
+        params: standard.params.clone(),
+    };
     let create = |kind, policy: &StoredPolicy| {
         held.initialize(kind, &address(&agent), &address(&server), policy)
             .unwrap()
@@ -224,7 +243,10 @@ fn vectors() -> Value {
             ],
         ),
         step("create_wallet", vec![create(WalletKind::Simple, &simple)]),
-        step("fund", vec![held.holds_state(), held.deposit(1_500_000)]),
+        step(
+            "fund",
+            held.fund_step(&standard_state, None, 1_500_000).unwrap(),
+        ),
         step("pause", vec![held.set_pause(true, 2)]),
         step("resume", vec![held.set_pause(false, 3)]),
         step("withdraw", vec![held.recover(2_500_000, &recipient)]),

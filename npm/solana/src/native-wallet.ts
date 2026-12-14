@@ -40,7 +40,7 @@ export function openOwnerTokenAccount(owner: string, mint: string): Instruction 
 }
 /** SPL Memo, the version that x402 facilitators accept. */
 export const MEMO_PROGRAM = 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr';
-const LIGHTHOUSE_PROGRAM = 'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95';
+export const LIGHTHOUSE_PROGRAM = 'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95';
 /** The size of an SPL Token account and of an SPL Token multisig. */
 export const TOKEN_ACCOUNT_LEN = 165;
 export const MULTISIG_LEN = 355;
@@ -258,10 +258,13 @@ export function ownerStepsMessage(roles: Roles, steps: readonly OwnerStepFact[],
       case 'open_owner_token_account': return openOwnerTokenAccount(roles.owner, roles.mint);
       case 'recover': {
         if (!address(step.to) || step.to === own.tokenAccount) throw new Error("A recovery goes to another account than the wallet's own.");
-        if (step.all && step.to !== associatedTokenAccount(roles.owner, roles.mint)) throw new Error("The full balance returns to the owner's associated token account.");
+        const toAta = step.to === associatedTokenAccount(roles.owner, roles.mint);
+        if (step.all && !toAta) throw new Error("The full balance returns to the owner's associated token account.");
         if (step.amount <= 0n) throw new Error('A recovery moves a positive amount.');
         const transfer = token(12, [w(own.tokenAccount), r(roles.mint), w(step.to), rs(roles.owner)], checked(step.amount, step.decimals));
-        return step.all ? [tokenBalanceGuard(own.tokenAccount, step.amount), transfer] : transfer;
+        if (step.all) return [tokenBalanceGuard(own.tokenAccount, step.amount), transfer];
+        if (toAta) return transfer;
+        return [{program: LIGHTHOUSE_PROGRAM, accounts: [r(step.to)], data: concat([9, 0, 1], address(roles.owner)!, [0])}, transfer];
       }
       case 'close': return token(9, [w(own.tokenAccount), w(roles.owner), rs(roles.owner)]);
     }
@@ -307,7 +310,8 @@ export function ownerStepsOf(messageBytesIn: Uint8Array, parsed: Message, networ
       && body[2].program === TOKEN_PROGRAM && body[2].data[0] === 13;
     const recoveryGuard = body.findIndex(isTokenBalanceGuard);
     if (recoveryGuard >= 0 && (recoveryGuard > 1 || body.length !== recoveryGuard + 2)) return null;
-    const steps = (guarded ? body.slice(2) : body.filter((_, i) => i !== recoveryGuard)).map((ix, index, steps): OwnerStepFact | null => {
+    const ownerGuard = body.findIndex(ix => ix.program === LIGHTHOUSE_PROGRAM && ix.data[0] === 9 && ix.data[2] === 1);
+    const steps = (guarded ? body.slice(2) : body.filter((_, i) => i !== recoveryGuard && i !== ownerGuard)).map((ix, index, steps): OwnerStepFact | null => {
       const [kind, length] = [ix.data[0], ix.data.length];
       if (ix.program === ASSOCIATED_TOKEN_PROGRAM && index === 0 && steps[1]?.data[0] === 12) return {kind: 'open_owner_token_account'};
       if (ix.program !== TOKEN_PROGRAM) return null;
@@ -359,7 +363,7 @@ async function find(network: string, at: string, length: number, ready: (data: U
   throw new Error(`The ${what} address holds another account. Nothing was signed.`);
 }
 /** Whether this initialized, unfrozen account holds the mint under the owner's token authority. */
-function ownerTokenAccount(data: Uint8Array, mint: string, owner: string): boolean {
+export function ownerTokenAccount(data: Uint8Array, mint: string, owner: string): boolean {
   return data.length === TOKEN_ACCOUNT_LEN && data[108] === 1
     && equal(data.subarray(0, 32), address(mint)!) && equal(data.subarray(32, 64), address(owner)!);
 }

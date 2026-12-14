@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {keccak_256} from '@noble/hashes/sha3';
 import {node, v} from './helpers.mjs';
 
-const {base64, concat, u64, unbase64, utf8} = await import('../dist/bytes.js');
+const {base64, concat, hex, u64, unbase64, utf8} = await import('../dist/bytes.js');
 const {address, compile, instructionsOf, messageBytes, readMessage} =await import('../dist/message.js');
 const {MEMO_PROGRAM, TOKEN_PROGRAM} = await import('../dist/native-wallet.js');
 const {associatedTokenAccount, closeRecovers, describeVaultStep, policyLines, programAddress, shareMint, vaultStepRefusal, vaultProgram, vaultPrograms,
@@ -57,6 +58,7 @@ test('the addresses of a vault are the ones that the crate derives', () => {
 });
 
 test('every owner step of the crate is read back and made again byte for byte', () => {
+  const create = instructionsOf(readMessage(unbase64(step('create_wallet').message)))[0];
   const expected = [
     {kind: 'create_wallet', walletKind: 'standard', instance: vault.instance, agent: v.agent, server: v.server, deposit: 200_000n,
       policy: {sourceHash: vault.sourceHash, checkProgram: '11111111111111111111111111111111', rules: [0, 4, 5, 7, 8], params: [
@@ -64,7 +66,7 @@ test('every owner step of the crate is read back and made again byte for byte', 
         {type: 'expiry', value: 1_900_000_000n}, {type: 'operations', value: ['transfer']}]}},
     {kind: 'create_wallet', walletKind: 'simple', instance: vault.instance, agent: v.agent, server: v.server, deposit: 0n,
       policy: {sourceHash: vault.sourceHash, checkProgram: '11111111111111111111111111111111', rules: [], params: []}},
-    {kind: 'fund', amount: 1_500_000n},
+    {kind: 'fund', amount: 1_500_000n, guards: fundGuards(installedVault(create.data.subarray(162)))},
     {kind: 'pause', version: 2},
     {kind: 'resume', version: 3},
     {kind: 'withdraw', amount: 2_500_000n, to: v.recipient},
@@ -119,12 +121,13 @@ test('bytes that are not exactly a step of the wallet of the request are no step
     return base64(messageBytes(compile(ixs, parsed.keys[0], parsed.blockhash)));
   };
   // A funding step whose destination is another token account than the vault's.
-  assert.equal(read(forge(step('fund').message, ixs => {ixs[1].accounts[2] = meta(v.tokenAccount, true);})), null);
+  assert.equal(read(forge(step('fund').message, ixs => {ixs.at(-2).accounts[2] = meta(v.tokenAccount, true);})), null);
   // A deposit without the vault's check of its state, with a check that returns an amount, and with the check of
   // another state: none is a funding step.
   assert.equal(read(forge(step('fund').message, ixs => {ixs.shift();})), null);
   assert.equal(read(forge(step('fund').message, ixs => {ixs[0].data = Uint8Array.of(4, 1, 0, 0, 0, 0, 0, 0, 0);})), null);
   assert.equal(read(forge(step('fund').message, ixs => {ixs[0].accounts[0] = meta(v.tokenAccount, true);})), null);
+  assert.equal(read(forge(step('fund').message, ixs => {ixs.splice(1, 2);})), null);
   assert.equal(read(forge(step('fund').message, ixs => {ixs.reverse(); ixs.push(ixs.shift());})), null);
   // A withdrawal from another state account, and one to the vault's own token account.
   assert.equal(read(forge(step('withdraw').message, ixs => {ixs[0].accounts[0] = meta(v.tokenAccount, true);})), null);
@@ -140,7 +143,7 @@ test('bytes that are not exactly a step of the wallet of the request are no step
   assert.equal(read(forge(step('pause').message, ixs => {ixs[0].data = Uint8Array.of(1, ...new Uint8Array(36));})), null);
   // A creation for another instance than the wallet's, and a deposit of a token with other decimals.
   assert.equal(read(forge(step('create_wallet').message, ixs => {ixs[0].data = Uint8Array.of(...ixs[0].data.slice(0, 1), 8, ...ixs[0].data.slice(2));})), null);
-  assert.equal(read(forge(step('fund').message, ixs => {ixs[1].data = Uint8Array.of(...ixs[1].data.slice(0, 9), 9);})), null);
+  assert.equal(read(forge(step('fund').message, ixs => {ixs.at(-2).data = Uint8Array.of(...ixs.at(-2).data.slice(0, 9), 9);})), null);
   // A step that a second signer would sign with the owner.
   assert.equal(read(forge(step('pause').message, ixs => {ixs[0].accounts[0] = meta(vault.wallet, true, true);})), null);
 });
@@ -197,7 +200,7 @@ test('a step on an existing vault is signed only for the vault that the network 
     return vaultStepRefusal(v.network, facts(action), installation, typeof make === 'function' && make.length === 0 ? make() : make,
       undefined, undefined, {sourceHash: '00'.repeat(32), rules: [], params: {}});
   };
-  for (const action of ['fund', 'pause', 'resume', 'withdraw', 'close', 'update_params']) assert.equal(await refusal(action, () => state()), null, action);
+  for (const action of ['pause', 'resume', 'withdraw', 'close', 'update_params']) assert.equal(await refusal(action, () => state()), null, action);
   // A step for another version than the vault's next one, a pause of a paused vault and a resume of an active one.
   for (const action of ['pause', 'resume', 'close', 'update_params']) {
     assert.match(await refusal(action, () => state({version: versions[action] + 1})), /another state of the wallet/, action);
@@ -207,7 +210,7 @@ test('a step on an existing vault is signed only for the vault that the network 
   assert.match(await refusal('resume', () => state({paused: false})), /not paused/);
   // A Custom vault takes the steps that write no policy. An update of it names its check program and its values:
   // the update of this module, which names none, is not signed for it. An unknown kind takes no step.
-  for (const action of ['fund', 'pause', 'withdraw']) assert.equal(await refusal(action, () => state({kind: 3})), null, action);
+  for (const action of ['pause', 'withdraw']) assert.equal(await refusal(action, () => state({kind: 3})), null, action);
   assert.match(await refusal('resume', () => state({kind: 3})), /Custom wallet state is unreadable/);
   assert.match(await refusal('close', () => state({kind: 3})), /another check program or another creation/);
   assert.match(await refusal('update_params', () => state({kind: 3})), /kind that this step does not fit/);
@@ -228,6 +231,51 @@ test('a step on an existing vault is signed only for the vault that the network 
   assert.match(await refusal('update_params', () => state({kind: 1})), /stores no rules/);
   // A creation needs no state: the node is not asked.
   assert.equal(await refusal('create_wallet', node({})), null);
+});
+
+function installedVault(policyBytes = new Uint8Array(8)) {
+  const head = new Uint8Array(312);
+  head.set([3, vault.bump, 2, 0, 1]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
+  head.set(hexBytes(vault.instance), 136);
+  head.set(hexBytes(vault.sourceHash), 176);
+  return concat(head, policyBytes);
+}
+
+function fundGuards(data) {
+  return [[0, data.subarray(0, 240)], [312, data.subarray(312)]].map(([start, bytes]) => ({
+    account: ids.wallet, start, length: bytes.length, digest: hex(keccak_256(bytes)),
+  }));
+}
+
+test('browser_fund_refuses_stale_vault_settings', async () => {
+  const data = installedVault(concat([1, 0, 0, 0, 0, 1, 0, 0, 0, 0], u64(5_000_000n), new Uint8Array(8)));
+  const send = node({getAccountInfo: {value: {lamports: 2_000_000, owner: vault.program, data: [base64(data), 'base64']}}});
+  const funding = {kind: 'fund', amount: 10_000_000n, guards: fundGuards(data)};
+  const factsFor = step => {
+    const msg = vaultStepMessage(ids, step, vault.tag, v.blockhash);
+    return vaultStepOf(messageBytes(msg), msg, v.network, ids.wallet);
+  };
+  const facts = factsFor(funding);
+  const review = {kind: 'standard', sourceHash: vault.sourceHash, amount: '10000000',
+    rules: ['payment_limit'], params: {payment_limit: '1000000'}};
+  assert.match(await vaultStepRefusal(v.network, facts, installation, send, review.kind, undefined, review),
+    /policy differs/);
+  review.params.payment_limit = '5000000';
+  assert.equal(await vaultStepRefusal(v.network, facts, installation, send, review.kind, undefined, review), null);
+  funding.guards[1].digest = '00'.repeat(32);
+  assert.match(await vaultStepRefusal(v.network, factsFor(funding), installation, send, review.kind, undefined, review), /different wallet settings/);
+});
+
+test('vault_return_refuses_a_missing_owner_ata_without_creation', async () => {
+  const msg = vaultStepMessage(ids, {kind: 'withdraw', to: vault.ownerTokenAccount, amount: 7n, all: true}, vault.tag, v.blockhash);
+  const facts = vaultStepOf(messageBytes(msg), msg, v.network, ids.wallet);
+  const send = node({getAccountInfo: ([at]) => ({
+    value: at === ids.wallet ? {lamports: 2_000_000, owner: vault.program, data: [base64(installedVault()), 'base64']} : null,
+  })});
+  assert.match(await vaultStepRefusal(v.network, facts, installation, send), /associated token account/);
+  const opening = vaultStepMessage(ids, {...facts.step, opens: true}, vault.tag, v.blockhash);
+  assert.equal(await vaultStepRefusal(v.network, vaultStepOf(messageBytes(opening), opening, v.network, ids.wallet), installation, send), null);
 });
 
 test('a step holds only for the token and the standard rules that the host states', () => {

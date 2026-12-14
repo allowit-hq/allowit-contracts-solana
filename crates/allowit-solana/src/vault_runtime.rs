@@ -1177,11 +1177,11 @@ impl Runtime {
             OwnerAction::Fund { units } => {
                 let amount = positive(units)?;
                 self.require_installed_custom_values(config, held.state.created_slot)?;
-                Ok((
-                    "fund",
-                    vec![vault.holds_state(), vault.deposit(amount)],
-                    Some(amount),
-                ))
+                let values = (config.kind() == WalletKind::Custom)
+                    .then(|| config.check_values())
+                    .transpose()?;
+                let instructions = vault.fund_step(&held.state, values.as_deref(), amount)?;
+                Ok(("fund", instructions, Some(amount)))
             }
             OwnerAction::SetPause { paused } => {
                 if held.state.paused == paused {

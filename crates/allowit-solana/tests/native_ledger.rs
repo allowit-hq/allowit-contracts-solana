@@ -1,6 +1,9 @@
 //! The Native wallet on a ledger: LiteSVM runs the SPL Token, System, Compute Budget and Memo
 //! programs in process. Every wallet transaction here is built by `allowit_solana::native` and
 //! signed by the rail's own keys; only test fixtures (a mint, token accounts, minting) are not.
+#[path = "common/lighthouse.rs"]
+mod lighthouse;
+
 use allowit_core::vendor::{KeyProvider, runtime::Signer};
 use allowit_solana::{
     KEYS, KeySigner,
@@ -135,6 +138,7 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let mut svm = LiteSVM::new();
+    lighthouse::install(&mut svm);
     let (owner, agent, server, facilitator) = (signer(1), signer(2), signer(3), signer(4));
     for s in [&owner, &server, &facilitator] {
         svm.airdrop(&address(s), 10_000_000_000).unwrap();

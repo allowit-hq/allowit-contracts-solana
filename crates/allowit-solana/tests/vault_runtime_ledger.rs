@@ -797,6 +797,62 @@ fn owner_step(f: &VaultFixture, packet: &OwnerPacket) -> Status {
         .status
 }
 
+#[test]
+fn vault_fund_refuses_changed_settings_at_execution() {
+    use allowit_core::vendor::runtime::ParamsUpdate;
+
+    let mut f = fixture(Tier::Standard, 5 * TOKEN);
+    f.config.params.insert(
+        "payment_limit".into(),
+        allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+    );
+    let vault = f.vault;
+    let mut original = f.state();
+    original.params = f.config.stored_policy().unwrap().params;
+    {
+        let mut bank = f.chain.0.lock().unwrap();
+        let mut account = bank.svm.get_account(&vault.state()).unwrap();
+        account.data = borsh::to_vec(&original).unwrap();
+        bank.svm.set_account(vault.state(), account).unwrap();
+        let mut source = token_account(&bank.svm, &vault.mint, &vault.owner);
+        source.data[64..72].copy_from_slice(&(10 * TOKEN).to_le_bytes());
+        bank.svm
+            .set_account(vault.owner_token_account(), source)
+            .unwrap();
+    }
+    let installation = f.installed();
+    let fund = f
+        .runtime
+        .prepare_owner(
+            &installation,
+            OwnerAction::Fund {
+                units: i128::from(10 * TOKEN),
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    let update = f
+        .runtime
+        .prepare_params_update(
+            &installation,
+            &ParamsUpdate {
+                policy_id: "policy-2".into(),
+                expected_revision: Some(0),
+                changes: BTreeMap::from([(
+                    "payment_limit".into(),
+                    allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(5 * TOKEN))),
+                )]),
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(owner_step(&f, &update), Status::Confirmed);
+    assert_eq!(owner_step(&f, &fund), Status::Failed);
+    assert_eq!(f.balance(&vault.token_account()), 5 * TOKEN);
+}
+
 /// An owner step of a vault runs in passes through the caller's journal as a Native wallet's
 /// does: it is the same signed transaction of the owner. The first pass records and sends it,
 /// and the next one reads its receipt.

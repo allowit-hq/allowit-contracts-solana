@@ -756,6 +756,40 @@ impl Vault {
         self.recover(0, &self.owner_token_account())
     }
 
+    /// Fund the vault only while its settings match the prepared state. The assertions skip
+    /// the payment nonce, spending figures and kept Custom state, which change during use.
+    pub fn fund_step(
+        &self,
+        state: &VaultState,
+        check_values: Option<&[u8]>,
+        amount: u64,
+    ) -> Result<Vec<Instruction>> {
+        use crate::native::account_data_guard;
+
+        let data = borsh::to_vec(state)
+            .map_err(|_| Error::config("The vault's settings could not be encoded"))?;
+        let wallet = self.state();
+        // ABI 3 stores the nonce and figures between its fixed head and policy.
+        let mut instructions = vec![
+            self.holds_state(),
+            account_data_guard(wallet, 0, &data[..240]),
+            account_data_guard(wallet, 312, &data[312..]),
+        ];
+        if let Some(values) = check_values {
+            let len = u16::try_from(values.len())
+                .map_err(|_| Error::usage("The Custom values are too large"))?;
+            let mut prefix = Vec::with_capacity(CHECK_STATE_HEAD + values.len());
+            prefix.push(CHECK_STATE_LAYOUT);
+            prefix.extend_from_slice(wallet.as_ref());
+            prefix.extend_from_slice(&state.created_slot.to_le_bytes());
+            prefix.extend_from_slice(&len.to_le_bytes());
+            prefix.extend_from_slice(values);
+            instructions.push(account_data_guard(self.check_state(), 0, &prefix));
+        }
+        instructions.push(self.deposit(amount));
+        Ok(instructions)
+    }
+
     /// Open the owner's associated token account of the mint if it is not open: the account
     /// that `stop` and `close` move the balance to. The owner pays its deposit.
     pub fn open_owner_token_account(&self) -> Instruction {
