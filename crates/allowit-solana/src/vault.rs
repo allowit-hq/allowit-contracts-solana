@@ -396,6 +396,10 @@ pub fn associated_token_account(holder: &Address, mint: &Address) -> Address {
     .0
 }
 
+pub(crate) fn check_state_address(state: &Address, program: &Address) -> Address {
+    Address::find_program_address(&[state.as_ref()], program).0
+}
+
 pub(crate) fn open_associated_token_account(owner: &Address, mint: &Address) -> Instruction {
     Instruction::new_with_bytes(
         ASSOCIATED_TOKEN_PROGRAM,
@@ -475,7 +479,7 @@ impl Vault {
     /// that the vault program derives from the vault's state. It holds the owner's values. Only
     /// the check program writes it, by the owner's instruction.
     pub fn check_state(&self) -> Address {
-        Address::find_program_address(&[self.state().as_ref()], &self.check_program()).0
+        check_state_address(&self.state(), &self.check_program())
     }
     /// The owner writes `values`, the stored form of the owner's values ([`check_values`]), to
     /// the check state of a Custom wallet. The check program takes the instruction only from

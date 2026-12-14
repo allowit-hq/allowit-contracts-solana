@@ -15,6 +15,19 @@ test('native_pause_rejects_revoke_that_discards_allowance', () => {
   assert.equal(stepsAre(facts, 'pause'), false);
 });
 
+test('native_return_refuses_ata_with_different_token_owner', () => {
+  const to = associatedTokenAccount(roles.owner, roles.mint);
+  const transfer = {kind: 'recover', amount: 7n, decimals: 6, to};
+  const accepts = steps => {
+    const message = ownerStepsMessage(roles, steps, 'owner-step', v.blockhash);
+    return stepsAre(ownerStepsOf(messageBytes(message), message, v.network), 'return');
+  };
+  // An address alone cannot assert token authority. The associated token program must
+  // check it in the same transaction, even when the account already exists.
+  assert.equal(accepts([transfer]), false);
+  assert.equal(accepts([{kind: 'open_owner_token_account'}, transfer]), true);
+});
+
 test('a Native pause keeps the allowance for the same installation and return pays the owner ATA', () => {
   const read = steps => {
     const message = ownerStepsMessage(roles, steps, 'owner-step', v.blockhash);

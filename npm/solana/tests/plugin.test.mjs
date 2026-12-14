@@ -433,6 +433,42 @@ test('native_return_checks_requested_amount', () => {
   assert.notEqual(shown(installation), invalid);
 });
 
+test('native_guarded_return_checks_the_destination_token_authority_before_signing', async () => {
+  const mine = {...roles, owner};
+  const destination = associatedTokenAccount(owner, v.mint);
+  const recover = {kind: 'recover', amount: 7n, decimals: 6, to: destination};
+  const original = globalThis.fetch;
+  const source = ledger(mine);
+  const run = async (authority, guard = true) => {
+    const page = wallet();
+    try {
+      const data = new Uint8Array(165);
+      data.set(address(v.mint), 0);
+      data.set(address(authority), 32);
+      data[108] = 1;
+      const answer = {value: {lamports: 2_039_280, owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', data: [base64(data), 'base64']}};
+      const ata = node({getAccountInfo: answer});
+      globalThis.fetch = (url, init) => (JSON.parse(init.body).params[0] === destination ? ata : source)(url, init);
+      const instructions = guard ? [{kind: 'open_owner_token_account'}, recover] : [recover];
+      const bytes = messageBytes(ownerStepsMessage(mine, instructions, 'allowit:owner:return', v.blockhash));
+      const step = {action: 'return', payload: base64(bytes), hash: messageHash(bytes), expiresAt: Math.floor(Date.now() / 1000) + 60};
+      const expected = {wallet: walletOf(mine).tokenAccount, agent: v.agent, server: v.server, amount: '7'};
+      const elementNode = element('owner-sign', {network, step, summary: [], owner, expected});
+      if (elementNode.textContent === 'This owner step is invalid.') return {invalid: true};
+      const seen = events(elementNode, 'allowit-signed', 'allowit-error');
+      await click(elementNode, 'Sign in wallet');
+      return {seen, signed: page.asked.filter(([kind]) => kind === 'transaction').length};
+    } finally {globalThis.fetch = original; page.remove();}
+  };
+  assert.deepEqual(await run(v.recipient, false), {invalid: true});
+  const refused = await run(v.recipient);
+  assert.equal(refused.seen[0][1].code, 'wallet_mismatch');
+  assert.equal(refused.signed, 0);
+  const accepted = await run(owner);
+  assert.equal(accepted.seen[0][0], 'allowit-signed');
+  assert.equal(accepted.signed, 1);
+});
+
 test('the approval step signs the approval message of the reviewed policy', async () => {
   const source = 'pub fn execute() {}', params = {payment_limit: {Int: '1000000'}};
   const {sha256, hex} = await import('../dist/bytes.js');

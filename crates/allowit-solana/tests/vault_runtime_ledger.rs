@@ -5042,6 +5042,29 @@ fn verify_reports_observed_vault_kind_on_mismatch() {
 }
 
 #[test]
+fn verify_reads_observed_custom_params_on_kind_mismatch() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::kinds::WalletKind;
+    use allowit_solana::owner_client::params::verify_on;
+
+    let f = custom_fixture(3 * TOKEN);
+    let mut ledger = f.config.clone();
+    ledger.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+    );
+    hold_values(&f.chain, &f.vault, &ledger);
+    let mut reviewed = f.config.clone();
+    reviewed.tier = Some(Tier::Simple);
+    reviewed.rules.clear();
+    reviewed.module_digest = vault::DEVNET_PROGRAM_SHA256;
+    let result = verify_on(&f.runtime, &reviewed, &serde_json::Value::Null).unwrap();
+    assert!(!result.matches);
+    assert_eq!(result.state.wallet_kind, Some(WalletKind::Custom));
+    assert_eq!(result.state.params, ledger.params);
+}
+
+#[test]
 fn legacy_custom_vault_closes_without_calling_check_program() {
     let f = custom_fixture(3 * TOKEN);
     let check = f.vault.check_state();
@@ -5187,6 +5210,43 @@ fn custom_resume_refuses_stale_installed_values() {
         .prepare_owner(&installed, action(), 5_000, NOW)
         .unwrap_err();
     assert!(error.message.contains("values on the ledger"));
+}
+
+#[test]
+fn custom_resume_refuses_wrong_executable_digest() {
+    let f = custom_fixture(10 * TOKEN);
+    let pause = f
+        .runtime
+        .prepare_owner(
+            &f.installed(),
+            OwnerAction::SetPause { paused: true },
+            5_000,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(owner_step(&f, &pause), Status::Confirmed);
+    let resume = || OwnerAction::SetPause { paused: false };
+    assert!(
+        f.runtime
+            .prepare_owner(&f.installed(), resume(), 5_000, NOW)
+            .is_ok()
+    );
+
+    let mut reviewed = f.config.clone();
+    reviewed.module_digest = [0x55; 32];
+    let installed = Installation {
+        config: serde_json::value::to_raw_value(&reviewed).unwrap(),
+        ..f.installed()
+    };
+    let error = f
+        .runtime
+        .prepare_owner(&installed, resume(), 5_000, NOW)
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("not the code that the installation names")
+    );
 }
 
 #[test]

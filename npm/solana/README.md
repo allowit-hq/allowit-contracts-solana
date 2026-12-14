@@ -218,14 +218,14 @@ plan must be a whole plan (`planKeys`; each key 1 to 32 ASCII letters, digits or
 it), and the reviewed values must hold every param that it reads among their own enumerable keys, which are the ones
 written: without one, every payment would stop at that step, and neither the creation nor the write is signed. The
 shared program takes a wallet of the vault programs of its network only (`rulesServe`): a step of a rules wallet under
-another vault program is no step. Its close is the close of every wallet of its vault program, the recovery of the
-listed vaults' shares included, with the close of the check state right before the vault's own close, in the same
-transaction; the page signs that
-instruction only for the shared rules program and only for the vault's creation that the network holds, and it signs no
-close of a wallet that pins the shared program without it, whose check state would keep its deposit. The shared program
-closes the check state only of a paused wallet: the close of a wallet that is not paused pauses it first, one version
-before the vault's own close, and the page signs that pause only in such a close and only for a wallet that is not
-paused on the network.
+another vault program is no step.
+
+Closing a Custom wallet recovers the listed vaults' shares and returns the check-state and staging deposits when the
+pinned program supports cleanup. The cleanup names the vault's creation slot and runs before the vault's own Close
+in the same transaction. An active wallet pauses one version before Close. For a wallet with its own check program,
+the host supplies the installed `codeHash` in `expected` to authorize the cleanup instruction. The page checks the
+immutable executable and simulates the cleanup instructions separately to identify older programs. A supported
+cleanup is required even when the server supplies a Close without it.
 
 The page holds the owner's values to the bounds of Core and of the check program (`storedValues`): keys of 1 to 32
 ASCII letters, digits or underscores, at most 32 params, texts of at most 256 bytes, at most 64 list items in one value,

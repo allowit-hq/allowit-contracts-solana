@@ -288,19 +288,20 @@ impl Runtime {
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let vault = config.vault()?.expect("a vault document");
         let account = self.chain.account(&vault.check_state())?;
-        Self::decode_check_state(&vault, created, account)
+        Self::decode_check_state(&vault.state(), &vault.check_program(), created, account)
     }
 
     pub(crate) fn decode_check_state(
-        vault: &vault::Vault,
+        wallet: &Address,
+        program: &Address,
         created: u64,
         account: Option<crate::owner::Account>,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-        let Some(account) = account.filter(|account| account.owner == vault.check_program()) else {
+        let Some(account) = account.filter(|account| account.owner == *program) else {
             return Ok(None);
         };
-        let state = vault::check_state_parts(&account.data, &vault.state())
-            .ok_or_else(Self::check_state_unread)?;
+        let state =
+            vault::check_state_parts(&account.data, wallet).ok_or_else(Self::check_state_unread)?;
         Ok((state.created_slot == created).then(|| (state.values.to_vec(), state.kept.to_vec())))
     }
 
@@ -1179,6 +1180,7 @@ impl Runtime {
                     }));
                 }
                 if !paused && config.kind() == WalletKind::Custom {
+                    self.check_program_ready(config)?;
                     let values = self
                         .check_state_of(config, held.state.created_slot)?
                         .map(|(values, _)| values);

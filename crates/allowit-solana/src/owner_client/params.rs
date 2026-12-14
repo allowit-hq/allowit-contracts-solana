@@ -24,6 +24,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use solana_address::Address;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 type Values = BTreeMap<String, PolicyValue>;
@@ -295,7 +296,9 @@ pub fn verify_on(
         observed_height: 0,
     };
     if let Some(vault) = config.vault()? {
-        let mut addresses = vec![vault.state(), vault.token_account()];
+        let wallet_state = vault.state();
+        let token_account = vault.token_account();
+        let mut addresses = vec![wallet_state, token_account];
         if config.kind() == WalletKind::Custom {
             addresses.push(vault.check_state());
         }
@@ -307,8 +310,8 @@ pub fn verify_on(
         }
         let mut accounts = accounts.into_iter();
         let account = accounts.next().flatten();
-        let token = accounts.next().flatten();
-        let check_state = accounts.next().flatten();
+        let mut token = accounts.next().flatten();
+        let mut check_state = accounts.next().flatten();
         readback.observed_height = height;
         compare(
             "program",
@@ -319,6 +322,33 @@ pub fn verify_on(
             let state = vault::VaultState::decode(&account.data)?;
             let policy = config.stored_policy()?;
             let observed_kind = vault::kind_of(state.kind)?;
+            let check_program = Address::new_from_array(state.check_program);
+            if observed_kind == WalletKind::Custom
+                && (config.kind() != observed_kind || check_program != vault.check_program())
+            {
+                // Read the check account of the observed program with the vault and token
+                // again, keeping the params and vault revision in the same finalized bank.
+                let (height, observed) = chain.accounts_at(&[
+                    wallet_state,
+                    token_account,
+                    vault::check_state_address(&wallet_state, &check_program),
+                ])?;
+                let [vault_again, observed_token, observed_check] = <[_; 3]>::try_from(observed)
+                    .map_err(|_| {
+                        Error::uncertain("The ledger returned an incomplete wallet read")
+                    })?;
+                if height < readback.observed_height
+                    || !vault_again
+                        .is_some_and(|a| a.owner == account.owner && a.data == account.data)
+                {
+                    return Err(Error::uncertain(
+                        "The vault changed during verification. Read it again.",
+                    ));
+                }
+                readback.observed_height = height;
+                token = observed_token;
+                check_state = observed_check;
+            }
             readback.wallet_kind = Some(observed_kind);
             compare("walletKind", json!(config.kind()), json!(observed_kind));
             for (field, expected, observed) in [
@@ -352,34 +382,41 @@ pub fn verify_on(
                         && a.data[108] == 1
                 })),
             );
-            if observed_kind == WalletKind::Custom && config.kind() == observed_kind {
-                let check = chain.program(&vault.check_program())?;
-                compare(
-                    "executable",
-                    json!(hex32::encode(&config.module_digest)),
-                    json!(
-                        check
-                            .filter(|c| c.immutable)
-                            .map(|c| hex32::encode(&c.digest))
-                    ),
-                );
-                let check_values =
-                    Runtime::decode_check_state(&vault, state.created_slot, check_state)?
-                        .map(|(values, _)| values);
-                let expected = config.check_values()?;
-                compare(
-                    "checkValues",
-                    json!(hex32::encode(&Sha256::digest(&expected).into())),
-                    json!(
-                        check_values
-                            .as_ref()
-                            .map(|values| hex32::encode(&Sha256::digest(values).into()))
-                    ),
-                );
+            if observed_kind == WalletKind::Custom {
+                let check_values = Runtime::decode_check_state(
+                    &wallet_state,
+                    &check_program,
+                    state.created_slot,
+                    check_state,
+                )?
+                .map(|(values, _)| values);
                 if let Some(bytes) = check_values.as_deref() {
-                    readback.params = custom_values(bytes, vault.rules.is_some())?;
+                    let shared = vault::rules_program(&config.network).ok() == Some(check_program);
+                    readback.params = custom_values(bytes, shared)?;
                 }
-            } else if observed_kind != WalletKind::Custom {
+                if config.kind() == observed_kind {
+                    let check = chain.program(&check_program)?;
+                    compare(
+                        "executable",
+                        json!(hex32::encode(&config.module_digest)),
+                        json!(
+                            check
+                                .filter(|c| c.immutable)
+                                .map(|c| hex32::encode(&c.digest))
+                        ),
+                    );
+                    let expected = config.check_values()?;
+                    compare(
+                        "checkValues",
+                        json!(hex32::encode(&Sha256::digest(&expected).into())),
+                        json!(
+                            check_values
+                                .as_ref()
+                                .map(|values| hex32::encode(&Sha256::digest(values).into()))
+                        ),
+                    );
+                }
+            } else {
                 readback.params = standard_values(&state)?;
                 if config.kind() == observed_kind {
                     compare("rules", json!(policy.rules), json!(state.rules));
@@ -536,6 +573,12 @@ impl UpdateRecord {
         self.pending = None;
         true
     }
+
+    fn ledger_revision(&self) -> Result<u64> {
+        self.revision
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| Error::config("The retained vault update has no valid base revision"))
+    }
 }
 
 fn digest(value: &Value) -> Result<String> {
@@ -601,7 +644,10 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
     if record.identity != identity {
         return Err(Error::usage("This request ID names another params update"));
     }
-    if let Some(done) = record.done {
+    if let Some(mut done) = record.done.clone() {
+        if !native {
+            done["ledgerRevision"] = json!(record.ledger_revision()?);
+        }
         return Ok(done);
     }
     let runtime = Runtime::new(
@@ -611,7 +657,8 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
     let chain = runtime.chain.as_ref();
     owner::endpoint_network(chain, runtime.network)?;
     let session = sign_in(cx)?;
-    let check_simple = |expected: &WalletConfig| {
+    let server_values = matches!(config.kind(), WalletKind::Simple | WalletKind::Standard);
+    let check_saved = |expected: &WalletConfig| {
         let policies: Value = session.owner_request(
             Method::Get,
             "/api/micro/policies",
@@ -619,7 +666,7 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
             (cx.clock)()?,
             false,
         )?;
-        check_simple_params(&policies, &id, expected)
+        check_saved_params(&policies, &id, expected)
     };
     for _ in 0..32 {
         if let Some(body) = record.prepare_body(&id, r.changes) {
@@ -641,10 +688,10 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
                     "The server prepared another wallet's params update",
                 ));
             }
-            if config.kind() == WalletKind::Simple {
-                // The Simple transaction advances a vault revision but carries no policy
-                // values. Verify the server's base values before signing a partial edit.
-                check_simple(&config)?;
+            if server_values {
+                // The signed vault update carries only on-chain values. Check the server's
+                // base values before signing a partial edit.
+                check_saved(&config)?;
             }
             let pending = if let Some(approval) = &approval {
                 let now = (cx.clock)()?;
@@ -745,8 +792,8 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
             ));
         }
         if pending.action == UPDATE_PARAMS {
-            if config.kind() == WalletKind::Simple {
-                check_simple(&updated).map_err(|error| {
+            if server_values {
+                check_saved(&updated).map_err(|error| {
                     Error::uncertain(format!(
                         "The transaction confirmed but the server's installed values could not be verified: {}",
                         error.message
@@ -764,7 +811,7 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
                 done["policy"] = policy;
                 done["paramsRevision"] = done["revision"].clone();
             } else {
-                done["ledgerRevision"] = done["revision"].clone();
+                done["ledgerRevision"] = json!(record.ledger_revision()?);
             }
             record.done = Some(done.clone());
             store.save(&name, &record)?;
@@ -778,10 +825,10 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
     ))
 }
 
-fn check_simple_params(policies: &Value, id: &str, config: &WalletConfig) -> Result<()> {
+fn check_saved_params(policies: &Value, id: &str, config: &WalletConfig) -> Result<()> {
     let stale = || {
         Error::usage(
-            "The Simple wallet's saved policy differs from this installation. Read the current installation before updating its params.",
+            "The wallet's saved policy differs from this installation. Read the current installation before updating its params.",
         )
     };
     let policy = policies["policies"]
@@ -790,7 +837,7 @@ fn check_simple_params(policies: &Value, id: &str, config: &WalletConfig) -> Res
         .ok_or_else(stale)?;
     let (code, _) = source(policy, &config.network).map_err(|_| stale())?;
     if policy["status"] != "active"
-        || kind(policy).map_err(|_| stale())? != WalletKind::Simple
+        || kind(policy).map_err(|_| stale())? != config.kind()
         || policy["runtime"]["instanceBinding"]["wallet"] != config.wallet
         || code != config.policy_source
         || values(&portable(policy)["params"]).map_err(|_| stale())? != config.params
@@ -1274,8 +1321,47 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             max_fee_lamports: 5_000,
         };
         let listed = |daily| json!({"policies": [policy("simple", code, &params(daily))]});
-        check_simple_params(&listed(10), "policy-1", &document).unwrap();
-        assert!(check_simple_params(&listed(4), "policy-1", &document).is_err());
+        check_saved_params(&listed(10), "policy-1", &document).unwrap();
+        assert!(check_saved_params(&listed(4), "policy-1", &document).is_err());
+    }
+
+    #[test]
+    fn standard_update_preserves_current_server_only_values() {
+        let mut document = config();
+        document.tier = Some(Tier::Standard);
+        document.wallet = "wallet-1".into();
+        document.rules = vec!["payment_limit".into()];
+        let params = |threshold, limit| {
+            Values::from([
+                (
+                    "server_threshold".into(),
+                    PolicyValue(AllowitValue::Int(threshold)),
+                ),
+                (
+                    "payment_limit".into(),
+                    PolicyValue(AllowitValue::Int(limit)),
+                ),
+            ])
+        };
+        document.params = params(10, 3);
+        let listed = |threshold, limit| json!({"policies": [policy("common", &document.policy_source, &params(threshold, limit))]});
+        check_saved_params(&listed(10, 3), "policy-1", &document).unwrap();
+        assert!(check_saved_params(&listed(4, 3), "policy-1", &document).is_err());
+        let mut updated = document.clone();
+        updated.params = params(10, 5);
+        check_saved_params(&listed(10, 5), "policy-1", &updated).unwrap();
+        assert!(check_saved_params(&listed(4, 5), "policy-1", &updated).is_err());
+    }
+
+    #[test]
+    fn vault_update_reports_the_confirmed_ledger_revision() {
+        let record = UpdateRecord {
+            revision: Some(7),
+            ..Default::default()
+        };
+        let reply = json!({"revision": 9});
+        assert_ne!(json!(record.ledger_revision().unwrap()), reply["revision"]);
+        assert_eq!(record.ledger_revision().unwrap(), 8);
     }
 
     #[test]

@@ -80,6 +80,11 @@ export interface StoredPolicy {
     params: VaultParam[];
 }
 export type VaultKind = 'simple' | 'standard' | 'custom';
+interface CheckCleanup {
+    program: string;
+    created: bigint;
+    pause?: true;
+}
 /** What one owner step does to the vault. */
 export type VaultStep = 
 /** Create the vault and its token account, then move `deposit` in from the owner's token account when it is positive. */
@@ -114,18 +119,13 @@ export type VaultStep =
  * Open the owner's token account when it is not open, move the balance there and close the vault. A wallet of a
  * program with vault operations first moves every share of each vault of `closeRecovers` to the owner's share
  * account, opening both share accounts at the owner's cost; the wallet's emptied share account returns its deposit.
- * A Custom wallet of the shared rules program closes its check state right before the vault (`check`): its deposit
- * returns to the owner too. The shared program closes the check state only of a paused wallet, so the close of a
- * wallet that is not paused pauses it first (`pause`), at the version before the close's own.
+ * A Custom wallet with cleanup closes its check state and staging before the vault and returns their deposits.
+ * Cleanup requires a paused wallet. The transaction pauses an active wallet first, one version before Close.
  */
  | {
     kind: 'close';
     version: number;
-    check?: {
-        program: string;
-        created: bigint;
-        pause?: true;
-    };
+    check?: CheckCleanup;
 }
 /** Replace the roles and the stored policy at `version`. */
  | {
@@ -214,7 +214,7 @@ export declare function vaultStepHolds(facts: VaultStepFacts, action: string, in
 export declare function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {
     agent: string;
     server: string;
-}, send?: Send, kind?: unknown): Promise<string | null>;
+}, send?: Send, kind?: unknown, codeHash?: unknown): Promise<string | null>;
 /** The rules that a policy stores, one line each: the standard param and its value as the vault will read it. */
 export declare function policyLines(policy: StoredPolicy, symbol: string): string[];
 /**

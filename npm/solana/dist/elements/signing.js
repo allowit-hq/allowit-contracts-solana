@@ -1,7 +1,7 @@
 import { base64, statedUnits, unbase64 } from '../bytes.js';
 import { address, canSign, readMessage, readWire } from '../message.js';
 import { assets, canonicalNetwork } from '../networks.js';
-import { APPROVE_POLICY, SET_UP_WALLET, approvalMessage, checkPauseAllowance, delegateIsTheirs, installationOf, installationOnChain, messageHash, stepsAre, walletOnChain, ownerStepsOf, pausedDelegateOf, plainDecimal, policyApproval, setupOf, statesInstallation, stepsHold } from '../native-wallet.js';
+import { APPROVE_POLICY, SET_UP_WALLET, approvalMessage, checkPauseAllowance, checkReturnAccount, delegateIsTheirs, installationOf, installationOnChain, messageHash, stepsAre, walletOnChain, ownerStepsOf, pausedDelegateOf, plainDecimal, policyApproval, setupOf, statesInstallation, stepsHold } from '../native-wallet.js';
 import { reviewAnswer } from '../review-answer.js';
 import { signInAccount } from '../sign-in.js';
 import { remember } from '../signatures.js';
@@ -317,6 +317,7 @@ export function ownerSignElement() {
                     before = async (signer) => {
                         await check(signer);
                         await checkPauseAllowance(id, steps, step.action);
+                        await checkReturnAccount(id, steps);
                     };
                     rows.push(h('dt', {}, 'Wallet'), h('dd', {}, link(id, 'address', steps.wallet, steps.wallet)));
                     rows.push(h('dt', {}, 'Agent'), h('dd', {}, link(id, 'address', steps.agent, steps.agent)));
@@ -341,7 +342,7 @@ export function ownerSignElement() {
                     // A step on an existing vault is signed only for the vault that the network holds: of this owner and
                     // token, with the agent and the server that are shown.
                     before = async () => {
-                        const refusal = await vaultStepRefusal(id, vault, stated, undefined, expected?.kind);
+                        const refusal = await vaultStepRefusal(id, vault, stated, undefined, expected?.kind, expected?.codeHash);
                         if (refusal)
                             throw Object.assign(new Error(`${refusal} Nothing was signed.`), { code: 'wallet_mismatch' });
                     };

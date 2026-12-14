@@ -407,18 +407,29 @@ export async function delegateIsTheirs(network, roles, send) {
 export function stepsAre(facts, action) {
     const [first, second, third] = facts.steps;
     const toOwner = (step) => step?.kind === 'recover' && step.to === associatedTokenAccount(facts.owner, facts.mint);
+    const guardedReturn = facts.steps.length >= 2 && first.kind === 'open_owner_token_account' && toOwner(second);
     switch (action) {
         case 'fund': return facts.steps.length === 1 && first.kind === 'approve';
         case 'pause':
         case 'resume': return facts.steps.length === 1 && first.kind === action;
-        case 'return': return facts.steps.length === 1 && toOwner(first)
-            || facts.steps.length === 2 && first.kind === 'open_owner_token_account' && toOwner(second);
-        case 'withdraw': return facts.steps.length === 1 && first.kind === 'recover'
-            || facts.steps.length === 2 && first.kind === 'open_owner_token_account' && toOwner(second);
+        // Idempotent ATA creation also checks its existing authority and mint at execution.
+        case 'return': return facts.steps.length === 2 && guardedReturn;
+        case 'withdraw': return facts.steps.length === 1 && first.kind === 'recover' && !toOwner(first)
+            || facts.steps.length === 2 && guardedReturn;
         case 'close': return facts.steps.length === 1 && first.kind === 'close'
-            || facts.steps.length === 2 && toOwner(first) && second.kind === 'close'
-            || facts.steps.length === 3 && first.kind === 'open_owner_token_account' && toOwner(second) && third.kind === 'close';
+            || facts.steps.length === 3 && guardedReturn && third.kind === 'close';
         default: return false;
+    }
+}
+/** Refuse a return to an occupied ATA that cannot receive tokens for this owner. */
+export async function checkReturnAccount(network, facts, send) {
+    if (facts.steps[0].kind !== 'open_owner_token_account')
+        return;
+    const held = await account(network, associatedTokenAccount(facts.owner, facts.mint), send);
+    if (!held || (held.owner === SYSTEM_PROGRAM && held.data.length === 0))
+        return;
+    if (held.owner !== TOKEN_PROGRAM || !isTokenAccount(held.data, facts.mint, facts.owner)) {
+        throw Object.assign(new Error("The destination token account does not belong to this owner. Nothing was signed."), { code: 'wallet_mismatch' });
     }
 }
 /** Check the allowance on the owner's endpoint just before a pause or resume signature. */

@@ -200,7 +200,8 @@ test('a step on an existing vault is signed only for the vault that the network 
   assert.match(await refusal('resume', () => state({paused: false})), /not paused/);
   // A Custom vault takes the steps that write no policy. An update of it names its check program and its values:
   // the update of this module, which names none, is not signed for it. An unknown kind takes no step.
-  for (const action of ['fund', 'pause', 'resume', 'withdraw', 'close']) assert.equal(await refusal(action, () => state({kind: 3})), null, action);
+  for (const action of ['fund', 'pause', 'resume', 'withdraw']) assert.equal(await refusal(action, () => state({kind: 3})), null, action);
+  assert.match(await refusal('close', () => state({kind: 3})), /another check program or another creation/);
   assert.match(await refusal('update_params', () => state({kind: 3})), /kind that this step does not fit/);
   assert.match(await refusal('fund', () => state({kind: 4})), /kind that this step does not fit/);
   // No account, an account of another program, another ABI, and a node that cannot be read.

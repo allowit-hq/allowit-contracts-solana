@@ -15,19 +15,14 @@ import {Reader, base58, concat, equal, hex, readU32, readU64, sha256, statedUnit
 import {address, compile, instructionsOf, messageBytes, withSeed, type AccountMeta, type Instruction, type Message} from './message.js';
 import {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} from './native-wallet.js';
 import {assets} from './networks.js';
-import {call, deposit as rentOf, type Account, type Send} from './rpc.js';
+import {deposit as rentOf, type Send} from './rpc.js';
+import {BUFFER_HEAD, MAX_CODE, PROGRAM_LEN, UPGRADEABLE_LOADER, checkProgramDigest, checkProgramOf, wholeAccount} from './check-program.js';
+export {UPGRADEABLE_LOADER, checkProgramOf} from './check-program.js';
 import {ASSOCIATED_TOKEN_PROGRAM, VAULT_DECIMALS, associatedTokenAccount, isRulesProgram, programAddress, rulesServe, vaultProgram, vaultPrograms, vaultState} from './vault.js';
 export {RULES_PROGRAMS, isRulesProgram, rulesServe} from './vault.js';
-import {unbase64} from './bytes.js';
 
-/** The upgradeable loader, which owns a check program, its data account and the buffer of its code. */
-export const UPGRADEABLE_LOADER = 'BPFLoaderUpgradeab1e11111111111111111111111';
 const RENT_SYSVAR = 'SysvarRent111111111111111111111111111111111';
 const CLOCK_SYSVAR = 'SysvarC1ock11111111111111111111111111111111';
-/** The bytes of a program account, of a buffer before its code and of a program data account before its code. */
-const PROGRAM_LEN = 36, BUFFER_HEAD = 37, PROGRAM_DATA_HEAD = 45;
-/** The most code bytes of a check program that the rail deploys. */
-const MAX_CODE = 390_000;
 /** The most bytes of a check state, and of the stored values that one instruction writes and that one part stages. */
 const MAX_CHECK_STATE = 2_048, DIRECT_VALUES = 600, STAGED_PART = 760;
 /** The layout byte of a check state, and its bytes before the values: the layout, the vault, its creation slot, the length. */
@@ -58,8 +53,6 @@ const u16 = (value: number): Uint8Array => {
 };
 const seedOf = (label: string, ...parts: Uint8Array[]): string => hex(sha256(concat(utf8(label), [0], ...parts)).subarray(0, 16));
 
-/** The check program of the Custom wallet of `owner` and `instance`: an account of the owner's key and a seed of the instance. */
-export const checkProgramOf = (owner: string, instance: Uint8Array): string => withSeed(owner, seedOf('allowit-check-v1', instance), UPGRADEABLE_LOADER);
 /** The buffer that holds the check program's code before the owner deploys it: an account of the server's key. */
 export const checkBufferOf = (owner: string, server: string, instance: Uint8Array): string =>
   withSeed(server, seedOf('allowit-check-buffer-v1', key(owner), instance), UPGRADEABLE_LOADER);
@@ -498,19 +491,6 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
   }
 }
 
-/** The account at `at` in the finalized bank, whole: a buffer and a program's code are far larger than a wallet's accounts. */
-async function wholeAccount(network: string, at: string, send?: Send): Promise<Account | null> {
-  const result = await call(network, 'getAccountInfo', [at, {encoding: 'base64', commitment: 'finalized'}], send, 30_000) as {value?: unknown} | null;
-  if (!result || typeof result !== 'object' || !('value' in result)) throw new Error('The Solana RPC node gave no account answer.');
-  if (result.value === null) return null;
-  const value = result.value as {lamports?: unknown; owner?: unknown; data?: unknown};
-  const data = Array.isArray(value.data) && value.data[1] === 'base64' ? unbase64(value.data[0], 4 * (PROGRAM_DATA_HEAD + MAX_CODE)) : null;
-  if (typeof value.lamports !== 'number' || !Number.isSafeInteger(value.lamports) || value.lamports < 0 || !address(value.owner) || !data) {
-    throw new Error('The Solana RPC node gave an unreadable account.');
-  }
-  return {lamports: BigInt(value.lamports), owner: value.owner as string, data};
-}
-
 /**
  * Why a step of a Custom wallet must not be signed, or null: read from the finalized bank right before the wallet
  * signs. An unreadable node throws: nothing is signed then.
@@ -549,14 +529,10 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
     return null;
   }
   // The program at the wallet's own address: immutable, with exactly the reviewed code.
-  const program = await wholeAccount(network, facts.checkProgram, send);
-  if (!program || program.owner !== UPGRADEABLE_LOADER || program.data.length !== PROGRAM_LEN || readU32(program.data, 0) !== 2) return 'The check program of this wallet is not on the network.';
-  const dataAt = base58(program.data.subarray(4));
-  if (dataAt !== programDataOf(facts.checkProgram)) return 'The check program of this wallet is not on the network.';
-  const data = await wholeAccount(network, dataAt, send);
-  if (!data || data.owner !== UPGRADEABLE_LOADER || data.data.length <= PROGRAM_DATA_HEAD || readU32(data.data, 0) !== 3) return 'The check program of this wallet is not on the network.';
-  if (data.data[12] !== 0) return 'The code of the check program can still change: it has an upgrade authority.';
-  if (hex(sha256(data.data.subarray(PROGRAM_DATA_HEAD))) !== code) return otherCode;
+  const program = await checkProgramDigest(network, facts.checkProgram, send);
+  if (program === 'absent' || program === 'unreadable') return 'The check program of this wallet is not on the network.';
+  if (program === 'mutable') return 'The code of the check program can still change: it has an upgrade authority.';
+  if (program.digest !== code) return otherCode;
   if (step.kind === 'create_wallet') {
     // A check state that this program left in another layout: the program is of an earlier build, which takes none
     // of the steps that write the values. The vault would be created, with its deposit, and never get its values.
