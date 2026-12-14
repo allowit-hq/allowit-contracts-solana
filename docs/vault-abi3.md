@@ -266,8 +266,8 @@ another vault program: such a vault would be created and never get its values. L
 each vault program: the write of the plan and the values, payments, refusals by the plan, and the close.
 
 Deployment state: the code of this revision is not deployed yet. `scripts/build-sbf.sh` gives
-`target/deploy/allowit_rules.so` of 135,840 bytes, SHA-256
-`98af0ae5e40e14252477cabd8f9ab2f952688815e42804e241970542c1f88226`, which is `vault::RULES_DEVNET_SHA256` and the
+`target/deploy/allowit_rules.so` of 136,328 bytes, SHA-256
+`66d98cbbac287377d7891004ce2cb4143adf94f63ef64796db4e8bd8fb51d544`, which is `vault::RULES_DEVNET_SHA256` and the
 line of the `Vault program` workflow. `vault::RULES_DEVNET` and `RULES_PROGRAMS` of the browser package still name
 `35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx`, the immutable build of an earlier revision (SHA-256
 `4d2301e9…20b4`), as a placeholder: that program takes a state of the earlier vault program only and holds no write
@@ -475,13 +475,15 @@ of shares that the vault cannot value. The wallet counts the conversion bound as
 server's key pays the fee.
 
 The owner's close of a wallet of the vault program with deposit and redeem is the same transaction whatever the
-ledger holds when it is prepared. For each listed vault (`networks::test_vault_states`), instruction 5 of the shared
-rules program checks the wallet's share account at execution. It skips a missing account, opens the owner's share
-account only when shares move, and calls RecoverShares with `shares = u64::MAX` for an existing account. This
+ledger holds when it is prepared. For each listed vault (`networks::test_vault_states`) whose share mint differs
+from the wallet's asset mint, instruction 5 of the shared rules program checks the wallet's share account at
+execution. It skips a missing account or the wallet's asset account, opens the owner's share account only when
+shares move, and calls RecoverShares with `shares = u64::MAX` for an existing share account. This
 returns the share account's rent and recovers deposits that landed after preparation. The rail uses this
 instruction after verifying the immutable program's digest. Before that deployment, it uses the existing close
-with idempotent creation of both share accounts per listed vault. Both forms then open the owner's asset account
-if needed, close the vault and include the memo. On Devnet the rail lists the three test vaults of the
+with idempotent creation of both share accounts per listed vault whose share mint differs from the asset mint.
+Both forms then open the owner's asset account if needed, return the wallet's asset balance through Close and
+include the memo. On Devnet the rail lists the three test vaults of the
 admin `FEEfPYaQ31HwrcAdoDtXg9SUVpMTbT7JotQDSkYivwuA`, in this order: `devnet-usdc`
 `523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM`, `devnet-usdc-b` `6F2a6aqKjhDdDCwxqHdvsxz3gm1DDBF7EnGGRZqt7RJS` and
 `devnet-usdc-c` `FffGEDRw6kdT4WZbWR2nDcmr7yiZPFUCK52868UwfMPD`. A ledger test closes with all three in one packet.
@@ -501,12 +503,13 @@ owner's key and instance id fix: the owner who creates the wallet again with the
 again and recovers its shares.
 
 Limits, before Mainnet:
-- Custom checks receive the ledger time from ABI 3. The signed `expires_at` stays in the vault, where it bounds
-  execution. The check program supplies the earliest still-live deadline (`now + 1`) to Core, which enforces the
+- The immutable ABI 3 vault passes the ledger time to Custom checks. The signed `expires_at` stays in the vault,
+  where it bounds execution. The check program supplies the earliest still-live deadline (`now + 1`) to Core, which enforces the
   owner's expiry as a ledger-time cutoff. A request whose signed deadline exceeds the owner's policy expiry can
   therefore pass on chain before that cutoff. Off-chain Core policy evaluation can compare the signed deadline
   to the policy expiry and refuse that request.
-  To enforce that comparison on chain, a new vault ABI needs to pass the signed deadline to the check program.
+  A new vault ABI needs to pass the signed deadline to enforce that comparison on chain. For example, at ledger
+  time 1,000 with a policy expiry of 1,010, a payment signed with deadline 1,030 can execute before 1,010.
 - The loss bound reads the tokenized vault's own preview. The Devnet test vault prices a share at what its admin
   sets and does not hold reserves for every share, so a share that it values can still fail to redeem. A product
   vault needs a program whose preview a redeem honors, and a new deployment of this program that pins it.

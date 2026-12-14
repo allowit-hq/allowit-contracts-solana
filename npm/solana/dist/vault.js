@@ -68,7 +68,10 @@ const VAULT_OP_PROGRAMS = new Set(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC
 /** Whether a wallet of `program` deposits, redeems and recovers shares. */
 export const runsVaultOps = (program) => VAULT_OP_PROGRAMS.has(program);
 /** The tokenized vaults whose shares the close of a wallet of `program` recovers. */
-export const closeRecovers = (program) => SHARE_RECOVERY[program] ?? [];
+export const closeRecovers = (program, asset) => {
+    const states = SHARE_RECOVERY[program] ?? [];
+    return asset === undefined ? states : states.filter(state => shareMint(state) !== asset);
+};
 /** The share mint of the tokenized vault at `state`: `["shares", state]` under the test vault program. */
 export function shareMint(state) {
     return programAddress([utf8('shares'), key(state)], TEST_VAULT_PROGRAM).address;
@@ -98,7 +101,7 @@ export const RULES_PROGRAMS = Object.freeze({
  */
 export const RULES_CODES = Object.freeze({
     [DEVNET]: Object.freeze([
-        Object.freeze({ program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: '98af0ae5e40e14252477cabd8f9ab2f952688815e42804e241970542c1f88226',
+        Object.freeze({ program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: '66d98cbbac287377d7891004ce2cb4143adf94f63ef64796db4e8bd8fb51d544',
             vaults: Object.freeze(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC', '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: true }),
         Object.freeze({ program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: '4d2301e91688f2616ed19cdc9469af7503854650a6d85e8a95c6ec59916e20b4',
             vaults: Object.freeze(['4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: false }),
@@ -312,7 +315,7 @@ function stepInstructions(ids, step) {
             key(step.to);
             return [vault(concat([4], u64(step.amount)), ownerTransfer(step.to))];
         case 'close': {
-            const known = closeRecovers(ids.program);
+            const known = closeRecovers(ids.program, ids.mint);
             if (step.conditionalRecovery && known.length === 0)
                 throw new Error('This vault program has no share recovery.');
             const recovery = known.flatMap(state => {
@@ -662,9 +665,7 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
             if (nextRules.length !== live.rules.length || live.rules.some((rule, i) => rule !== nextRules[i])) {
                 return "A params update must keep the wallet's current rules in the same order.";
             }
-            if (step.policy.params.every((param, i) => sameValue(param, live.params[i].value))) {
-                return 'This update changes no parameter values.';
-            }
+            // An installed off-chain parameter can change while the reviewed on-chain values stay the same.
         }
     }
     // A wallet that pins the shared rules program closes its check state in the same transaction: the shared program
@@ -684,18 +685,25 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
         return 'This close does not pause the wallet first: the rules state of a wallet that is not paused does not close.';
     if (step.kind === 'close' && step.check?.pause && paused)
         return 'This wallet is paused already.';
+    const codes = RULES_CODES[canonicalNetwork(network) ?? ''] ?? [];
+    let rules = step.kind === 'close' ? step.check?.program : undefined;
+    if (step.kind === 'fund' && state.data[2] === KIND_BYTES.custom) {
+        if (state.data.length < 240)
+            return "The wallet's check program is unreadable.";
+        const pinned = at(208);
+        if (isRulesProgram(pinned))
+            rules = pinned;
+    }
+    const deployed = rules ? await immutableProgram(network, rules, send) : null;
+    if (rules && (deployed === null || typeof deployed === 'string'
+        || !codes.some(code => code.program === rules && code.codeHash === deployed.hash && code.vaults.includes(facts.program)))) {
+        return 'The immutable rules program on the network does not support this vault program.';
+    }
     if (step.kind === 'close') {
-        const codes = RULES_CODES[canonicalNetwork(network) ?? ''] ?? [];
-        const check = step.check;
-        const deployed = check ? await immutableProgram(network, check.program, send) : null;
-        if (check && (deployed === null || typeof deployed === 'string'
-            || !codes.some(code => code.program === check.program && code.codeHash === deployed.hash && code.vaults.includes(facts.program)))) {
-            return 'The immutable rules program on the network does not support this vault program.';
-        }
-        if (closeRecovers(facts.program).length === 0)
+        if (closeRecovers(facts.program, facts.mint).length === 0)
             return null;
         const helper = codes[0];
-        const available = !!helper && (check?.program === helper.program
+        const available = !!helper && (rules === helper.program
             ? deployed !== null && typeof deployed !== 'string' && deployed.hash === helper.codeHash
             : await programRefusal(network, helper.program, helper.codeHash, send) === null);
         if (step.conditionalRecovery && !available) {
@@ -774,7 +782,7 @@ export function describeVaultStep(facts, network) {
         // The vault moves tokens only to a token account that its owner owns; this page cannot read whose account it is.
         case 'withdraw': return [`Move ${tokens(step.amount)} ${symbol} from the wallet ${facts.wallet} to the token account ${step.to}. The wallet refuses an account that you do not own.`];
         case 'close': return [
-            ...closeRecovers(facts.program).map(state => {
+            ...closeRecovers(facts.program, facts.mint).map(state => {
                 const accounts = step.conditionalRecovery
                     ? "If shares move and your share account is missing, you pay its deposit."
                     : "This step opens both share accounts if needed, and you pay their deposits.";

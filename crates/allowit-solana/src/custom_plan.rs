@@ -166,7 +166,8 @@ fn readable_key(key: &str) -> bool {
 /// Only a map is indexed by a text,
 /// and no map of a policy holds such a key, so the read stops wherever it runs. The tokens are
 /// read, not the syntax, so a read inside any macro counts, whatever the macro's own syntax.
-/// Parentheses and a block around the text are taken away. A text is the same key in every
+/// Parentheses and a block around the text are taken away, as are borrows on a key passed to
+/// `allowit::param`, whose argument coerces to `&str`. A text is the same key in every
 /// scope. Named keys are checked against constants and local bindings separately.
 fn unreadable_text_key(part: &str) -> Option<String> {
     use proc_macro2::{Delimiter, TokenStream, TokenTree};
@@ -184,7 +185,7 @@ fn unreadable_text_key(part: &str) -> Option<String> {
             _ => None,
         };
         if param {
-            text(args.get(1)?)
+            text(unborrowed(args.get(1)?))
         } else {
             args.iter().find_map(text)
         }
@@ -527,7 +528,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                 && function.path.segments[1].ident.unraw() == "param"
                 && let Some(arg) = call.args.get(1)
             {
-                self.check_key(arg);
+                self.check_key(unborrowed(arg));
             }
             syn::visit::visit_expr_call(self, call);
         }
@@ -565,6 +566,16 @@ fn unparenthesized(expr: &Expr) -> &Expr {
     }
 }
 
+/// A key passed to a `&str` argument may be borrowed more than once.
+fn unborrowed(mut expr: &Expr) -> &Expr {
+    loop {
+        match unparenthesized(expr) {
+            Expr::Reference(reference) => expr = &reference.expr,
+            key => return key,
+        }
+    }
+}
+
 /// Whether `source` has a plan: a custom-policy wallet of it calls the shared rules program.
 pub fn has_plan(source: &str) -> bool {
     matches!(plan(source), Ok(Ok(_)))
@@ -591,6 +602,7 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
     }
     let mut constants = BTreeMap::new();
     let mut imported_constants = BTreeSet::new();
+    let mut imported_errors = BTreeSet::new();
     let mut execute = None;
     for item in &file.items {
         match item {
@@ -598,7 +610,12 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
                 if let UseTree::Path(path) = &item.tree
                     && path.ident.unraw() == "allowit"
                 {
-                    collect_imported_constants(&path.tree, &mut imported_constants);
+                    collect_allowit_imports(
+                        &path.tree,
+                        false,
+                        &mut imported_constants,
+                        &mut imported_errors,
+                    );
                 }
             }
             Item::Const(item) => {
@@ -656,6 +673,7 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
     let mut reader = Reader {
         constants,
         imported_constants,
+        imported_errors,
         operation: None,
         reads: BTreeMap::new(),
         rule_amounts: BTreeMap::new(),
@@ -697,29 +715,41 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
     Ok(reader.steps)
 }
 
-/// Direct imports may put a constant in the value namespace of a `let` pattern.
-fn collect_imported_constants(tree: &UseTree, names: &mut BTreeSet<String>) {
-    let is_constant = |ident: &syn::Ident| {
-        let name = ident.unraw().to_string();
-        name == "DAY" || CANONICAL_KEYS.iter().any(|(constant, _)| *constant == name)
+/// Resolve the binding's constants in `let` patterns and its error type in discarded arms.
+fn collect_allowit_imports(
+    tree: &UseTree,
+    prelude: bool,
+    constants: &mut BTreeSet<String>,
+    errors: &mut BTreeSet<String>,
+) {
+    let mut remember = |source: &syn::Ident, name: &syn::Ident| {
+        let source = source.unraw().to_string();
+        if source == "AllowitError" {
+            errors.insert(name.unraw().to_string());
+        } else if !prelude
+            && (source == "DAY" || CANONICAL_KEYS.iter().any(|(key, _)| *key == source))
+        {
+            constants.insert(name.unraw().to_string());
+        }
     };
     match tree {
-        UseTree::Name(name) if is_constant(&name.ident) => {
-            names.insert(name.ident.unraw().to_string());
-        }
-        UseTree::Rename(rename) if is_constant(&rename.ident) => {
-            names.insert(rename.rename.unraw().to_string());
-        }
+        UseTree::Name(name) => remember(&name.ident, &name.ident),
+        UseTree::Rename(rename) => remember(&rename.ident, &rename.rename),
         UseTree::Group(group) => {
             for item in &group.items {
-                collect_imported_constants(item, names);
+                collect_allowit_imports(item, prelude, constants, errors);
             }
         }
         UseTree::Glob(_) => {
-            names.insert("DAY".to_owned());
-            names.extend(CANONICAL_KEYS.iter().map(|(name, _)| (*name).to_owned()));
+            errors.insert("AllowitError".to_owned());
+            if !prelude {
+                constants.insert("DAY".to_owned());
+                constants.extend(CANONICAL_KEYS.iter().map(|(name, _)| (*name).to_owned()));
+            }
         }
-        // `allowit::prelude` exposes types only.
+        UseTree::Path(path) if !prelude && path.ident.unraw() == "prelude" => {
+            collect_allowit_imports(&path.tree, true, constants, errors);
+        }
         _ => {}
     }
 }
@@ -728,6 +758,7 @@ fn collect_imported_constants(tree: &UseTree, names: &mut BTreeSet<String>) {
 struct Reader {
     constants: BTreeMap<String, String>,
     imported_constants: BTreeSet<String>,
+    imported_errors: BTreeSet<String>,
     /// The name that `allowit::operations` gave.
     operation: Option<String>,
     /// The names that a typed read of a param bound, with the read.
@@ -785,7 +816,8 @@ impl Reader {
                     self.steps.push(Step::Assert(cond));
                 }
                 Stmt::Expr(Expr::Match(matched), _) => self.operation_match(matched)?,
-                Stmt::Expr(expr, _) if self.discarded && fixed_unit_or_return(expr) => {}
+                Stmt::Expr(expr, _)
+                    if self.discarded && fixed_unit_or_return(expr, &self.imported_errors) => {}
                 Stmt::Local(local) => {
                     let Some(init) = &local.init else {
                         return refuse("a `let` without a value");
@@ -1238,7 +1270,7 @@ impl Reader {
                     Expr::Block(block) if block.label.is_none() => {
                         discarded.block(&block.block, false)?
                     }
-                    expr if fixed_unit_or_return(expr) => {}
+                    expr if fixed_unit_or_return(expr, &self.imported_errors) => {}
                     _ => {
                         return refuse("an arm of the operation's `match` has an unsupported body");
                     }
@@ -1263,16 +1295,19 @@ impl Reader {
 }
 
 /// A unit expression or a return of the policy's result type in a discarded arm.
-fn fixed_unit_or_return(expr: &Expr) -> bool {
+fn fixed_unit_or_return(expr: &Expr, imported_errors: &BTreeSet<String>) -> bool {
     match unparenthesized(expr) {
         Expr::Tuple(tuple) => tuple.elems.is_empty(),
-        Expr::Return(ret) => ret.expr.as_deref().is_some_and(fixed_operation_result),
+        Expr::Return(ret) => ret
+            .expr
+            .as_deref()
+            .is_some_and(|result| fixed_operation_result(result, imported_errors)),
         _ => false,
     }
 }
 
 /// The fixed results recognized in operation arms that return from the policy.
-fn fixed_operation_result(result: &Expr) -> bool {
+fn fixed_operation_result(result: &Expr, imported_errors: &BTreeSet<String>) -> bool {
     if is_ok_unit(result) {
         return true;
     }
@@ -1286,13 +1321,25 @@ fn fixed_operation_result(result: &Expr) -> bool {
         return false;
     };
     let path = &error.path;
+    let names: Vec<_> = path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.unraw().to_string())
+        .collect();
+    let (variant, type_path) = names.split_last().expect("a path has a segment");
+    let resolves_error = match type_path {
+        [name] => path.leading_colon.is_none() && imported_errors.contains(name),
+        [binding, name] => binding == "allowit" && name == "AllowitError",
+        [binding, prelude, name] => {
+            binding == "allowit" && prelude == "prelude" && name == "AllowitError"
+        }
+        _ => false,
+    };
     error.qself.is_none()
-        && path.leading_colon.is_none()
-        && path.segments.len() == 2
-        && path.segments[0].ident == "AllowitError"
+        && resolves_error
         // A discarded arm may return any unit variant of the policy binding's AllowitError.
         && matches!(
-            path.segments[1].ident.unraw().to_string().as_str(),
+            variant.as_str(),
             "MissingParam"
                 | "PaymentLimitExceeded"
                 | "LifetimeSpendingLimitExceeded"
@@ -1585,6 +1632,36 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unimported_error_in_operation_arm() {
+        let source = r#"
+use allowit::AllowitContext;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
+    match op { "transfer" => {}, _ => return Err(AllowitError::OperationNotAllowed) }
+    Ok(())
+}
+"#;
+        for source in [
+            source.to_owned(),
+            source.replace(
+                "return Err(AllowitError::OperationNotAllowed)",
+                "{ return Err(AllowitError::OperationNotAllowed); }",
+            ),
+        ] {
+            assert!(plan(&source).unwrap().is_err());
+            assert_eq!(
+                plan(&source.replace(
+                    "use allowit::AllowitContext;",
+                    "use allowit::{AllowitContext, AllowitError};"
+                ))
+                .unwrap()
+                .unwrap(),
+                [rule("operations", "operations")]
+            );
+        }
+    }
+
+    #[test]
     fn rejects_constant_used_as_integer_binding() {
         let source = r#"
 use allowit::prelude::*;
@@ -1745,6 +1822,20 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             "    const CAP: &str = \"cap\";\n    let cap:",
         );
         assert!(plan(&local).unwrap().is_err());
+    }
+
+    #[test]
+    fn refuses_borrowed_unreadable_param_key() {
+        let source = r#"
+use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let cap: i128 = allowit::param(ctx, &"a-cap");
+    assert!(ctx.request.amount <= cap);
+    Ok(())
+}
+"#;
+        assert!(plan(source).unwrap_err().message.contains("\"a-cap\""));
+        assert!(plan(&source.replace("a-cap", "cap")).unwrap().is_err());
     }
 
     #[test]

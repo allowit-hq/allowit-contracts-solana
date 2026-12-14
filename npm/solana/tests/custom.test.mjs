@@ -119,6 +119,22 @@ test('refuses_rules_close_for_unsupported_vault_program', {skip: !earlierRulesFi
   assert.match(await vaultStepRefusal(v.network, closing, installation, send), /does not support this vault program/);
 });
 
+test('refuses_funding_rules_wallet_under_incompatible_vault_program', {skip: !earlierRulesFile || !existsSync(earlierRulesFile)}, async () => {
+  const {vaultStepOf, vaultStepHolds, vaultStepRefusal} = await import('../dist/vault.js');
+  const funding = v.vault.steps.find(step => step.action === 'fund');
+  const bytes = unbase64(funding.message);
+  const facts = vaultStepOf(bytes, readMessage(bytes), v.network, vault.wallet);
+  assert.ok(vaultStepHolds(facts, 'fund', installation, {amount: '1500000'}));
+  const data = new Uint8Array(240);
+  data.set([3, vault.bump, 3]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
+  data.set(address(v.rules.program), 208);
+  const refusal = file => vaultStepRefusal(v.network, facts, installation, rulesCloseNode(vault.wallet, vault.program, data, file));
+  assert.match(await refusal(earlierRulesFile), /does not support this vault program/);
+  assert.match(await refusal(null), /does not support this vault program/);
+  assert.equal(await refusal(rulesFile), null);
+});
+
 test('the addresses of a Custom wallet are the ones that the crate derives', () => {
   assert.equal(checkProgramOf(v.owner, instance), custom.checkProgram);
   assert.equal(checkBufferOf(v.owner, v.server, instance), custom.buffer);

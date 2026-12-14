@@ -160,14 +160,16 @@ after the owner reviewed it. A token transfer alone is not read as a funding ste
 
 Right before the wallet signs a step on an existing vault, the element reads the vault's state from the finalized bank
 (`vaultStepRefusal`). It refuses with `wallet_mismatch` unless the vault program holds an ABI 3 state there of the
-step's owner and token, of the Simple or Standard kind, whose agent and server are the ones shown (an update writes
-them and is not held to the stored ones). A step that names a version must be for the vault's next version, a pause
+step's owner and token, with the agent and server shown. A step that names a version must be for the vault's next version, a pause
 finds the vault active and a resume finds it paused, a Simple vault takes no rules, and the vault is of the kind
 `data.expected.kind` when the host states one. A node that cannot be read is an error, and nothing is signed.
 A funding step needs this most: it names only the vault's token account, which anyone can open while no vault exists.
+For a Custom wallet that pins shared rules, funding also checks that the immutable rules executable on the network
+supports the installed vault program.
 For a Standard params update, `data.expected.currentRules` and `data.expected.currentParams` give the installed
-rules and values before the change, in the same format as `rules` and `params`. The element checks these against
-the finalized vault state before signing. The update must keep the rule list in its stored order.
+on-chain rules and values before the change, in the same format as `rules` and `params`. The element checks these
+against the finalized vault state before signing. The update keeps the rule list in its stored order. An off-chain
+parameter change can advance the vault version with the same on-chain rules and values.
 
 The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
 each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple`,

@@ -3900,6 +3900,92 @@ fn a_custom_policy_wallet_of_a_rules_plan_pays_through_the_shared_rules_program(
     assert_eq!(f.vault.program, vault::DEVNET_PROGRAM);
 }
 
+#[test]
+fn conditional_recovery_skips_the_wallet_asset_mint() {
+    CHECK.set("allowit_rules.so");
+    SOURCE.set(PLAN_SOURCE);
+    VALUES.set(false);
+    let f = custom_fixture(0);
+    let listed: Vec<Address> = allowit_solana::networks::test_vault_states(DEVNET)
+        .iter()
+        .map(|state| state.parse().unwrap())
+        .collect();
+    let wallet = Vault {
+        instance: [6; 32],
+        mint: vault::Tokenized::of(&listed[0], &f.vault.mint).share_mint,
+        ..f.vault
+    };
+    let create = wallet
+        .initialize(
+            WalletKind::Custom,
+            &address(&f.agent),
+            &address(&f.server),
+            &f.config.stored_policy().unwrap(),
+        )
+        .unwrap();
+    send(&f.chain, &[create], &f.owner);
+    {
+        let mut state = f.chain.0.lock().unwrap();
+        let mut asset = state.svm.get_account(&wallet.token_account()).unwrap();
+        asset.data[64..72].copy_from_slice(&TOKEN.to_le_bytes());
+        state
+            .svm
+            .set_account(wallet.token_account(), asset)
+            .unwrap();
+        state.svm.warp_to_slot(510);
+    }
+
+    // The helper must still accept an already prepared close that includes the asset mint.
+    let helper = wallet.check_program();
+    let mut accounts = wallet.recover_shares(&wallet.mint, u64::MAX).accounts;
+    accounts.extend([
+        AccountMeta::new_readonly(vault::ASSOCIATED_TOKEN_PROGRAM, false),
+        AccountMeta::new_readonly(allowit_solana::native::SYSTEM_PROGRAM, false),
+        AccountMeta::new_readonly(wallet.program, false),
+    ]);
+    send(
+        &f.chain,
+        &[Instruction::new_with_bytes(helper, &[5], accounts)],
+        &f.owner,
+    );
+    assert_eq!(f.balance(&wallet.token_account()), TOKEN);
+
+    let created = VaultState::decode(
+        &f.chain
+            .0
+            .lock()
+            .unwrap()
+            .svm
+            .get_account(&wallet.state())
+            .unwrap()
+            .data,
+    )
+    .unwrap()
+    .created_slot;
+    for helper in [Some(helper), None] {
+        let close = wallet
+            .close_step_with_recovery(1, created, false, &listed, helper)
+            .unwrap();
+        assert!(close.iter().all(|ix| {
+            !(ix.data == [5] || (ix.program_id == wallet.program && ix.data[0] == 8))
+                || ix.accounts[2].pubkey != wallet.mint
+        }));
+        if helper.is_none() {
+            send(&f.chain, &close, &f.owner);
+        }
+    }
+    assert_eq!(f.balance(&wallet.owner_token_account()), TOKEN);
+    assert!(
+        f.chain
+            .0
+            .lock()
+            .unwrap()
+            .svm
+            .get_account(&wallet.token_account())
+            .is_none()
+    );
+}
+
 /// The shared rules program takes an existing wallet of the earlier vault program too: its
 /// pending values write, payments, refusals and close. The close has no recovery of shares.
 #[test]
@@ -4279,7 +4365,14 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     let installed = f.installed();
     // Both requests have the normal rail validity window. The vault enforces that deadline,
     // and passes the ledger time to the rules program for the policy's own cutoff.
-    assert_eq!(ledger_error(&f, &f.signed(&installed, 1, TOKEN).1), None);
+    let (prepared, signed) = f.signed(&installed, 1, TOKEN);
+    let metadata = prepared
+        .0
+        .provider()
+        .prepared_metadata(&prepared.0)
+        .unwrap();
+    assert!(metadata.expires_at > end);
+    assert_eq!(ledger_error(&f, &signed), None);
     let (_, signed) = f.signed(&installed, 2, TOKEN);
     {
         let mut state = f.chain.0.lock().unwrap();

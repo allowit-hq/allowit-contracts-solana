@@ -113,6 +113,8 @@ const WRITTEN_AT: core::ops::Range<usize> = 41..45;
 const CREATED_SLOT: core::ops::Range<usize> = 168..176;
 /// The bytes of a vault's state that hold its version (`u32`).
 const VERSION: core::ops::Range<usize> = 4..8;
+/// The bytes of a vault's state that hold its asset mint.
+const ASSET_MINT: core::ops::Range<usize> = 104..136;
 /// The byte of a vault's state that is 1 while the owner has paused the vault.
 const PAUSED: usize = 3;
 /// The seconds of the window of a daily state key.
@@ -725,7 +727,7 @@ fn check(program: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResu
     let input =
         CheckInput::try_from_slice(data).map_err(|_| ProgramError::InvalidInstructionData)?;
     let now = u64::try_from(input.now).map_err(|_| ProgramError::InvalidInstructionData)?;
-    if input.abi != ABI || input.mint != header[104..136] || input.day != now / DAY {
+    if input.abi != ABI || input.mint != header[ASSET_MINT] || input.day != now / DAY {
         return Err(ProgramError::InvalidInstructionData);
     }
     let mut policy_state = AllowitMap::new();

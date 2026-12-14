@@ -123,12 +123,12 @@ pub const RULES_DEVNET: Address = address!("35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXH
 /// it as its module digest is a wallet of the shared rules program ([`Vault::rules`]).
 ///
 /// It is the hash of `target/deploy/allowit_rules.so` as `scripts/build-sbf.sh` builds this
-/// revision (`bc1ff813…5da0`, 135,112 bytes), the code that the deployment puts on the ledger
+/// revision (`66d98cbb…d544`, 136,328 bytes), the code that the deployment puts on the ledger
 /// (`.github/workflows/vault.yml` keeps the build equal to it). A change to `programs/check` or
 /// `crates/policy` before the deployment is another code: this hash changes with it.
 pub const RULES_DEVNET_SHA256: [u8; 32] = [
-    0x98, 0xaf, 0x0a, 0xe5, 0xe4, 0x0e, 0x14, 0x25, 0x24, 0x77, 0xca, 0xbd, 0x8f, 0x9a, 0xb2, 0xf9,
-    0x52, 0x68, 0x88, 0x15, 0xe4, 0x28, 0x04, 0xe2, 0x41, 0x97, 0x05, 0x42, 0xc1, 0xf8, 0x82, 0x26,
+    0x66, 0xd9, 0x8c, 0xbb, 0xac, 0x28, 0x73, 0x77, 0xd7, 0x89, 0x10, 0x04, 0xce, 0x2c, 0xb4, 0x14,
+    0x3a, 0xdf, 0x94, 0xf6, 0x3e, 0xf6, 0x47, 0x96, 0xdb, 0x4e, 0x8b, 0xd8, 0xfb, 0x51, 0xd5, 0x44,
 ];
 
 /// The vault programs whose Custom states the shared rules program of Solana Devnet takes: the
@@ -991,8 +991,8 @@ impl Vault {
 
     /// The owner's close of the vault whose next version is `version`, as one transaction carries
     /// it before its memo. A vault of a program that runs vault operations first recovers every
-    /// share of each tokenized vault of `known`, in order, whatever the ledger holds when the step
-    /// is prepared: the idempotent creation of the wallet's share account and of the owner's, both
+    /// share of each tokenized vault of `known` except for the wallet's asset mint, in order,
+    /// whatever the ledger holds when the step is prepared: the idempotent creation of the wallet's share account and of the owner's, both
     /// at the owner's cost, then `RecoverShares` of the whole balance at execution. An empty share
     /// account closes and its deposit returns to the owner; the owner's share account stays, as
     /// the owner's own. A vault of an earlier program has no shares, and its close has no
@@ -1027,6 +1027,9 @@ impl Vault {
         if runs_vault_ops(&self.program) {
             for state in known {
                 let share_mint = Tokenized::of(state, &self.mint).share_mint;
+                if share_mint == self.mint {
+                    continue;
+                }
                 if let Some(helper) = helper {
                     ixs.push(self.recover_shares_if_present(helper, &share_mint));
                 } else {

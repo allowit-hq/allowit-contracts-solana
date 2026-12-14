@@ -37,6 +37,19 @@ pub(super) fn recover(accounts: &[AccountInfo]) -> ProgramResult {
     if ata(state.key) != *shares.key || ata(owner.key) != *destination.key {
         return Err(ProgramError::InvalidSeeds);
     }
+    {
+        let data = state.try_borrow_data()?;
+        let asset = data
+            .get(super::ASSET_MINT)
+            .ok_or(ProgramError::InvalidAccountData)?;
+        if data[0] != super::ABI || data[8..40] != owner.key.to_bytes() {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        // The vault's Close returns the asset balance and closes its token account.
+        if asset == mint.key.as_ref() {
+            return Ok(());
+        }
+    }
     if shares.data_is_empty() && *shares.owner == super::SYSTEM_PROGRAM {
         return Ok(());
     }

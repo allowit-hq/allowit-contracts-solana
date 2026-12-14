@@ -53,21 +53,25 @@ const standardState = (cap, calls = 10n) => {
   head.set([3, vault.bump, 2, 0, 4, 0, 0, 0]);
   [v.owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
   head.set(hexBytes(vault.sourceHash), 176);
-  const rulesAndParams = instructionsOf(standardUpdateMessage(standardPolicy(cap, calls)))[0].data.subarray(133);
+  const policy = calls === null ? paymentLimitPolicy(cap) : standardPolicy(cap, calls);
+  const rulesAndParams = instructionsOf(standardUpdateMessage(policy))[0].data.subarray(133);
   const data = concat(head, rulesAndParams);
   return node({getAccountInfo: {value: {owner: vault.program, data: [base64(data), 'base64'], lamports: 2_000_000}}});
 };
 
-test('refuses_unchanged_standard_params_update', async () => {
+const paymentLimitPolicy = cap => ({...standardUpdate.policy, rules: [0], params: [{type: 'amount', value: cap}]});
+
+test('accepts_standard_update_of_offchain_param', async () => {
+  // The installation changes its off-chain call_limit from 10 to 20. Both reviewed
+  // projections hold only the on-chain payment_limit, as does the message.
   const reviewed = {
-    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit', 'call_limit'],
-    params: {payment_limit: '1000000', call_limit: '10'},
-    currentRules: ['payment_limit', 'call_limit'], currentParams: {call_limit: 10, payment_limit: 1_000_000},
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit'],
+    params: {payment_limit: '1000000'},
+    currentRules: ['payment_limit'], currentParams: {payment_limit: 1_000_000},
   };
-  const facts = read(base64(messageBytes(standardUpdateMessage(standardPolicy(1_000_000n, 10n)))));
+  const facts = read(base64(messageBytes(standardUpdateMessage(paymentLimitPolicy(1_000_000n)))));
   assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
-  assert.match(await vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n), reviewed.kind, reviewed),
-    /changes no parameter values/);
+  assert.equal(await vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n, null), reviewed.kind, reviewed), null);
 });
 
 test('refuses_standard_update_from_stale_values', async () => {
@@ -453,6 +457,21 @@ test('a conditional close binds the immutable helper and every listed share acco
   assert.equal(read(forged(message, ixs => {ixs.splice(1, 1);})), null);
   assert.equal(read(forged(message, ixs => {ixs[0].program = v.recipient;})), null);
   assert.equal(read(forged(message, ixs => {ixs[0].accounts[4] = ixs[1].accounts[4];})), null);
+});
+
+test('close_returns_a_listed_share_mint_as_the_wallet_asset', () => {
+  const asset = shareMint(vault.knownVaults[0]);
+  for (const conditionalRecovery of [true, false]) {
+    const step = {kind: 'close', version: 4, conditionalRecovery};
+    const message = vaultStepMessage({...ids, mint: asset}, step, vault.tag, v.blockhash);
+    const expected = vault.knownVaults.slice(1).map(shareMint);
+    const instructions = instructionsOf(message);
+    const recoveries = instructions.filter(ix =>
+      conditionalRecovery ? ix.program === RULES_PROGRAMS[v.network] && ix.data[0] === 5 : ix.program === ids.program && ix.data[0] === 8);
+    assert.deepEqual(recoveries.map(ix => ix.accounts[2].address), expected);
+    assert.equal(instructions.at(-2).accounts[2].address, asset);
+    assert.equal(instructions.at(-2).accounts[4].address, associatedTokenAccount(ids.owner, asset));
+  }
 });
 
 test('the browser refuses a conditional close without the pinned recovery code', async () => {

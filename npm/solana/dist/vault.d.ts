@@ -28,7 +28,7 @@ export declare const TEST_VAULT_PROGRAM = "EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FH
 /** Whether a wallet of `program` deposits, redeems and recovers shares. */
 export declare const runsVaultOps: (program: string) => boolean;
 /** The tokenized vaults whose shares the close of a wallet of `program` recovers. */
-export declare const closeRecovers: (program: string) => readonly string[];
+export declare const closeRecovers: (program: string, asset?: string) => readonly string[];
 /** The share mint of the tokenized vault at `state`: `["shares", state]` under the test vault program. */
 export declare function shareMint(state: string): string;
 /**
