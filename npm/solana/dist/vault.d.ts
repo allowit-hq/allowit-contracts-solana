@@ -202,6 +202,8 @@ export interface VaultStepFacts extends VaultIds {
  * makes exactly them from what was read: every account is then the vault's own, its token account or the owner's.
  */
 export declare function vaultStepOf(messageBytesIn: Uint8Array, parsed: Message, network: string, wallet: string, mint?: string | null): VaultStepFacts | null;
+/** A new vault needs a different signing key for each role, as the crate requires. */
+export declare function vaultRolesCanSign(owner: string, agent: string, server: string): boolean;
 /** What the host states of the request beside the installation: the review that the step is held to. */
 export interface VaultExpected {
     sourceHash?: unknown;
@@ -240,15 +242,17 @@ export declare function vaultStepHolds(facts: VaultStepFacts, action: string, in
     agent: string;
     server: string;
 } | null, expected?: VaultExpected | null): boolean;
+/** Initialization requires an unused vault address. An empty System account may already hold lamports. */
+export declare function vaultInitializationRefusal(network: string, wallet: string, send?: Send): Promise<string | null>;
 /**
- * Why a step on an existing vault must not be signed, or null: read from the vault's state in the finalized bank right
+ * Why a vault step must not be signed, or null: read from the vault's state in the finalized bank right
  * before the wallet signs. The state must be an ABI 3 state that the vault program holds, of the step's owner and
  * token; a deposit names only the vault's token account, which anyone can open while no vault exists, and a deposit
  * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
  * installation's, which the owner reads. A Simple vault takes no
  * rules, and the vault is of the reviewed `kind` when the host states one. An update on a Standard vault requires
- * the current rules and values of the installation and preserves the rule list in its stored order. A creation
- * needs no state. An unreadable node throws.
+ * the current rules and values of the installation, preserves the rule list in its stored order and changes a value.
+ * A creation requires an unused vault address. An unreadable node throws.
  */
 export declare function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {
     agent: string;

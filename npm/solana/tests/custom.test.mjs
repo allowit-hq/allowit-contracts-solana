@@ -40,6 +40,19 @@ test('refuses_short_nonfinal_staging_part', () => {
 
 const earlierRulesFile = process.env.EARLIER_RULES_SO;
 
+test('refuses_creation_with_unsignable_agent', () => {
+  const create = read(v.rules.steps[0].message);
+  const expected = {...reviewed, amount: '0', plan: v.rules.plan, params: v.rules.params, codeHash: v.rules.codeHash};
+  assert.ok(customStepHolds(create, 'create_wallet', installation, expected));
+  for (const role of ['agent', 'server']) {
+    const other = {...installation, [role]: vault.wallet};
+    const step = {...create.step, [role]: vault.wallet};
+    const candidate = read(base64(messageBytes(customStepMessage(create, step, vault.tag, v.blockhash))));
+    assert.ok(candidate);
+    assert.equal(customStepHolds(candidate, 'create_wallet', other, expected), false, role);
+  }
+});
+
 test('refuses_authored_creation_with_shared_rules_digest', () => {
   const ids = facts(1);
   const step = {...ids.step, deposit: 200_000n};
@@ -70,12 +83,26 @@ function rulesCloseNode(wallet, owner, state, file) {
   const dataAt = programAddress([address(rules)], UPGRADEABLE_LOADER).address;
   const held = (owner, data) => ({value: {owner, data: [base64(data), 'base64'], lamports: 2_000_000}});
   const answers = {
-    [wallet]: held(owner, state),
+    [wallet]: state ? held(owner, state) : {value: null},
     [rules]: held(UPGRADEABLE_LOADER, concat(u32(2), address(dataAt))),
   };
   if (file && existsSync(file)) answers[dataAt] = held(UPGRADEABLE_LOADER, concat(u32(3), new Uint8Array(41), readFileSync(file)));
   return node({getAccountInfo: ([at]) => answers[at] ?? {value: null}});
 }
+
+test('refuses_reinitializing_finalized_vault', {skip: !existsSync(rulesFile)}, async () => {
+  const create = read(v.rules.steps[0].message);
+  const expected = {...reviewed, amount: '0', plan: v.rules.plan, params: v.rules.params, codeHash: v.rules.codeHash};
+  const state = new Uint8Array(314);
+  state.set([3, vault.bump, 3]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
+  state.set(hexBytes(vault.sourceHash), 176);
+  state.set(address(v.rules.program), 208);
+  const refusal = data => customStepRefusal(v.network, create, installation, expected, 'create_wallet',
+    rulesCloseNode(vault.wallet, vault.program, data, rulesFile));
+  assert.equal(await refusal(null), null);
+  assert.match(await refusal(state), /already holds an account/);
+});
 
 test('refuses_rules_close_for_unsupported_vault_program', {skip: !earlierRulesFile || !existsSync(earlierRulesFile)}, async () => {
   const {vaultStepOf, vaultStepRefusal} = await import('../dist/vault.js');
@@ -301,6 +328,7 @@ test('a step is signed only for the code and the wallet that the network holds',
     });
   };
   const whole = (changes = {}) => ({[custom.checkProgram]: program, [dataAt]: programData(), [vault.wallet]: state(), ...changes});
+  const beforeCreation = (changes = {}) => whole({[vault.wallet]: undefined, ...changes});
   const ACTIONS = ['create_wallet', 'create_wallet', 'create_wallet', 'create_wallet', 'create_wallet', 'create_wallet', 'update_params', 'update_params', 'stage_params'];
   const refusal = (at, accounts, rent, action = ACTIONS[at]) => customStepRefusal(v.network, facts(at), installation, reviewed, action, ledger(accounts, rent));
 
@@ -310,6 +338,7 @@ test('a step is signed only for the code and the wallet that the network holds',
   const withCode = {...reviewed, codeHash: hex(sha256(fits.held))};
   const deploy = (accounts, rent, expected = withCode) => customStepRefusal(v.network, deploying, installation, expected, 'create_wallet', ledger(accounts, rent));
   assert.equal(await deploy({[custom.buffer]: buffer(fits)}), null);
+  assert.match(await deploy({[vault.wallet]: state({version: 0}), [custom.buffer]: buffer(fits)}), /already holds an account/);
   await t.test('refuses_custom_deployment_with_occupied_destination', async () => {
     for (const at of [custom.checkProgram, dataAt]) {
       const occupied = account('11111111111111111111111111111111', new Uint8Array(0), 1_000_000);
@@ -411,7 +440,8 @@ test('a step is signed only for the code and the wallet that the network holds',
     assert.match(await customStepRefusal(v.network, first, installation, expected, 'create_wallet', send(760)), /not the ones that this step goes on with/);
     assert.equal(await customStepRefusal(v.network, first, installation, expected, 'create_wallet', send(800, 9n)), null);
   });
-  for (const at of [1, 2, 3]) assert.equal(await refusal(at, whole()), null, `step ${at}`);
+  assert.equal(await refusal(1, beforeCreation()), null);
+  for (const at of [2, 3]) assert.equal(await refusal(at, whole()), null, `step ${at}`);
   assert.equal(await refusal(4, whole(half)), null);
   assert.equal(await refusal(5, whole(full)), null);
   assert.equal(await refusal(6, whole(values)), null);
@@ -438,9 +468,9 @@ test('a step is signed only for the code and the wallet that the network holds',
     assert.match(await refusal(7, whole({...values, ...other})), notStaged);
   }
   // A creation where a check program of an earlier build left its check state is not signed.
-  assert.match(await refusal(1, whole({[custom.checkState]: checkState({layout: 2})})), /earlier build/);
-  assert.match(await refusal(1, whole({[custom.checkState]: checkState({layout: 3})})), /earlier build/);
-  assert.equal(await refusal(1, whole(values)), null);
+  assert.match(await refusal(1, beforeCreation({[custom.checkState]: checkState({layout: 2})})), /earlier build/);
+  assert.match(await refusal(1, beforeCreation({[custom.checkState]: checkState({layout: 3})})), /earlier build/);
+  assert.equal(await refusal(1, beforeCreation(values)), null);
   // A transaction of the creation that writes, stages or commits values is not signed for a wallet that has its
   // values: it would replace them without moving the vault's version. A part of an update needs them.
   for (const at of [2, 3, 4, 5]) assert.match(await refusal(at, whole({...values, ...(at === 5 ? full : half)})), /has its values already/, `step ${at}`);
@@ -489,7 +519,7 @@ test('a step is signed only for the code and the wallet that the network holds',
   assert.match(await refusal(2, whole({[custom.checkProgram]: undefined})), /not on the network/);
   assert.match(await refusal(2, whole({[dataAt]: programData({authority: true})})), /upgrade authority/);
   assert.match(await refusal(2, whole({[dataAt]: programData({held: code.subarray(1)})})), /not the code that was reviewed/);
-  assert.match(await refusal(1, whole({[dataAt]: programData({held: code.subarray(1)})})), /not the code that was reviewed/);
+  assert.match(await refusal(1, beforeCreation({[dataAt]: programData({held: code.subarray(1)})})), /not the code that was reviewed/);
   // A step after the creation: a Custom vault of this owner and token that pins the program, with the shown roles.
   assert.match(await refusal(2, whole({[vault.wallet]: undefined})), /does not exist/);
   assert.match(await refusal(2, whole({[vault.wallet]: state({kind: 2})})), /another kind or program/);

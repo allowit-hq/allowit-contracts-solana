@@ -17,7 +17,7 @@ import {address, compile, instructionsOf, messageBytes, withSeed, type AccountMe
 import {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} from './native-wallet.js';
 import {assets} from './networks.js';
 import {account, accounts, deposit as rentOf, type Send} from './rpc.js';
-import {ASSOCIATED_TOKEN_PROGRAM, MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER, VAULT_DECIMALS, associatedTokenAccount, isRulesCode, isRulesProgram, programAddress, programDataOf, programRefusal, rulesCodeOf, rulesServe, vaultProgram, vaultPrograms, vaultState} from './vault.js';
+import {ASSOCIATED_TOKEN_PROGRAM, MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER, VAULT_DECIMALS, associatedTokenAccount, isRulesCode, isRulesProgram, programAddress, programDataOf, programRefusal, rulesCodeOf, rulesServe, vaultInitializationRefusal, vaultProgram, vaultPrograms, vaultRolesCanSign, vaultState} from './vault.js';
 export {RULES_CODES, RULES_PROGRAMS, UPGRADEABLE_LOADER, isRulesProgram, rulesCodeOf, rulesServe} from './vault.js';
 const RENT_SYSVAR = 'SysvarRent111111111111111111111111111111111';
 const CLOCK_SYSVAR = 'SysvarC1ock11111111111111111111111111111111';
@@ -565,8 +565,7 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
       // The check state holds the head, the values and the room of every state key that the policy keeps.
       // Values that this module cannot read, or that lack a param of the plan, are no review: nothing is created for them.
       if (!stored) return false;
-      // The vault refuses an owner that is also its agent or its server, and one key in both roles.
-      return action === 'create_wallet' && step.agent !== facts.owner && step.server !== facts.owner && step.agent !== step.server
+      return action === 'create_wallet' && vaultRolesCanSign(facts.owner, step.agent, step.server)
         && step.agent === installation.agent && step.server === installation.server
         && typeof expected.sourceHash === 'string' && expected.sourceHash === step.sourceHash && statedUnits(expected.amount) === step.deposit;
     case 'write_values': return action === 'create_wallet' && !!stored && writes({values: step.values}, stored);
@@ -585,7 +584,8 @@ const wholeAccount = (network: string, at: string, send?: Send) => account(netwo
  * Why a step of a Custom wallet must not be signed, or null: read from the finalized bank right before the wallet
  * signs. An unreadable node throws: nothing is signed then.
  *
- * A creation that deploys the check program is held to the buffer: an account of the loader that the owner holds,
+ * Initialization requires an unused vault address. A creation that deploys the check program is held to the buffer:
+ * an account of the loader that the owner holds,
  * with exactly the reviewed code, whose lamports are the ones that return to the server, and a program account with
  * the deposit that the network asks. A creation without a deployment, and every other step, is held to the program
  * on the network: at the wallet's own address, with no upgrade authority and exactly the reviewed code. A step after
@@ -608,6 +608,10 @@ const wholeAccount = (network: string, at: string, send?: Send) => account(netwo
 export async function customStepRefusal(network: string, facts: CustomStepFacts, installation: {agent: string; server: string}, expected: CustomExpected, action: string, send?: Send): Promise<string | null> {
   const step = facts.step, code = typeof expected.codeHash === 'string' ? expected.codeHash : '';
   const otherCode = 'The check program on the network is not the code that was reviewed.';
+  if (step.kind === 'create_wallet') {
+    const refusal = await vaultInitializationRefusal(network, facts.wallet, send);
+    if (refusal) return refusal;
+  }
   if (step.kind === 'create_wallet' && step.deployment) {
     const instance = hash32(step.instance);
     const buffer = await wholeAccount(network, checkBufferOf(facts.owner, step.server, instance), send);

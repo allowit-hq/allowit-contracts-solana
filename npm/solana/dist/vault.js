@@ -11,7 +11,7 @@
 import { canonicalFunctions } from '@allowit/core';
 import { ed25519 } from '@noble/curves/ed25519';
 import { Reader, base58, concat, equal, hex, readU32, readU64, sha256, u32, u64, utf8 } from './bytes.js';
-import { address, compile, instructionsOf, messageBytes } from './message.js';
+import { address, canSign, compile, instructionsOf, messageBytes } from './message.js';
 import { DEVNET, assets, canonicalNetwork } from './networks.js';
 import { account } from './rpc.js';
 import { MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM } from './native-wallet.js';
@@ -529,6 +529,10 @@ function policyIsReviewed(policy, rules, params) {
     return Object.keys(values).length === rules.length
         && policy.rules.every((rule, i) => rules[i] === STANDARD_PARAMS[rule] && Object.hasOwn(values, rules[i]) && sameValue(policy.params[i], values[rules[i]]));
 }
+/** A new vault needs a different signing key for each role, as the crate requires. */
+export function vaultRolesCanSign(owner, agent, server) {
+    return owner !== agent && owner !== server && agent !== server && [owner, agent, server].every(canSign);
+}
 /**
  * Whether the step is the one that the request asked for: its action, and what the host states of the request in
  * `expected`. Nothing here is optional for a step that writes a policy or moves the owner's tokens in:
@@ -552,9 +556,13 @@ export function vaultStepHolds(facts, action, installation, expected) {
     const step = facts.step;
     const stated = (value) => value !== undefined && value !== null;
     if (step.kind === 'create_wallet' || step.kind === 'update_params') {
-        // The vault refuses an owner that is also its agent or its server, and one key in both roles.
-        if (step.agent === facts.owner || step.server === facts.owner || step.agent === step.server)
+        if (step.kind === 'create_wallet') {
+            if (!vaultRolesCanSign(facts.owner, step.agent, step.server))
+                return false;
+        }
+        else if (step.agent === facts.owner || step.server === facts.owner || step.agent === step.server) {
             return false;
+        }
         // The source hash names the reviewed source, not what the vault stores of it. The stored rules and values are
         // therefore held to the reviewed ones too, and a creation to the reviewed kind and first deposit.
         if (step.kind === 'create_wallet' && (expected?.kind !== step.walletKind || statedUnits(expected?.amount) !== step.deposit))
@@ -573,19 +581,25 @@ export function vaultStepHolds(facts, action, installation, expected) {
             && (!stated(expected?.amount) || statedUnits(expected?.amount) === step.amount);
     return true;
 }
+/** Initialization requires an unused vault address. An empty System account may already hold lamports. */
+export async function vaultInitializationRefusal(network, wallet, send) {
+    const state = await account(network, wallet, send);
+    return state && (state.owner !== SYSTEM_PROGRAM || state.data.length !== 0)
+        ? 'This wallet address already holds an account.' : null;
+}
 /**
- * Why a step on an existing vault must not be signed, or null: read from the vault's state in the finalized bank right
+ * Why a vault step must not be signed, or null: read from the vault's state in the finalized bank right
  * before the wallet signs. The state must be an ABI 3 state that the vault program holds, of the step's owner and
  * token; a deposit names only the vault's token account, which anyone can open while no vault exists, and a deposit
  * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
  * installation's, which the owner reads. A Simple vault takes no
  * rules, and the vault is of the reviewed `kind` when the host states one. An update on a Standard vault requires
- * the current rules and values of the installation and preserves the rule list in its stored order. A creation
- * needs no state. An unreadable node throws.
+ * the current rules and values of the installation, preserves the rule list in its stored order and changes a value.
+ * A creation requires an unused vault address. An unreadable node throws.
  */
 export async function vaultStepRefusal(network, facts, installation, send, kind, expected) {
     if (facts.step.kind === 'create_wallet')
-        return null;
+        return vaultInitializationRefusal(network, facts.wallet, send);
     const state = await account(network, facts.wallet, send);
     // The state's fixed head: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
     if (!state || state.owner !== facts.program || state.data.length < 136 || state.data[0] !== 3)
@@ -647,6 +661,9 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
             const nextRules = step.policy.rules;
             if (nextRules.length !== live.rules.length || live.rules.some((rule, i) => rule !== nextRules[i])) {
                 return "A params update must keep the wallet's current rules in the same order.";
+            }
+            if (step.policy.params.every((param, i) => sameValue(param, live.params[i].value))) {
+                return 'This update changes no parameter values.';
             }
         }
     }

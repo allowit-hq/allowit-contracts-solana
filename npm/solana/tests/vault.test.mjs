@@ -6,7 +6,7 @@ import {node, v} from './helpers.mjs';
 
 const {base64, concat, u64, unbase64, utf8} = await import('../dist/bytes.js');
 const {address, compile, instructionsOf, messageBytes, readMessage} =await import('../dist/message.js');
-const {MEMO_PROGRAM, TOKEN_PROGRAM} = await import('../dist/native-wallet.js');
+const {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} = await import('../dist/native-wallet.js');
 const {RULES_PROGRAMS, UPGRADEABLE_LOADER, associatedTokenAccount, closeRecovers, describeVaultStep, policyLines, programAddress, programDataOf, shareMint, vaultStepRefusal, vaultProgram, vaultPrograms,
   vaultState, vaultStepHolds, vaultStepMessage, vaultStepOf} = await import('../dist/vault.js');
 
@@ -48,15 +48,27 @@ const standardPolicy = (cap, calls) => ({
   params: [{type: 'amount', value: cap}, {type: 'count', value: calls}],
 });
 const standardUpdateMessage = policy => vaultStepMessage(ids, {...standardUpdate, policy}, vault.tag, v.blockhash);
-const standardState = cap => {
+const standardState = (cap, calls = 10n) => {
   const head = new Uint8Array(312);
   head.set([3, vault.bump, 2, 0, 4, 0, 0, 0]);
   [v.owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
   head.set(hexBytes(vault.sourceHash), 176);
-  const rulesAndParams = instructionsOf(standardUpdateMessage(standardPolicy(cap, 10n)))[0].data.subarray(133);
+  const rulesAndParams = instructionsOf(standardUpdateMessage(standardPolicy(cap, calls)))[0].data.subarray(133);
   const data = concat(head, rulesAndParams);
   return node({getAccountInfo: {value: {owner: vault.program, data: [base64(data), 'base64'], lamports: 2_000_000}}});
 };
+
+test('refuses_unchanged_standard_params_update', async () => {
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit', 'call_limit'],
+    params: {payment_limit: '1000000', call_limit: '10'},
+    currentRules: ['payment_limit', 'call_limit'], currentParams: {call_limit: 10, payment_limit: 1_000_000},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(standardPolicy(1_000_000n, 10n)))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  assert.match(await vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n), reviewed.kind, reviewed),
+    /changes no parameter values/);
+});
 
 test('refuses_standard_update_from_stale_values', async () => {
   const reviewed = {
@@ -112,6 +124,37 @@ test('refuses_creation_with_zero_instance', () => {
   const simple = read(step('create_wallet', 1).message).step;
   const creation = {...simple, instance: '00'.repeat(32), deposit: 200_000n};
   assert.equal(read(base64(messageBytes(vaultStepMessage({...ids, wallet}, creation, vault.tag, v.blockhash))), wallet), null);
+});
+
+test('refuses_creation_with_unsignable_agent', () => {
+  for (const [at, review] of [[0, reviewed], [1, reviewedSimple]]) {
+    const first = read(step('create_wallet', at).message);
+    assert.ok(vaultStepHolds(first, 'create_wallet', installation, review));
+    for (const role of ['agent', 'server']) {
+      const other = {...installation, [role]: vault.wallet};
+      const creation = {...first.step, [role]: vault.wallet};
+      const facts = read(base64(messageBytes(vaultStepMessage(ids, creation, vault.tag, v.blockhash))));
+      assert.ok(facts);
+      assert.equal(vaultStepHolds(facts, 'create_wallet', other, review), false, role);
+    }
+  }
+});
+
+test('refuses_reinitializing_finalized_vault', async () => {
+  const facts = read(step('create_wallet', 1).message);
+  const state = new Uint8Array(314);
+  state.set([3, vault.bump, 1]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
+  state.set(hexBytes(vault.sourceHash), 176);
+  const held = (owner, data) => ({owner, data: [base64(data), 'base64'], lamports: 2_000_000});
+  const refusal = value => vaultStepRefusal(v.network, facts, installation, node({getAccountInfo: ([at, config]) => {
+    assert.equal(at, vault.wallet);
+    assert.equal(config.commitment, 'finalized');
+    return {value};
+  }}));
+  assert.equal(await refusal(null), null);
+  assert.equal(await refusal(held(SYSTEM_PROGRAM, new Uint8Array())), null);
+  assert.match(await refusal(held(vault.program, state)), /already holds an account/);
 });
 
 test('the addresses of a vault are the ones that the crate derives', () => {
@@ -303,7 +346,7 @@ test('a step on an existing vault is signed only for the vault that the network 
   assert.match(await refusal('update_params', () => state({length: 312})), /current policy is unreadable/);
   assert.equal(await refusal('fund', () => state({source: 'cd'.repeat(32)})), null);
   // A creation needs no state: the node is not asked.
-  assert.equal(await refusal('create_wallet', node({})), null);
+  await assert.rejects(refusal('create_wallet', node({})), /refused getAccountInfo/);
 });
 
 test('a step holds only for the token and the standard rules that the host states', () => {

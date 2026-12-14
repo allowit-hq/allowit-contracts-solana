@@ -161,7 +161,8 @@ export declare function customStepHolds(facts: CustomStepFacts, action: string, 
  * Why a step of a Custom wallet must not be signed, or null: read from the finalized bank right before the wallet
  * signs. An unreadable node throws: nothing is signed then.
  *
- * A creation that deploys the check program is held to the buffer: an account of the loader that the owner holds,
+ * Initialization requires an unused vault address. A creation that deploys the check program is held to the buffer:
+ * an account of the loader that the owner holds,
  * with exactly the reviewed code, whose lamports are the ones that return to the server, and a program account with
  * the deposit that the network asks. A creation without a deployment, and every other step, is held to the program
  * on the network: at the wallet's own address, with no upgrade authority and exactly the reviewed code. A step after
