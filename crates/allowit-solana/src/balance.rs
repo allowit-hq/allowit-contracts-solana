@@ -9,7 +9,8 @@ use crate::{
     vault::{self, Vault, VaultState},
 };
 use allowit_core::{
-    AllowitValue, DAILY_SPENDING_LIMIT, DAY, EXPIRES_AT, LIFETIME_SPENDING_LIMIT,
+    AllowitValue, CALL_LIMIT, DAILY_SPENDING_LIMIT, DAILY_VOLUME_LIMIT, DAY, EXPIRES_AT,
+    LIFETIME_SPENDING_LIMIT,
     policy::PolicyValue,
     vendor::{kinds::STANDARD_PARAMS, plugin::RailPlugin as _},
 };
@@ -205,18 +206,25 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
         .ok_or("The RPC did not date the finalized balance observation")?;
     if let Some(state) = standard_state {
         let day = observed_at / DAY;
+        let daily_remaining = |limit: i128, used| match state.figures.day.cmp(&day) {
+            Ordering::Less => limit,
+            Ordering::Equal => limit.saturating_sub(used),
+            // Core refuses transfers when the stored day is ahead of the clock.
+            Ordering::Greater => 0,
+        };
         for (&rule, param) in state.rules.iter().zip(&state.params) {
             let remaining = match (STANDARD_PARAMS.get(usize::from(rule)).copied(), param) {
                 (Some(LIFETIME_SPENDING_LIMIT), vault::Param::Amount(limit)) => {
                     limit.saturating_sub(state.figures.spent)
                 }
                 (Some(DAILY_SPENDING_LIMIT), vault::Param::Amount(limit)) => {
-                    match state.figures.day.cmp(&day) {
-                        Ordering::Less => *limit,
-                        Ordering::Equal => limit.saturating_sub(state.figures.day_spent),
-                        // Core refuses transfers when the stored day is ahead of the clock.
-                        Ordering::Greater => 0,
-                    }
+                    daily_remaining(*limit, state.figures.day_spent)
+                }
+                (Some(DAILY_VOLUME_LIMIT), vault::Param::Amount(limit)) => {
+                    daily_remaining(*limit, state.figures.day_total)
+                }
+                (Some(CALL_LIMIT), vault::Param::Count(limit)) if state.figures.calls >= *limit => {
+                    0
                 }
                 (Some(EXPIRES_AT), vault::Param::Expiry(end))
                     if i128::from(*end) <= i128::from(observed_at) =>
@@ -689,6 +697,34 @@ mod tests {
                 "day {day}, spent {day_spent}"
             );
             assert_eq!(observed["total"], "5000000");
+        }
+    }
+
+    #[test]
+    fn standard_vault_reports_zero_when_an_installed_rule_blocks_all_transfers() {
+        let today = OBSERVED_AT / allowit_core::DAY;
+        let call = allowit_core::CALL_LIMIT;
+        let volume = allowit_core::DAILY_VOLUME_LIMIT;
+        for (rule, limit, calls, day, day_total, available) in [
+            (call, 2, 2, today, 0, "0"),
+            (call, 2, 1, today, 0, "5000000"),
+            (volume, 2_000_000, 0, today, 2_000_000, "0"),
+            (volume, 2_000_000, 0, today, 500_000, "1500000"),
+            (volume, 2_000_000, 0, today - 1, 2_000_000, "2000000"),
+            (volume, 2_000_000, 0, today + 1, 0, "0"),
+        ] {
+            let figures = vault::Figures {
+                calls,
+                day,
+                day_total,
+                ..Default::default()
+            };
+            let observed = vault_holding_at_the_state_slot(false, 1, &[(rule, limit)], figures);
+            assert_eq!(observed["total"], "5000000");
+            assert_eq!(
+                observed["balance"], available,
+                "{rule}, calls {calls}, day {day}, volume {day_total}"
+            );
         }
     }
 }

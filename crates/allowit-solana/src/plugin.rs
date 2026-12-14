@@ -49,6 +49,20 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 pub static PLUGIN: Plugin = Plugin;
 pub struct Plugin;
 
+impl Plugin {
+    /// Read a Native wallet's current limits from its configured authority. The per-payment
+    /// cap is available independently of the counters returned by `ExecutionProvider::limits`.
+    pub fn wallet_limits(
+        &self,
+        profile: &Profile,
+        signer: Arc<dyn Signer>,
+    ) -> Result<crate::client::WalletLimits> {
+        with_agent_backend(profile, signer, |backend, _, bundle| {
+            crate::client::wallet_limits(backend, bundle)
+        })
+    }
+}
+
 struct Execution;
 static EXECUTION: Execution = Execution;
 struct Owner;
@@ -971,9 +985,7 @@ impl ExecutionProvider for Execution {
         _: StoreOpener<'_>,
         _: Option<String>,
     ) -> Result<Option<Vec<LimitReport>>> {
-        with_agent_backend(&profile, signer, |backend, _, bundle| {
-            crate::client::limits(backend, bundle)
-        })
+        Ok(PLUGIN.wallet_limits(&profile, signer)?.limits)
     }
     /// The request that the journal retains under `id` for `network`, and for `wallet` when the
     /// caller names one. Two wallets may use one id, so more than one match is refused.

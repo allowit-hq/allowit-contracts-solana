@@ -25,6 +25,7 @@ use crate::networks;
 use crate::packets::{self, Facilitator, PACKETS, PreparedDoc, ReceiptDoc, Request, SignedDoc};
 use crate::runtime::{Bundle, Runtime};
 use allowit_core::{
+    DAY, PAYMENT_LIMIT,
     client::store::Store,
     transport::{
         http::{HttpClient, Method, Request as HttpRequest},
@@ -164,6 +165,7 @@ struct Operation {
 struct Accounting {
     fee_charged: Option<Value>,
     limits: Option<Value>,
+    payment_limits: Option<Value>,
 }
 
 fn wallet_asset(config: &crate::config::WalletConfig) -> AssetDisplay {
@@ -196,6 +198,20 @@ fn reported_quantity(value: &Value, asset: &AssetDisplay) -> Option<Quantity> {
 }
 
 impl Accounting {
+    fn payment_limit(&self, asset: &AssetDisplay) -> Option<Quantity> {
+        let mut caps = self
+            .payment_limits
+            .as_ref()?
+            .as_array()?
+            .iter()
+            .filter(|entry| entry["param"].as_str() == Some(PAYMENT_LIMIT));
+        let cap = caps.next()?;
+        if caps.next().is_some() {
+            return None;
+        }
+        reported_quantity(&cap["limit"], asset)
+    }
+
     fn limits(&self, asset: &AssetDisplay) -> Option<Vec<LimitReport>> {
         // The server owns the policy's cumulative counters. A legacy reply that
         // charges this operation to the wallet cannot prove debit-only totals.
@@ -231,12 +247,19 @@ impl Accounting {
     }
 }
 
-/// Core's limits hook carries counted limits. Displaying the current per-payment cap requires
-/// a separate field in that hook's result, since the cap has no spent or remaining amount.
-pub(crate) fn limits(backend: &dyn Backend, profile: &Bundle) -> Result<Option<Vec<LimitReport>>> {
+/// The authenticated limits report for a Native wallet.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WalletLimits {
+    /// The server's counted spending limits, when it could read the counters.
+    pub limits: Option<Vec<LimitReport>>,
+    /// The current `payment_limit` for one operation, which has no counter.
+    pub payment_limit: Option<Quantity>,
+}
+
+pub(crate) fn wallet_limits(backend: &dyn Backend, profile: &Bundle) -> Result<WalletLimits> {
     // Vault figures come from installed on-chain state. This route reads server accounting.
     if profile.config.route == Route::Vault {
-        return Ok(None);
+        return Ok(WalletLimits::default());
     }
     let (status, body) = match backend.post(LIMITS_PATH, &json!({"policyId": profile.policy_id}))? {
         Sent::Reply(status, body) => (status, body),
@@ -247,11 +270,15 @@ pub(crate) fn limits(backend: &dyn Backend, profile: &Bundle) -> Result<Option<V
         }
     };
     match status {
-        404 => Ok(None),
+        404 => Ok(WalletLimits::default()),
         200..=299 => {
             let accounting: Accounting = serde_json::from_slice(&body)
                 .map_err(|_| uncertain("The Allowit server's answer is not a limits report."))?;
-            Ok(accounting.limits(&wallet_asset(&profile.config)))
+            let asset = wallet_asset(&profile.config);
+            Ok(WalletLimits {
+                limits: accounting.limits(&asset),
+                payment_limit: accounting.payment_limit(&asset),
+            })
         }
         _ => Err(refusal(status, &body)),
     }
@@ -538,8 +565,10 @@ impl Client<'_> {
             receipt,
             lapsed,
         )?;
-        // Vault spending counters are enforced on chain, outside the server's accounting.
+        // Vault spending counters are enforced on chain. The server's Native report is
+        // undated and may reflect today's counters, so use it only on the preparation day.
         if prepared.config.route == Route::Native
+            && (self.clock)().is_ok_and(|now| now / DAY == prepared.created_at / DAY)
             && let Some(limits) = reply.accounting.limits(&wallet_asset(&prepared.config))
         {
             outcome.document[Limits::KEY] = json!(limits);
@@ -1149,7 +1178,10 @@ mod tests {
             body.len()
         ));
         let backend = HttpBackend::new(&origin, &agent, &clock).unwrap();
-        assert_eq!(limits(&backend, &profile).unwrap(), Some(vec![report]));
+        assert_eq!(
+            wallet_limits(&backend, &profile).unwrap().limits,
+            Some(vec![report])
+        );
         let seen = String::from_utf8(server.join().unwrap()).unwrap();
         assert!(seen.starts_with("POST /api/native/limits HTTP/1.1"));
         let (head, body) = seen.split_once("\r\n\r\n").unwrap();
@@ -1181,7 +1213,10 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"paymentLimits\":[]}",
         );
         let backend = HttpBackend::new(&origin, &agent, &clock).unwrap();
-        assert_eq!(limits(&backend, &profile).unwrap(), None);
+        assert_eq!(
+            wallet_limits(&backend, &profile).unwrap(),
+            WalletLimits::default()
+        );
         server.join().unwrap();
     }
 
@@ -1218,11 +1253,14 @@ mod tests {
             spent: Quantity::new(1_000_000, asset.clone()),
             remaining: Quantity::new(9_000_000, asset),
         });
-        assert_eq!(limits(&backend, &profile).unwrap(), None);
+        assert_eq!(
+            wallet_limits(&backend, &profile).unwrap(),
+            WalletLimits::default()
+        );
     }
 
     #[test]
-    fn wallet_show_omits_an_unverified_native_payment_limit() {
+    fn wallet_show_uses_current_native_payment_limit() {
         use allowit_core::vendor::plugin::RailPlugin as _;
         use allowit_core::{AllowitValue, PAYMENT_LIMIT, policy::PolicyValue};
 
@@ -1244,7 +1282,12 @@ mod tests {
         let agent = key(2);
         let clock = || Ok(1_800_000_000);
         let backend = HttpBackend::new(&origin, &agent, &clock).unwrap();
-        assert_eq!(limits(&backend, &profile).unwrap(), None);
+        let limits = wallet_limits(&backend, &profile).unwrap();
+        assert_eq!(limits.limits, None);
+        assert_eq!(
+            limits.payment_limit,
+            Some(Quantity::new(1_000_000, wallet_asset(&profile.config)))
+        );
         server.join().unwrap();
 
         let document = json!(profile);

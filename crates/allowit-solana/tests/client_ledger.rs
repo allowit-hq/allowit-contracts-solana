@@ -275,6 +275,70 @@ fn native_limits_exclude_all_server_paid_fees() {
 }
 
 #[test]
+fn native_status_keeps_limits_of_the_preparation_day() {
+    struct Reporting<'a> {
+        server: Server<'a>,
+        spent: Cell<i128>,
+    }
+    impl Backend for Reporting<'_> {
+        fn origin(&self) -> &str {
+            self.server.origin()
+        }
+        fn post(&self, path: &str, body: &Value) -> Result<Sent> {
+            let mut reply = self.server.handle(path, body)?;
+            let asset = AssetDisplay {
+                symbol: "USDC".into(),
+                decimals: 6,
+                name: "USDC".into(),
+                native: false,
+            };
+            let spent = self.spent.get();
+            reply[Limits::KEY] = json!([LimitReport {
+                param: DAILY_SPENDING_LIMIT.into(),
+                limit: Quantity::new(10_000_000, asset.clone()),
+                spent: Quantity::new(spent, asset.clone()),
+                remaining: Quantity::new(10_000_000 - spent, asset),
+            }]);
+            Ok(Sent::Reply(200, serde_json::to_vec(&reply).unwrap()))
+        }
+    }
+
+    let w = world();
+    let server = Reporting {
+        server: Server::new(&w.f),
+        spent: Cell::new(2_000_000),
+    };
+    let now = Cell::new(NOW);
+    let clock = || Ok(now.get());
+    let client = Client {
+        backend: &server,
+        clock: &clock,
+        ..w.client(&server.server, true)
+    };
+    let receipt = client
+        .execute("historical", &payee(&w), 2 * TOKEN, Duration::ZERO)
+        .unwrap();
+    assert_eq!(receipt.status, Status::Confirmed);
+    let limits = Limits::of(&receipt.document).unwrap();
+    assert_eq!(limits[0].spent.units, "2000000");
+    assert_eq!(limits[0].remaining.units, "8000000");
+
+    now.set(NOW + allowit_core::DAY);
+    server.spent.set(0);
+    let historical = client.status("historical", Duration::ZERO).unwrap();
+    assert_eq!(historical.status, Status::Confirmed);
+    assert_eq!(
+        historical.document["settlement"],
+        receipt.document["settlement"]
+    );
+    assert!(
+        Limits::of(&historical.document).is_none(),
+        "the reply only reports current-day counters: {:?}",
+        Limits::of(&historical.document)
+    );
+}
+
+#[test]
 fn a_payment_goes_from_the_agents_request_to_a_verified_receipt_once() {
     let w = world();
     let server = Server::new(&w.f);
