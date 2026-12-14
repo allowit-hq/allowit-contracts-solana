@@ -120,6 +120,21 @@ impl Rpc {
         Ok((slot, accounts))
     }
 
+    fn account_read_height(&self, slot: u64) -> Result<u64> {
+        let block = self
+            .call(
+                "getBlock",
+                json!([slot, {"commitment":"finalized","transactionDetails":"none",
+                    "rewards":false,"maxSupportedTransactionVersion":1}]),
+            )
+            .map_err(uncertain)?;
+        block["blockHeight"].as_u64().ok_or_else(|| {
+            Error::uncertain(
+                "The Solana RPC answered getBlock in a form that dates no account read; read again",
+            )
+        })
+    }
+
     /// The time of the block of `slot`, when the node has it.
     pub fn block_time(&self, slot: u64) -> Result<Option<u64>> {
         Ok(self.call("getBlockTime", json!([slot]))?.as_u64())
@@ -722,17 +737,12 @@ impl Chain for Rpc {
         let slot = reply["context"]["slot"]
             .as_u64()
             .ok_or_else(|| undated("getAccountInfo"))?;
-        let block = self
-            .call(
-                "getBlock",
-                json!([slot, {"commitment":"finalized","transactionDetails":"none",
-                    "rewards":false,"maxSupportedTransactionVersion":1}]),
-            )
-            .map_err(uncertain)?;
-        let height = block["blockHeight"]
-            .as_u64()
-            .ok_or_else(|| undated("getBlock"))?;
-        Ok((height, account))
+        Ok((self.account_read_height(slot)?, account))
+    }
+
+    fn accounts_at(&self, addresses: &[Address]) -> Result<(u64, Vec<Option<Account>>)> {
+        let (slot, accounts) = self.accounts_of_one_bank(addresses).map_err(uncertain)?;
+        Ok((self.account_read_height(slot)?, accounts))
     }
 
     /// Pages of `getSignaturesForAddress`, newest first, from a node that has finalized the slot

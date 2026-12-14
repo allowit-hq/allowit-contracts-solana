@@ -5157,6 +5157,39 @@ fn custom_update_rejects_stale_installed_values() {
 }
 
 #[test]
+fn custom_resume_refuses_stale_installed_values() {
+    use allowit_core::policy::PolicyValue;
+    let f = custom_fixture(10 * TOKEN);
+    let mut state = f.chain.0.lock().unwrap();
+    let mut paused = state.svm.get_account(&f.vault.state()).unwrap();
+    let mut decoded = vault::VaultState::decode(&paused.data).unwrap();
+    decoded.paused = true;
+    paused.data = borsh::to_vec(&decoded).unwrap();
+    state.svm.set_account(f.vault.state(), paused).unwrap();
+    drop(state);
+    let mut reviewed = f.config.clone();
+    reviewed.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+    );
+    let installed = Installation {
+        config: serde_json::value::to_raw_value(&reviewed).unwrap(),
+        ..f.installed()
+    };
+    let action = || OwnerAction::SetPause { paused: false };
+    assert!(
+        f.runtime
+            .prepare_owner(&f.installed(), action(), 5_000, NOW)
+            .is_ok()
+    );
+    let error = f
+        .runtime
+        .prepare_owner(&installed, action(), 5_000, NOW)
+        .unwrap_err();
+    assert!(error.message.contains("values on the ledger"));
+}
+
+#[test]
 fn verify_reads_custom_values_and_counters_from_ledger() {
     use allowit_core::policy::PolicyValue;
     use allowit_solana::owner_client::params::verify_on;

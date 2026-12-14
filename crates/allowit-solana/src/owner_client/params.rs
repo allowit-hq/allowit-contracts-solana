@@ -243,14 +243,13 @@ pub(crate) fn paired_export(network: &str, bytes: &[u8]) -> Result<PairedExport>
                     _ => None,
                 })
                 .collect();
-            export.native.source = None;
         } else {
             let calls = allowit_core::policy_source::source_calls(&part).map_err(|error| {
                 Error::usage(format!("Cannot read the on-chain policy source: {error}"))
             })?;
             export.native.rules = calls.rules;
-            export.native.source = Some(part);
         }
+        export.native.source = Some(part);
     }
     if kind == WalletKind::Standard {
         export
@@ -296,7 +295,20 @@ pub fn verify_on(
         observed_height: 0,
     };
     if let Some(vault) = config.vault()? {
-        let (height, account) = chain.account_at(&vault.state())?;
+        let mut addresses = vec![vault.state(), vault.token_account()];
+        if config.kind() == WalletKind::Custom {
+            addresses.push(vault.check_state());
+        }
+        let (height, accounts) = chain.accounts_at(&addresses)?;
+        if accounts.len() != addresses.len() {
+            return Err(Error::uncertain(
+                "The ledger returned an incomplete wallet read",
+            ));
+        }
+        let mut accounts = accounts.into_iter();
+        let account = accounts.next().flatten();
+        let token = accounts.next().flatten();
+        let check_state = accounts.next().flatten();
         readback.observed_height = height;
         compare(
             "program",
@@ -329,21 +341,16 @@ pub fn verify_on(
             if let Some(revision) = document["ledgerRevision"].as_u64() {
                 compare("revision", json!(revision), json!(readback.revision));
             }
-            let amount = |at| {
-                chain.account(&at).map(|a| {
-                    a.is_some_and(|a| {
-                        a.owner == crate::native::TOKEN_PROGRAM
-                            && a.data.len() == 165
-                            && a.data[..32] == state.mint
-                            && a.data[32..64] == vault.state().to_bytes()
-                            && a.data[108] == 1
-                    })
-                })
-            };
             compare(
                 "tokenAccount",
                 json!(true),
-                json!(amount(vault.token_account())?),
+                json!(token.is_some_and(|a| {
+                    a.owner == crate::native::TOKEN_PROGRAM
+                        && a.data.len() == 165
+                        && a.data[..32] == state.mint
+                        && a.data[32..64] == vault.state().to_bytes()
+                        && a.data[108] == 1
+                })),
             );
             if observed_kind == WalletKind::Custom && config.kind() == observed_kind {
                 let check = chain.program(&vault.check_program())?;
@@ -356,9 +363,9 @@ pub fn verify_on(
                             .map(|c| hex32::encode(&c.digest))
                     ),
                 );
-                let check_values = runtime
-                    .check_state_of(config, state.created_slot)?
-                    .map(|(values, _)| values);
+                let check_values =
+                    Runtime::decode_check_state(&vault, state.created_slot, check_state)?
+                        .map(|(values, _)| values);
                 let expected = config.check_values()?;
                 compare(
                     "checkValues",
@@ -644,18 +651,15 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
                 if offer["approval"]["message"] != approval.message
                     || offer["approval"]["payload"] != approval.payload
                     || offer["expiresAt"].as_u64().is_none_or(|end| now >= end)
-                    || runtime.held(&config.roles()?)?.is_none()
                 {
                     return Err(Error::usage(
                         "The prepared approval is expired or differs from the installed policy update",
                     ));
                 }
+                let wallet = config.roles()?;
+                runtime.check_native_update_installation(&wallet)?;
                 let signature = cx.signer.sign_hash(approval.message.as_bytes())?;
-                crate::payment::verify(
-                    &config.roles()?.owner,
-                    approval.message.as_bytes(),
-                    &signature,
-                )?;
+                crate::payment::verify(&wallet.owner, approval.message.as_bytes(), &signature)?;
                 Pending {
                     body: json!({"policyId": id, "payload": approval.message,
                     "sourceApproval": [{"signer": config.owner, "signature": signature}]}),
@@ -893,21 +897,8 @@ fn checked_update_transaction(
     if step["transactionHash"] != hash {
         return Err(refused());
     }
-    let held = runtime.vault_held(config)?.ok_or_else(refused)?;
-    if u64::from(held.state.version) != revision {
-        return Err(refused());
-    }
-    let instructions = runtime.params_update_instructions(config, updated, &held.state)?;
+    check_update_message(runtime, config, updated, &bytes, action, revision)?;
     let vault = config.vault()?.ok_or_else(refused)?;
-    let stages = Runtime::stages_a_part(&instructions, &vault.check_program());
-    if action != if stages { STAGE_PARAMS } else { UPDATE_PARAMS } {
-        return Err(refused());
-    }
-    if config.kind() == WalletKind::Custom {
-        crate::vault_client::check_custom_update(runtime, config, updated, &bytes)?;
-    } else {
-        crate::vault_client::message_is(config, &bytes, instructions, "params update")?;
-    }
     let signature = cx.signer.sign_hash(&bytes)?;
     crate::payment::verify(&vault.owner, &bytes, &signature)?;
     let signature: [u8; 64] = signature.try_into().map_err(|_| refused())?;
@@ -922,10 +913,323 @@ fn checked_update_transaction(
     })
 }
 
+fn check_update_message(
+    runtime: &Runtime,
+    config: &WalletConfig,
+    updated: &WalletConfig,
+    bytes: &[u8],
+    action: &str,
+    revision: u64,
+) -> Result<()> {
+    let refused = || {
+        Error::usage(
+            "The server's update differs from the reviewed wallet or ledger. Nothing was signed.",
+        )
+    };
+    let held = runtime.vault_held(config)?.ok_or_else(refused)?;
+    if u64::from(held.state.version) != revision {
+        return Err(refused());
+    }
+    let instructions = runtime.params_update_instructions(config, updated, &held.state)?;
+    let vault = config.vault()?.ok_or_else(refused)?;
+    let stages = Runtime::stages_a_part(&instructions, &vault.check_program());
+    if action != if stages { STAGE_PARAMS } else { UPDATE_PARAMS } {
+        return Err(refused());
+    }
+    // Compare the message to the same instructions that were derived from the reviewed
+    // revision. A second read can produce a different next revision.
+    crate::vault_client::message_is(config, bytes, instructions, "params update")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use allowit_core::vendor::runtime::Tier;
+    use allowit_core::vendor::runtime::{Tier, Transport};
+    use solana_address::Address;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const CAP_POLICY: &str = r#"use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let cap: i128 = ctx.params["cap"].ok();
+    assert!(ctx.request.amount <= cap);
+    Ok(())
+}"#;
+
+    fn cap(units: i128) -> Values {
+        Values::from([("cap".into(), PolicyValue(AllowitValue::Int(units)))])
+    }
+
+    fn token_data(mint: &Address, owner: &Address) -> Vec<u8> {
+        let mut data = vec![0; 165];
+        data[..32].copy_from_slice(mint.as_ref());
+        data[32..64].copy_from_slice(owner.as_ref());
+        data[108] = 1;
+        data
+    }
+
+    fn account(owner: Address, data: &[u8]) -> Value {
+        json!({"lamports": 10_000_000, "owner": owner.to_string(), "data": [STANDARD.encode(data), "base64"]})
+    }
+
+    #[derive(Default)]
+    struct Node {
+        accounts: BTreeMap<String, Value>,
+        later: BTreeMap<String, Value>,
+        vault: String,
+        vault_reads: AtomicUsize,
+    }
+
+    impl Transport for Node {
+        fn call(&self, method: &str, params: Value) -> Result<Value> {
+            let at = |address: &Value| {
+                self.accounts
+                    .get(address.as_str().unwrap())
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            };
+            match method {
+                "getGenesisHash" => Ok(json!("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG")),
+                "getBlock" => Ok(json!({"blockHeight": params[0]})),
+                "getMinimumBalanceForRentExemption" => Ok(json!(1_000_000)),
+                "getAccountInfo" => {
+                    let address = &params[0];
+                    let after_first_vault_read = if *address == self.vault {
+                        self.vault_reads.fetch_add(1, Ordering::Relaxed) > 0
+                    } else {
+                        self.vault_reads.load(Ordering::Relaxed) > 0
+                    };
+                    let later = address.as_str().and_then(|address| self.later.get(address));
+                    if let Some(value) = later.filter(|_| after_first_vault_read) {
+                        Ok(json!({"context": {"slot": 80}, "value": value}))
+                    } else {
+                        Ok(json!({"context": {"slot": 70}, "value": at(address)}))
+                    }
+                }
+                "getMultipleAccounts" => {
+                    assert_eq!(params[1]["commitment"], "finalized");
+                    let accounts: Vec<_> = params[0].as_array().unwrap().iter().map(at).collect();
+                    Ok(json!({"context": {"slot": 70}, "value": accounts}))
+                }
+                _ => panic!("Unexpected RPC method {method}"),
+            }
+        }
+    }
+
+    fn config() -> WalletConfig {
+        let mut config = WalletConfig {
+            network: crate::DEVNET.into(),
+            wallet: String::new(),
+            owner: "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9".into(),
+            agent: "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu".into(),
+            server: "GyGKxMyg1p9SsHfm15MkNUu1u9TN2JtTspcdmrtGUdse".into(),
+            mint: crate::USDC_DEVNET.into(),
+            asset_symbol: "USDC".into(),
+            decimals: 6,
+            route: Route::Vault,
+            tier: Some(Tier::Custom),
+            rules: vec![],
+            policy_instance: [1; 32],
+            policy_source: CAP_POLICY.into(),
+            source_hash: crate::config::source_hash(CAP_POLICY),
+            module_digest: Sha256::digest(b"check program fixture").into(),
+            params: cap(5_000_000),
+            max_fee_lamports: 5_000,
+        };
+        config.wallet = config.vault().unwrap().unwrap().state().to_string();
+        config
+    }
+
+    fn custom_node(config: &WalletConfig) -> (Node, vault::VaultState) {
+        use crate::{loader::PROGRAM_DATA_HEAD, native::TOKEN_PROGRAM};
+        let vault = config.vault().unwrap().unwrap();
+        let roles = config.roles().unwrap();
+        let state = vault::VaultState {
+            abi: vault::ABI,
+            bump: 0,
+            kind: vault::CUSTOM,
+            paused: true,
+            version: 7,
+            owner: roles.owner.to_bytes(),
+            agent: roles.agent.to_bytes(),
+            server: roles.server.to_bytes(),
+            mint: roles.mint.to_bytes(),
+            instance_id: config.policy_instance,
+            created_slot: 60,
+            source_hash: config.source_hash,
+            check_program: vault.check_program().to_bytes(),
+            nonce: 0,
+            figures: vault::Figures::default(),
+            rules: vec![],
+            params: vec![],
+        };
+        let mut data = vec![0; PROGRAM_DATA_HEAD];
+        data[0] = 3;
+        data.extend_from_slice(b"check program fixture");
+        let data_address = Address::new_from_array([12; 32]);
+        let mut program = vec![2, 0, 0, 0];
+        program.extend_from_slice(data_address.as_ref());
+        let accounts = BTreeMap::from([
+            (
+                config.wallet.clone(),
+                account(vault.program, &borsh::to_vec(&state).unwrap()),
+            ),
+            (
+                vault.token_account().to_string(),
+                account(TOKEN_PROGRAM, &token_data(&roles.mint, &vault.state())),
+            ),
+            (
+                vault.check_state().to_string(),
+                check_account(&vault, &state, config),
+            ),
+            (
+                vault.check_program().to_string(),
+                account(vault::UPGRADEABLE_LOADER, &program),
+            ),
+            (
+                data_address.to_string(),
+                account(vault::UPGRADEABLE_LOADER, &data),
+            ),
+        ]);
+        (
+            Node {
+                accounts,
+                vault: config.wallet.clone(),
+                ..Node::default()
+            },
+            state,
+        )
+    }
+
+    fn check_account(
+        vault: &vault::Vault,
+        state: &vault::VaultState,
+        config: &WalletConfig,
+    ) -> Value {
+        let values = config.check_values().unwrap();
+        let mut data = vec![vault::CHECK_STATE_LAYOUT];
+        data.extend_from_slice(vault.state().as_ref());
+        data.extend_from_slice(&state.created_slot.to_le_bytes());
+        data.extend_from_slice(&u16::try_from(values.len()).unwrap().to_le_bytes());
+        data.extend_from_slice(&values);
+        data.extend_from_slice(&[0, 0]);
+        account(vault.check_program(), &data)
+    }
+
+    #[test]
+    fn native_update_refuses_another_server_installation() {
+        use crate::native::TOKEN_PROGRAM;
+        let wallet = config().roles().unwrap();
+        let other = crate::native::Wallet {
+            server: "EdmxWPmx2WH6WgFfTdu9xfkYf3k1g5wD1zccTVySEEh1"
+                .parse()
+                .unwrap(),
+            ..wallet
+        };
+        assert_eq!(wallet.token_account(), other.token_account());
+        let decision = |delegate: Address| {
+            let mut token = token_data(&wallet.mint, &wallet.owner);
+            token[72] = 1;
+            token[76..108].copy_from_slice(delegate.as_ref());
+            let mut multisig = vec![0; 355];
+            multisig[..3].copy_from_slice(&[2, 2, 1]);
+            multisig[3..35].copy_from_slice(wallet.agent.as_ref());
+            multisig[35..67].copy_from_slice(wallet.server.as_ref());
+            let node = Node {
+                accounts: BTreeMap::from([
+                    (
+                        wallet.token_account().to_string(),
+                        account(TOKEN_PROGRAM, &token),
+                    ),
+                    (
+                        wallet.delegate().to_string(),
+                        account(TOKEN_PROGRAM, &multisig),
+                    ),
+                ]),
+                ..Node::default()
+            };
+            let runtime = Runtime::new(crate::DEVNET, Arc::new(Rpc(Arc::new(node)))).unwrap();
+            runtime.check_native_update_installation(&wallet)
+        };
+        assert!(
+            decision(other.delegate())
+                .unwrap_err()
+                .message
+                .contains("reviewed installation")
+        );
+        assert!(decision(other.paused_delegate()).is_err());
+        assert!(decision(wallet.delegate()).is_ok());
+        assert!(decision(wallet.paused_delegate()).is_ok());
+    }
+
+    #[test]
+    fn custom_update_binds_the_signed_step_to_the_reviewed_revision() {
+        let config = config();
+        let (mut node, mut next) = custom_node(&config);
+        let vault = config.vault().unwrap().unwrap();
+        next.version = 8;
+        node.later.insert(
+            config.wallet.clone(),
+            account(vault.program, &borsh::to_vec(&next).unwrap()),
+        );
+        let mut updated = config.clone();
+        updated.params = cap(1_000_000);
+        let runtime = Runtime::new(crate::DEVNET, Arc::new(Rpc(Arc::new(node)))).unwrap();
+        let message = |version| {
+            let roles = config.roles().unwrap();
+            crate::native::Prepared::new(
+                &[
+                    vault.update_policy(
+                        version,
+                        &roles.agent,
+                        &roles.server,
+                        &updated.stored_policy().unwrap(),
+                    ),
+                    vault.set_check_values(next.created_slot, &updated.check_values().unwrap()),
+                    solana_instruction::Instruction::new_with_bytes(
+                        crate::native::MEMO_PROGRAM,
+                        format!("allowit:owner:{}", "01".repeat(32)).as_bytes(),
+                        vec![],
+                    ),
+                ],
+                &roles.owner,
+                solana_hash::Hash::default(),
+            )
+            .unwrap()
+            .message_bytes()
+            .to_vec()
+        };
+        assert!(
+            check_update_message(&runtime, &config, &updated, &message(9), UPDATE_PARAMS, 7)
+                .is_err()
+        );
+        let (node, _) = custom_node(&config);
+        let runtime = Runtime::new(crate::DEVNET, Arc::new(Rpc(Arc::new(node)))).unwrap();
+        check_update_message(&runtime, &config, &updated, &message(8), UPDATE_PARAMS, 7).unwrap();
+    }
+
+    #[test]
+    fn verify_rejects_mixed_revision_and_check_values() {
+        let ledger = config();
+        let (mut node, mut state) = custom_node(&ledger);
+        let vault = ledger.vault().unwrap().unwrap();
+        let mut reviewed = ledger.clone();
+        reviewed.params = cap(1_000_000);
+        state.version = 8;
+        node.later.insert(
+            ledger.wallet.clone(),
+            account(vault.program, &borsh::to_vec(&state).unwrap()),
+        );
+        node.later.insert(
+            vault.check_state().to_string(),
+            check_account(&vault, &state, &reviewed),
+        );
+        let runtime = Runtime::new(crate::DEVNET, Arc::new(Rpc(Arc::new(node)))).unwrap();
+        let result = verify_on(&runtime, &reviewed, &json!({"ledgerRevision": 7})).unwrap();
+        assert!(!result.matches);
+        assert_eq!(result.state.revision, 7);
+        assert_eq!(result.state.observed_height, 70);
+        assert_eq!(result.state.params, ledger.params);
+    }
 
     fn policy(tier: &str, code: &str, params: &Values) -> Value {
         let hash = hex32::encode(&crate::config::source_hash(code));
@@ -1021,7 +1325,22 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         let export = paired_export(crate::DEVNET, &draft).unwrap();
         assert!(export.host.rules.iter().any(|name| name == "call_limit"));
         assert_eq!(export.native.rules, ["operations", "payment_limit"]);
-        assert!(export.native.source.is_none());
+        let native_source = export.native.source.unwrap();
+        assert_eq!(
+            native_source,
+            crate::custom_build::onchain_part(code).unwrap()
+        );
+    }
+
+    #[test]
+    fn paired_export_preserves_shared_plan_assertions() {
+        let params = cap(1_000_000);
+        let draft = serde_json::to_vec(&policy("custom", CAP_POLICY, &params)).unwrap();
+        let export = paired_export(crate::DEVNET, &draft).unwrap();
+        let source = export.native.source.unwrap();
+        let plan = crate::custom_plan::plan(&source).unwrap().unwrap();
+        assert_eq!(plan, crate::custom_plan::plan(CAP_POLICY).unwrap().unwrap());
+        assert_eq!(export.native.params, params);
     }
 
     #[test]

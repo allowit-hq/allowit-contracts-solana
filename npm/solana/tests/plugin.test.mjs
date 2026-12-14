@@ -380,6 +380,16 @@ test('an owner step is shown only when every instruction acts on the wallet that
   assert.match(close, /Close the empty wallet/);
 });
 
+test('native_withdraw_refuses_wrong_requested_recipient', () => {
+  const payload = v.ownerSteps[1].message;
+  const step = {action: 'withdraw', payload, hash: messageHash(unbase64(payload)), expiresAt: Math.floor(Date.now() / 1000) + 60};
+  const shown = recipient => element('owner-sign', {
+    network, step, owner: v.owner, expected: {...installation, amount: '2500000', recipient},
+  }).textContent;
+  assert.match(shown(v.recipient), /Move 2\.5 USDC/);
+  assert.equal(shown(associatedTokenAccount(v.owner, v.mint)), 'This owner step is invalid.');
+});
+
 test('an owner step is shown only for the wallet, the agent and the server of the installation of the request', () => {
   const later = Math.floor(Date.now() / 1000) + 60;
   const shown = (payload, expected) => element('owner-sign', {network, step: {action: 'fund', payload, hash: messageHash(unbase64(payload)), expiresAt: later}, summary: [], owner: v.owner, expected}).textContent;

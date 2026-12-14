@@ -95,6 +95,24 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     /// block height of that bank. A read whose height cannot be established is an uncertain
     /// error.
     fn account_at(&self, address: &Address) -> Result<(u64, Option<Account>)>;
+    /// Read accounts from one finalized bank, with its block height. A ledger without a
+    /// batch read can use individual reads only when they all report the same height.
+    fn accounts_at(&self, addresses: &[Address]) -> Result<(u64, Vec<Option<Account>>)> {
+        let mut height = None;
+        let mut accounts = Vec::with_capacity(addresses.len());
+        for address in addresses {
+            let (observed, account) = self.account_at(address)?;
+            if height.is_some_and(|height| height != observed) {
+                return Err(Error::uncertain(
+                    "The wallet changed banks during the read. Try again.",
+                ));
+            }
+            height = Some(observed);
+            accounts.push(account);
+        }
+        let height = height.ok_or_else(|| Error::usage("An account read needs an address"))?;
+        Ok((height, accounts))
+    }
     /// The signatures of the finalized transactions that name `address` starting at
     /// `start`, newest first, from a node at slot `min_slot` or later.
     /// A read can stop at its own bound before reaching `start`: it then
@@ -2431,6 +2449,16 @@ impl Runtime {
             }
         };
         Ok((step.0, vec![step.1]))
+    }
+
+    pub(crate) fn check_native_update_installation(&self, wallet: &Wallet) -> Result<()> {
+        let delegate = self.held(wallet)?.and_then(|held| held.delegate);
+        if delegate != Some(wallet.delegate()) && delegate != Some(wallet.paused_delegate()) {
+            return Err(Error::usage(
+                "The wallet's delegate does not belong to the reviewed installation. Nothing was signed.",
+            ));
+        }
+        self.check_native_delegate(wallet)
     }
 
     pub(crate) fn check_native_delegate(&self, wallet: &Wallet) -> Result<()> {

@@ -287,11 +287,16 @@ impl Runtime {
         created: u64,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let vault = config.vault()?.expect("a vault document");
-        let Some(account) = self
-            .chain
-            .account(&vault.check_state())?
-            .filter(|account| account.owner == vault.check_program())
-        else {
+        let account = self.chain.account(&vault.check_state())?;
+        Self::decode_check_state(&vault, created, account)
+    }
+
+    pub(crate) fn decode_check_state(
+        vault: &vault::Vault,
+        created: u64,
+        account: Option<crate::owner::Account>,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let Some(account) = account.filter(|account| account.owner == vault.check_program()) else {
             return Ok(None);
         };
         let state = vault::check_state_parts(&account.data, &vault.state())
@@ -370,7 +375,11 @@ impl Runtime {
         if config.kind() != WalletKind::Custom {
             return Ok(());
         }
-        match self.check_values_held(config)? {
+        Self::require_check_values(config, self.check_values_held(config)?)
+    }
+
+    fn require_check_values(config: &WalletConfig, values: Option<Vec<u8>>) -> Result<()> {
+        match values {
             None => Err(Error::usage(
                 "The owner has not written the wallet's values to the ledger yet: the wallet pays nothing before that",
             )),
@@ -1168,6 +1177,12 @@ impl Runtime {
                     } else {
                         "The wallet is not paused"
                     }));
+                }
+                if !paused && config.kind() == WalletKind::Custom {
+                    let values = self
+                        .check_state_of(config, held.state.created_slot)?
+                        .map(|(values, _)| values);
+                    Self::require_check_values(config, values)?;
                 }
                 Ok((
                     if paused { "pause" } else { "resume" },

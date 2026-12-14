@@ -4,7 +4,7 @@
 //! next writes the owner's values to the wallet's check state; values that do not fit one
 //! transaction are staged in parts and committed ([`check_custom_values`] checks each). The
 //! client reads the ledger of the owner's own endpoint for all of them.
-//! The installed params workflow checks each prepared update with [`check_custom_update`].
+//! The installed params workflow holds each prepared update to the reviewed ledger revision.
 //!
 //! A vault does not exist before its policy: the server drafts it from the network's template
 //! of the vault program, and the deployment creates it. The owner's client trusts the draft it

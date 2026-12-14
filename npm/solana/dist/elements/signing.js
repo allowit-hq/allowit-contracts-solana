@@ -303,11 +303,15 @@ export function ownerSignElement() {
                 const custom = steps || vault || !stated ? null : customStepOf(tx.bytes, tx.parsed, id, stated.wallet, typeof expected?.mint === 'string' ? expected.mint : null);
                 // The steps must be the action of the request: a return of tokens is never signed as a refill.
                 if (steps && stepsAre(steps, step.action) && (!given || stepsHold(steps, data.expected))) {
-                    const amount = expected?.amount;
-                    if ((step.action === 'return' || step.action === 'withdraw') && amount !== undefined && amount !== null
-                        && !steps.steps.some(step => step.kind === 'recover' && step.amount === statedUnits(amount))) {
-                        invalid();
-                        return;
+                    if (step.action === 'return' || step.action === 'withdraw') {
+                        const amount = expected?.amount;
+                        const recipient = step.action === 'withdraw' ? expected?.recipient : undefined;
+                        if (!steps.steps.some(step => step.kind === 'recover'
+                            && (amount == null || step.amount === statedUnits(amount))
+                            && (recipient == null || step.to === recipient))) {
+                            invalid();
+                            return;
+                        }
                     }
                     const check = given ? ownedBy(steps.wallet, steps.agent, steps.server, steps.mint, false) : heldBy(steps.wallet, steps.agent, steps.server, steps.mint);
                     before = async (signer) => {
