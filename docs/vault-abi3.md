@@ -297,8 +297,9 @@ operand's type. A plan can also express a `match` on the operation, whose
 arm for a transfer is the arm that Rust takes (the vault executes transfers only). `execute` ends with `Ok(())`. Any
 other statement, a guard, an attribute, an item inside `execute`, a suffixed literal, more than 64 conditions in all or
 a plan over 768 bytes has no plan: the wallet then takes a program of its own. Duplicate constant declarations
-also have no plan. A read of a param by a text key that no values can hold (not 1 to 32 ASCII letters, digits or
-underscores) makes no wallet at all, including when a constant alias names the key.
+and `let` patterns that name a source or imported constant also have no plan. A read of a param by a text key
+that no values can hold (not 1 to 32 ASCII letters, digits or underscores) makes no wallet at all, including
+when a constant alias or an immutable local binding names the key.
 
 The translator is part of every wallet that it made a plan for. Before each payment the rail derives the plan with
 the translator for the installation's rules deployment and compares the plan and values with the check state

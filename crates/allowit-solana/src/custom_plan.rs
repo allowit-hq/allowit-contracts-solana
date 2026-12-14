@@ -31,13 +31,13 @@
 //! compiled source runs, in its order, on the same values.
 use crate::custom_build::onchain_part;
 use allowit_core::vendor::error::{Error, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use syn::ext::IdentExt as _;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 use syn::{
     BinOp, Block, Expr, ExprCall, ExprIndex, ExprMatch, Item, Lit, Pat, Stmt, Token,
-    Type as SynType, UnOp,
+    Type as SynType, UnOp, UseTree,
 };
 
 mod earlier;
@@ -167,7 +167,7 @@ fn readable_key(key: &str) -> bool {
 /// and no map of a policy holds such a key, so the read stops wherever it runs. The tokens are
 /// read, not the syntax, so a read inside any macro counts, whatever the macro's own syntax.
 /// Parentheses and a block around the text are taken away. A text is the same key in every
-/// scope. Named keys are checked against the source's constants separately.
+/// scope. Named keys are checked against constants and local bindings separately.
 fn unreadable_text_key(part: &str) -> Option<String> {
     use proc_macro2::{Delimiter, TokenStream, TokenTree};
     use syn::ext::IdentExt;
@@ -290,7 +290,7 @@ fn unreadable_text_key(part: &str) -> Option<String> {
     scan(tokens.parse().ok()?)
 }
 
-/// Check constant keys and aliases in param calls and indexes. Items are visible throughout their block.
+/// Check named keys in param calls and indexes. Items are visible throughout their block.
 fn unreadable_named_param_key(part: &str) -> Option<String> {
     enum Constant {
         Text(String),
@@ -298,7 +298,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
         Other,
     }
     type Constants = BTreeMap<String, Constant>;
-    fn constant_name(expr: &Expr) -> Option<String> {
+    fn name_of(expr: &Expr) -> Option<String> {
         match unparenthesized(expr) {
             Expr::Path(path) if path.qself.is_none() => {
                 Some(path.path.get_ident()?.unraw().to_string())
@@ -312,31 +312,37 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                 let Item::Const(item) = item else { return None };
                 let value = match unparenthesized(&item.expr) {
                     Expr::Lit(lit) if let Lit::Str(text) = &lit.lit => Constant::Text(text.value()),
-                    expr => constant_name(expr).map_or(Constant::Other, Constant::Alias),
+                    expr => name_of(expr).map_or(Constant::Other, Constant::Alias),
                 };
                 Some((item.ident.unraw().to_string(), value))
             })
             .collect()
     }
+    #[derive(Default)]
+    struct Scope {
+        constants: Constants,
+        // An unknown binding still shadows any text with the same name in an outer scope.
+        locals: BTreeMap<String, Option<String>>,
+    }
     struct Reads {
-        scopes: Vec<Constants>,
+        scopes: Vec<Scope>,
+        first_local_scope: usize,
         unreadable: Option<String>,
     }
     impl Reads {
-        fn constant_text(&self, key: &str) -> Option<&str> {
+        fn constant_text<'a>(mut scopes: &'a [Scope], key: &str) -> Option<&'a str> {
             let mut key = key;
-            let mut scopes = self.scopes.as_slice();
-            let mut seen = std::collections::BTreeSet::new();
+            let mut seen = BTreeSet::new();
             loop {
                 let (depth, value) = scopes
                     .iter()
                     .enumerate()
                     .rev()
-                    .find_map(|(depth, scope)| Some((depth, scope.get(key)?)))?;
+                    .find_map(|(depth, scope)| Some((depth, scope.constants.get(key)?)))?;
                 if !seen.insert((depth, key)) {
                     return None;
                 }
-                // An alias's initializer resolves names where the alias was declared.
+                // A constant alias sees items where it was declared, without local bindings.
                 scopes = &scopes[..=depth];
                 match value {
                     Constant::Text(text) => return Some(text),
@@ -346,10 +352,34 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
             }
         }
 
+        fn named_text(&self, key: &str) -> Option<&str> {
+            for (depth, scope) in self.scopes.iter().enumerate().rev() {
+                if depth >= self.first_local_scope
+                    && let Some(text) = scope.locals.get(key)
+                {
+                    return text.as_deref();
+                }
+                if scope.constants.contains_key(key) {
+                    return Self::constant_text(&self.scopes[..=depth], key);
+                }
+            }
+            None
+        }
+
+        fn scoped(&mut self, scope: Scope, visit: impl FnOnce(&mut Self)) {
+            self.scopes.push(scope);
+            visit(self);
+            self.scopes.pop();
+        }
+
+        fn bind_local(&mut self, name: String, text: Option<String>) {
+            self.scopes.last_mut().unwrap().locals.insert(name, text);
+        }
+
         fn check_key(&mut self, arg: &Expr) {
             if self.unreadable.is_none()
-                && let Some(key) = constant_name(arg)
-                && let Some(text) = self.constant_text(&key)
+                && let Some(key) = name_of(arg)
+                && let Some(text) = self.named_text(&key)
                 && !readable_key(text)
             {
                 self.unreadable = Some(text.to_owned());
@@ -363,7 +393,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                 let args = |input: ParseStream<'_>| -> syn::Result<_> {
                     let value = input.parse::<Expr>()?;
                     input.parse::<Token![,]>()?;
-                    syn::Pat::parse_multi_with_leading_vert(input)?;
+                    let pattern = syn::Pat::parse_multi_with_leading_vert(input)?;
                     let guard = if input.peek(Token![if]) {
                         input.parse::<Token![if]>()?;
                         Some(input.parse::<Expr>()?)
@@ -371,12 +401,15 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                         None
                     };
                     input.parse::<Option<Token![,]>>()?;
-                    Ok((value, guard))
+                    Ok((value, pattern, guard))
                 };
-                if let Ok((value, guard)) = args.parse2(mac.tokens.clone()) {
+                if let Ok((value, pattern, guard)) = args.parse2(mac.tokens.clone()) {
                     self.visit_expr(&value);
                     if let Some(guard) = &guard {
-                        self.visit_expr(guard);
+                        self.scoped(Scope::default(), |reads| {
+                            reads.visit_pat(&pattern);
+                            reads.visit_expr(guard);
+                        });
                     }
                 }
                 return;
@@ -401,17 +434,91 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
         }
 
         fn visit_block(&mut self, block: &'ast Block) {
-            self.scopes
-                .push(constants(block.stmts.iter().filter_map(|stmt| {
-                    if let Stmt::Item(item) = stmt {
-                        Some(item)
-                    } else {
-                        None
-                    }
-                })));
-            syn::visit::visit_block(self, block);
-            self.scopes.pop();
+            let constants = constants(block.stmts.iter().filter_map(|stmt| match stmt {
+                Stmt::Item(item) => Some(item),
+                _ => None,
+            }));
+            self.scoped(
+                Scope {
+                    constants,
+                    ..Scope::default()
+                },
+                |reads| {
+                    syn::visit::visit_block(reads, block);
+                },
+            );
         }
+
+        fn visit_local(&mut self, local: &'ast syn::Local) {
+            let mut text = None;
+            if let Some(init) = &local.init {
+                self.visit_expr(&init.expr);
+                if let Some((_, otherwise)) = &init.diverge {
+                    self.visit_expr(otherwise);
+                }
+                text = match unparenthesized(&init.expr) {
+                    Expr::Lit(lit) if let Lit::Str(text) = &lit.lit => Some(text.value()),
+                    expr => name_of(expr).and_then(|key| self.named_text(&key).map(str::to_owned)),
+                };
+            }
+            self.visit_pat(&local.pat);
+            let pattern = match &local.pat {
+                Pat::Type(typed) => &*typed.pat,
+                pattern => pattern,
+            };
+            if let Some(name) = plain_name(pattern) {
+                self.bind_local(name, text);
+            }
+        }
+
+        fn visit_pat_ident(&mut self, pattern: &'ast syn::PatIdent) {
+            self.bind_local(pattern.ident.unraw().to_string(), None);
+            syn::visit::visit_pat_ident(self, pattern);
+        }
+
+        fn visit_item_fn(&mut self, function: &'ast syn::ItemFn) {
+            // An item function sees surrounding constants but cannot capture local bindings.
+            let outside = self.first_local_scope;
+            self.first_local_scope = self.scopes.len();
+            self.scoped(Scope::default(), |reads| {
+                syn::visit::visit_item_fn(reads, function)
+            });
+            self.first_local_scope = outside;
+        }
+
+        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+            self.scoped(Scope::default(), |reads| syn::visit::visit_arm(reads, arm));
+        }
+
+        fn visit_expr_for_loop(&mut self, expr: &'ast syn::ExprForLoop) {
+            self.visit_expr(&expr.expr);
+            self.scoped(Scope::default(), |reads| {
+                reads.visit_pat(&expr.pat);
+                reads.visit_block(&expr.body);
+            });
+        }
+
+        fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
+            self.scoped(Scope::default(), |reads| {
+                reads.visit_expr(&expr.cond);
+                reads.visit_block(&expr.then_branch);
+            });
+            if let Some((_, otherwise)) = &expr.else_branch {
+                self.visit_expr(otherwise);
+            }
+        }
+
+        fn visit_expr_while(&mut self, expr: &'ast syn::ExprWhile) {
+            self.scoped(Scope::default(), |reads| {
+                syn::visit::visit_expr_while(reads, expr)
+            });
+        }
+
+        fn visit_expr_let(&mut self, expr: &'ast syn::ExprLet) {
+            self.visit_expr(&expr.expr);
+            self.visit_pat(&expr.pat);
+        }
+
         fn visit_expr_call(&mut self, call: &'ast ExprCall) {
             if let Expr::Path(function) = unparenthesized(&call.func)
                 && function.qself.is_none()
@@ -424,6 +531,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
             }
             syn::visit::visit_expr_call(self, call);
         }
+
         fn visit_expr_index(&mut self, index: &'ast ExprIndex) {
             self.check_key(&index.index);
             syn::visit::visit_expr_index(self, index);
@@ -431,7 +539,11 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
     }
     let file = syn::parse_file(part).ok()?;
     let mut reads = Reads {
-        scopes: vec![constants(file.items.iter())],
+        scopes: vec![Scope {
+            constants: constants(file.items.iter()),
+            ..Scope::default()
+        }],
+        first_local_scope: 0,
         unreadable: None,
     };
     reads.visit_file(&file);
@@ -478,10 +590,17 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
         return Err(refuse("the on-chain part has an attribute"));
     }
     let mut constants = BTreeMap::new();
+    let mut imported_constants = BTreeSet::new();
     let mut execute = None;
     for item in &file.items {
         match item {
-            Item::Use(_) => {}
+            Item::Use(item) => {
+                if let UseTree::Path(path) = &item.tree
+                    && path.ident.unraw() == "allowit"
+                {
+                    collect_imported_constants(&path.tree, &mut imported_constants);
+                }
+            }
             Item::Const(item) => {
                 fn bare(ty: &SynType) -> &SynType {
                     match ty {
@@ -536,6 +655,7 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
     }
     let mut reader = Reader {
         constants,
+        imported_constants,
         operation: None,
         reads: BTreeMap::new(),
         rule_amounts: BTreeMap::new(),
@@ -577,9 +697,37 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
     Ok(reader.steps)
 }
 
+/// Direct imports may put a constant in the value namespace of a `let` pattern.
+fn collect_imported_constants(tree: &UseTree, names: &mut BTreeSet<String>) {
+    let is_constant = |ident: &syn::Ident| {
+        let name = ident.unraw().to_string();
+        name == "DAY" || CANONICAL_KEYS.iter().any(|(constant, _)| *constant == name)
+    };
+    match tree {
+        UseTree::Name(name) if is_constant(&name.ident) => {
+            names.insert(name.ident.unraw().to_string());
+        }
+        UseTree::Rename(rename) if is_constant(&rename.ident) => {
+            names.insert(rename.rename.unraw().to_string());
+        }
+        UseTree::Group(group) => {
+            for item in &group.items {
+                collect_imported_constants(item, names);
+            }
+        }
+        UseTree::Glob(_) => {
+            names.insert("DAY".to_owned());
+            names.extend(CANONICAL_KEYS.iter().map(|(name, _)| (*name).to_owned()));
+        }
+        // `allowit::prelude` exposes types only.
+        _ => {}
+    }
+}
+
 #[derive(Clone)]
 struct Reader {
     constants: BTreeMap<String, String>,
+    imported_constants: BTreeSet<String>,
     /// The name that `allowit::operations` gave.
     operation: Option<String>,
     /// The names that a typed read of a param bound, with the read.
@@ -656,7 +804,9 @@ impl Reader {
                         return refuse("a `let` shadows the policy context");
                     }
                     // Rust resolves a plain identifier that names a constant as a pattern.
-                    if self.constants.contains_key(&bound) {
+                    if self.constants.contains_key(&bound)
+                        || self.imported_constants.contains(&bound)
+                    {
                         return refuse("a `let` uses a constant as a pattern");
                     }
                     if let Pat::Type(typed) = &local.pat {
@@ -1453,6 +1603,50 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             plan(&source.replace("let CAP:", "let ceiling:")),
             Ok(Ok(_))
         ));
+    }
+
+    #[test]
+    fn rejects_imported_constant_as_integer_binding() {
+        let source = r#"
+use allowit::prelude::*;
+use allowit::PAYMENT_LIMIT;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let PAYMENT_LIMIT: i128 = ctx.params["cap"].ok();
+    assert!(ctx.request.amount <= PAYMENT_LIMIT);
+    Ok(())
+}
+"#;
+        for import in [
+            "use allowit::PAYMENT_LIMIT;",
+            "use allowit::{PAYMENT_LIMIT};",
+        ] {
+            let imported = source.replace("use allowit::PAYMENT_LIMIT;", import);
+            assert!(matches!(plan(&imported), Ok(Err(_))), "{import}");
+        }
+        let unimported = source.replace("use allowit::PAYMENT_LIMIT;", "");
+        assert!(matches!(plan(&unimported), Ok(Ok(_))));
+    }
+
+    #[test]
+    fn refuses_unreadable_key_bound_by_let() {
+        let source = r#"
+use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let key = "a-cap";
+    let cap: i128 = ctx.params[key].ok();
+    assert!(ctx.request.amount <= cap);
+    Ok(())
+}
+"#;
+        assert!(plan(source).unwrap_err().message.contains("\"a-cap\""));
+        let alias = source
+            .replace("ctx.params[key]", "ctx.params[alias]")
+            .replace("    let cap:", "    let alias: &str = key;\n    let cap:");
+        assert!(plan(&alias).unwrap_err().message.contains("\"a-cap\""));
+        let shadowed = source.replace("    let cap:", "    let key = \"cap\";\n    let cap:");
+        assert!(matches!(plan(&shadowed), Ok(Err(_))));
+        let inner = source.replace("ctx.params[key]", "{ let key = \"cap\"; ctx.params[key] }");
+        assert!(matches!(plan(&inner), Ok(Err(_))));
     }
 
     #[test]
