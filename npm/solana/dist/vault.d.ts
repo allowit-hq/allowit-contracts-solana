@@ -112,8 +112,12 @@ export type VaultStep =
     amount: bigint;
     guards: DataGuard[];
 } | {
-    kind: 'pause' | 'resume';
+    kind: 'pause';
     version: number;
+} | {
+    kind: 'resume';
+    version: number;
+    guards: DataGuard[];
 }
 /** Move `amount` from the vault to the token account `to`, which the vault requires the owner to own. */
  | {

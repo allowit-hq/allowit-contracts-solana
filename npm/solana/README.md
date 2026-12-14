@@ -170,8 +170,8 @@ them and is not held to the stored ones). A step that names a version must be fo
 finds the vault active and a resume finds it paused, a Simple vault takes no rules, and the vault is of the kind
 `data.expected.kind` when the host states one. A node that cannot be read is an error, and nothing is signed.
 Funding or resuming a Standard wallet compares its installed source hash, rules and values with the review.
-Funding or resuming a Custom wallet compares its installed executable and values with the review. Funding also
-checks that every signed assertion covers the installed settings.
+Funding or resuming a Custom wallet compares its installed executable and values with the review. Both actions
+check that every signed assertion covers the installed creation and settings, including any Custom values.
 
 The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
 each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple`,
@@ -225,7 +225,8 @@ plan must be a whole plan (`planKeys`; each key 1 to 32 ASCII letters, digits or
 it), and the reviewed values must hold every param that it reads among their own enumerable keys, which are the ones
 written: without one, every payment would stop at that step, and neither the creation nor the write is signed. The
 shared program takes a wallet of the vault programs of its network only (`rulesServe`): a step of a rules wallet under
-another vault program is no step.
+another vault program is no step. An installed wallet of the earlier shared deployment still uses it for recovery.
+Before signing an update or its staging steps, the element checks that each typed integer read can use the reviewed value.
 
 Closing a Custom wallet recovers the listed vaults' shares and returns the check-state and staging deposits when the
 pinned program supports cleanup. The cleanup names the vault's creation slot and runs before the vault's own Close

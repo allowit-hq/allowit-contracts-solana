@@ -46,6 +46,20 @@ test('the stored form of the values is the one that the crate writes', () => {
   assert.throws(() => storedValues({a: deep}));
 });
 
+test('a shared rules update requires integers within their declared range', () => {
+  const plan = concat([1, 1, 1, 2, 7], Buffer.from('retries'));
+  const ids = {program: vault.program, wallet: vault.wallet, owner: v.owner, mint: v.mint, checkProgram: v.rules.program};
+  for (const [value, accepted] of [[{Int: '4294967295'}, true], [{Int: '-1'}, false], [{Int: '4294967296'}, false], [{Bool: true}, false]]) {
+    const params = {retries: value};
+    const step = {kind: 'update_params', version: 3, created: 6n, funding: 0n,
+      agent: v.agent, server: v.server, sourceHash: vault.sourceHash,
+      write: {values: concat([plan.length, 0], plan, storedValues(params))}};
+    const facts = read(base64(messageBytes(customStepMessage(ids, step, vault.tag, v.blockhash))));
+    assert.ok(facts);
+    assert.equal(customStepHolds(facts, 'update_params', installation, {...reviewed, params, plan: hex(plan)}), accepted);
+  }
+});
+
 test('every step of a Custom wallet is read back and made again byte for byte', () => {
   custom.steps.forEach((made, at) => {
     const step = facts(at);

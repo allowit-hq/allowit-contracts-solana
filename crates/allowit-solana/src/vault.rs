@@ -131,6 +131,14 @@ pub const RULES_DEVNET_SHA256: [u8; 32] = [
     0x1f, 0x2a, 0x62, 0xa3, 0xf8, 0xb0, 0xb0, 0xc8, 0x0a, 0x5d, 0xe5, 0x4d, 0x92, 0xc1, 0xe6, 0xb5,
 ];
 
+/// The immutable rules deployment used by Custom wallets of the earlier Devnet vault program.
+pub(crate) const EARLIER_RULES_DEVNET: Address =
+    address!("35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx");
+pub(crate) const EARLIER_RULES_DEVNET_SHA256: [u8; 32] = [
+    0x4d, 0x23, 0x01, 0xe9, 0x16, 0x88, 0xf2, 0x61, 0x6e, 0xd1, 0x9c, 0xdc, 0x94, 0x69, 0xaf, 0x75,
+    0x03, 0x85, 0x46, 0x50, 0xa6, 0xd8, 0x5e, 0x8a, 0x95, 0xc6, 0xec, 0x59, 0x91, 0x6e, 0x20, 0xb4,
+];
+
 /// The vault programs whose Custom states the shared rules program of Solana Devnet takes: the
 /// list in `programs/check` (`VAULT_PROGRAMS` without the test id). The program refuses every
 /// instruction for a vault state that another program owns.
@@ -756,13 +764,12 @@ impl Vault {
         self.recover(0, &self.owner_token_account())
     }
 
-    /// Fund the vault only while its settings match the prepared state. The assertions skip
-    /// the payment nonce, spending figures and kept Custom state, which change during use.
-    pub fn fund_step(
+    /// Bind an owner action to the prepared creation and settings. The assertions skip the
+    /// payment nonce, spending figures and kept Custom state, which change during use.
+    fn settings_guards(
         &self,
         state: &VaultState,
         check_values: Option<&[u8]>,
-        amount: u64,
     ) -> Result<Vec<Instruction>> {
         use crate::native::account_data_guard;
 
@@ -771,7 +778,6 @@ impl Vault {
         let wallet = self.state();
         // ABI 3 stores the nonce and figures between its fixed head and policy.
         let mut instructions = vec![
-            self.holds_state(),
             account_data_guard(wallet, 0, &data[..240]),
             account_data_guard(wallet, 312, &data[312..]),
         ];
@@ -786,7 +792,31 @@ impl Vault {
             prefix.extend_from_slice(values);
             instructions.push(account_data_guard(self.check_state(), 0, &prefix));
         }
+        Ok(instructions)
+    }
+
+    /// Fund the vault only while its settings match the prepared state.
+    pub fn fund_step(
+        &self,
+        state: &VaultState,
+        check_values: Option<&[u8]>,
+        amount: u64,
+    ) -> Result<Vec<Instruction>> {
+        let mut instructions = vec![self.holds_state()];
+        instructions.extend(self.settings_guards(state, check_values)?);
         instructions.push(self.deposit(amount));
+        Ok(instructions)
+    }
+
+    /// Restore spending authority only for the reviewed vault creation and settings.
+    pub fn resume_step(
+        &self,
+        state: &VaultState,
+        check_values: Option<&[u8]>,
+        version: u32,
+    ) -> Result<Vec<Instruction>> {
+        let mut instructions = self.settings_guards(state, check_values)?;
+        instructions.push(self.set_pause(false, version));
         Ok(instructions)
     }
 

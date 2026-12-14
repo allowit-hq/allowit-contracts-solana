@@ -19,12 +19,13 @@ import type {CustomExpected} from './custom.js';
 import {ASSOCIATED_TOKEN_PROGRAM, LIGHTHOUSE_PROGRAM, MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM,
   associatedTokenAccount, isTokenBalanceGuard, openOwnerTokenAccount, ownerTokenAccount, tokenBalanceGuard} from './native-wallet.js';
 export {ASSOCIATED_TOKEN_PROGRAM, associatedTokenAccount, programAddress};
+const EARLIER_VAULT_DEVNET = '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc';
 /**
  * The immutable vault programs of each network that serves one (`docs/vault-abi3.md`, "Devnet deployment"): the
  * program of new wallets first, then the earlier one, which runs transfers only and whose wallets keep working.
  */
 const PROGRAMS: Readonly<Record<string, readonly string[]>> = {
-  [DEVNET]: Object.freeze(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC', '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']),
+  [DEVNET]: Object.freeze(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC', EARLIER_VAULT_DEVNET]),
 };
 /** The vault program of new wallets on a network, or null when the rail serves none there. */
 export const vaultProgram = (network: string): string | null => PROGRAMS[canonicalNetwork(network) ?? '']?.[0] ?? null;
@@ -58,6 +59,7 @@ export function shareMint(state: string): string {
  * token account, the pause and the check-state close of a wallet of the shared rules program, and the vault's close.
  */
 const MAX_BODY = 4 + 3 * Math.max(0, ...Object.values(SHARE_RECOVERY).map(states => states.length));
+const EARLIER_RULES_DEVNET = '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx';
 /**
  * The shared rules program of custom-policy wallets on each network (`programs/check` built with the feature
  * `rules`, `vault::RULES_DEVNET` of the crate): one immutable program for every wallet whose policy has a rules plan.
@@ -68,17 +70,19 @@ const MAX_BODY = 4 + 3 * Math.max(0, ...Object.values(SHARE_RECOVERY).map(states
  * the crate's, and a test holds this one to it.
  */
 export const RULES_PROGRAMS: Readonly<Record<string, string>> = Object.freeze({
-  [DEVNET]: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx',
+  [DEVNET]: EARLIER_RULES_DEVNET,
 });
 /** Whether `program` is the shared rules program of a network. */
-export const isRulesProgram = (program: string): boolean => Object.values(RULES_PROGRAMS).includes(program);
+export const isRulesProgram = (program: string): boolean =>
+  program === EARLIER_RULES_DEVNET || Object.values(RULES_PROGRAMS).includes(program);
 /**
  * Whether the shared rules program `rules` takes a Custom wallet of the vault program `program`: its code names the
  * vault programs whose states it reads, which are the vault programs of its network (`vault::rules_vault_programs` of
  * the crate). It refuses every instruction for a state of another program, so such a wallet would never get its values.
  */
 export const rulesServe = (rules: string, program: string): boolean =>
-  Object.entries(RULES_PROGRAMS).some(([network, named]) => named === rules && vaultPrograms(network).includes(program));
+  Object.entries(RULES_PROGRAMS).some(([network, named]) => named === rules && vaultPrograms(network).includes(program))
+  || (rules === EARLIER_RULES_DEVNET && program === EARLIER_VAULT_DEVNET);
 /** The first seed of a state address. */
 const VAULT_SEED = utf8('allowit-vault-v3');
 /** The decimals of every mint that a vault holds. */
@@ -131,7 +135,8 @@ export type VaultStep =
    * Move `amount` from the owner's token account into the vault if the vault exists and its settings match.
    */
   | {kind: 'fund'; amount: bigint; guards: DataGuard[]}
-  | {kind: 'pause' | 'resume'; version: number}
+  | {kind: 'pause'; version: number}
+  | {kind: 'resume'; version: number; guards: DataGuard[]}
   /** Move `amount` from the vault to the token account `to`, which the vault requires the owner to own. */
   | {kind: 'withdraw'; amount: bigint; to: string; opens?: boolean; all?: true}
   /**
@@ -294,7 +299,8 @@ function stepInstructions(ids: VaultIds, step: VaultStep): Instruction[] {
     }
     case 'fund': return [vault(concat([4], u64(0n)), ownerTransfer(ownerTokenAccount)),
       ...step.guards.map(dataGuardInstruction), depositInstruction(ids, step.amount)];
-    case 'pause': case 'resume': return [vault(concat([2], [step.kind === 'pause' ? 1 : 0], version(step.version)), [w(ids.wallet), rs(ids.owner)])];
+    case 'pause': return [vault(concat([2, 1], version(step.version)), [w(ids.wallet), rs(ids.owner)])];
+    case 'resume': return [...step.guards.map(dataGuardInstruction), vault(concat([2, 0], version(step.version)), [w(ids.wallet), rs(ids.owner)])];
     case 'withdraw':
       if (step.amount <= 0n) throw new Error('A withdrawal moves a positive amount.');
       if (step.to === tokenAccount) throw new Error("A withdrawal goes to another account than the wallet's own.");
@@ -388,8 +394,13 @@ function readStep(body: Instruction[], program: string): {step: VaultStep; mint:
     return {step: {kind: 'withdraw', amount: amountOf(recover), to: recover.accounts[4].address,
       ...(opens ? {opens: true} : {}), ...(all ? {all: true} : {})}, mint: recover.accounts[2].address};
   }
-  // A share recovery: RecoverShares last, after the opening of the owner's share account or alone.
   const last = body.at(-1)!;
+  if ((body.length === 3 || body.length === 4) && last.program === program && last.data.length === 6
+    && last.data[0] === 2 && last.data[1] === 0) {
+    const version = new DataView(last.data.buffer, last.data.byteOffset, last.data.byteLength).getUint32(2, true);
+    return {step: {kind: 'resume', version, guards: body.slice(0, -1).map(readDataGuard)}, mint: null};
+  }
+  // A share recovery: RecoverShares last, after the opening of the owner's share account or alone.
   if (last.program === program && last.data[0] === 8 && last.data.length === 9 && last.accounts.length === 6 && body.length <= 2) {
     return {step: {kind: 'recover_shares', shareMint: last.accounts[2].address, opens: body.length === 2}, mint: null};
   }
@@ -428,9 +439,8 @@ function readStep(body: Instruction[], program: string): {step: VaultStep; mint:
       break;
     }
     case 2: {
-      const paused = reader.byte();
-      if (paused > 1) return null;
-      read = {step: {kind: paused === 1 ? 'pause' : 'resume', version: u32At()}, mint: null};
+      if (reader.byte() !== 1) return null;
+      read = {step: {kind: 'pause', version: u32At()}, mint: null};
       break;
     }
     case 5: {
@@ -624,15 +634,16 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
       return 'The installed Standard policy is unreadable.';
     }
   }
-  if (step.kind === 'fund' && (step.guards.length !== (custom ? 3 : 2)
+  const operation = step.kind === 'fund' ? 'deposit' : 'resume';
+  if (step.guards.length !== (custom ? 3 : 2)
     || !dataGuardHolds(step.guards[0], facts.wallet, 0, state.data.subarray(0, 240))
-    || !dataGuardHolds(step.guards[1], facts.wallet, 312, state.data.subarray(312)))) {
-    return 'This deposit was prepared for different wallet settings. Prepare it again.';
+    || !dataGuardHolds(step.guards[1], facts.wallet, 312, state.data.subarray(312))) {
+    return `This ${operation} was prepared for different wallet settings. Prepare it again.`;
   }
   if (custom) {
     const {customInstalledPolicyRefusal} = await import('./custom.js');
     return customInstalledPolicyRefusal(network, facts, state.data, review, send,
-      step.kind === 'fund' ? (at, prefix) => dataGuardHolds(step.guards[2], at, 0, prefix) : undefined);
+      (at, prefix) => dataGuardHolds(step.guards[2], at, 0, prefix));
   }
   return null;
 }
@@ -646,7 +657,7 @@ async function checkCloseRefusal(network: string, facts: VaultStepFacts, step: E
   }
   if (step.check && !step.check.pause && !paused) return 'This close does not pause the wallet first: the check state of a wallet that is not paused does not close.';
   if (step.check?.pause && paused) return 'This wallet is paused already.';
-  if (isRulesProgram(program)) {
+  if (rulesServe(program, facts.program)) {
     return step.check ? null : 'This close leaves the deposit of the rules state of the wallet behind: it must close that state too.';
   }
   if (checkProgramOf(facts.owner, data.subarray(136, 168)) !== program) return 'The wallet pins another check program than the one derived for it.';

@@ -248,7 +248,19 @@ fn vectors() -> Value {
             held.fund_step(&standard_state, None, 1_500_000).unwrap(),
         ),
         step("pause", vec![held.set_pause(true, 2)]),
-        step("resume", vec![held.set_pause(false, 3)]),
+        step(
+            "resume",
+            held.resume_step(
+                &vault::VaultState {
+                    version: 2,
+                    paused: true,
+                    ..standard_state.clone()
+                },
+                None,
+                3,
+            )
+            .unwrap(),
+        ),
         step("withdraw", vec![held.recover(2_500_000, &recipient)]),
         // The close of a wallet of the current program recovers the shares of the vaults that
         // the rail knows first.

@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {ed25519} from '@noble/curves/ed25519';
+import {keccak_256} from '@noble/hashes/sha3';
 import {base58, base64, unbase64, utf8} from '../dist/bytes.js';
 import {compile, instructionsOf, messageBytes, readWire, verify, wire} from '../dist/message.js';
 import {approvalStep, canonical, installationOnChain, messageHash, ownerStepsMessage, ownerStepsOf, prepareSetup, walletOf} from '../dist/native-wallet.js';
@@ -496,6 +497,12 @@ test('native_return_accepts_owner_ata_with_separate_close_authority', async () =
   assert.equal(accepted.signed, 1);
 });
 
+function resumeGuards(wallet, state) {
+  return [[0, state.subarray(0, 240)], [312, state.subarray(312)]].map(([start, bytes]) => ({
+    account: wallet, start, length: bytes.length, digest: Buffer.from(keccak_256(bytes)).toString('hex'),
+  }));
+}
+
 test('browser_standard_resume_refuses_stale_payment_limit', async () => {
   const {vaultState, vaultStepMessage} = await import('../dist/vault.js');
   const {concat, u32, u64} = await import('../dist/bytes.js');
@@ -506,10 +513,13 @@ test('browser_standard_resume_refuses_stale_payment_limit', async () => {
   [owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
   head.set(instance, 136);
   head.set(Buffer.from(v.vault.sourceHash, 'hex'), 176);
-  const bytes = messageBytes(vaultStepMessage({program, wallet: held, owner, mint: v.mint}, {kind: 'resume', version: 8}, v.vault.tag, v.blockhash));
+  const stateWith = limit => concat(head, u32(1), [0], u32(1), [0], u64(limit), u64(0n));
+  const guards = resumeGuards(held, stateWith(1_000_000n));
+  const bytes = messageBytes(vaultStepMessage({program, wallet: held, owner, mint: v.mint}, {kind: 'resume', version: 8, guards}, v.vault.tag, v.blockhash));
   const step = {action: 'resume', payload: base64(bytes), hash: messageHash(bytes), expiresAt: Math.floor(Date.now() / 1000) + 60};
-  const run = async limit => {
-    const state = concat(head, u32(1), [0], u32(1), [0], u64(limit), u64(0n));
+  const run = async (limit, created = 0n) => {
+    const state = stateWith(limit);
+    state.set(u64(created), 168);
     const page = wallet(), original = globalThis.fetch;
     globalThis.fetch = node({getAccountInfo: {value: {lamports: 2_000_000, owner: program, data: [base64(state), 'base64']}}});
     try {
@@ -525,6 +535,9 @@ test('browser_standard_resume_refuses_stale_payment_limit', async () => {
   assert.equal(stale.seen[0][1].code, 'wallet_mismatch');
   assert.match(stale.seen[0][1].message, /policy.*reviewed/);
   assert.equal(stale.signed, 0);
+  const replaced = await run(1_000_000n, 9n);
+  assert.match(replaced.seen[0][1].message, /different wallet settings/);
+  assert.equal(replaced.signed, 0);
   const accepted = await run(1_000_000n);
   assert.equal(accepted.seen[0][0], 'allowit-signed');
   assert.equal(accepted.signed, 1);
@@ -539,7 +552,7 @@ test('browser_custom_resume_refuses_stale_settings', async () => {
   const program = v.vault.program, held = vaultState(program, owner, instance), check = checkProgramOf(owner, instance);
   const dataAt = programAddress([address(check)], UPGRADEABLE_LOADER).address;
   const code = Uint8Array.of(1, 2, 3);
-  const state = new Uint8Array(240);
+  const state = new Uint8Array(320);
   state.set([3, 255, 3, 1, ...u32(7)]);
   [owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
   state.set(instance, 136);
@@ -548,15 +561,21 @@ test('browser_custom_resume_refuses_stale_settings', async () => {
   state.set(address(check), 208);
   const params = amount => ({cap: {Int: amount}});
   const rpcAccount = (owner, bytes) => ({value: {lamports: 2_000_000, owner, data: [base64(bytes), 'base64']}});
-  const bytes = messageBytes(vaultStepMessage({program, wallet: held, owner, mint: v.mint}, {kind: 'resume', version: 8}, v.vault.tag, v.blockhash));
+  const checkAt = checkStateOf(held, check);
+  const valuesAt = installed => {
+    const values = storedValues(params(installed));
+    return concat([3], address(held), u64(6n), [values.length, 0], values);
+  };
+  const bound = valuesAt('1000000');
+  const guards = [...resumeGuards(held, state), {account: checkAt, start: 0, length: bound.length, digest: hex(keccak_256(bound))}];
+  const bytes = messageBytes(vaultStepMessage({program, wallet: held, owner, mint: v.mint}, {kind: 'resume', version: 8, guards}, v.vault.tag, v.blockhash));
   const step = {action: 'resume', payload: base64(bytes), hash: messageHash(bytes), expiresAt: Math.floor(Date.now() / 1000) + 60};
   const run = async (installed, codeHash = hex(sha256(code))) => {
-    const values = storedValues(params(installed));
     const accounts = {
       [held]: rpcAccount(program, state),
       [check]: rpcAccount(UPGRADEABLE_LOADER, concat(u32(2), address(dataAt))),
       [dataAt]: rpcAccount(UPGRADEABLE_LOADER, concat(u32(3), u64(0n), new Uint8Array(33), code)),
-      [checkStateOf(held, check)]: rpcAccount(check, concat([3], address(held), u64(6n), [values.length, 0], values, [2, 0, 0, 0])),
+      [checkAt]: rpcAccount(check, concat(valuesAt(installed), [2, 0, 0, 0])),
     };
     const page = wallet(), original = globalThis.fetch;
     globalThis.fetch = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}});

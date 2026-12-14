@@ -1191,12 +1191,16 @@ impl Runtime {
                         "The wallet is not paused"
                     }));
                 }
-                if !paused {
-                    self.require_installed_custom_values(config, held.state.created_slot)?;
+                if paused {
+                    return Ok(("pause", vec![vault.set_pause(true, next)], None));
                 }
+                self.require_installed_custom_values(config, held.state.created_slot)?;
+                let values = (config.kind() == WalletKind::Custom)
+                    .then(|| config.check_values())
+                    .transpose()?;
                 Ok((
-                    if paused { "pause" } else { "resume" },
-                    vec![vault.set_pause(paused, next)],
+                    "resume",
+                    vault.resume_step(&held.state, values.as_deref(), next)?,
                     None,
                 ))
             }
@@ -1512,6 +1516,7 @@ impl Runtime {
         if config.kind() != WalletKind::Custom {
             return Ok(vec![ix]);
         }
+        updated.validate_custom_param_reads()?;
         self.check_program_ready(config)?;
         // The one read of the vault gives the version that this update follows and the
         // creation that its write names: an update never pairs the version of a vault that its

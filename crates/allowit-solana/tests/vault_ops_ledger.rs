@@ -176,6 +176,7 @@ fn fixture_of(
     balance: u64,
 ) -> Ops {
     let mut svm = LiteSVM::new();
+    lighthouse::install(&mut svm);
     svm.add_program_from_file(vault::DEVNET_PROGRAM, deployed("allowit_vault.so"))
         .unwrap();
     if let Some(file) = &earlier {

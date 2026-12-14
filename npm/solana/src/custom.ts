@@ -369,27 +369,36 @@ const MAX_PLAN = 768;
  * the crate: version, step count, then each step; at most 32 steps, conditions 8 deep and 64 in all).
  */
 export function planKeys(plan: Uint8Array): string[] | null {
+  return planReads(plan)?.map(read => read.key) ?? null;
+}
+
+function planReads(plan: Uint8Array): {key: string; integer?: number}[] | null {
   let at = 2;
-  const keys: string[] = [];
+  const reads: {key: string; integer?: number}[] = [];
   const byte = (): number => {
     if (at >= plan.length) throw new Error('short');
     return plan[at++];
   };
   // A key is 1 to 32 ASCII letters, digits or underscores, as the rules program reads it.
-  const key = () => {
+  const key = (integer?: number) => {
     const length = byte();
     if (length < 1 || length > 32 || at + length > plan.length) throw new Error('key');
     const text = String.fromCharCode(...plan.subarray(at, at + length));
     if (!/^[A-Za-z0-9_]+$/.test(text)) throw new Error('key');
-    keys.push(text);
+    reads.push({key: text, integer});
     at += length;
+  };
+  const typedKey = () => {
+    const integer = byte();
+    if (integer > 2) throw new Error('type');
+    key(integer);
   };
   let conds = 64;
   const cond = (depth: number): void => {
     if (depth >= 8 || --conds < 0) throw new Error('deep');
     switch (byte()) {
       case 0: if ((at += 16) > plan.length) throw new Error('short'); return;
-      case 1: if (byte() > 2) throw new Error('type'); key(); return;
+      case 1: typedKey(); return;
       case 2: if (byte() > 3) throw new Error('field'); return;
       case 3: if (byte() > 5) throw new Error('comparison'); cond(depth + 1); cond(depth + 1); return;
       case 4: case 5: cond(depth + 1); cond(depth + 1); return;
@@ -401,12 +410,12 @@ export function planKeys(plan: Uint8Array): string[] | null {
     for (let step = 0; step < plan[1]; step++) {
       switch (byte()) {
         case 0: if (byte() > 8) return null; key(); break;
-        case 1: if (byte() > 2) return null; key(); break;
+        case 1: typedKey(); break;
         case 2: cond(0); break;
         default: return null;
       }
     }
-    return at === plan.length ? keys : null;
+    return at === plan.length ? reads : null;
   } catch {
     return null;
   }
@@ -422,7 +431,7 @@ function reviewedPlan(expected?: CustomExpected | null): Uint8Array | null {
  * The bytes that the owner writes to the check state for the review, or null when the host states none that this module
  * reads: the stored form of the params, and for a wallet of the shared rules program the plan's length and the plan before it.
  */
-function reviewedValues(expected?: CustomExpected | null): Uint8Array | null {
+function reviewedValues(expected?: CustomExpected | null, updating = false): Uint8Array | null {
   try {
     if (expected?.params === undefined || expected.params === null) return null;
     const values = storedValues(expected.params);
@@ -430,8 +439,16 @@ function reviewedValues(expected?: CustomExpected | null): Uint8Array | null {
     const plan = reviewedPlan(expected);
     // Values that lack a param that the plan reads stop every payment at that step: the crate refuses to prepare them.
     // The keys of the values are those that `storedValues` writes: the object's own enumerable ones.
-    const keys = Object.keys(expected.params as object);
-    if (!plan || !planKeys(plan)!.every(key => keys.includes(key))) return null;
+    const params = expected.params as Record<string, {Int?: string}>;
+    const keys = Object.keys(params);
+    if (!plan || !planReads(plan)!.every(({key, integer}) => {
+      if (!keys.includes(key)) return false;
+      if (!updating || integer === undefined) return true;
+      const value = params[key]?.Int;
+      if (typeof value !== 'string') return false;
+      const units = BigInt(value);
+      return integer === 0 || (units >= 0n && units < (1n << (integer === 1 ? 64n : 32n)));
+    })) return null;
     return concat(u16(plan.length), plan, values);
   } catch {
     return null;
@@ -469,7 +486,8 @@ export async function customInstalledPolicyRefusal(network: string, facts: Vault
     return 'The installed values are not the values that were reviewed.';
   }
   if (bindsValues && !bindsValues(checkAccount, data.subarray(0, end))) {
-    return 'This deposit was prepared for different Custom values. Prepare it again.';
+    const operation = facts.step.kind === 'resume' ? 'resume' : 'deposit';
+    return `This ${operation} was prepared for different Custom values. Prepare it again.`;
   }
   return null;
 }
@@ -500,7 +518,7 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
   if (planned !== isRulesProgram(facts.checkProgram) || (planned && !reviewedPlan(expected))) return false;
   if (expected.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint) return false;
   if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash)) return false;
-  const step = facts.step, reviewed = reviewedValues(expected);
+  const step = facts.step, reviewed = reviewedValues(expected, action === 'update_params' || action === 'stage_params');
   // Values that no check state of the rail holds are no review, for any step that writes or stages them.
   const stored = reviewed && CHECK_STATE_HEAD + reviewed.length + KEPT_MIN <= MAX_CHECK_STATE ? reviewed : null;
   const part = (staged: Extract<CustomStep, {kind: 'stage_values'}>) => !!stored && stored.length > DIRECT_VALUES && staged.total === stored.length

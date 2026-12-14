@@ -853,6 +853,56 @@ fn vault_fund_refuses_changed_settings_at_execution() {
     assert_eq!(f.balance(&vault.token_account()), 5 * TOKEN);
 }
 
+#[test]
+fn vault_resume_requires_the_reviewed_creation_and_limit() {
+    let f = vault_fixture(3 * TOKEN);
+    send(&f.chain, &[f.vault.set_pause(true, 1)], &f.owner);
+    let reviewed = f.state();
+    let prepare = |now| {
+        f.runtime
+            .prepare_owner(
+                &f.installed(),
+                OwnerAction::SetPause { paused: false },
+                5_000,
+                now,
+            )
+            .unwrap()
+    };
+    let hold = |state: &VaultState| {
+        let mut bank = f.chain.0.lock().unwrap();
+        let mut account = bank.svm.get_account(&f.vault.state()).unwrap();
+        account.data = borsh::to_vec(state).unwrap();
+        bank.svm.set_account(f.vault.state(), account).unwrap();
+    };
+    let variants = [
+        VaultState {
+            created_slot: reviewed.created_slot + 1,
+            ..reviewed.clone()
+        },
+        VaultState {
+            params: vault::standard_policy(
+                &f.config.rules,
+                &BTreeMap::from([(
+                    "payment_limit".to_owned(),
+                    allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+                )]),
+            )
+            .unwrap()
+            .1,
+            ..reviewed.clone()
+        },
+    ];
+    for (offset, other) in variants.into_iter().enumerate() {
+        let resume = prepare(NOW + offset as u64);
+        hold(&other);
+        assert_eq!(owner_step(&f, &resume), Status::Failed);
+        assert!(f.state().paused);
+        hold(&reviewed);
+    }
+    assert_eq!(owner_step(&f, &prepare(NOW + 2)), Status::Confirmed);
+    assert!(!f.state().paused);
+}
+
 /// An owner step of a vault runs in passes through the caller's journal as a Native wallet's
 /// does: it is the same signed transaction of the owner. The first pass records and sends it,
 /// and the next one reads its receipt.
@@ -5064,6 +5114,83 @@ fn legacy_layout3_custom_vault_closes() {
 }
 
 #[test]
+fn legacy_shared_rules_vault_closes() {
+    let Some(earlier) = earlier_program() else {
+        return;
+    };
+    EARLIER.set(Some(earlier));
+    SOURCE.set(PLAN_SOURCE);
+    VALUES.set(false);
+    let mut f = custom_fixture(3 * TOKEN);
+    let program: Address = "35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx"
+        .parse()
+        .unwrap();
+    let digest = allowit_solana::config::hex32::decode(
+        "4d2301e91688f2616ed19cdc9469af7503854650a6d85e8a95c6ec59916e20b4",
+    )
+    .unwrap();
+    let archived = std::env::var_os("EARLIER_RULES_SO").map(PathBuf::from);
+    if let Some(file) = &archived {
+        let archived_digest: [u8; 32] = Sha256::digest(std::fs::read(file).unwrap()).into();
+        assert_eq!(archived_digest, digest);
+    }
+    let mut held = f.state();
+    held.check_program = program.to_bytes();
+    {
+        let mut bank = f.chain.0.lock().unwrap();
+        bank.svm
+            .add_program_from_file(
+                program,
+                archived.unwrap_or_else(|| deployed("allowit_rules.so")),
+            )
+            .unwrap();
+        bank.programs.insert(
+            program,
+            Some(Program {
+                immutable: true,
+                digest,
+            }),
+        );
+        let mut account = bank.svm.get_account(&f.vault.state()).unwrap();
+        account.data = borsh::to_vec(&held).unwrap();
+        bank.svm.set_account(f.vault.state(), account).unwrap();
+        bank.svm.warp_to_slot(held.created_slot + 1);
+    }
+    f.config.module_digest = digest;
+    f.config.params = plan_params(AllowitValue::Int(1), &f.payee_owner);
+    f.vault.rules = Some(program);
+    // Both check accounts are funded, in addition to the vault and its token account.
+    hold_values(&f.chain, &f.vault, &f.config);
+    hold_partial_check_write(&f);
+    let accounts = [
+        f.vault.state(),
+        f.vault.token_account(),
+        f.vault.check_state(),
+        f.vault.check_staging(),
+    ];
+    let (before, returned, opened) = {
+        let bank = f.chain.0.lock().unwrap();
+        (
+            bank.svm.get_balance(&f.vault.owner).unwrap(),
+            accounts
+                .iter()
+                .map(|at| bank.svm.get_balance(at).unwrap())
+                .sum::<u64>(),
+            bank.svm.minimum_balance_for_rent_exemption(165),
+        )
+    };
+    let close = f.runtime.prepare_close(&f.installed(), 5_000, NOW).unwrap();
+    assert_eq!(owner_step(&f, &close), Status::Confirmed);
+    assert_eq!(f.balance(&f.vault.owner_token_account()), 3 * TOKEN);
+    let bank = f.chain.0.lock().unwrap();
+    assert!(accounts.iter().all(|at| bank.svm.get_account(at).is_none()));
+    assert_eq!(
+        bank.svm.get_balance(&f.vault.owner).unwrap() + opened + 5_000,
+        before + returned
+    );
+}
+
+#[test]
 fn custom_close_refuses_wrong_executable_digest() {
     CHECK.set("authored_policy.so");
     let f = custom_fixture(3 * TOKEN);
@@ -5192,6 +5319,44 @@ fn hold_partial_check_write(f: &VaultFixture) {
             },
         )
         .unwrap();
+}
+
+#[test]
+fn check_custom_update_refuses_out_of_range_u32() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::runtime::ParamsUpdate;
+    use allowit_solana::vault_client::check_custom_update;
+
+    CHECK.set("allowit_rules.so");
+    VALUES.set(false);
+    SOURCE.set(PLAN_SOURCE);
+    let mut f = custom_fixture(3 * TOKEN);
+    f.config.params = plan_params(AllowitValue::Int(1), &f.payee_owner);
+    hold_values(&f.chain, &f.vault, &f.config);
+    let update = |units| ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: Some(u64::from(f.state().version)),
+        changes: BTreeMap::from([("deny_below".into(), PolicyValue(AllowitValue::Int(units)))]),
+    };
+    let prepare = |update: &ParamsUpdate| {
+        f.runtime
+            .prepare_params_update(&f.installed(), update, 5_000, NOW)
+    };
+    let valid = update(2);
+    let packet = prepare(&valid).unwrap();
+    let message = STANDARD
+        .decode(packet.info().unwrap().signing_payload)
+        .unwrap();
+    let mut reviewed = f.config.clone();
+    reviewed.params = valid.apply(&f.config.params).unwrap();
+    check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap();
+    for units in [-1, i128::from(u32::MAX) + 1] {
+        let invalid = update(units);
+        reviewed.params = invalid.apply(&f.config.params).unwrap();
+        let err = check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap_err();
+        assert!(err.message.contains("\"deny_below\" must fit its"));
+        assert_eq!(prepare(&invalid).unwrap_err().message, err.message);
+    }
 }
 
 #[test]

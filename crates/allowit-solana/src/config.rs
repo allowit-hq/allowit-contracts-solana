@@ -151,7 +151,7 @@ impl WalletConfig {
         // program of new wallets first, then an earlier one, whose wallets keep working. A
         // document that names neither, as one before its wallet is set, is of the first.
         let programs = vault::programs(&self.network)?;
-        let vault = programs
+        let mut vault = programs
             .iter()
             .map(|(program, _)| of(*program))
             .find(|vault| vault.state().to_string() == self.wallet)
@@ -160,6 +160,17 @@ impl WalletConfig {
         // and of no other: a rules wallet of another vault program would never get its values.
         if rules.is_some() {
             vault::rules_serve(&self.network, &vault.program)?;
+        }
+        if self.kind() == WalletKind::Custom
+            && self.network == networks::DEVNET
+            && self.module_digest == vault::EARLIER_RULES_DEVNET_SHA256
+        {
+            if vault.program != vault::DEVNET_EARLIER_PROGRAM {
+                return Err(invalid(
+                    "the earlier shared rules deployment serves the earlier vault program",
+                ));
+            }
+            vault.rules = Some(vault::EARLIER_RULES_DEVNET);
         }
         Ok(Some(vault))
     }
@@ -173,12 +184,7 @@ impl WalletConfig {
         if self.vault()?.and_then(|vault| vault.rules).is_none() {
             return Ok(values);
         }
-        let steps = crate::custom_plan::plan(&self.policy_source)?.map_err(|refusal| {
-            Error::usage(format!(
-                "The wallet names the shared rules program, and its policy has no rules plan: {}",
-                refusal.0
-            ))
-        })?;
+        let steps = self.rules_plan()?;
         let keys: Vec<&str> = self.params.keys().map(String::as_str).collect();
         let missing = crate::custom_plan::missing_keys(&steps, &keys);
         if !missing.is_empty() {
@@ -188,6 +194,43 @@ impl WalletConfig {
             )));
         }
         crate::custom_plan::values_blob(&steps, &values)
+    }
+
+    fn rules_plan(&self) -> Result<Vec<crate::custom_plan::Step>> {
+        crate::custom_plan::plan(&self.policy_source)?.map_err(|refusal| {
+            Error::usage(format!(
+                "The wallet names the shared rules program, and its policy has no rules plan: {}",
+                refusal.0
+            ))
+        })
+    }
+
+    /// Validate the replacement values against the typed reads in the installed rules plan.
+    pub(crate) fn validate_custom_param_reads(&self) -> Result<()> {
+        use crate::custom_plan::{Step, Type};
+        use allowit_core::AllowitValue;
+
+        if self.vault()?.and_then(|vault| vault.rules).is_some() {
+            for step in self.rules_plan()? {
+                let Step::Read { ty, key } = step else {
+                    continue;
+                };
+                let fits = match self.params.get(&key) {
+                    Some(PolicyValue(AllowitValue::Int(value))) => match ty {
+                        Type::I128 => true,
+                        Type::U64 => u64::try_from(*value).is_ok(),
+                        Type::U32 => u32::try_from(*value).is_ok(),
+                    },
+                    _ => false,
+                };
+                if !fits {
+                    return Err(Error::usage(format!(
+                        "The policy param {key:?} must fit its {ty:?} read"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The token account that the wallet's payments debit.

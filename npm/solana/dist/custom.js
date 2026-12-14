@@ -340,23 +340,32 @@ const MAX_PLAN = 768;
  * the crate: version, step count, then each step; at most 32 steps, conditions 8 deep and 64 in all).
  */
 export function planKeys(plan) {
+    return planReads(plan)?.map(read => read.key) ?? null;
+}
+function planReads(plan) {
     let at = 2;
-    const keys = [];
+    const reads = [];
     const byte = () => {
         if (at >= plan.length)
             throw new Error('short');
         return plan[at++];
     };
     // A key is 1 to 32 ASCII letters, digits or underscores, as the rules program reads it.
-    const key = () => {
+    const key = (integer) => {
         const length = byte();
         if (length < 1 || length > 32 || at + length > plan.length)
             throw new Error('key');
         const text = String.fromCharCode(...plan.subarray(at, at + length));
         if (!/^[A-Za-z0-9_]+$/.test(text))
             throw new Error('key');
-        keys.push(text);
+        reads.push({ key: text, integer });
         at += length;
+    };
+    const typedKey = () => {
+        const integer = byte();
+        if (integer > 2)
+            throw new Error('type');
+        key(integer);
     };
     let conds = 64;
     const cond = (depth) => {
@@ -368,9 +377,7 @@ export function planKeys(plan) {
                     throw new Error('short');
                 return;
             case 1:
-                if (byte() > 2)
-                    throw new Error('type');
-                key();
+                typedKey();
                 return;
             case 2:
                 if (byte() > 3)
@@ -401,9 +408,7 @@ export function planKeys(plan) {
                     key();
                     break;
                 case 1:
-                    if (byte() > 2)
-                        return null;
-                    key();
+                    typedKey();
                     break;
                 case 2:
                     cond(0);
@@ -411,7 +416,7 @@ export function planKeys(plan) {
                 default: return null;
             }
         }
-        return at === plan.length ? keys : null;
+        return at === plan.length ? reads : null;
     }
     catch {
         return null;
@@ -429,7 +434,7 @@ function reviewedPlan(expected) {
  * The bytes that the owner writes to the check state for the review, or null when the host states none that this module
  * reads: the stored form of the params, and for a wallet of the shared rules program the plan's length and the plan before it.
  */
-function reviewedValues(expected) {
+function reviewedValues(expected, updating = false) {
     try {
         if (expected?.params === undefined || expected.params === null)
             return null;
@@ -439,8 +444,19 @@ function reviewedValues(expected) {
         const plan = reviewedPlan(expected);
         // Values that lack a param that the plan reads stop every payment at that step: the crate refuses to prepare them.
         // The keys of the values are those that `storedValues` writes: the object's own enumerable ones.
-        const keys = Object.keys(expected.params);
-        if (!plan || !planKeys(plan).every(key => keys.includes(key)))
+        const params = expected.params;
+        const keys = Object.keys(params);
+        if (!plan || !planReads(plan).every(({ key, integer }) => {
+            if (!keys.includes(key))
+                return false;
+            if (!updating || integer === undefined)
+                return true;
+            const value = params[key]?.Int;
+            if (typeof value !== 'string')
+                return false;
+            const units = BigInt(value);
+            return integer === 0 || (units >= 0n && units < (1n << (integer === 1 ? 64n : 32n)));
+        }))
             return null;
         return concat(u16(plan.length), plan, values);
     }
@@ -482,7 +498,8 @@ export async function customInstalledPolicyRefusal(network, facts, state, expect
         return 'The installed values are not the values that were reviewed.';
     }
     if (bindsValues && !bindsValues(checkAccount, data.subarray(0, end))) {
-        return 'This deposit was prepared for different Custom values. Prepare it again.';
+        const operation = facts.step.kind === 'resume' ? 'resume' : 'deposit';
+        return `This ${operation} was prepared for different Custom values. Prepare it again.`;
     }
     return null;
 }
@@ -515,7 +532,7 @@ export function customStepHolds(facts, action, installation, expected) {
         return false;
     if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash))
         return false;
-    const step = facts.step, reviewed = reviewedValues(expected);
+    const step = facts.step, reviewed = reviewedValues(expected, action === 'update_params' || action === 'stage_params');
     // Values that no check state of the rail holds are no review, for any step that writes or stages them.
     const stored = reviewed && CHECK_STATE_HEAD + reviewed.length + KEPT_MIN <= MAX_CHECK_STATE ? reviewed : null;
     const part = (staged) => !!stored && stored.length > DIRECT_VALUES && staged.total === stored.length

@@ -68,7 +68,7 @@ test('every owner step of the crate is read back and made again byte for byte', 
       policy: {sourceHash: vault.sourceHash, checkProgram: '11111111111111111111111111111111', rules: [], params: []}},
     {kind: 'fund', amount: 1_500_000n, guards: fundGuards(installedVault(create.data.subarray(162)))},
     {kind: 'pause', version: 2},
-    {kind: 'resume', version: 3},
+    {kind: 'resume', version: 3, guards: fundGuards(installedVault(create.data.subarray(162), {version: 2, paused: true}))},
     {kind: 'withdraw', amount: 2_500_000n, to: v.recipient},
     {kind: 'close', version: 4},
     {kind: 'update_params', version: 5, agent: v.agent, server: v.server,
@@ -91,6 +91,8 @@ test('every owner step of the crate is read back and made again byte for byte', 
 test('a step holds only for its action, its wallet and the roles of the installation', () => {
   const create = read(step('create_wallet').message), pause = read(step('pause').message);
   assert.ok(!vaultStepHolds(pause, 'resume', installation));
+  const unguarded = vaultStepMessage(ids, {kind: 'resume', version: 3, guards: []}, vault.tag, v.blockhash);
+  assert.equal(vaultStepOf(messageBytes(unguarded), unguarded, v.network, vault.wallet), null);
   assert.ok(!vaultStepHolds(pause, 'pause', null));
   assert.ok(!vaultStepHolds(pause, 'pause', {...installation, wallet: v.tokenAccount}));
   // A creation or an update that writes another agent or server than the installation's is refused.
@@ -189,7 +191,8 @@ test('a step on an existing vault is signed only for the vault that the network 
   let asked = 'fund';
   const state = ({abi = 3, kind = 2, owner = v.owner, agent = v.agent, server = v.server, mint = v.mint, program = vault.program,
     version = versions[asked] ?? 1, paused = asked === 'resume'} = {}) => {
-    const data = new Uint8Array(asked === 'resume' && kind === 2 ? 320 : 200);
+    const create = instructionsOf(readMessage(unbase64(step('create_wallet').message)))[0];
+    const data = asked === 'resume' && kind === 2 ? installedVault(create.data.subarray(162), {version, paused}) : new Uint8Array(200);
     data.set([abi, vault.bump, kind, paused ? 1 : 0, version, 0, 0, 0]);
     [owner, agent, server, mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
     return node({getAccountInfo: {value: {lamports: 2_000_000, owner: program, data: [base64(data), 'base64']}}});
@@ -198,7 +201,7 @@ test('a step on an existing vault is signed only for the vault that the network 
   const refusal = (action, make) => {
     asked = action;
     return vaultStepRefusal(v.network, facts(action), installation, typeof make === 'function' && make.length === 0 ? make() : make,
-      undefined, undefined, {sourceHash: '00'.repeat(32), rules: [], params: {}});
+      undefined, undefined, {...reviews[0], sourceHash: vault.sourceHash});
   };
   for (const action of ['pause', 'resume', 'withdraw', 'close', 'update_params']) assert.equal(await refusal(action, () => state()), null, action);
   // A step for another version than the vault's next one, a pause of a paused vault and a resume of an active one.
@@ -211,7 +214,7 @@ test('a step on an existing vault is signed only for the vault that the network 
   // A Custom vault takes the steps that write no policy. An update of it names its check program and its values:
   // the update of this module, which names none, is not signed for it. An unknown kind takes no step.
   for (const action of ['pause', 'withdraw']) assert.equal(await refusal(action, () => state({kind: 3})), null, action);
-  assert.match(await refusal('resume', () => state({kind: 3})), /Custom wallet state is unreadable/);
+  assert.match(await refusal('resume', () => state({kind: 3})), /different wallet settings/);
   assert.match(await refusal('close', () => state({kind: 3})), /another check program or another creation/);
   assert.match(await refusal('update_params', () => state({kind: 3})), /kind that this step does not fit/);
   assert.match(await refusal('fund', () => state({kind: 4})), /kind that this step does not fit/);
@@ -233,9 +236,9 @@ test('a step on an existing vault is signed only for the vault that the network 
   assert.equal(await refusal('create_wallet', node({})), null);
 });
 
-function installedVault(policyBytes = new Uint8Array(8)) {
+function installedVault(policyBytes = new Uint8Array(8), {version = 1, paused = false} = {}) {
   const head = new Uint8Array(312);
-  head.set([3, vault.bump, 2, 0, 1]);
+  head.set([3, vault.bump, 2, paused ? 1 : 0, version]);
   [v.owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
   head.set(hexBytes(vault.instance), 136);
   head.set(hexBytes(vault.sourceHash), 176);
