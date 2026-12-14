@@ -4851,6 +4851,120 @@ fn the_shared_rules_program_runs_the_plans_assertion_on_chain() {
     assert_eq!(f.balance(&f.payee), TOKEN);
 }
 
+#[test]
+fn vault_receipt_omits_unverified_spending_counters() {
+    use allowit_core::{
+        DAILY_SPENDING_LIMIT,
+        policy::PolicyValue,
+        vendor::{
+            execution::{LimitReport, Limits, Quantity},
+            input::asset::AssetDisplay,
+        },
+    };
+    use allowit_solana::client::{Backend, Client, Sent};
+    use common::paid::{Kept as Journal, Server};
+    use std::time::Duration;
+
+    struct Reporting<'a>(Server<'a>, LimitReport);
+    impl Backend for Reporting<'_> {
+        fn origin(&self) -> &str {
+            self.0.origin()
+        }
+
+        fn post(&self, path: &str, body: &serde_json::Value) -> Result<Sent> {
+            let reply = self.0.post(path, body)?;
+            let Sent::Reply(200, ref bytes) = reply else {
+                return Ok(reply);
+            };
+            let mut document: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            if !document["receipt"].is_null() {
+                document[Limits::KEY] = serde_json::json!([&self.1]);
+            }
+            Ok(Sent::Reply(200, serde_json::to_vec(&document).unwrap()))
+        }
+    }
+
+    let mut f = fixture_of(Tier::Standard, 0, false);
+    f.config.policy_source = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::daily_spending_limit(ctx, &ctx.params[allowit::DAILY_SPENDING_LIMIT])?;
+    Ok(())
+}
+"
+    .into();
+    f.config.source_hash = source_hash(&f.config.policy_source);
+    f.config.rules = vec![DAILY_SPENDING_LIMIT.into()];
+    f.config.params.insert(
+        DAILY_SPENDING_LIMIT.into(),
+        PolicyValue(AllowitValue::Int(i128::from(2 * TOKEN))),
+    );
+    let create = f
+        .vault
+        .initialize(
+            f.config.kind(),
+            &address(&f.agent),
+            &address(&f.server),
+            &f.config.stored_policy().unwrap(),
+        )
+        .unwrap();
+    send(&f.chain, &[create], &f.owner);
+    mint_to_vault(&f.chain, &f.vault, &f.owner, 5 * TOKEN);
+
+    let profile = serde_json::from_slice(&f.bundle()).unwrap();
+    let amount = |units| {
+        Quantity::new(
+            i128::from(units),
+            AssetDisplay {
+                symbol: "USDC".into(),
+                name: "USDC".into(),
+                decimals: DECIMALS,
+                native: false,
+            },
+        )
+    };
+    let backend = Reporting(
+        Server::new(&f.runtime, f.installed(), &f.server),
+        LimitReport {
+            param: DAILY_SPENDING_LIMIT.into(),
+            limit: amount(10 * TOKEN),
+            spent: amount(TOKEN),
+            remaining: amount(9 * TOKEN),
+        },
+    );
+    let journal = Journal::default();
+    let client = Client {
+        backend: &backend,
+        records: &journal,
+        profile: &profile,
+        agent: &f.agent,
+        clock: &|| Ok(NOW),
+        chain: Some(&f.runtime),
+        sleep: &|_| {},
+    };
+    let executed = client
+        .execute(
+            "standard-payment",
+            &f.payee_owner.to_string(),
+            TOKEN,
+            Duration::ZERO,
+        )
+        .unwrap();
+    let readback = client.status("standard-payment", Duration::ZERO).unwrap();
+    assert_eq!(f.state().figures.day_spent, i128::from(TOKEN));
+    for outcome in [executed, readback] {
+        assert_eq!(outcome.status, Status::Confirmed);
+        assert_eq!(
+            outcome.document["settlement"]["amount"]["units"],
+            TOKEN.to_string()
+        );
+        assert!(
+            outcome.document.get(Limits::KEY).is_none(),
+            "{}",
+            outcome.document
+        );
+    }
+}
+
 /// A contract wallet pays a seller that takes the proof of a settled transfer: the server sends
 /// its transfer to the seller's wallet address, and the proof names the settled transaction. An
 /// x402 `exact` offer is not for it: the refusal names the wallet kind that pays one, before

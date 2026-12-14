@@ -231,8 +231,8 @@ impl Accounting {
     }
 }
 
-/// Core's limits hook carries counted limits. The server reports per-payment caps separately
-/// because those caps have no spent or remaining amount.
+/// Core's limits hook carries counted limits. Displaying the current per-payment cap requires
+/// a separate field in that hook's result, since the cap has no spent or remaining amount.
 pub(crate) fn limits(backend: &dyn Backend, profile: &Bundle) -> Result<Option<Vec<LimitReport>>> {
     // Vault figures come from installed on-chain state. This route reads server accounting.
     if profile.config.route == Route::Vault {
@@ -538,7 +538,10 @@ impl Client<'_> {
             receipt,
             lapsed,
         )?;
-        if let Some(limits) = reply.accounting.limits(&wallet_asset(&prepared.config)) {
+        // Vault spending counters are enforced on chain, outside the server's accounting.
+        if prepared.config.route == Route::Native
+            && let Some(limits) = reply.accounting.limits(&wallet_asset(&prepared.config))
+        {
             outcome.document[Limits::KEY] = json!(limits);
         }
         Ok(outcome)
