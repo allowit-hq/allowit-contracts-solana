@@ -131,7 +131,12 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
     let (balance, total) = if account.owner == TOKEN_PROGRAM {
         let data = token_data(Some(account), &mint, None)?;
         let total = units_at(data, 64);
-        let (total, allowance) = match delegate(data)? {
+        let active_delegate = if data[108] == 1 {
+            delegate(data)?
+        } else {
+            None
+        };
+        let (total, allowance) = match active_delegate {
             Some(address) if total > 0 && units_at(data, 121) > 0 => {
                 // Read the delegation and token balance together. A paused wallet keeps its
                 // allowance on an address without a multisig, to restore it on resume.
@@ -205,8 +210,8 @@ fn token_data<'a>(
             account.owner == TOKEN_PROGRAM
                 && account.data.len() == TOKEN_ACCOUNT_LEN as usize
                 && &account.data[..32] == mint.as_ref()
-                // A frozen vault account still holds tokens. Native allowance needs a live account.
-                && (account.data[108] == 1 || (vault_owner.is_some() && account.data[108] == 2))
+                // A frozen account still holds tokens.
+                && matches!(account.data[108], 1 | 2)
                 && vault_owner.is_none_or(|owner| &account.data[32..64] == owner.as_ref())
         })
         .map(|account| account.data.as_slice())
@@ -369,6 +374,53 @@ mod tests {
             assert_eq!(observed["balance"], expected);
             assert_eq!(observed["total"], "4000000");
         }
+    }
+
+    #[test]
+    fn frozen_native_balance_reports_total_and_zero_available() {
+        let wallet = Wallet {
+            owner: key(1).identity().parse().unwrap(),
+            agent: key(2).identity().parse().unwrap(),
+            server: key(3).identity().parse().unwrap(),
+            mint: USDC_DEVNET.parse().unwrap(),
+        };
+        let holder = wallet.token_account();
+        let ata = vault::associated_token_account(&holder, &wallet.mint);
+        let delegate = wallet.delegate();
+        let mut data = token(wallet.owner, 3_000_000);
+        data[72..76].copy_from_slice(&1_u32.to_le_bytes());
+        data[76..108].copy_from_slice(delegate.as_ref());
+        data[121..129].copy_from_slice(&2_000_000_u64.to_le_bytes());
+        let active = account(TOKEN_PROGRAM, &data);
+        data[108] = 2;
+        let frozen = account(TOKEN_PROGRAM, &data);
+        let observed = read(holder, [bank(10, holder, ata, [frozen, Value::Null])], 10);
+        assert_eq!(observed["balance"], "0");
+        assert_eq!(observed["total"], "3000000");
+
+        data[64..72].copy_from_slice(&4_000_000_u64.to_le_bytes());
+        let mut multisig = vec![0; MULTISIG_LEN as usize];
+        multisig[..3].copy_from_slice(&[2, 2, 1]);
+        multisig[3..35].copy_from_slice(wallet.agent.as_ref());
+        multisig[35..67].copy_from_slice(wallet.server.as_ref());
+        let observed = read(
+            holder,
+            [
+                bank(10, holder, ata, [active, Value::Null]),
+                bank(
+                    12,
+                    holder,
+                    delegate,
+                    [
+                        account(TOKEN_PROGRAM, &data),
+                        account(TOKEN_PROGRAM, &multisig),
+                    ],
+                ),
+            ],
+            12,
+        );
+        assert_eq!(observed["balance"], "0");
+        assert_eq!(observed["total"], "4000000");
     }
 
     #[test]
