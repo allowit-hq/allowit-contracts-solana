@@ -232,6 +232,8 @@ impl Accounting {
     }
 }
 
+/// Core's limits hook carries counted limits. The server reports per-payment caps separately
+/// because those caps have no spent or remaining amount.
 pub(crate) fn limits(backend: &dyn Backend, profile: &Bundle) -> Result<Option<Vec<LimitReport>>> {
     let (status, body) = match backend.post(LIMITS_PATH, &json!({"policyId": profile.policy_id}))? {
         Sent::Reply(status, body) => (status, body),
@@ -1173,6 +1175,47 @@ mod tests {
         let backend = HttpBackend::new(&origin, &agent, &clock).unwrap();
         assert_eq!(limits(&backend, &profile).unwrap(), None);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn wallet_show_omits_an_unverified_native_payment_limit() {
+        use allowit_core::vendor::plugin::RailPlugin as _;
+        use allowit_core::{AllowitValue, PAYMENT_LIMIT, policy::PolicyValue};
+
+        let fixtures = (crate::PLUGIN.test_support().fixtures)();
+        let mut profile: Bundle = serde_json::from_slice(&fixtures.public_profile).unwrap();
+        profile.config.params.insert(
+            PAYMENT_LIMIT.into(),
+            PolicyValue(AllowitValue::Int(5_000_000)),
+        );
+        let body = json!({"paymentLimits": [{
+            "param": PAYMENT_LIMIT,
+            "limit": Quantity::new(1_000_000, wallet_asset(&profile.config)),
+        }]})
+        .to_string();
+        let (origin, server) = exchange(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        let agent = key(2);
+        let clock = || Ok(1_800_000_000);
+        let backend = HttpBackend::new(&origin, &agent, &clock).unwrap();
+        assert_eq!(limits(&backend, &profile).unwrap(), None);
+        server.join().unwrap();
+
+        let document = json!(profile);
+        let (description, _) = crate::PLUGIN
+            .decode_profile(crate::DEVNET, &serde_json::to_vec(&document).unwrap())
+            .unwrap();
+        assert!(!description.params.contains_key(PAYMENT_LIMIT));
+        assert!(
+            !crate::PLUGIN
+                .draft_params(crate::DEVNET, &document)
+                .unwrap()
+                .params
+                .iter()
+                .any(|(key, _)| key == PAYMENT_LIMIT)
+        );
     }
 
     #[test]

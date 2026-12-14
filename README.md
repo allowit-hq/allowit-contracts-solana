@@ -26,8 +26,9 @@ deployment in [`docs/vault-abi3.md`](docs/vault-abi3.md); [`sbf-tests`](sbf-test
   `policy withdraw`, and `policy close` manage a wallet.
 - `wallet show` reads the wallet's finalized token balance and the server's counted spending limits where
   available. A Native balance shows the amount within its active delegate's allowance and the total held.
-  A vault balance includes frozen holdings. The display omits a vault's per-payment cap when the imported
-  profile is its only source. `policy show` inspects the policy, and `policy generate` prepares a draft.
+  A paused vault or a frozen token account reports zero available units and the total held.
+  The display omits spending limits from the imported profile because the owner can change them after export.
+  `policy show` inspects the policy, and `policy generate` prepares a draft.
 - `exec` transfers from every wallet kind. Simple and Standard can also deposit into and redeem from an
   approved tokenized vault. Use `exec --build-only` to print the request and `status` to read a submitted
   request. The server adds the fee counted against the policy and its counted limits when available.

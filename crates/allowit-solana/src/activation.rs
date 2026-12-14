@@ -215,14 +215,11 @@ pub fn draft_params(
         .iter()
         .find(|t| mint.is_some() && t.issuer == mint && Some(t.code) == symbol)
         .ok_or_else(|| invalid("its token is not a token that the rail lists"))?;
-    // A public vault profile attests to the owner's original params. The owner can change
-    // the vault's per-payment cap after export, and the limits hook carries only counters.
-    let vault_profile = document.get("consent").is_some()
-        && document.pointer("/config/route").and_then(Value::as_str) == Some("vault");
+    let public_profile = document.get("consent").is_some() && document.get("config").is_some();
     Ok(allowit_core::vendor::plugin::DraftParams {
         params: params
             .iter()
-            .filter(|(key, _)| !vault_profile || key.as_str() != allowit_core::PAYMENT_LIMIT)
+            .filter(|(key, _)| !public_profile || display_profile_param(key))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
         asset: allowit_core::vendor::input::asset::AssetDisplay {
@@ -232,6 +229,19 @@ pub fn draft_params(
             native: token.native,
         },
     })
+}
+
+/// An exported profile holds the settings from approval time. Show the standard non-spending
+/// settings from the profile and get current spending limits from the server. A policy can use
+/// an authored parameter as a spending limit, so omit authored values from this display too.
+pub(crate) fn display_profile_param(key: &str) -> bool {
+    matches!(
+        key,
+        allowit_core::DESTINATIONS
+            | allowit_core::TOKENS
+            | allowit_core::EXPIRES_AT
+            | allowit_core::OPERATIONS
+    )
 }
 
 /// What the client retains of one approval, under its request id.

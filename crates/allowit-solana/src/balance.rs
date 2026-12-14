@@ -183,7 +183,12 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
         }
         let data = token_data(accounts[1].as_ref(), &mint, Some(&holder))?;
         let total = units_at(data, 64);
-        (total, total)
+        let available = if state.paused || data[108] == 2 {
+            0
+        } else {
+            total
+        };
+        (available, total)
     };
     let observed_at = rpc
         .block_time(slot)
@@ -516,7 +521,7 @@ mod tests {
         );
     }
 
-    fn vault_holding_at_the_state_slot(status: u8) -> Value {
+    fn vault_holding_at_the_state_slot(paused: bool, status: u8) -> Value {
         let vault = Vault {
             program: vault::DEVNET_EARLIER_PROGRAM,
             owner: key(1).identity().parse().unwrap(),
@@ -529,7 +534,7 @@ mod tests {
             abi: vault::ABI,
             bump,
             kind: vault::STANDARD,
-            paused: false,
+            paused,
             version: 1,
             owner: vault.owner.to_bytes(),
             mint: vault.mint.to_bytes(),
@@ -559,15 +564,22 @@ mod tests {
 
     #[test]
     fn vault_balance_reads_its_token_account_at_the_state_slot() {
-        let observed = vault_holding_at_the_state_slot(1);
+        let observed = vault_holding_at_the_state_slot(false, 1);
         assert_eq!(observed["balance"], "5000000");
         assert_eq!(observed["total"], "5000000");
     }
 
     #[test]
-    fn vault_balance_reports_frozen_token_holdings() {
-        let observed = vault_holding_at_the_state_slot(2);
-        assert_eq!(observed["balance"], "5000000");
+    fn vault_balance_reports_zero_available_when_the_vault_is_paused() {
+        let observed = vault_holding_at_the_state_slot(true, 1);
+        assert_eq!(observed["balance"], "0");
+        assert_eq!(observed["total"], "5000000");
+    }
+
+    #[test]
+    fn vault_balance_reports_zero_available_when_the_token_account_is_frozen() {
+        let observed = vault_holding_at_the_state_slot(false, 2);
+        assert_eq!(observed["balance"], "0");
         assert_eq!(observed["total"], "5000000");
     }
 }

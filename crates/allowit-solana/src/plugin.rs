@@ -377,11 +377,6 @@ impl RailPlugin for Plugin {
             ));
         }
         let c = &bundle.config;
-        let mut params = c.params.clone();
-        if c.route == Route::Vault {
-            // The exported cap is an approval snapshot. Wallet inspection shows current limits.
-            params.remove(allowit_core::PAYMENT_LIMIT);
-        }
         let description = Description {
             network: c.network.clone(),
             wallet: c.wallet.clone(),
@@ -394,7 +389,12 @@ impl RailPlugin for Plugin {
             source: c.policy_source.clone(),
             source_hash: crate::config::hex32::encode(&c.source_hash),
             module_digest: crate::config::hex32::encode(&c.module_digest),
-            params,
+            params: c
+                .params
+                .iter()
+                .filter(|(key, _)| crate::activation::display_profile_param(key))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
         };
         Ok((description, Box::new(bundle)))
     }
@@ -2117,6 +2117,85 @@ mod tests {
             &config.server,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn wallet_show_omits_a_superseded_vault_daily_limit() {
+        use allowit_core::vendor::runtime::Tier;
+        use allowit_core::{AllowitValue, DAILY_SPENDING_LIMIT, EXPIRES_AT, policy::PolicyValue};
+
+        let mut bundle = fixture_bundle();
+        let c = &mut bundle.config;
+        c.route = Route::Vault;
+        c.tier = Some(Tier::Standard);
+        c.policy_source = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::daily_spending_limit(ctx)?;
+    Ok(())
+}"
+        .into();
+        c.source_hash = source_hash(&c.policy_source);
+        c.module_digest = crate::vault::program_digest(DEVNET).unwrap();
+        c.rules = vec![DAILY_SPENDING_LIMIT.into()];
+        c.params.insert(
+            DAILY_SPENDING_LIMIT.into(),
+            PolicyValue(AllowitValue::Int(10_000_000)),
+        );
+        c.params.insert(
+            "payment_cap".into(),
+            PolicyValue(AllowitValue::Int(5_000_000)),
+        );
+        c.params.insert(
+            EXPIRES_AT.into(),
+            PolicyValue(AllowitValue::Int(1_800_000_000)),
+        );
+        c.wallet = c.vault().unwrap().unwrap().state().to_string();
+        let params = json!(c.params);
+        let payload = consent_payload(
+            c,
+            &bundle.policy_id,
+            1,
+            "",
+            "portable",
+            &c.rules,
+            &params,
+            "",
+        );
+        let message = consent_message(&payload).unwrap();
+        let signature = crate::packets::tests::key(1)
+            .sign_bytes(message.as_bytes())
+            .unwrap();
+        bundle.consent = Consent {
+            payload,
+            signature: bs58::encode(signature).into_string(),
+        };
+
+        let document = json!(bundle);
+        let (description, binding) = PLUGIN
+            .decode_profile(DEVNET, &serde_json::to_vec(&document).unwrap())
+            .unwrap();
+        assert_eq!(binding.wallet_kind(), Some(WalletKind::Standard));
+        assert_eq!(
+            description.params.into_keys().collect::<Vec<_>>(),
+            [EXPIRES_AT]
+        );
+        let display = PLUGIN.draft_params(DEVNET, &document).unwrap();
+        assert_eq!(
+            display
+                .params
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>(),
+            [EXPIRES_AT]
+        );
+        assert!(
+            PLUGIN
+                .draft_params(DEVNET, &document["config"])
+                .unwrap()
+                .params
+                .iter()
+                .any(|(key, _)| key == DAILY_SPENDING_LIMIT)
+        );
     }
 
     #[test]
