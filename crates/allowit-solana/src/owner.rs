@@ -258,6 +258,15 @@ fn identity(wallet: &Wallet, request: &Request) -> [u8; 32] {
                         hash.update([*decimals]);
                     }
                     OwnerStep::Close => hash.update([3]),
+                    OwnerStep::Pause {
+                        allowance,
+                        decimals,
+                    } => {
+                        hash.update([4]);
+                        hash.update(allowance.to_le_bytes());
+                        hash.update([*decimals]);
+                    }
+                    OwnerStep::OpenOwnerTokenAccount => hash.update([5]),
                 }
             }
         }
@@ -272,7 +281,7 @@ pub fn remaining(ledger: &dyn Ledger, wallet: &Wallet) -> Result<u64> {
         .account(&wallet.token_account())?
         .ok_or_else(|| Error::usage("The wallet's token account is closed"))?;
     let data = &account.data;
-    if !wallet.is_token_account(data) {
+    if account.owner != crate::native::TOKEN_PROGRAM || !wallet.is_token_account(data) {
         return Err(Error::config(
             "The wallet's address holds another account than its token account",
         ));
@@ -414,6 +423,26 @@ pub fn send(
     request: &Request,
 ) -> Result<Outcome> {
     wallet.check()?;
+    check_request_id(request_id)?;
+    if signer.identity() != wallet.owner.to_string() {
+        return Err(Error::usage("Only the wallet's owner signs an owner step"));
+    }
+    endpoint_network(ledger, network)?;
+    send_step(
+        ledger,
+        journal,
+        request_id,
+        identity(wallet, request),
+        |retained| request.repeats_safely() || proven_absent(ledger, wallet, request, retained),
+        || {
+            let recent = ledger.recent()?;
+            let prepared = prepare(ledger, wallet, request_id, request, recent.blockhash)?;
+            sign_step(signer, prepared, recent.last_valid_height)
+        },
+    )
+}
+
+pub(crate) fn check_request_id(request_id: &str) -> Result<()> {
     if request_id.is_empty()
         || request_id.len() > 128
         || !request_id.bytes().all(|b| b.is_ascii_graphic())
@@ -422,11 +451,26 @@ pub fn send(
             "A request id has 1 to 128 visible ASCII characters",
         ));
     }
-    if signer.identity() != wallet.owner.to_string() {
-        return Err(Error::usage("Only the wallet's owner signs an owner step"));
-    }
-    endpoint_network(ledger, network)?;
-    let identity = identity(wallet, request);
+    Ok(())
+}
+
+pub(crate) fn sign_step(
+    signer: &dyn Signer,
+    prepared: Prepared,
+    height: u64,
+) -> Result<(Vec<u8>, [u8; 64], u64)> {
+    let (address, signed) = prepared.sign(signer)?;
+    Ok((prepared.wire(&[(address, signed)])?, signed.into(), height))
+}
+
+pub(crate) fn send_step(
+    ledger: &dyn Ledger,
+    journal: &dyn Journal,
+    request_id: &str,
+    identity: [u8; 32],
+    replace: impl FnOnce(&Retained) -> bool,
+    sign: impl FnOnce() -> Result<(Vec<u8>, [u8; 64], u64)>,
+) -> Result<Outcome> {
     if let Some(retained) = journal.load(request_id)? {
         if retained.request != identity {
             return Err(Error::usage(
@@ -443,24 +487,20 @@ pub fn send(
             // The retained bytes can no longer run. A step that would take effect twice is
             // prepared again only when the wallet's history proves that they never ran.
             Resolution::Lapsed => {
-                if !request.repeats_safely() && !proven_absent(ledger, wallet, request, &retained) {
+                if !replace(&retained) {
                     return Ok(Outcome::Unresolved { signature });
                 }
             }
         }
     }
-    let recent = ledger.recent()?;
-    let prepared = prepare(ledger, wallet, request_id, request, recent.blockhash)?;
-    let (address, signed) = prepared.sign(signer)?;
-    let wire = prepared.wire(&[(address, signed)])?;
-    let signature: [u8; 64] = signed.into();
+    let (wire, signature, last_valid_height) = sign()?;
     journal.save(
         request_id,
         &Retained {
             request: identity,
             wire: wire.clone(),
             signature,
-            last_valid_height: recent.last_valid_height,
+            last_valid_height,
         },
     )?;
     // The bytes are retained: whatever the submission answers, the id resolves them later.

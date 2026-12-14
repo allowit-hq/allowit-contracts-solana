@@ -473,14 +473,8 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
             .is_err(),
         "a stopped wallet takes no request"
     );
-    // A refill approves the wallet's own delegate again: it resumes the wallet with exactly
-    // that allowance, and a second refill adds to what is left.
-    assert!(
-        f.runtime
-            .prepare_owner(&i, OwnerAction::SetPause { paused: false }, 5_000, NOW)
-            .is_err(),
-        "a resume states no allowance"
-    );
+    // Resume restores the allowance parked by Pause. A refill of a paused wallet can also
+    // resume it with the explicit refill amount.
     let allowance = |f: &Fixture| {
         let state = f.chain.0.lock().unwrap();
         let data = state
@@ -490,7 +484,19 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
             .data;
         u64::from_le_bytes(data[121..129].try_into().unwrap())
     };
-    assert_eq!(allowance(&f), 0);
+    assert_eq!(allowance(&f), 5 * TOKEN);
+    assert_eq!(
+        run(OwnerAction::SetPause { paused: false }, NOW + 1).unwrap(),
+        Status::Confirmed
+    );
+    assert_eq!(
+        owner::remaining(f.chain.as_ref(), &f.wallet).unwrap(),
+        5 * TOKEN
+    );
+    assert_eq!(
+        run(OwnerAction::SetPause { paused: true }, NOW + 2).unwrap(),
+        Status::Confirmed
+    );
     assert_eq!(
         run(
             OwnerAction::Fund {
@@ -526,8 +532,6 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
         run(OwnerAction::SetPause { paused: true }, NOW + 6).unwrap(),
         Status::Confirmed
     );
-    // A close with a balance is refused; the owner returns it first.
-    assert!(f.runtime.prepare_close(&i, 5_000, NOW + 1).is_err());
     let home = f.payee.to_string();
     assert_eq!(
         run(
@@ -544,14 +548,16 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
         run(
             OwnerAction::Recover {
                 units: None,
-                recipient: Some(home)
+                recipient: Some(f.wallet.owner.to_string())
             },
             NOW + 2
         )
         .unwrap(),
         Status::Confirmed
     );
-    assert_eq!(f.balance(&f.payee), 10 * TOKEN);
+    assert_eq!(f.balance(&f.payee), 4 * TOKEN);
+    let ata = allowit_solana::vault::associated_token_account(&f.wallet.owner, &f.wallet.mint);
+    assert_eq!(f.balance(&ata), 6 * TOKEN);
     // The wallet is present for a caller that knows it at the bank's height or before. A read
     // of a height before the one that the caller knows decides nothing.
     let height = f.chain.0.lock().unwrap().height;
@@ -560,7 +566,7 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
     // A step that the owner signed and never sent, for the lapse below.
     let unsent = f
         .runtime
-        .prepare_owner(&i, OwnerAction::SetPause { paused: true }, 5_000, NOW + 3)
+        .prepare_owner(&i, OwnerAction::SetPause { paused: false }, 5_000, NOW + 3)
         .unwrap();
     let unsent = f
         .runtime
@@ -781,4 +787,58 @@ fn a_transaction_is_looked_up_by_its_signed_packet() {
     f.chain.0.lock().unwrap().genesis = DEVNET_GENESIS.into();
     // The lookup by a hash still refuses.
     assert!(f.runtime.observe_hash(&hash).is_err());
+}
+
+#[test]
+fn native_owner_steps_save_the_remaining_allowance_and_return_to_the_owners_ata() {
+    use allowit_core::vendor::owner::{WalletStep, WalletStepAction::*};
+    use allowit_solana::owner_client::steps::wallet_step_on;
+    use std::cell::RefCell;
+
+    let f = fixture(3 * TOKEN, 5 * TOKEN);
+    let book = Book::default();
+    let confirmations = RefCell::new(Vec::new());
+    let confirm = |statement: &str| {
+        confirmations.borrow_mut().push(statement.to_owned());
+        Ok(())
+    };
+    let run = |request_id, action| {
+        let r = || WalletStep {
+            document: b"",
+            request_id,
+            fee_limit: "5000",
+            action,
+            confirm: &confirm,
+        };
+        let first = wallet_step_on(&f.runtime, &book, &f.owner, &f.config, r()).unwrap_err();
+        let sent = f.chain.0.lock().unwrap().submissions;
+        let second = wallet_step_on(&f.runtime, &book, &f.owner, &f.config, r()).unwrap();
+        assert_eq!(
+            second["transactions"][0]["transactionHash"],
+            first.details.unwrap()["transactions"][0]["transactionHash"]
+        );
+        assert_eq!(f.chain.0.lock().unwrap().submissions, sent);
+    };
+    run("pause", Pause);
+    assert_eq!(owner::remaining(f.chain.as_ref(), &f.wallet).unwrap(), 0);
+    let held = f.chain.account(&f.wallet.token_account()).unwrap().unwrap();
+    assert_eq!(held.data[76..108], f.wallet.paused_delegate().to_bytes());
+    run("resume", Resume);
+    assert_eq!(
+        owner::remaining(f.chain.as_ref(), &f.wallet).unwrap(),
+        3 * TOKEN
+    );
+
+    let ata = allowit_solana::vault::associated_token_account(&f.wallet.owner, &f.wallet.mint);
+    run("withdraw", Withdraw { amount: Some("1") });
+    assert_eq!(
+        amount_of(&f.chain.0.lock().unwrap().svm, &ata).unwrap().1,
+        TOKEN
+    );
+    run("close", Close);
+    let state = f.chain.0.lock().unwrap();
+    assert!(state.svm.get_account(&f.wallet.token_account()).is_none());
+    assert_eq!(amount_of(&state.svm, &ata).unwrap().1, 5 * TOKEN);
+    assert_eq!(confirmations.borrow().len(), 4);
+    assert!(confirmations.borrow()[1].contains("3000000 base units"));
 }

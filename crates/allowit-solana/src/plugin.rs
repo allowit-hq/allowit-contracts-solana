@@ -72,9 +72,6 @@ pub const WRAPPED_SOL_MINT: &str = "So11111111111111111111111111111111111111112"
 /// The name of the rail's text-message signature: a Solana wallet's `signMessage`.
 pub const MESSAGE_SIGNATURE_METHOD: &str = "solana-sign-message";
 
-const NOT_YET_CLIENT: &str =
-    "the Solana rail's client workflow is not in this revision; the server's runtime is";
-
 /// The verbs of the rail, in the order of the hosts' list.
 const VERBS: &[&str] = &[
     "wallet setup",
@@ -83,6 +80,15 @@ const VERBS: &[&str] = &[
     "policy fund",
     "policy activate",
     "policy export",
+    "policy export-pair",
+    "policy params set",
+    "policy revise",
+    "policy update",
+    "policy verify",
+    "policy pause",
+    "policy resume",
+    "policy withdraw",
+    "policy close",
     "policy owner-status",
     "wallet show",
     "policy show",
@@ -94,9 +100,6 @@ const VERBS: &[&str] = &[
 static TEST_SUPPORT: TestSupport = TestSupport {
     network: DEVNET,
     skips: &[
-        (Feature::EditParams, NOT_YET_CLIENT),
-        (Feature::Verify, NOT_YET_CLIENT),
-        (Feature::PairedExport, NOT_YET_CLIENT),
         (Feature::Live, "the rail has no funded Devnet key in tests"),
         (
             Feature::KeysFund,
@@ -115,10 +118,6 @@ static TEST_SUPPORT: TestSupport = TestSupport {
         (
             Feature::Fund,
             "the owner funds a Native wallet by its own approval",
-        ),
-        (
-            Feature::UpdateParams,
-            "the server keeps a Native wallet's params",
         ),
     ],
     fixtures,
@@ -1045,6 +1044,24 @@ impl ExecutionProvider for Execution {
 }
 
 impl OwnerProvider for Owner {
+    fn wallet_step(&self, cx: &owner::Context<'_>, r: owner::WalletStep<'_>) -> Result<Value> {
+        crate::owner_client::steps::wallet_step(cx, r)
+    }
+    fn edit_params(&self, cx: &owner::Context<'_>, r: owner::EditParams<'_>) -> Result<Value> {
+        crate::owner_client::params::edit(cx, r)
+    }
+    fn revise(&self, cx: &owner::Context<'_>, r: owner::Revise<'_>) -> Result<Value> {
+        crate::owner_client::params::revise(cx, r)
+    }
+    fn update_params(&self, cx: &owner::Context<'_>, r: owner::UpdateParams<'_>) -> Result<Value> {
+        crate::owner_client::params::update(cx, r)
+    }
+    fn verify(&self, cx: &owner::Context<'_>, document: &[u8]) -> Result<owner::Verification> {
+        crate::owner_client::params::verify(cx, document)
+    }
+    fn paired_export(&self, network: &str, document: &[u8]) -> Result<owner::PairedExport> {
+        crate::owner_client::params::paired_export(network, document)
+    }
     /// The deployment of a vault draft: one owner transaction creates and funds the vault. A
     /// Native wallet is set up instead (`wallet setup`).
     fn deploy(&self, cx: &owner::Context<'_>, r: owner::Deploy<'_>) -> Result<Value> {
@@ -1177,10 +1194,15 @@ impl Transport for OfflineLedger {
 /// A generation reply for the fixture wallet: a Native policy with a per-payment and a daily
 /// limit in Devnet USDC.
 fn fixture_generation(config: &WalletConfig) -> Value {
-    let source = "pub fn execute(ctx: &AllowitContext) -> allowit::Result { Ok(()) }";
+    let source = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx)?;
+    allowit::daily_spending_limit(ctx)?;
+    Ok(())
+}";
     let hash = crate::config::hex32::encode(&source_hash(source));
     json!({"policy": {
-        "id": "fixture-policy", "revision": 1, "network": DEVNET, "code": source,
+        "id": "fixture-policy", "revision": 1, "network": DEVNET, "code": source, "status": "draft",
         "sourceHash": hash, "irHash": "",
         "runtime": {"instanceBinding": {
             "route": "native", "policyInstance": "05".repeat(32), "moduleDigest": "00".repeat(32),
@@ -1958,12 +1980,25 @@ mod tests {
             Feature::DraftDisplay,
             Feature::ExplorerLinks,
             Feature::PaidService,
+            Feature::EditParams,
+            Feature::Verify,
+            Feature::PairedExport,
+            Feature::UpdateParams,
         ] {
             assert!(support.skip(feature).is_none(), "{feature:?}");
         }
-        for feature in [Feature::Deploy, Feature::Swap, Feature::Verify] {
+        for feature in [Feature::Deploy, Feature::Swap] {
             assert!(support.skip(feature).is_some(), "{feature:?}");
         }
+        let draft = fixture_generation(&fixture_bundle().config);
+        let pair = crate::owner_client::params::paired_export(
+            DEVNET,
+            &serde_json::to_vec(&draft["policy"]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pair.host.rules, ["payment_limit", "daily_spending_limit"]);
+        assert_eq!(pair.host.params.len(), 2);
+        assert!(pair.native.rules.is_empty() && pair.native.params.is_empty());
         PLUGIN
             .execution()
             .check(DEVNET, "transfer", USDC_DEVNET, None, false)

@@ -189,20 +189,13 @@ pub fn draft_params(
     document: &Value,
 ) -> Result<allowit_core::vendor::plugin::DraftParams> {
     let network = crate::networks::network(network)?.id;
-    let document = document.get("policy").unwrap_or(document);
-    let document = match document.get("configuration") {
-        Some(installed) if document["action"] == crate::owner_client::SETUP => installed,
-        _ => document,
-    };
-    // An installation holds its params and its token itself.
-    let installed = document["route"] == "native" && document["params"].is_object();
-    let config = if installed {
-        document
-    } else {
-        &document["config"]
-    };
-    let binding = &document["runtime"]["instanceBinding"];
-    let (params, mint, symbol) = if config.is_object() {
+    let policy = document.get("policy").unwrap_or(document);
+    let config = document
+        .get("configuration")
+        .or_else(|| document.get("config"))
+        .unwrap_or(document);
+    let binding = &policy["runtime"]["instanceBinding"];
+    let (params, mint, symbol) = if config["params"].is_object() && config["mint"].is_string() {
         (
             &config["params"],
             config["mint"].as_str(),

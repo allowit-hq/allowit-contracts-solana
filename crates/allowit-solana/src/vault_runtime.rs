@@ -274,7 +274,7 @@ impl Runtime {
     /// [`Self::check_state_held`] for the vault that was created in the slot `created`: a
     /// caller that read the vault states the creation that it read, so what it takes from the
     /// vault and from the check state is of one creation.
-    fn check_state_of(
+    pub(crate) fn check_state_of(
         &self,
         config: &WalletConfig,
         created: u64,
@@ -1070,6 +1070,33 @@ impl Runtime {
             }
             return self.vault_owner_packet(config, "create_wallet", ixs, now);
         }
+        let (action, ixs, _) = self.vault_owner_steps(config, a, false)?;
+        self.vault_owner_packet(config, action, ixs, now)
+    }
+
+    pub(crate) fn vault_prepare_close(
+        &self,
+        config: &WalletConfig,
+        now: u64,
+    ) -> Result<OwnerPacket> {
+        let (_, ixs, _) = self.vault_owner_steps(
+            config,
+            OwnerAction::Recover {
+                units: None,
+                recipient: None,
+            },
+            true,
+        )?;
+        self.vault_owner_packet(config, "close", ixs, now)
+    }
+
+    pub(crate) fn vault_owner_steps(
+        &self,
+        config: &WalletConfig,
+        action: OwnerAction,
+        close: bool,
+    ) -> Result<(&'static str, Vec<Instruction>, Option<u64>)> {
+        let vault = config.vault()?.expect("a vault document");
         let held = self
             .vault_held(config)?
             .ok_or_else(|| Error::usage("The wallet's vault is closed"))?;
@@ -1078,17 +1105,55 @@ impl Runtime {
             .version
             .checked_add(1)
             .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
-        let recipient = |text: &str| -> Result<Address> {
-            text.parse()
-                .map_err(|_| Error::usage("The recipient is not a token account address"))
-        };
-        let (action, ixs) = match a {
-            // The deposit is a token transfer, which the vault's program does not see. The
-            // check before it fails when the vault closed after this preparation.
-            OwnerAction::Fund { units } => (
-                "fund",
-                vec![vault.holds_state(), vault.deposit(positive(units)?)],
-            ),
+        if close {
+            let mut ixs = vault.close_step(
+                next,
+                held.state.created_slot,
+                held.state.paused,
+                &known_vaults(self.network),
+            )?;
+            if config.kind() == WalletKind::Custom
+                && vault.rules.is_none()
+                && self
+                    .chain
+                    .program(&vault.check_program())?
+                    .is_some_and(|program| {
+                        program.immutable && program.digest == config.module_digest
+                    })
+                && (self
+                    .chain
+                    .account(&vault.check_state())?
+                    .is_some_and(|a| a.owner == vault.check_program())
+                    || self
+                        .chain
+                        .account(&vault.check_staging())?
+                        .is_some_and(|a| a.owner == vault.check_program()))
+            {
+                self.check_state_served(config)?;
+                let last = ixs.len() - 1;
+                if !held.state.paused {
+                    let closing = next
+                        .checked_add(1)
+                        .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
+                    ixs[last] = vault.close(closing);
+                    ixs.insert(last, vault.set_pause(true, next));
+                }
+                ixs.insert(
+                    ixs.len() - 1,
+                    vault.close_check_values(held.state.created_slot),
+                );
+            }
+            return Ok(("close", ixs, None));
+        }
+        match action {
+            OwnerAction::Fund { units } => {
+                let amount = positive(units)?;
+                Ok((
+                    "fund",
+                    vec![vault.holds_state(), vault.deposit(amount)],
+                    Some(amount),
+                ))
+            }
             OwnerAction::SetPause { paused } => {
                 if held.state.paused == paused {
                     return Err(Error::usage(if paused {
@@ -1097,53 +1162,47 @@ impl Runtime {
                         "The wallet is not paused"
                     }));
                 }
-                (
+                Ok((
                     if paused { "pause" } else { "resume" },
                     vec![vault.set_pause(paused, next)],
-                )
+                    None,
+                ))
             }
-            OwnerAction::Recover {
-                units,
-                recipient: Some(to),
-            } => {
+            OwnerAction::Recover { units, recipient } => {
                 let amount = match units {
                     Some(units) => positive(units)?,
                     None if held.balance == 0 => {
-                        return Err(Error::usage("The wallet holds nothing to return"));
+                        return Err(Error::coded(
+                            "nothing_to_return",
+                            "The wallet holds nothing to return",
+                        ));
                     }
                     None => held.balance,
                 };
-                ("withdraw", vec![vault.recover(amount, &recipient(&to)?)])
+                if amount > held.balance {
+                    return Err(Error::usage("The withdrawal exceeds the vault's balance"));
+                }
+                let owner_ata = vault.owner_token_account();
+                let to = match recipient.as_deref() {
+                    None => owner_ata,
+                    Some(text) => text.parse().map_err(|_| {
+                        Error::usage("The recipient is not a token account address")
+                    })?,
+                };
+                let mut ixs = Vec::new();
+                if to == owner_ata {
+                    ixs.push(vault.open_owner_token_account());
+                }
+                ixs.push(vault.recover(amount, &to));
+                Ok(("withdraw", ixs, Some(amount)))
             }
-            // The close recovers the wallet's shares of every tokenized vault that the rail knows
-            // on the network first, so that no share account is left to the closed state. The
-            // step reads nothing of the share accounts: a first deposit that lands after it was
-            // prepared is recovered too. A wallet of the shared rules program closes its check
-            // state before the vault, after its pause when it is not paused
-            // (`Vault::close_step`).
-            OwnerAction::Recover {
-                units: None,
-                recipient: None,
-            } => (
-                "close",
-                vault.close_step(
-                    next,
-                    held.state.created_slot,
-                    held.state.paused,
-                    &known_vaults(self.network),
-                )?,
-            ),
-            OwnerAction::Recover { .. } => {
-                return Err(Error::usage("A withdrawal names its recipient"));
+            OwnerAction::Extend => Err(Error::unsupported(
+                "A Solana vault has no lifetime to extend: its accounts stay while they hold their deposits",
+            )),
+            OwnerAction::Create { .. } => {
+                unreachable!("handled before building installed owner steps")
             }
-            OwnerAction::Extend => {
-                return Err(Error::unsupported(
-                    "A Solana vault has no lifetime to extend: its accounts stay while they hold their deposits",
-                ));
-            }
-            OwnerAction::Create { .. } => unreachable!("handled above"),
-        };
-        self.vault_owner_packet(config, action, ixs, now)
+        }
     }
 
     /// The owner's instructions that recover every share of the wallet's share account of the

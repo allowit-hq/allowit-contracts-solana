@@ -4,7 +4,7 @@
 //! next writes the owner's values to the wallet's check state; values that do not fit one
 //! transaction are staged in parts and committed ([`check_custom_values`] checks each). The
 //! client reads the ledger of the owner's own endpoint for all of them.
-//! [`check_custom_update`] checks an update of the values; nothing calls it yet.
+//! The installed params workflow checks each prepared update with [`check_custom_update`].
 //!
 //! A vault does not exist before its policy: the server drafts it from the network's template
 //! of the vault program, and the deployment creates it. The owner's client trusts the draft it
@@ -391,7 +391,7 @@ fn creation_is(
 
 /// `message` is the owner's step `what` of exactly the instructions `ixs`, then the server's
 /// tag memo, on the message's own blockhash: the owner of `config` pays and signs alone.
-fn message_is(
+pub(crate) fn message_is(
     config: &WalletConfig,
     message: &[u8],
     mut ixs: Vec<Instruction>,

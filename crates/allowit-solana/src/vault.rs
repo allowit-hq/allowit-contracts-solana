@@ -396,6 +396,21 @@ pub fn associated_token_account(holder: &Address, mint: &Address) -> Address {
     .0
 }
 
+pub(crate) fn open_associated_token_account(owner: &Address, mint: &Address) -> Instruction {
+    Instruction::new_with_bytes(
+        ASSOCIATED_TOKEN_PROGRAM,
+        &[1],
+        vec![
+            ws(*owner),
+            w(associated_token_account(owner, mint)),
+            r(*owner),
+            r(*mint),
+            r(SYSTEM_PROGRAM),
+            r(TOKEN_PROGRAM),
+        ],
+    )
+}
+
 impl Vault {
     /// The state PDA and its bump.
     pub fn state_and_bump(&self) -> (Address, u8) {
@@ -740,18 +755,7 @@ impl Vault {
     /// Open the owner's associated token account of the mint if it is not open: the account
     /// that `stop` and `close` move the balance to. The owner pays its deposit.
     pub fn open_owner_token_account(&self) -> Instruction {
-        Instruction::new_with_bytes(
-            ASSOCIATED_TOKEN_PROGRAM,
-            &[1],
-            vec![
-                ws(self.owner),
-                w(self.owner_token_account()),
-                r(self.owner),
-                r(self.mint),
-                r(SYSTEM_PROGRAM),
-                r(TOKEN_PROGRAM),
-            ],
-        )
+        open_associated_token_account(&self.owner, &self.mint)
     }
 
     /// The vault's share account of `share_mint`: the associated token account of the state.

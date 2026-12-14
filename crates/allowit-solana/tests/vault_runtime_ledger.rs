@@ -1031,6 +1031,16 @@ fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
         .unwrap();
     let next_config = WalletConfig::decode(next.bytes()).unwrap();
     assert_eq!(next_config.wallet, config.wallet);
+    let verify = |config| {
+        allowit_solana::owner_client::params::verify_on(
+            &f.runtime,
+            config,
+            &serde_json::Value::Null,
+        )
+        .unwrap()
+    };
+    assert!(!verify(&config).matches);
+    assert!(verify(&next_config).matches);
     // The ledger now holds the new limit: the old installation no longer matches it.
     assert!(
         f.runtime
@@ -3601,23 +3611,14 @@ fn a_wallet_created_again_does_not_keep_the_closed_wallets_check_state() {
         f.runtime.broadcast(&signed, NOW).unwrap();
         assert_eq!(f.runtime.status(&signed).unwrap(), Status::Confirmed);
         assert!(!vault::kept_state(&kept_bytes(f)).unwrap().is_empty());
-        // The owner closes the wallet. Its check state stays on the ledger.
-        let close = f
-            .runtime
-            .prepare_owner(
-                &server.i,
-                OwnerAction::Recover {
-                    units: None,
-                    recipient: None,
-                },
-                10_000,
-                NOW,
-            )
-            .unwrap();
+        // The owner closes both the wallet and its check state. Keep a copy to exercise
+        // what the program reads if an earlier account's data is present.
+        let left = account_on_the_ledger(f, &f.vault.check_state()).unwrap();
+        let close = f.runtime.prepare_close(&server.i, 10_000, NOW).unwrap();
         let created = f.state().created_slot;
         assert_eq!(owner_step(f, &close), Status::Confirmed);
         assert!(account_on_the_ledger(f, &f.vault.state()).is_none());
-        let left = account_on_the_ledger(f, &f.vault.check_state()).unwrap();
+        assert!(account_on_the_ledger(f, &f.vault.check_state()).is_none());
         // Without the vault the wallet is not present.
         assert!(!f.runtime.resources(&server.i).unwrap().wallet_present);
         (old, created, left)
@@ -4847,4 +4848,129 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
         assert_eq!(rt.status(&signed).unwrap(), Status::Failed);
         assert_eq!(f.balance(&f.payee), 2 * PRICE);
     }
+}
+#[test]
+fn the_local_owner_funds_pauses_resumes_returns_and_closes_each_vault_kind() {
+    use allowit_core::vendor::owner::{WalletStep, WalletStepAction::*};
+    use allowit_solana::owner_client::{
+        params::verify_on,
+        steps::{fund_on, wallet_step_on},
+    };
+    use std::cell::Cell;
+
+    for tier in [Tier::Simple, Tier::Standard, Tier::Custom] {
+        if tier == Tier::Custom {
+            CHECK.set("authored_policy.so");
+        }
+        let f = fixture(tier, 3 * TOKEN);
+        {
+            let mut state = f.chain.0.lock().unwrap();
+            let slot = state.svm.get_sysvar::<solana_clock::Clock>().slot;
+            state.svm.warp_to_slot(slot + 1);
+        }
+        let book = Book::default();
+        let confirmations = Cell::new(0);
+        let confirm = |statement: &str| {
+            assert!(statement.contains(&f.config.wallet));
+            confirmations.set(confirmations.get() + 1);
+            Ok(())
+        };
+        let step = |request_id, action| {
+            let r = || WalletStep {
+                document: b"",
+                request_id,
+                fee_limit: "5000",
+                action,
+                confirm: &confirm,
+            };
+            wallet_step_on(&f.runtime, &book, &f.owner, &f.config, r()).unwrap_err();
+            let kept = book.load(request_id).unwrap().unwrap();
+            let result = wallet_step_on(&f.runtime, &book, &f.owner, &f.config, r()).unwrap();
+            assert_eq!(
+                result["transactions"][0]["transactionHash"],
+                bs58::encode(kept.signature).into_string()
+            );
+        };
+        let read = || verify_on(&f.runtime, &f.config, &serde_json::Value::Null).unwrap();
+        assert!(read().matches);
+        let owner_ata = f.vault.owner_token_account();
+        let mut source = token_account(
+            &f.chain.0.lock().unwrap().svm,
+            &f.vault.mint,
+            &f.vault.owner,
+        );
+        source.data[64..72].copy_from_slice(&(2 * TOKEN).to_le_bytes());
+        f.chain
+            .0
+            .lock()
+            .unwrap()
+            .svm
+            .set_account(owner_ata, source)
+            .unwrap();
+        let balance = f.balance(&owner_ata);
+        let fund = || fund_on(&f.runtime, &book, &f.owner, &f.config, "fund", TOKEN);
+        fund().unwrap_err();
+        fund().unwrap();
+        assert_eq!(f.balance(&owner_ata), balance - TOKEN);
+        assert_eq!(f.balance(&f.vault.token_account()), 4 * TOKEN);
+        step("pause", Pause);
+        assert!(read().state.paused);
+        step("resume", Resume);
+        assert!(!read().state.paused);
+
+        // The engine's return prepares the same kind of withdrawal without closing the vault.
+        let packet = f
+            .runtime
+            .prepare_owner(
+                &f.installed(),
+                OwnerAction::Recover {
+                    units: None,
+                    recipient: None,
+                },
+                5_000,
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(
+            packet.0.provider().owner_info(&packet.0).unwrap().action,
+            "withdraw"
+        );
+        step("some", Withdraw { amount: Some("1") });
+        step("all", Withdraw { amount: None });
+        assert_eq!(f.balance(&owner_ata), balance + 3 * TOKEN);
+        assert!(read().matches);
+        step("close", Close);
+        assert!(!read().matches);
+        let bank = f.chain.0.lock().unwrap();
+        assert!(bank.svm.get_account(&f.vault.state()).is_none());
+        if tier == Tier::Custom {
+            assert!(bank.svm.get_account(&f.vault.check_state()).is_none());
+        }
+        assert_eq!(confirmations.get(), 5);
+    }
+}
+
+#[test]
+fn a_simple_vault_updates_its_version_and_keeps_policy_values_on_the_server() {
+    use allowit_core::vendor::runtime::ParamsUpdate;
+
+    let f = fixture(Tier::Simple, 3 * TOKEN);
+    let version = f.state().version;
+    let update = ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: Some(u64::from(version)),
+        changes: BTreeMap::from([(
+            "payment_limit".into(),
+            allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+        )]),
+    };
+    let packet = f
+        .runtime
+        .prepare_params_update(&f.installed(), &update, 5_000, NOW)
+        .unwrap();
+    assert_eq!(owner_step(&f, &packet), Status::Confirmed);
+    let state = f.state();
+    assert_eq!(state.version, version + 1);
+    assert!(state.params.is_empty());
+    assert_eq!(f.balance(&f.vault.token_account()), 3 * TOKEN);
 }

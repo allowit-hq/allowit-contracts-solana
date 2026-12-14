@@ -110,6 +110,8 @@ pub enum Found {
 pub enum OwnerStep {
     /// Approve `allowance` to the delegate: the refill, which replaces the earlier allowance.
     Approve { allowance: u64, decimals: u8 },
+    /// Park the unused allowance at the non-signing address of this installation.
+    Pause { allowance: u64, decimals: u8 },
     /// Revoke the delegate: no payment can follow.
     Stop,
     /// Move `amount` to the owner's token account `to`.
@@ -118,6 +120,8 @@ pub enum OwnerStep {
         amount: u64,
         decimals: u8,
     },
+    /// Open the owner's associated token account before a return.
+    OpenOwnerTokenAccount,
     /// Close the empty token account; its deposit returns to the owner.
     Close,
 }
@@ -208,6 +212,21 @@ impl Wallet {
     pub fn delegate(&self) -> Address {
         Address::create_with_seed(&self.owner, &self.delegate_seed(), &TOKEN_PROGRAM)
             .expect("a 32-character seed and the token program are valid")
+    }
+
+    /// An off-curve marker for this wallet and its current server that cannot sign a payment.
+    pub fn paused_delegate(&self) -> Address {
+        Address::find_program_address(
+            &[
+                b"allowit-native-paused-v1",
+                self.owner.as_ref(),
+                self.mint.as_ref(),
+                self.agent.as_ref(),
+                self.server.as_ref(),
+            ],
+            &TOKEN_PROGRAM,
+        )
+        .0
     }
 
     /// Whether `data` is this wallet's token account: the mint, the owner, initialized, not
@@ -473,6 +492,19 @@ impl Wallet {
                     allowance,
                     decimals,
                 } => self.approve(allowance, decimals),
+                OwnerStep::Pause {
+                    allowance,
+                    decimals,
+                } => token_ix(
+                    13,
+                    vec![
+                        w(self.token_account()),
+                        r(self.mint),
+                        r(self.paused_delegate()),
+                        rs(self.owner),
+                    ],
+                    &amount_and_decimals(allowance, decimals),
+                ),
                 OwnerStep::Stop => token_ix(5, vec![w(self.token_account()), rs(self.owner)], &[]),
                 OwnerStep::Recover {
                     to,
@@ -492,6 +524,9 @@ impl Wallet {
                         vec![w(self.token_account()), r(self.mint), w(to), rs(self.owner)],
                         &amount_and_decimals(amount, decimals),
                     )
+                }
+                OwnerStep::OpenOwnerTokenAccount => {
+                    crate::vault::open_associated_token_account(&self.owner, &self.mint)
                 }
                 OwnerStep::Close => token_ix(
                     9,
