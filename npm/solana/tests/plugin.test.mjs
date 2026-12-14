@@ -7,6 +7,7 @@ import {compile, messageBytes, readWire, verify, wire} from '../dist/message.js'
 import {approvalStep, canonical, installationOnChain, messageHash, ownerStepsMessage, ownerStepsOf, prepareSetup, walletOf} from '../dist/native-wallet.js';
 import {address} from '../dist/message.js';
 import {signatureOf} from '../dist/signatures.js';
+import {associatedTokenAccount} from '../dist/vault.js';
 import {USDC, forgedRefill, installation, node, roles, v} from './helpers.mjs';
 
 class FakeNode extends EventTarget {
@@ -405,6 +406,21 @@ test('an owner step is shown only for the wallet, the agent and the server of th
   assert.doesNotMatch(text, /Checked on the network/);
   assert.equal(shown(v.refill.message, {...installation, server: v.recipient}), invalid);
   assert.equal(shown(v.refill.message, {...installation, wallet: v.delegate}), invalid);
+});
+
+test('native_return_checks_requested_amount', () => {
+  const payload = base64(messageBytes(ownerStepsMessage(roles, [
+    {kind: 'open_owner_token_account'},
+    {kind: 'recover', amount: 7n, to: associatedTokenAccount(v.owner, v.mint), decimals: 6},
+  ], 'allowit:owner:return', v.blockhash)));
+  const step = {action: 'return', payload, hash: messageHash(unbase64(payload)), expiresAt: Math.floor(Date.now() / 1000) + 60};
+  const shown = expected => element('owner-sign', {network, step, summary: [], owner: v.owner, expected}).textContent;
+  const invalid = 'This owner step is invalid.';
+  assert.equal(shown({...installation, amount: '10'}), invalid);
+  assert.equal(shown({amount: '10'}), invalid);
+  assert.equal(shown({...installation, amount: 'invalid'}), invalid);
+  assert.notEqual(shown({...installation, amount: '7'}), invalid);
+  assert.notEqual(shown(installation), invalid);
 });
 
 test('the approval step signs the approval message of the reviewed policy', async () => {

@@ -846,6 +846,81 @@ fn native_pause_preserves_only_unspent_allowance() {
 }
 
 #[test]
+fn native_withdraw_refuses_another_server_installation() {
+    use allowit_core::vendor::owner::{WalletStep, WalletStepAction::*};
+    use allowit_solana::owner_client::steps::wallet_step_on;
+
+    let f = fixture(3 * TOKEN, 5 * TOKEN);
+    let mut stale = f.config.clone();
+    stale.server = signer(9).identity().to_string();
+    assert_eq!(
+        stale.roles().unwrap().token_account(),
+        f.wallet.token_account()
+    );
+    let book = Book::default();
+    for (id, action) in [
+        ("withdraw", Withdraw { amount: Some("1") }),
+        ("close", Close),
+    ] {
+        let error = wallet_step_on(
+            &f.runtime,
+            &book,
+            &f.owner,
+            &stale,
+            WalletStep {
+                document: b"",
+                request_id: id,
+                fee_limit: "5000",
+                action,
+                confirm: &|_| panic!("a stale installation must not reach confirmation"),
+            },
+        )
+        .unwrap_err();
+        assert!(error.message.contains("different roles"));
+        assert!(book.load(id).unwrap().is_none());
+    }
+}
+
+#[test]
+fn verify_accepts_the_installations_parked_allowance() {
+    use allowit_core::vendor::owner::{WalletStep, WalletStepAction};
+    use allowit_solana::owner_client::{params::verify_on, steps::wallet_step_on};
+    use serde_json::json;
+
+    let f = fixture(3 * TOKEN, 5 * TOKEN);
+    let book = Book::default();
+    let pause = || {
+        wallet_step_on(
+            &f.runtime,
+            &book,
+            &f.owner,
+            &f.config,
+            WalletStep {
+                document: b"",
+                request_id: "pause",
+                fee_limit: "5000",
+                action: WalletStepAction::Pause,
+                confirm: &|_| Ok(()),
+            },
+        )
+    };
+    pause().unwrap_err();
+    assert_eq!(pause().unwrap()["transactions"][0]["status"], "confirmed");
+    let verify = |maximum: u64| {
+        verify_on(
+            &f.runtime,
+            &f.config,
+            &json!({"allowance": maximum.to_string()}),
+        )
+        .unwrap()
+    };
+    let verified = verify(5 * TOKEN);
+    assert!(verified.state.paused);
+    assert!(verified.matches);
+    assert!(!verify(2 * TOKEN).matches);
+}
+
+#[test]
 fn native_owner_steps_save_the_remaining_allowance_and_return_to_the_owners_ata() {
     use allowit_core::vendor::owner::{WalletStep, WalletStepAction::*};
     use allowit_solana::owner_client::steps::wallet_step_on;

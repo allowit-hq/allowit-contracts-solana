@@ -17,7 +17,7 @@ use allowit_core::{
             Comparison, Context, Counters, EditParams, PairedExport, Revise, StateReadback,
             UpdateParams, Verification,
         },
-        runtime::{ParamsUpdate, STAGE_PARAMS, UPDATE_PARAMS},
+        runtime::{OWNER_TRANSACTION_EXPIRED, ParamsUpdate, STAGE_PARAMS, UPDATE_PARAMS},
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -287,7 +287,7 @@ pub fn verify_on(
         |name, expected, observed| facts.push(Comparison::new(name, expected, observed));
     let mut readback = StateReadback {
         wallet: config.wallet.clone(),
-        wallet_kind: Some(config.kind()),
+        wallet_kind: None,
         revision: 0,
         paused: true,
         counters_from: "server".into(),
@@ -306,11 +306,9 @@ pub fn verify_on(
         if let Some(account) = account.filter(|a| a.owner == vault.program) {
             let state = vault::VaultState::decode(&account.data)?;
             let policy = config.stored_policy()?;
-            compare(
-                "walletKind",
-                json!(config.kind()),
-                json!(vault::kind_of(state.kind)?),
-            );
+            let observed_kind = vault::kind_of(state.kind)?;
+            readback.wallet_kind = Some(observed_kind);
+            compare("walletKind", json!(config.kind()), json!(observed_kind));
             for (field, expected, observed) in [
                 ("owner", wallet.owner.to_bytes(), state.owner),
                 ("agent", wallet.agent.to_bytes(), state.agent),
@@ -347,7 +345,7 @@ pub fn verify_on(
                 json!(true),
                 json!(amount(vault.token_account())?),
             );
-            if config.kind() == WalletKind::Custom {
+            if observed_kind == WalletKind::Custom && config.kind() == observed_kind {
                 let check = chain.program(&vault.check_program())?;
                 compare(
                     "executable",
@@ -374,17 +372,19 @@ pub fn verify_on(
                 if let Some(bytes) = check_values.as_deref() {
                     readback.params = custom_values(bytes, vault.rules.is_some())?;
                 }
-            } else {
-                compare("rules", json!(policy.rules), json!(state.rules));
+            } else if observed_kind != WalletKind::Custom {
                 readback.params = standard_values(&state)?;
-                let expected: Values = config
-                    .rules
-                    .iter()
-                    .map(|key| (key.clone(), config.params[key].clone()))
-                    .collect();
-                compare("params", json!(expected), json!(readback.params));
+                if config.kind() == observed_kind {
+                    compare("rules", json!(policy.rules), json!(state.rules));
+                    let expected: Values = config
+                        .rules
+                        .iter()
+                        .map(|key| (key.clone(), config.params[key].clone()))
+                        .collect();
+                    compare("params", json!(expected), json!(readback.params));
+                }
             }
-            if matches!(config.kind(), WalletKind::Standard | WalletKind::Custom) {
+            if matches!(observed_kind, WalletKind::Standard | WalletKind::Custom) {
                 readback.counters_from = "ledger".into();
                 readback.counters = Some(Counters {
                     spent_total: state.figures.spent,
@@ -403,11 +403,18 @@ pub fn verify_on(
             .and_then(|account| Runtime::held_in(&wallet, account).ok());
         let expected = wallet.delegate();
         let delegate = held.as_ref().and_then(|held| held.delegate);
+        let parked = wallet.paused_delegate();
+        let selected_delegate = if delegate == Some(parked) {
+            parked
+        } else {
+            expected
+        };
         readback.paused = delegate != Some(expected);
+        readback.wallet_kind = held.as_ref().map(|_| WalletKind::Native);
         compare("tokenAccount", json!(true), json!(held.is_some()));
         compare(
             "delegate",
-            json!(expected.to_string()),
+            json!(selected_delegate.to_string()),
             json!(delegate.map(|address| address.to_string())),
         );
         compare(
@@ -425,7 +432,7 @@ pub fn verify_on(
                 field: "allowance".into(),
                 expected: json!({"maximum": limit.map(|units| units.to_string())}),
                 observed: json!(held.allowance.to_string()),
-                matches: delegate == Some(expected)
+                matches: delegate == Some(selected_delegate)
                     && limit.is_none_or(|limit| held.allowance <= limit),
             });
         }
@@ -501,6 +508,27 @@ struct Pending {
     action: String,
     hash: Option<String>,
     signature: Option<String>,
+}
+
+impl UpdateRecord {
+    fn prepare_body(&self, id: &str, changes: &Values) -> Option<Value> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let mut body = json!({"policyId": id, "action": UPDATE_PARAMS, "params": changes});
+        if let Some(revision) = self.revision {
+            body["expectedRevision"] = json!(revision);
+        }
+        Some(body)
+    }
+
+    fn clear_expired(&mut self, error: &Error) -> bool {
+        if error.api_code.as_deref() != Some(OWNER_TRANSACTION_EXPIRED) {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
 }
 
 fn digest(value: &Value) -> Result<String> {
@@ -587,11 +615,7 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
         check_simple_params(&policies, &id, expected)
     };
     for _ in 0..32 {
-        if record.pending.is_none() {
-            let mut body = json!({"policyId": id, "action": UPDATE_PARAMS, "params": r.changes});
-            if let Some(revision) = record.revision {
-                body["expectedRevision"] = json!(revision);
-            }
+        if let Some(body) = record.prepare_body(&id, r.changes) {
             let offer: Value = session.owner_request(
                 Method::Post,
                 "/api/native/owner/prepare",
@@ -673,19 +697,15 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
             std::thread::sleep(Duration::from_secs(1));
         };
         let result = match submitted {
-            Err(error)
-                if native
-                    && error.api_code.as_deref()
-                        == Some(allowit_core::vendor::runtime::OWNER_TRANSACTION_EXPIRED) =>
-            {
-                // The server has proved that this approval never applied. The same
-                // expected revision must still hold when the approval is prepared again.
-                record.pending = None;
+            Err(error) if record.clear_expired(&error) => {
+                // The server has proved that this step never applied. Keep the reviewed
+                // revision and confirmed stages when preparing its replacement.
                 store.save(&name, &record)?;
                 continue;
             }
             other => other?,
         };
+        let pending = record.pending.as_ref().expect("a submitted step");
         if result["status"] != "confirmed" {
             return Err(Error::uncertain(
                 "The update has not confirmed. Run it again with the same request ID.",
@@ -952,6 +972,37 @@ mod tests {
         let listed = |daily| json!({"policies": [policy("simple", code, &params(daily))]});
         check_simple_params(&listed(10), "policy-1", &document).unwrap();
         assert!(check_simple_params(&listed(4), "policy-1", &document).is_err());
+    }
+
+    #[test]
+    fn vault_update_reprepares_a_proved_expired_stage() {
+        let mut record = UpdateRecord {
+            identity: "same request".into(),
+            revision: Some(7),
+            pending: Some(Pending {
+                body: json!({"policyId": "policy-1", "payload": "signed stage"}),
+                action: STAGE_PARAMS.into(),
+                hash: Some("stage hash".into()),
+                signature: Some("stage signature".into()),
+            }),
+            transactions: vec![json!({"transactionHash": "earlier confirmed stage"})],
+            ..Default::default()
+        };
+        let changes = Values::from([("payment_limit".into(), PolicyValue(AllowitValue::Int(4)))]);
+        assert!(!record.clear_expired(&Error::coded("owner_transaction_pending", "still pending")));
+        assert!(record.prepare_body("policy-1", &changes).is_none());
+        assert!(record.clear_expired(&Error::coded(
+            OWNER_TRANSACTION_EXPIRED,
+            "expired and never applied",
+        )));
+        let record: UpdateRecord =
+            serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+        assert!(record.pending.is_none());
+        assert_eq!(record.identity, "same request");
+        assert_eq!(record.transactions.len(), 1);
+        let next = record.prepare_body("policy-1", &changes).unwrap();
+        assert_eq!(next["expectedRevision"], 7);
+        assert_eq!(next["params"], json!(changes));
     }
 
     #[test]

@@ -9,7 +9,7 @@
  * holds what the crate makes, and the tests compare every byte.
  */
 import {canonicalFunctions, type CanonicalFunctionName} from '@allowit/core';
-import {Reader, base58, concat, equal, hex, sha256, u32, u64, utf8} from './bytes.js';
+import {Reader, base58, concat, equal, hex, sha256, statedUnits, u32, u64, utf8} from './bytes.js';
 import {address, compile, instructionsOf, messageBytes, programAddress, type AccountMeta, type Instruction, type Message} from './message.js';
 import {DEVNET, assets, canonicalNetwork} from './networks.js';
 import {account, type Send} from './rpc.js';
@@ -452,12 +452,6 @@ function stepOfProgram(messageBytesIn: Uint8Array, parsed: Message, network: str
   }
 }
 
-/** A count of base units as the host states it: decimal text or a safe integer. */
-function statedUnits(value: unknown): bigint | null {
-  if (typeof value === 'bigint') return value >= 0n ? value : null;
-  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
-  return typeof value === 'string' && /^(0|[1-9][0-9]{0,38})$/.test(value) ? BigInt(value) : null;
-}
 /** Whether a stored value is the reviewed one: integers as decimal text, lists in their order, `*` for any operation. */
 function sameValue(stored: VaultParam, reviewed: unknown): boolean {
   if (stored.type === 'amount' || stored.type === 'count' || stored.type === 'expiry') return statedUnits(reviewed) === stored.value;

@@ -663,6 +663,32 @@ impl Chain for Rpc {
             .map(|(immutable, digest)| Program { immutable, digest }))
     }
 
+    fn supports_check_cleanup(&self, probe: &crate::native::Prepared) -> Result<bool> {
+        let method = "simulateTransaction";
+        let cleanup = probe
+            .message()
+            .instructions
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| Error::config("The Custom cleanup probe is empty"))?;
+        let wire = STANDARD.encode(probe.wire(&[])?);
+        let reply = self.call(
+            method,
+            json!([wire, {"encoding": "base64", "commitment": "finalized", "sigVerify": false}]),
+        )?;
+        let error = reply["value"].get("err").ok_or_else(|| malformed(method))?;
+        if error.is_null() {
+            return Ok(true);
+        }
+        if *error == json!({"InstructionError": [cleanup, "NotEnoughAccountKeys"]}) {
+            return Ok(false);
+        }
+        Err(
+            Error::uncertain("Custom check cleanup could not be verified")
+                .with_details(error.clone()),
+        )
+    }
+
     fn loader_account(&self, address: &Address) -> Result<Option<loader::Held>> {
         self.loader_held(address)
     }
@@ -969,6 +995,46 @@ mod tests {
             asked: Mutex::default(),
         });
         (Rpc(node.clone()), node)
+    }
+
+    #[test]
+    fn custom_cleanup_probe_requires_the_legacy_error_from_the_cleanup_instruction() {
+        let payer = Address::new_from_array([5; 32]);
+        let instruction = solana_instruction::Instruction::new_with_bytes(
+            Address::new_from_array([6; 32]),
+            &[4],
+            vec![],
+        );
+        let probe = crate::native::Prepared::new(
+            &[instruction.clone(), instruction],
+            &payer,
+            Hash::default(),
+        )
+        .unwrap();
+        for (error, supported) in [
+            (Value::Null, Some(true)),
+            (
+                json!({"InstructionError": [1, "NotEnoughAccountKeys"]}),
+                Some(false),
+            ),
+            (
+                json!({"InstructionError": [0, "NotEnoughAccountKeys"]}),
+                None,
+            ),
+            (json!({"InstructionError": [1, "InvalidAccountData"]}), None),
+            (json!("BlockhashNotFound"), None),
+        ] {
+            let (ledger, node) = rpc(vec![(
+                "simulateTransaction",
+                json!({"value": {"err": error}}),
+            )]);
+            assert_eq!(ledger.supports_check_cleanup(&probe).ok(), supported);
+            let asked = node.asked.lock().unwrap();
+            assert_eq!(asked[0].1[1]["sigVerify"], false);
+            let wire = STANDARD.decode(asked[0].1[0].as_str().unwrap()).unwrap();
+            assert_eq!(&wire[1..65], &[0; 64]);
+            assert_eq!(&wire[65..], probe.message_bytes());
+        }
     }
     fn observed(height: u64, slot: u64, context: u64, row: Value) -> Result<Observation> {
         rpc(vec![

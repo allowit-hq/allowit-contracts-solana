@@ -308,6 +308,29 @@ impl Chain for Svm {
             .and_then(|data| loader::program_code(&data.data))
             .map(|(immutable, digest)| allowit_solana::runtime::Program { immutable, digest }))
     }
+    fn supports_check_cleanup(&self, probe: &allowit_solana::native::Prepared) -> Result<bool> {
+        use solana_instruction_error::InstructionError;
+        use solana_transaction::TransactionError;
+
+        let svm = self.0.lock().unwrap().svm.clone().with_sigverify(false);
+        match svm.simulate_transaction(probe.transaction(&[])?) {
+            Ok(_) => Ok(true),
+            #[allow(deprecated)]
+            Err(result)
+                if matches!(
+                    result.err,
+                    TransactionError::InstructionError(index, InstructionError::NotEnoughAccountKeys)
+                        if usize::from(index) + 1 == probe.message().instructions.len()
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(result) => Err(Error::uncertain(format!(
+                "Custom check cleanup could not be verified: {}",
+                result.err
+            ))),
+        }
+    }
     fn loader_account(&self, at: &Address) -> Result<Option<allowit_solana::loader::Held>> {
         Ok(self
             .0

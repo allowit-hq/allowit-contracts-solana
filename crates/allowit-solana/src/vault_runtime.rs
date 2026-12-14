@@ -238,17 +238,24 @@ impl Runtime {
             return Ok(());
         }
         let vault = config.vault()?.expect("a vault document");
-        match self.chain.program(&vault.check_program())? {
-            None => Err(Error::usage(
+        if !self.verified_check_program(config, &vault)? {
+            return Err(Error::usage(
                 "The wallet's check program is not deployed on the ledger",
-            )),
+            ));
+        }
+        Ok(())
+    }
+
+    fn verified_check_program(&self, config: &WalletConfig, vault: &vault::Vault) -> Result<bool> {
+        match self.chain.program(&vault.check_program())? {
+            None => Ok(false),
             Some(program) if !program.immutable => Err(Error::config(
                 "The wallet's check program can still be changed: it has an upgrade authority",
             )),
             Some(program) if program.digest != config.module_digest => Err(Error::config(
                 "The wallet's check program on the ledger is not the code that the installation names",
             )),
-            Some(_) => Ok(()),
+            Some(_) => Ok(true),
         }
     }
 
@@ -1111,15 +1118,31 @@ impl Runtime {
             .checked_add(1)
             .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
         if close {
-            let close_check = vault.rules.is_some()
-                || (config.kind() == WalletKind::Custom
-                    && !self.legacy_check_state(&vault)?
-                    && self
-                        .chain
-                        .program(&vault.check_program())?
-                        .is_some_and(|program| {
-                            program.immutable && program.digest == config.module_digest
-                        }));
+            let close_check = if config.kind() == WalletKind::Custom {
+                if vault.rules.is_some() {
+                    self.check_program_ready(config)?;
+                    true
+                } else if self.verified_check_program(config, &vault)? {
+                    // Layout 3 predates cleanup. Older checks interpret this as a payment
+                    // check and reject its four accounts. Simulate the cleanup instructions
+                    // alone so failures opening token accounts cannot determine support.
+                    let mut instructions = Vec::new();
+                    if !held.state.paused {
+                        instructions.push(vault.set_pause(true, next));
+                    }
+                    instructions.push(vault.close_check_values(held.state.created_slot));
+                    let probe = NativePrepared::new(
+                        &instructions,
+                        &vault.owner,
+                        self.chain.recent()?.blockhash,
+                    )?;
+                    self.chain.supports_check_cleanup(&probe)?
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             let ixs = vault.close_step_with_check(
                 next,
                 held.state.created_slot,

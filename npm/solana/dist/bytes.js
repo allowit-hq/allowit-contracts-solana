@@ -4,6 +4,14 @@ export const sha256 = (bytes) => hash(bytes);
 export const utf8 = (text) => new TextEncoder().encode(text);
 export const hex = (bytes) => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 export const equal = (a, b) => a.length === b.length && a.every((byte, i) => byte === b[i]);
+/** A count of base units as the host states it. */
+export function statedUnits(value) {
+    if (typeof value === 'bigint')
+        return value >= 0n ? value : null;
+    if (typeof value === 'number')
+        return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+    return typeof value === 'string' && /^(0|[1-9][0-9]{0,38})$/.test(value) ? BigInt(value) : null;
+}
 export function concat(...parts) {
     const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
     let at = 0;

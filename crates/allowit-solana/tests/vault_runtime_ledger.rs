@@ -4976,8 +4976,73 @@ fn a_simple_vault_updates_its_version_and_keeps_policy_values_on_the_server() {
 }
 
 #[test]
-fn legacy_custom_vault_closes_without_calling_check_program() {
+fn legacy_layout3_custom_vault_closes() {
+    // This check fixture has no owner cleanup instruction, even when layout-3 values exist.
+    let f = custom_fixture(3 * TOKEN);
+    let created = f.state().created_slot;
+    let (before, vault_rent) = {
+        let mut bank = f.chain.0.lock().unwrap();
+        assert_eq!(
+            bank.svm.get_account(&f.vault.check_state()).unwrap().data[0],
+            vault::CHECK_STATE_LAYOUT,
+        );
+        bank.svm.warp_to_slot(created + 1);
+        let rent = bank.svm.get_balance(&f.vault.state()).unwrap()
+            + bank.svm.get_balance(&f.vault.token_account()).unwrap();
+        (bank.svm.get_balance(&f.vault.owner).unwrap(), rent)
+    };
+    let close = f.runtime.prepare_close(&f.installed(), 5_000, NOW).unwrap();
+    assert_eq!(owner_step(&f, &close), Status::Confirmed);
+    assert_eq!(f.balance(&f.vault.owner_token_account()), 3 * TOKEN);
+    let bank = f.chain.0.lock().unwrap();
+    assert!(bank.svm.get_account(&f.vault.state()).is_none());
+    assert!(bank.svm.get_account(&f.vault.token_account()).is_none());
+    assert!(bank.svm.get_account(&f.vault.check_state()).is_some());
+    let owner_accounts = 1 + allowit_solana::networks::test_vault_states(DEVNET).len();
+    let opened = owner_accounts as u64 * bank.svm.minimum_balance_for_rent_exemption(165);
+    assert_eq!(
+        bank.svm.get_balance(&f.vault.owner).unwrap() + opened + 5_000,
+        before + vault_rent
+    );
+}
+
+#[test]
+fn custom_close_refuses_wrong_executable_digest() {
     CHECK.set("authored_policy.so");
+    let f = custom_fixture(3 * TOKEN);
+    hold_partial_check_write(&f);
+    let mut config = f.config.clone();
+    config.module_digest = [0x55; 32];
+    let installed = Installation {
+        config: serde_json::value::to_raw_value(&config).unwrap(),
+        ..f.installed()
+    };
+    let error = f.runtime.prepare_close(&installed, 5_000, NOW).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("not the code that the installation names")
+    );
+}
+
+#[test]
+fn verify_reports_observed_vault_kind_on_mismatch() {
+    use allowit_core::vendor::kinds::WalletKind;
+    use allowit_solana::owner_client::params::verify_on;
+
+    let f = vault_fixture(3 * TOKEN);
+    let mut reviewed = f.config.clone();
+    reviewed.tier = Some(Tier::Simple);
+    reviewed.rules.clear();
+    let result = verify_on(&f.runtime, &reviewed, &serde_json::Value::Null).unwrap();
+    assert!(!result.matches);
+    assert_eq!(result.state.wallet_kind, Some(WalletKind::Standard));
+    assert_eq!(result.state.params, f.config.params);
+    assert!(result.state.counters.is_some());
+}
+
+#[test]
+fn legacy_custom_vault_closes_without_calling_check_program() {
     let f = custom_fixture(3 * TOKEN);
     let check = f.vault.check_state();
     let created = f.state().created_slot;
@@ -5020,30 +5085,33 @@ fn custom_close_recovers_staging_created_after_preparation() {
     let created = f.state().created_slot;
     f.chain.0.lock().unwrap().svm.warp_to_slot(created + 1);
     let close = f.runtime.prepare_close(&f.installed(), 5_000, NOW).unwrap();
-    {
-        let mut bank = f.chain.0.lock().unwrap();
-        let mut data = vec![0; vault::CHECK_STAGING_HEAD + 200];
-        data[..8].copy_from_slice(&created.to_le_bytes());
-        data[8..40].fill(8);
-        data[40..42].copy_from_slice(&200u16.to_le_bytes());
-        data[42..44].copy_from_slice(&64u16.to_le_bytes());
-        data[44..108].fill(9);
-        let lamports = bank.svm.minimum_balance_for_rent_exemption(data.len());
-        bank.svm
-            .set_account(
-                staging,
-                Account {
-                    lamports,
-                    data,
-                    owner: f.vault.check_program(),
-                    executable: false,
-                    rent_epoch: 0,
-                },
-            )
-            .unwrap();
-    }
+    hold_partial_check_write(&f);
     assert_eq!(owner_step(&f, &close), Status::Confirmed);
     assert!(f.chain.account(&staging).unwrap().is_none());
+}
+
+fn hold_partial_check_write(f: &VaultFixture) {
+    let created = f.state().created_slot;
+    let mut bank = f.chain.0.lock().unwrap();
+    let mut data = vec![0; vault::CHECK_STAGING_HEAD + 200];
+    data[..8].copy_from_slice(&created.to_le_bytes());
+    data[8..40].fill(8);
+    data[40..42].copy_from_slice(&200u16.to_le_bytes());
+    data[42..44].copy_from_slice(&64u16.to_le_bytes());
+    data[44..108].fill(9);
+    let lamports = bank.svm.minimum_balance_for_rent_exemption(data.len());
+    bank.svm
+        .set_account(
+            f.vault.check_staging(),
+            Account {
+                lamports,
+                data,
+                owner: f.vault.check_program(),
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
 }
 
 #[test]

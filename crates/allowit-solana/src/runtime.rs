@@ -69,6 +69,13 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     fn program(&self, _address: &Address) -> Result<Option<Program>> {
         Ok(None)
     }
+    /// Simulate the owner pause and check cleanup without a signature or ledger writes.
+    /// False means the check program rejected the cleanup instruction's account list.
+    fn supports_check_cleanup(&self, _probe: &crate::native::Prepared) -> Result<bool> {
+        Err(Error::uncertain(
+            "The ledger cannot check Custom cleanup support",
+        ))
+    }
     /// The code buffer at `address` under the upgradeable loader, or `None` when the finalized
     /// bank holds no buffer there.
     fn buffer(&self, address: &Address) -> Result<Option<crate::loader::CodeBuffer>> {
@@ -2334,6 +2341,12 @@ impl Runtime {
         let allowance = held.allowance;
         let decimals = config.decimals;
         let own_delegate = held.delegate == Some(wallet.delegate());
+        if (close || matches!(action, OwnerAction::Recover { .. })) && held.delegate.is_some() {
+            if !own_delegate && held.delegate != Some(wallet.paused_delegate()) {
+                return Err(Error::config("The wallet's delegate has different roles"));
+            }
+            self.check_native_delegate(wallet)?;
+        }
         if close && held.balance == 0 {
             return Ok(("close", vec![OwnerStep::Close]));
         }

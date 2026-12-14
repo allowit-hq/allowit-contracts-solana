@@ -11,7 +11,7 @@
  * reads the buffer or the deployed program and compares its code with the code hash that the host reviewed, and
  * every deposit with what the network asks. `tests/vectors.json` holds what the crate makes.
  */
-import {Reader, base58, concat, equal, hex, readU32, readU64, sha256, u32, u64, utf8} from './bytes.js';
+import {Reader, base58, concat, equal, hex, readU32, readU64, sha256, statedUnits, u32, u64, utf8} from './bytes.js';
 import {address, compile, instructionsOf, messageBytes, withSeed, type AccountMeta, type Instruction, type Message} from './message.js';
 import {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} from './native-wallet.js';
 import {assets} from './networks.js';
@@ -369,9 +369,6 @@ export interface CustomExpected {
   amount?: unknown;
   mint?: unknown;
 }
-const statedUnits = (value: unknown): bigint | null => typeof value === 'bigint' ? (value >= 0n ? value : null)
-  : typeof value === 'number' ? (Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null)
-  : typeof value === 'string' && /^(0|[1-9][0-9]{0,38})$/.test(value) ? BigInt(value) : null;
 /** The most bytes of a rules plan's stored form. */
 const MAX_PLAN = 768;
 /**

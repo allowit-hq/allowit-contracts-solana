@@ -9,7 +9,7 @@
  * holds what the crate makes, and the tests compare every byte.
  */
 import { canonicalFunctions } from '@allowit/core';
-import { Reader, base58, concat, equal, hex, u32, u64, utf8 } from './bytes.js';
+import { Reader, base58, concat, equal, hex, statedUnits, u32, u64, utf8 } from './bytes.js';
 import { address, compile, instructionsOf, messageBytes, programAddress } from './message.js';
 import { DEVNET, assets, canonicalNetwork } from './networks.js';
 import { account } from './rpc.js';
@@ -420,14 +420,6 @@ function stepOfProgram(messageBytesIn, parsed, network, program, wallet, mint) {
     catch {
         return null;
     }
-}
-/** A count of base units as the host states it: decimal text or a safe integer. */
-function statedUnits(value) {
-    if (typeof value === 'bigint')
-        return value >= 0n ? value : null;
-    if (typeof value === 'number')
-        return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
-    return typeof value === 'string' && /^(0|[1-9][0-9]{0,38})$/.test(value) ? BigInt(value) : null;
 }
 /** Whether a stored value is the reviewed one: integers as decimal text, lists in their order, `*` for any operation. */
 function sameValue(stored, reviewed) {
