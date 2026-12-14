@@ -183,14 +183,17 @@ fn payee(w: &World) -> String {
 }
 
 #[test]
-fn server_paid_native_transfer_counts_only_the_debit() {
-    struct Reporting<'a>(Server<'a>);
+fn native_limits_exclude_all_server_paid_fees() {
+    struct Reporting<'a> {
+        server: Server<'a>,
+        legacy_fees: Cell<bool>,
+    }
     impl Backend for Reporting<'_> {
         fn origin(&self) -> &str {
-            self.0.origin()
+            self.server.origin()
         }
         fn post(&self, path: &str, body: &Value) -> Result<Sent> {
-            let mut reply = self.0.handle(path, body)?;
+            let mut reply = self.server.handle(path, body)?;
             let amount = |units| {
                 Quantity::new(
                     units,
@@ -202,19 +205,22 @@ fn server_paid_native_transfer_counts_only_the_debit() {
                     },
                 )
             };
-            reply["feeCharged"] = json!(amount(1_000));
+            let count = self.server.signed.borrow().len() as i128;
+            let fee = if self.legacy_fees.get() { 1_000 } else { 0 };
+            let spent = count * (2_000_000 + fee);
+            reply["feeCharged"] = json!(amount(fee));
             reply["limits"] = json!([
                 LimitReport {
                     param: DAILY_SPENDING_LIMIT.into(),
                     limit: amount(10_000_000),
-                    spent: amount(2_001_000),
-                    remaining: amount(7_999_000),
+                    spent: amount(spent),
+                    remaining: amount(10_000_000 - spent),
                 },
                 LimitReport {
                     param: LIFETIME_SPENDING_LIMIT.into(),
                     limit: amount(30_000_000),
-                    spent: amount(4_001_000),
-                    remaining: amount(25_999_000),
+                    spent: amount(spent),
+                    remaining: amount(30_000_000 - spent),
                 },
             ]);
             Ok(Sent::Reply(200, serde_json::to_vec(&reply).unwrap()))
@@ -222,17 +228,21 @@ fn server_paid_native_transfer_counts_only_the_debit() {
     }
 
     let w = world();
-    let server = Reporting(Server::new(&w.f));
-    let now = Cell::new(NOW);
+    let server = Reporting {
+        server: Server::new(&w.f),
+        legacy_fees: Cell::new(false),
+    };
     let client = Client {
         backend: &server,
-        clock: &|| Ok(now.get()),
-        ..w.client(&server.0, true)
+        ..w.client(&server.server, true)
     };
-    let receipt = client
-        .execute("with-accounting", &payee(&w), 2 * TOKEN, Duration::ZERO)
+    client
+        .execute("first", &payee(&w), 2 * TOKEN, Duration::ZERO)
         .unwrap();
-    let readback = client.status("with-accounting", Duration::ZERO).unwrap();
+    let receipt = client
+        .execute("second", &payee(&w), 2 * TOKEN, Duration::ZERO)
+        .unwrap();
+    let readback = client.status("second", Duration::ZERO).unwrap();
     for outcome in [receipt, readback] {
         assert_eq!(outcome.status, Status::Confirmed);
         let limits = Limits::of(&outcome.document).unwrap();
@@ -244,7 +254,7 @@ fn server_paid_native_transfer_counts_only_the_debit() {
                 limits[0].spent.units.as_str(),
                 limits[0].remaining.units.as_str(),
             ),
-            ("0", "USDC", "2000000", "8000000"),
+            ("0", "USDC", "4000000", "6000000"),
         );
         assert_eq!(limits[1].spent.units, "4000000");
         assert_eq!(limits[1].remaining.units, "26000000");
@@ -253,12 +263,15 @@ fn server_paid_native_transfer_counts_only_the_debit() {
             "SOL"
         );
     }
-    now.set(NOW + 86_400);
-    let readback = client.status("with-accounting", Duration::ZERO).unwrap();
-    let limits = Limits::of(&readback.document).unwrap();
-    assert_eq!(limits.len(), 1);
-    assert_eq!(limits[0].param, LIFETIME_SPENDING_LIMIT);
-    assert_eq!(limits[0].spent.units, "4000000");
+    server.legacy_fees.set(true);
+    let readback = client.status("second", Duration::ZERO).unwrap();
+    assert_eq!(readback.status, Status::Confirmed);
+    assert_eq!(fee_charged(&readback.document).unwrap().units, "0");
+    assert!(
+        Limits::of(&readback.document).is_none(),
+        "legacy counters still include earlier fees: {:?}",
+        Limits::of(&readback.document)
+    );
 }
 
 #[test]

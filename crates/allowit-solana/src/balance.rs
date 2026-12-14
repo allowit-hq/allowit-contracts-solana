@@ -8,7 +8,11 @@ use crate::{
     rpc::Rpc,
     vault::{self, Vault, VaultState},
 };
-use allowit_core::{AllowitValue, policy::PolicyValue, vendor::plugin::RailPlugin as _};
+use allowit_core::{
+    AllowitValue, EXPIRES_AT, LIFETIME_SPENDING_LIMIT,
+    policy::PolicyValue,
+    vendor::{kinds::STANDARD_PARAMS, plugin::RailPlugin as _},
+};
 use serde_json::{Value, json};
 use solana_address::Address;
 
@@ -183,15 +187,24 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
         }
         let data = token_data(accounts[1].as_ref(), &mint, Some(&holder))?;
         let total = units_at(data, 64);
-        let available = if state.paused || data[108] == 2 {
+        let mut available = if state.paused || data[108] == 2 {
             0
         } else {
             total
         };
-        let expiry = state.params.iter().find_map(|param| match param {
-            vault::Param::Expiry(end) if state.kind == vault::STANDARD => Some(*end),
-            _ => None,
-        });
+        let mut expiry = None;
+        if state.kind == vault::STANDARD {
+            for (&rule, param) in state.rules.iter().zip(&state.params) {
+                match (STANDARD_PARAMS.get(usize::from(rule)).copied(), param) {
+                    (Some(LIFETIME_SPENDING_LIMIT), vault::Param::Amount(limit)) => {
+                        let remaining = limit.saturating_sub(state.figures.spent).max(0);
+                        available = available.min(u64::try_from(remaining).unwrap_or(u64::MAX));
+                    }
+                    (Some(EXPIRES_AT), vault::Param::Expiry(end)) => expiry = Some(*end),
+                    _ => {}
+                }
+            }
+        }
         (available, total, expiry)
     };
     let observed_at = rpc
@@ -530,9 +543,12 @@ mod tests {
         );
     }
 
-    fn vault_holding_at_the_state_slot(paused: bool, status: u8, expiry: Option<i64>) -> Value {
-        use allowit_core::EXPIRES_AT;
-
+    fn vault_holding_at_the_state_slot(
+        paused: bool,
+        status: u8,
+        policy: &[(&str, i128)],
+        spent: i128,
+    ) -> Value {
         let vault = Vault {
             program: vault::DEVNET_EARLIER_PROGRAM,
             owner: key(1).identity().parse().unwrap(),
@@ -541,17 +557,17 @@ mod tests {
             rules: None,
         };
         let (holder, bump) = vault.state_and_bump();
-        let (rules, params) = expiry.map_or_else(Default::default, |end| {
-            vault::standard_policy(
-                &[EXPIRES_AT.into()],
-                &[(
-                    EXPIRES_AT.into(),
-                    PolicyValue(AllowitValue::Int(end.into())),
-                )]
-                .into(),
-            )
-            .unwrap()
-        });
+        let (rules, params) = vault::standard_policy(
+            &policy
+                .iter()
+                .map(|(name, _)| (*name).into())
+                .collect::<Vec<_>>(),
+            &policy
+                .iter()
+                .map(|(name, value)| ((*name).into(), PolicyValue(AllowitValue::Int(*value))))
+                .collect(),
+        )
+        .unwrap();
         let state = VaultState {
             abi: vault::ABI,
             bump,
@@ -567,7 +583,10 @@ mod tests {
             source_hash: [0; 32],
             check_program: [0; 32],
             nonce: 0,
-            figures: vault::Figures::default(),
+            figures: vault::Figures {
+                spent,
+                ..Default::default()
+            },
             rules,
             params,
         };
@@ -586,21 +605,21 @@ mod tests {
 
     #[test]
     fn vault_balance_reads_its_token_account_at_the_state_slot() {
-        let observed = vault_holding_at_the_state_slot(false, 1, None);
+        let observed = vault_holding_at_the_state_slot(false, 1, &[], 0);
         assert_eq!(observed["balance"], "5000000");
         assert_eq!(observed["total"], "5000000");
     }
 
     #[test]
     fn vault_balance_reports_zero_available_when_the_vault_is_paused() {
-        let observed = vault_holding_at_the_state_slot(true, 1, None);
+        let observed = vault_holding_at_the_state_slot(true, 1, &[], 0);
         assert_eq!(observed["balance"], "0");
         assert_eq!(observed["total"], "5000000");
     }
 
     #[test]
     fn vault_balance_reports_zero_available_when_the_token_account_is_frozen() {
-        let observed = vault_holding_at_the_state_slot(false, 2, None);
+        let observed = vault_holding_at_the_state_slot(false, 2, &[], 0);
         assert_eq!(observed["balance"], "0");
         assert_eq!(observed["total"], "5000000");
     }
@@ -612,8 +631,19 @@ mod tests {
             (1_800_000_000, "0"),
             (1_800_000_001, "5000000"),
         ] {
-            let observed = vault_holding_at_the_state_slot(false, 1, Some(expiry));
+            let observed =
+                vault_holding_at_the_state_slot(false, 1, &[(allowit_core::EXPIRES_AT, expiry)], 0);
             assert_eq!(observed["balance"], available, "expiry {expiry}");
+            assert_eq!(observed["total"], "5000000");
+        }
+    }
+
+    #[test]
+    fn standard_vault_at_lifetime_limit_reports_zero_available() {
+        let lifetime = [(allowit_core::LIFETIME_SPENDING_LIMIT, 2_000_000)];
+        for (spent, available) in [(2_000_000, "0"), (3_000_000, "0"), (500_000, "1500000")] {
+            let observed = vault_holding_at_the_state_slot(false, 1, &lifetime, spent);
+            assert_eq!(observed["balance"], available, "spent {spent}");
             assert_eq!(observed["total"], "5000000");
         }
     }

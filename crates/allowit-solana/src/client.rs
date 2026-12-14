@@ -25,7 +25,6 @@ use crate::networks;
 use crate::packets::{self, Facilitator, PACKETS, PreparedDoc, ReceiptDoc, Request, SignedDoc};
 use crate::runtime::{Bundle, Runtime};
 use allowit_core::{
-    DAILY_SPENDING_LIMIT, LIFETIME_SPENDING_LIMIT,
     client::store::Store,
     transport::{
         http::{HttpClient, Method, Request as HttpRequest},
@@ -198,6 +197,15 @@ fn reported_quantity(value: &Value, asset: &AssetDisplay) -> Option<Quantity> {
 
 impl Accounting {
     fn limits(&self, asset: &AssetDisplay) -> Option<Vec<LimitReport>> {
+        // The server owns the policy's cumulative counters. A legacy reply that
+        // charges this operation to the wallet cannot prove debit-only totals.
+        if self
+            .fee_charged
+            .as_ref()
+            .is_some_and(|fee| reported_units(fee, asset) != Some(0))
+        {
+            return None;
+        }
         self.limits
             .as_ref()?
             .as_array()?
@@ -220,59 +228,6 @@ impl Accounting {
                 })
             })
             .collect()
-    }
-
-    fn display_limits(
-        &self,
-        outcome: &mut Outcome,
-        prepared: &PreparedDoc,
-        clock: &dyn Fn() -> Result<u64>,
-    ) {
-        let asset = wallet_asset(&prepared.config);
-        let Some(mut limits) = self.limits(&asset) else {
-            return;
-        };
-        if let Some(fee) = &self.fee_charged {
-            let Some(fee) = reported_units(fee, &asset) else {
-                return;
-            };
-            if fee > 0 {
-                if prepared.config.route != Route::Native
-                    || !matches!(outcome.status, Status::Confirmed | Status::Failed)
-                {
-                    return;
-                }
-                // A Native reply can include the reported charge in its spending counters.
-                // The daily counter covers the current UTC day, and the charge belongs to
-                // the day of preparation. Omit a row if we cannot reconcile the amounts.
-                let same_day =
-                    clock().is_ok_and(|now| now / 86_400 == prepared.created_at / 86_400);
-                let debit = if outcome.status == Status::Confirmed {
-                    i128::from(prepared.request.units)
-                } else {
-                    0
-                };
-                limits.retain_mut(|row| {
-                    match row.param.as_str() {
-                        DAILY_SPENDING_LIMIT if same_day => {}
-                        LIFETIME_SPENDING_LIMIT => {}
-                        _ => return false,
-                    }
-                    let spent = row.spent.units.parse::<i128>().expect("validated quantity") - fee;
-                    if spent < debit {
-                        return false;
-                    }
-                    let limit = row.limit.units.parse::<i128>().expect("validated quantity");
-                    row.spent = Quantity::new(spent, asset.clone());
-                    row.remaining = Quantity::new((limit - spent).max(0), asset.clone());
-                    true
-                });
-                if limits.is_empty() {
-                    return;
-                }
-            }
-        }
-        outcome.document[Limits::KEY] = json!(limits);
     }
 }
 
@@ -583,9 +538,9 @@ impl Client<'_> {
             receipt,
             lapsed,
         )?;
-        reply
-            .accounting
-            .display_limits(&mut outcome, &prepared, self.clock);
+        if let Some(limits) = reply.accounting.limits(&wallet_asset(&prepared.config)) {
+            outcome.document[Limits::KEY] = json!(limits);
+        }
         Ok(outcome)
     }
 
@@ -1181,9 +1136,9 @@ mod tests {
         let asset = wallet_asset(&profile.config);
         let report = LimitReport {
             param: "daily_spending_limit".into(),
-            limit: Quantity::new(20_000_000, asset.clone()),
-            spent: Quantity::new(1_500_000, asset.clone()),
-            remaining: Quantity::new(18_500_000, asset),
+            limit: Quantity::new(10_000_000, asset.clone()),
+            spent: Quantity::new(4_000_000, asset.clone()),
+            remaining: Quantity::new(6_000_000, asset),
         };
         let body = json!({ "limits": [report] }).to_string();
         let (origin, server) = exchange(format!(

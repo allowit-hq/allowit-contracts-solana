@@ -27,13 +27,15 @@ deployment in [`docs/vault-abi3.md`](docs/vault-abi3.md); [`sbf-tests`](sbf-test
 - `wallet show` reads the wallet's finalized token balance and the server's counted spending limits for
   Native wallets where available. A Native balance shows the amount within its active delegate's allowance
   and the total held. A paused vault, an expired Standard vault, or a frozen token account reports zero
-  available units and the total held.
+  available units and the total held. A Standard vault's available balance is capped by its
+  remaining on-chain lifetime spending limit.
   The display omits spending limits from the imported profile because the owner can change them after export.
   `policy show` inspects the policy, and `policy generate` prepares a draft.
 - `exec` transfers from every wallet kind. Simple and Standard can also deposit into and redeem from an
   approved tokenized vault. Use `exec --build-only` to print the request and `status` to read a submitted
-  request. The receipt states the network fee in SOL and a wallet charge of zero. Native spending limits
-  count the debit and exclude the server's network fee.
+  request. The receipt states the network fee in SOL and a wallet charge of zero. Native spending
+  counters come from the server's policy ledger, where server-paid fees are excluded.
+  A receipt omits counters if the server reports a wallet fee in the policy asset.
 - Fund Devnet keys through the faucet web form or a funded Devnet account. The Devnet harness uses its
   funding pool. A recipient opens the required token account before payment and pays its deposit.
   The rail refuses a missing account before signing. A direct Native transfer names the recipient's token
