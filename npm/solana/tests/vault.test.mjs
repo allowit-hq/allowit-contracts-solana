@@ -223,8 +223,8 @@ test('a step on an existing vault is signed only for the vault that the network 
   // The stored version is one below the version of the step that is asked, and a resume finds the vault paused.
   const versions = {pause: 1, resume: 2, close: 3, update_params: 4};
   let asked = 'fund';
-  const createBytes = unbase64(step('create_wallet').message);
-  const rulesAndParams = instructionsOf(readMessage(createBytes))[0].data.subarray(162);
+  const stored = {...standardUpdate.policy, params: [{type: 'amount', value: 7_000_000n}, standardUpdate.policy.params[1]]};
+  const rulesAndParams = instructionsOf(standardUpdateMessage(stored))[0].data.subarray(133);
   const state = ({abi = 3, kind = 2, owner = v.owner, agent = v.agent, server = v.server, mint = v.mint, program = vault.program,
     version = versions[asked] ?? 1, paused = asked === 'resume', source = vault.sourceHash, length = 312 + rulesAndParams.length} = {}) => {
     const data = new Uint8Array(length);
@@ -238,7 +238,7 @@ test('a step on an existing vault is signed only for the vault that the network 
   const refusal = (action, make) => {
     asked = action;
     return vaultStepRefusal(v.network, facts(action), installation, typeof make === 'function' && make.length === 0 ? make() : make,
-      undefined, {currentRules: reviewed.rules, currentParams: reviewed.params});
+      undefined, {currentRules: reviewedUpdate.rules, currentParams: {...reviewedUpdate.params, daily_spending_limit: '7000000'}});
   };
   for (const action of ['fund', 'pause', 'resume', 'withdraw', 'close', 'update_params']) assert.equal(await refusal(action, () => state()), null, action);
   // A step for another version than the vault's next one, a pause of a paused vault and a resume of an active one.
