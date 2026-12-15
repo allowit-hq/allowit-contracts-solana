@@ -775,7 +775,7 @@ impl Client<'_> {
                 .map(|offer| {
                     if context.settled_by == SettledBy::Seller {
                         let (fee_payer, memo, settle_within) =
-                            crate::x402::facilitated(offer, request_id)?;
+                            crate::x402::facilitated_at(offer, request_id, (self.clock)()?)?;
                         if request.facilitator().is_none_or(|named| {
                             named.fee_payer != fee_payer.to_string()
                                 || named.memo != memo

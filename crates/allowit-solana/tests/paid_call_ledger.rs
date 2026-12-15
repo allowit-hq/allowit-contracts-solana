@@ -135,13 +135,14 @@ console.log('Reference facilitator rejected the legacy ATA guard as an unknown i
     print!("{}", String::from_utf8_lossy(&result.stdout));
 }
 
-/// The facilitator of `challenge` for the request `id`, as the rail's execution names it.
+/// The facilitator of `challenge` for the request `id`, as the rail's execution names it at
+/// the fixture's time.
 fn facilitator_of(challenge: &Challenge, id: &str) -> Facilitator {
-    let read = x402::remembered(&challenge.context())
+    let read = x402::remembered_at(&challenge.context(), NOW)
         .unwrap()
         .expect("the hook keeps what it read");
     assert_eq!(read, *challenge);
-    let (fee_payer, memo, settle_within) = x402::facilitated(&read, id).unwrap();
+    let (fee_payer, memo, settle_within) = x402::facilitated_at(&read, id, NOW).unwrap();
     Facilitator {
         fee_payer: fee_payer.to_string(),
         memo,
@@ -2050,6 +2051,151 @@ fn observe_amid_newer_credits(index_available: bool) {
         rpc.observe_transaction(&signed).unwrap().unwrap().bytes(),
         expected.bytes()
     );
+}
+
+#[test]
+fn empty_block_account_keys_cannot_prove_lapse() {
+    let w = world();
+    let server = w.server();
+    let request = "call-1706";
+    let (seller, challenge, outcome, signed) =
+        authorize(&w, &server, "quickfx.1.1800000000.8eaa17", request, false);
+    w.f.chain.0.lock().unwrap().height = 1_020;
+    let carrier = seller.settles(
+        &w.f.chain,
+        &w.facilitator,
+        &x402::proof(&challenge, &outcome.document).unwrap(),
+    );
+    let transaction = history_transaction(&w.f.chain.0.lock().unwrap().finalized[&carrier]);
+    let prepared = server.prepared.borrow()[request].clone();
+    let hash = prepared_blockhash(&prepared);
+    let signature = bs58::encode(carrier).into_string();
+    // The block at 1,020 lists the carrier with no account keys: a reply that shows nothing
+    // of what the transaction named. The address index lists it.
+    let rpc = history_rpc(move |method, params| match method {
+        "isBlockhashValid" => Ok(json!({"context":{"slot":1151},"value":false})),
+        "getEpochInfo" => Ok(json!({"absoluteSlot":1151,"blockHeight":1151})),
+        "getSignaturesForAddress" => Ok(json!([{"slot":1020,"signature":signature}])),
+        "getTransaction" if params[0] == signature => Ok(transaction.clone()),
+        "getBlockTime" => Ok(json!(NOW + 80)),
+        "getBlock" => {
+            let height = params[0].as_u64().unwrap();
+            let rows = if height == 1_020 {
+                json!([{"transaction":{"accountKeys":[],"signatures":[signature]}}])
+            } else {
+                json!([])
+            };
+            Ok(history_block(height, &hash, rows))
+        }
+        "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
+        _ => panic!("unexpected RPC request {method}"),
+    });
+    assert!(!rpc.lapsed(&prepared).unwrap());
+    assert_eq!(rpc.status(&signed).unwrap(), Status::Confirmed);
+    let expected = rpc.observe_carrier(&signed, &carrier).unwrap().unwrap();
+    assert_eq!(
+        rpc.observe(&signed).unwrap().unwrap().bytes(),
+        expected.bytes()
+    );
+    // The reservation stays held: the client's status read gives the carrier, not the lapse.
+    server.claims_lapse.set(true);
+    let mut client = w.client(&server, false);
+    client.chain = Some(&rpc);
+    let read = client.status(request, Duration::ZERO).unwrap();
+    assert_ne!(read.status, Status::Failed);
+    assert_ne!(read.document["lapsed"], true);
+}
+
+#[test]
+fn busy_validity_window_returns_carrier_before_status_timeout() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let w = world();
+    let server = w.server();
+    let request = "call-1707";
+    let (seller, challenge, outcome, signed) =
+        authorize(&w, &server, "quickfx.1.1800000000.8eaa18", request, false);
+    w.f.chain.0.lock().unwrap().height = 1_020;
+    let carrier = seller.settles(
+        &w.f.chain,
+        &w.facilitator,
+        &x402::proof(&challenge, &outcome.document).unwrap(),
+    );
+    let transaction = history_transaction(&w.f.chain.0.lock().unwrap().finalized[&carrier]);
+    let prepared = server.prepared.borrow()[request].clone();
+    let hash = prepared_blockhash(&prepared);
+    let account = w.f.wallet.token_account().to_string();
+    let doc = serde_json::to_value(&prepared).unwrap();
+    let message = STANDARD.decode(doc["message"].as_str().unwrap()).unwrap();
+    let carrier_keys: Vec<String> = wincode::deserialize::<Message>(&message)
+        .unwrap()
+        .account_keys
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let signature = bs58::encode(carrier).into_string();
+    // 4,001 newer credits of the wallet fill the window after the carrier at 1,020. At 50 ms a
+    // lookup, a status read that looked them up first would pass the client's 180-second
+    // backend deadline before it reached the carrier.
+    let credits: Vec<_> = (0..4001u64)
+        .map(|n| {
+            let mut bytes = [5; 64];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            (1150 - n * 130 / 4001, bs58::encode(bytes).into_string())
+        })
+        .collect();
+    let credit = json!({"slot":1150,"version":1,
+        "transaction":[STANDARD.encode([0x81, 0]),"base64"],
+        "meta":{"err":null,"fee":5000,"preTokenBalances":[],"postTokenBalances":[]}
+    });
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let counted = lookups.clone();
+    let rpc = history_rpc(move |method, params| match method {
+        "isBlockhashValid" => Ok(json!({"context":{"slot":1151},"value":false})),
+        "getEpochInfo" => Ok(json!({"absoluteSlot":1151,"blockHeight":1151})),
+        "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
+        "getBlockTime" => Ok(json!(NOW + 80)),
+        "getSignaturesForAddress" => Err(Error::uncertain("address index unavailable")),
+        "getTransaction" => {
+            counted.fetch_add(1, Ordering::SeqCst);
+            if params[0] == signature {
+                Ok(transaction.clone())
+            } else {
+                Ok(credit.clone())
+            }
+        }
+        "getBlock" => {
+            let height = params[0].as_u64().unwrap();
+            let mut rows: Vec<_> = credits
+                .iter()
+                .filter(|(slot, _)| *slot == height)
+                .map(|(_, credit)| {
+                    json!({"transaction":{
+                        "accountKeys":[{"pubkey":account}], "signatures":[credit]
+                    }})
+                })
+                .collect();
+            if height == 1_020 {
+                rows.push(json!({"transaction":{
+                    "accountKeys": carrier_keys
+                        .iter()
+                        .map(|key| json!({"pubkey": key}))
+                        .collect::<Vec<_>>(),
+                    "signatures": [signature],
+                }}));
+            }
+            Ok(history_block(height, &hash, json!(rows)))
+        }
+        _ => panic!("unexpected RPC request {method}"),
+    });
+    assert_eq!(rpc.status(&signed).unwrap(), Status::Confirmed);
+    assert_eq!(lookups.load(Ordering::SeqCst), 1);
+    let expected = rpc.observe_carrier(&signed, &carrier).unwrap().unwrap();
+    lookups.store(0, Ordering::SeqCst);
+    assert_eq!(
+        rpc.observe(&signed).unwrap().unwrap().bytes(),
+        expected.bytes()
+    );
+    assert_eq!(lookups.load(Ordering::SeqCst), 1);
 }
 
 #[test]
