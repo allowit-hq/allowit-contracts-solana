@@ -7,7 +7,7 @@ import {base64, hex, sha256, utf8} from '../dist/bytes.js';
 import {customStepMessage} from '../dist/custom.js';
 import {approving} from '../dist/approvals.js';
 import {address, compile, instructionsOf, messageBytes, readWire} from '../dist/message.js';
-import {SYSTEM_PROGRAM, approvalMessage, approvalStep, canonical, messageHash, ownerStepsMessage, prepareSetup, setupMessage, walletAddressOf, walletOf} from '../dist/native-wallet.js';
+import {SYSTEM_PROGRAM, approvalMessage, approvalStep, canonical, messageHash, ownerStepsMessage, plainJson, prepareSetup, setupMessage, walletAddressOf, walletOf} from '../dist/native-wallet.js';
 import {OwnerStepRefused, approvalCheck, asked, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage} from '../dist/owner-intent.js';
 import {translate} from '../dist/policy-translator.js';
 import {RULES_PROGRAMS, associatedTokenAccount, programAddress, vaultStepMessage} from '../dist/vault.js';
@@ -503,6 +503,25 @@ test('the setup of a Native wallet is the setup of the owner\'s request', async 
   assert.match(foreign.message, /holds an account that is not this wallet's token account/);
 });
 
+test('standard_creation_rejects_empty_rules', async () => {
+  // A source whose `execute` keeps no check on the network translates to a Standard wallet without rules. The vault
+  // program stores it and takes the deposit, and no payment ever leaves it: none is installed or served without rules.
+  const entry = honest('standard create_wallet'), tx = stepMessage(entry.step);
+  const {vault} = readStep(network, tx, entry.intent);
+  const tag = new TextDecoder().decode(instructionsOf(tx.parsed).at(-1).data);
+  const source = entry.intent.reviewed.source.replace('    allowit::payment_limit(ctx, &ctx.params["payment_limit"].ok())?;\n', '');
+  assert.notEqual(source, entry.intent.reviewed.source);
+  assert.deepEqual((await translate(source, ledger([]))).standard, {rules: []});
+  assert.equal(vault.step.deposit, 25_000_000n);
+  const policy = {...vault.step.policy, sourceHash: hex(sha256(utf8(source))), rules: [], params: []};
+  const bytes = messageBytes(vaultStepMessage(vault, {...vault.step, policy}, tag, tx.parsed.blockhash));
+  const step = {...entry.step, payload: base64(bytes), hash: messageHash(bytes)};
+  const intent = {...entry.intent, reviewed: {...entry.intent.reviewed, source, params: {}}};
+  const error = await refusal(() => ownerStepCheck(network, step, {intent}, ledger(entry.reads), now));
+  assert.equal(error.code, 'owner_step_differs', error.message);
+  assert.match(error.message, /keeps no check on the network: a Standard wallet enforces at least one/);
+});
+
 test('native_approval_requires_policy_instance', () => {
   const source = 'pub fn execute() {}', params = {};
   const fields = {...JSON.parse(v.consent.message.split('\n')[1]), source, sourceHash: hex(sha256(utf8(source))),
@@ -532,6 +551,45 @@ test('native_approval_holds_installed_policy_instance', () => {
   assert.equal(readApproval(network, step({...fields, policyInstance: installation}), installed).wallet, v.tokenAccount);
   assert.throws(() => readApproval(network, step(fields), installed), /must name the policy instance/);
   assert.throws(() => readApproval(network, step({...fields, policyInstance: 'invalid'}), {...intent, installation: 'invalid'}), /must name the policy instance/);
+});
+
+test('native_approval_update_requires_installed_instance', () => {
+  // A change of values is of the policy that the wallet has installed. An intent that states no installation would let
+  // an approval that names the instance of the wallet's address stand for an installation of another instance.
+  const {fields, intent, step} = nativeApproval();
+  const installation = '11'.repeat(32), update = {...intent, action: 'update_params'};
+  assert.equal(ownerIntentOf(update).installation, undefined);
+  assert.throws(() => readApproval(network, step(fields), update), error => error instanceof OwnerStepRefused && error.code === 'owner_step_differs'
+    && /names no installed policy instance of the wallet/.test(error.message));
+  assert.throws(() => readApproval(network, step(fields), {...update, installation: 'invalid'}), /names no installed policy instance of the wallet/);
+  // With the installed instance, the approval of that instance holds, and the one of the wallet's address does not.
+  assert.equal(readApproval(network, step({...fields, policyInstance: installation}), {...update, installation}).wallet, v.tokenAccount);
+  assert.throws(() => readApproval(network, step(fields), {...update, installation}), /must name the policy instance/);
+  // A new setup still takes the instance of the wallet's address.
+  assert.equal(readApproval(network, step(fields), intent).wallet, v.tokenAccount);
+});
+
+test('native_approval_accepts_rust_order_for_numeric_param_keys', () => {
+  // The rail writes the keys of the values in the order of their code units: "10" before "2". `JSON.stringify` writes
+  // keys that are whole numbers by their value, "2" before "10", so the rail's text is not what it writes again.
+  const {fields, intent, step} = nativeApproval();
+  const params = {10: {Int: '10'}, 2: {Int: '2'}}, text = '{"10":{"Int":"10"},"2":{"Int":"2"}}';
+  assert.equal(canonical(params), text);
+  assert.notEqual(JSON.stringify(params), text);
+  const body = paramsText => `Allowit: I approve this policy source for my wallet.\n${JSON.stringify({...fields, params: '@params', paramsHash: hex(sha256(utf8(text)))}).replace('"@params"', paramsText)}`;
+  const reviewed = {...intent, reviewed: {...intent.reviewed, params}};
+  const read = readApproval(network, approvalStep(body(text)), reviewed);
+  assert.equal(read.wallet, v.tokenAccount);
+  assert.equal(read.message, body(text));
+  assert.deepEqual(read.approval.params, params);
+  // The same values in the other order are the same approval; other values are not, and neither is a text with a
+  // key twice, a space or a number that is not written plainly.
+  assert.equal(readApproval(network, approvalStep(body('{"2":{"Int":"2"},"10":{"Int":"10"}}')), reviewed).wallet, v.tokenAccount);
+  assert.throws(() => readApproval(network, approvalStep(body('{"10":{"Int":"10"},"2":{"Int":"3"}}')), reviewed), /no policy approval of this network/);
+  for (const other of ['{"10":{"Int":"10"},"2":{"Int":"2"},"10":{"Int":"10"}}', '{"10":{"Int":"10"}, "2":{"Int":"2"}}', '{"10":{"Int":"10"},"2":{"Int":"2"},"\\u0031":1}', '{"10":{"Int":"10"},"2":{"Int":"2"},"n":1.0}'])
+    assert.throws(() => readApproval(network, approvalStep(body(other)), {...reviewed, reviewed: {...reviewed.reviewed, params: JSON.parse(other)}}), /no policy approval of this network/, other);
+  for (const [plain, texts] of [[true, ['{}', '[]', '{"b":1,"a":[true,false,null,-1.5,"x\\n"]}', '"a"', '0']], [false, ['', '{"a":1,"a":1}', '{"a":1 }', '[1,]', '{"a":01}', '{"a":"\\u0061"}', '{"a":1}x', '[1e2]', '['.repeat(200) + ']'.repeat(200)]]])
+    for (const one of texts) assert.equal(plainJson(one), plain, one);
 });
 
 test('native_approval_requires_module_digest', () => {

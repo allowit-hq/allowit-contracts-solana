@@ -332,13 +332,21 @@ export interface PolicyApproval {
  */
 export declare function policyApproval(message: unknown, network: string): PolicyApproval | null;
 /**
+ * Whether `text` is the plain form of a JSON value: no space, every string and number written as `JSON.stringify`
+ * writes it, and no key twice in an object. The keys of an object stand in any order: the rail writes them in the
+ * order of their code units, `"10"` before `"2"`, and `JSON.stringify` writes keys that are whole numbers first and
+ * by their value, so writing a parsed value again does not give the rail's own text back.
+ */
+export declare function plainJson(text: string): boolean;
+/**
  * Whether a policy approval of `wallet` is exactly what the owner reviewed. Every field that the wallet signs is
  * checked. The policy and its revision come from the service. The source, rules, values and tier must be the reviewed
  * ones, and a Native wallet has no tier. The network, wallet and route must be the wallet's own, the token must be the
  * token of the reviewed policy, and the fee ceiling is within the rail's bounds. The agent and the server must be the ones of
  * `installation`, the installation of `wallet` that the host states: the wallet address binds the agent and leaves
  * the server out, so an approval's own agent and server prove nothing. Without the installation, no approval holds.
- * An installed policy can name its own instance. For a new setup the instance defaults to the wallet-derived one.
+ * An installed policy can name its own instance. For a new setup the instance defaults to the wallet-derived one;
+ * a change of the values of an installed policy states its instance (`readApproval` refuses one that states none).
  * The rail checks the module digest against the installation when it validates the signed approval.
  * Any other field, or any other value, is refused.
  */

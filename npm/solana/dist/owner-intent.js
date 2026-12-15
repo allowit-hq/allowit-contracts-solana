@@ -381,6 +381,10 @@ async function compare(id, step, tx, intent, send, now) {
                 if ('error' in read)
                     throw differs(`The policy that you reviewed makes no Standard wallet on this network: ${read.error}.`);
                 rules = read.rules;
+                // The vault program stores a Standard wallet without rules, and the rail installs and serves none: the
+                // deposit of its creation would lie in a wallet that no payment leaves.
+                if (rules.length === 0)
+                    throw differs('The policy that you reviewed keeps no check on the network: a Standard wallet enforces at least one, and none is installed or served without.');
             }
             const values = intent.reviewed.params;
             expected.rules = rules;
@@ -629,6 +633,10 @@ export function readApproval(network, step, value, owner) {
         throw differs('This page names no agent key of the policy, so the wallet of the approval cannot be told from another wallet.');
     if (intent.wallet !== undefined && intent.wallet !== wallet)
         throw differs(`This page names the wallet ${intent.wallet}, which is not the wallet of your account and this policy (${wallet}).`);
+    // A change of values is of the policy that the wallet has installed: the page states its instance. Only a new setup
+    // takes the instance of the wallet's address.
+    if (intent.action === 'update_params' && (intent.installation === undefined || !HASH.test(intent.installation)))
+        throw differs('This page names no installed policy instance of the wallet, so an approval of a change of its values cannot be held to the policy that the wallet has installed.');
     const message = approvalMessage(step);
     // A fee of more lamports than JSON numbers hold exactly is read as the fee that it is: above the ceiling, or no fee.
     const large = message === null ? null : largeFee(message);

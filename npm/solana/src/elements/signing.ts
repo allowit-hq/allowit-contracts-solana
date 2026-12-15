@@ -4,6 +4,7 @@ import {address, canSign, readWire} from '../message.js';
 import {canonicalNetwork} from '../networks.js';
 import {APPROVE_POLICY} from '../native-wallet.js';
 import {approving, withApprovalPrompt} from '../approvals.js';
+import {isRulesProgram} from '../custom.js';
 import {OwnerStepRefused, approvalCheck, approvesDelegate, describe, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage, type ApprovalReading} from '../owner-intent.js';
 import {reviewAnswer} from '../review-answer.js';
 import {blockhashValid} from '../rpc.js';
@@ -205,10 +206,16 @@ export function ownerSignElement() {
         if (policy) rows.push(h('dt', {}, 'Policy source hash'), h('dd', {class: 'mono'}, policy));
         if (reading.kind === 'custom' && intent?.codeHash) rows.push(h('dt', {}, 'Check program code hash'), h('dd', {class: 'mono'}, intent.codeHash));
         const deposits = reading.kind === 'setup' ? reading.setup.deposits : null;
+        // The close of a Custom wallet closes the account of its values only in the shared rules program. A wallet
+        // with a check program of its own leaves that account, and its deposit, with the program.
+        const ownProgram = reading.kind === 'custom' ? !isRulesProgram(reading.custom.checkProgram)
+          : reading.kind === 'vault' && reading.vault.step.kind === 'close' && intent?.walletKind === 'custom' && !reading.vault.step.check;
         rows.push(h('dt', {}, 'You pay'), h('dd', {}, deposits !== null && deposits > 0n
           ? `${sol(deposits)} that the network locks in the accounts that this step opens, and the network fee of ${sol(5_000n)}. Closing the wallet returns the deposit of its token account.`
           : reading.kind === 'custom' || (reading.kind === 'vault' && (reading.vault.step.kind === 'create_wallet' || reading.vault.step.kind === 'update_params' || reading.vault.step.kind === 'close'))
-            ? `The network fee of ${sol(5_000n)}, and the deposits of the accounts that this step opens or enlarges. Closing the wallet returns the deposits of its accounts.`
+            ? `The network fee of ${sol(5_000n)}, and the deposits of the accounts that this step opens or enlarges. ${ownProgram
+              ? 'Closing the wallet returns the deposits of the wallet\'s token account and state only. The deposit of the account that holds your values stays with the wallet\'s own check program, and so does the deposit of that program: the close returns neither.'
+              : 'Closing the wallet returns the deposits of its accounts.'}`
             : `The network fee of ${sol(5_000n)}.`));
         rows.push(h('dt', {}, 'Checked before you sign'), h('dd', {}, 'This step is compared with your request and with the wallet as the network holds it. A step that differs is not signed.'));
       }

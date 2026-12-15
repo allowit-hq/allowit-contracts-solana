@@ -656,16 +656,63 @@ export function policyApproval(message: unknown, network: string): PolicyApprova
   const at = message.indexOf('\n');
   if (at < 0 || message.slice(0, at) !== APPROVAL_TITLE) return null;
   const text = message.slice(at + 1);
+  // The text is its own content written once: the server's key order is kept, and nothing else is.
+  if (!plainJson(text)) return null;
   let value: unknown;
   try {value = JSON.parse(text);} catch {return null;}
-  // The text is its own content written once: the server's key order is kept, and nothing else is.
-  if (!object(value) || JSON.stringify(value) !== text) return null;
+  if (!object(value)) return null;
   const {policyId, revision, wallet, source, sourceHash, paramsHash, params} = value;
   if (value.route !== 'native' || value.network !== id || typeof policyId !== 'string' || !policyId || policyId.length > 128
     || !Number.isSafeInteger(revision) || (revision as number) <= 0 || typeof wallet !== 'string' || !address(wallet)
     || typeof source !== 'string' || typeof sourceHash !== 'string' || hex(sha256(utf8(source))) !== sourceHash
     || typeof paramsHash !== 'string' || !object(params) || hex(sha256(utf8(canonical(params)))) !== paramsHash) return null;
   return {policyId, revision: revision as number, network: id, wallet, source, sourceHash, paramsHash, params, fields: value};
+}
+
+/**
+ * Whether `text` is the plain form of a JSON value: no space, every string and number written as `JSON.stringify`
+ * writes it, and no key twice in an object. The keys of an object stand in any order: the rail writes them in the
+ * order of their code units, `"10"` before `"2"`, and `JSON.stringify` writes keys that are whole numbers first and
+ * by their value, so writing a parsed value again does not give the rail's own text back.
+ */
+export function plainJson(text: string): boolean {
+  const string = /"(?:[^"\\]|\\.)*"/y, number = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y, word = /true|false|null/y;
+  let at = 0;
+  /** The token of `pattern` at the place of the read, if it is the plain form of its own value. */
+  const token = (pattern: RegExp): string | null => {
+    pattern.lastIndex = at;
+    const found = pattern.exec(text)?.[0];
+    if (found === undefined) return null;
+    try {
+      if (JSON.stringify(JSON.parse(found)) !== found) return null;
+    } catch {
+      return null;
+    }
+    at += found.length;
+    return found;
+  };
+  const take = (char: string): boolean => text[at] === char && (at++, true);
+  // The rail's reader takes at most 128 levels, and no approval comes near it.
+  const value = (depth: number): boolean => {
+    if (depth > 128) return false;
+    if (take('[')) {
+      if (take(']')) return true;
+      do if (!value(depth + 1)) return false; while (take(','));
+      return take(']');
+    }
+    if (take('{')) {
+      if (take('}')) return true;
+      const keys = new Set<string>();
+      do {
+        const key = token(string);
+        if (key === null || keys.has(key) || !take(':') || !value(depth + 1)) return false;
+        keys.add(key);
+      } while (take(','));
+      return take('}');
+    }
+    return token(string) !== null || token(number) !== null || token(word) !== null;
+  };
+  return value(0) && at === text.length;
 }
 
 const HASH32 = /^[0-9a-f]{64}$/;
@@ -676,7 +723,8 @@ const HASH32 = /^[0-9a-f]{64}$/;
  * token of the reviewed policy, and the fee ceiling is within the rail's bounds. The agent and the server must be the ones of
  * `installation`, the installation of `wallet` that the host states: the wallet address binds the agent and leaves
  * the server out, so an approval's own agent and server prove nothing. Without the installation, no approval holds.
- * An installed policy can name its own instance. For a new setup the instance defaults to the wallet-derived one.
+ * An installed policy can name its own instance. For a new setup the instance defaults to the wallet-derived one;
+ * a change of the values of an installed policy states its instance (`readApproval` refuses one that states none).
  * The rail checks the module digest against the installation when it validates the signed approval.
  * Any other field, or any other value, is refused.
  */

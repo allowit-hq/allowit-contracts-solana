@@ -80,7 +80,9 @@ as `ownerSignComparesIntent`: a host offers the owner steps of a rail only when 
 - The labels of a change of values: the transaction that stages a part of a Custom wallet's values is
   `stage_params`, and the one that completes the change is `update_params`.
 - What a Standard wallet enforces is derived from the reviewed source in the page: the canonical checks that the
-  source keeps on chain, in source order, each with its reviewed value. A Simple wallet stores no rules. The rules
+  source keeps on chain, in source order, each with its reviewed value. A source that keeps no check on chain makes
+  no Standard wallet: its creation is refused, since no wallet without rules is installed or served. A Simple wallet
+  stores no rules. The rules
   plan of a Custom wallet is derived the same way, and the values that a step writes are the reviewed params in the
   rail's stored form, after the plan. A source with a plan runs in the shared rules program of the network and no
   other source does. See "The policy translator".
@@ -133,8 +135,11 @@ An approval of a Native policy (`approve_policy`) signs a message. With `data.in
 (`readApproval`): the intent is the creation of a Native wallet or a change of its values, the approval is for the
 wallet of the owner, the token and the agent of the intent. `approvalHolds` compares the source, values, token,
 agent, rules when reviewed, and policy instance. It uses `intent.installation` if supplied and derives the instance
-from the wallet and network for a new setup. A Native approval has no tier and includes a 32-byte module digest
-encoded as lowercase hex. Right before the wallet signs, the wallet must name the delegate of the approval's agent
+from the wallet and network for a new setup only: an approval of a change of values (`update_params`) is refused
+when the intent states no installation. The message is the rail's own text: its JSON has no space, no key twice and
+every string and number in its plain form, and its keys stand in the rail's order, which is the order of their code
+units (`"10"` before `"2"`), not the order in which `JSON.stringify` writes them (`plainJson`). A Native approval has
+no tier and includes a 32-byte module digest encoded as lowercase hex. Right before the wallet signs, the wallet must name the delegate of the approval's agent
 and server on the network (`approvalCheck`). The fee ceiling ranges from 5,000 to 20,000 lamports. An approval
 without an intent is not signed: `data.expected` binds
 neither the rules nor the tier nor the fee ceiling of the message.
@@ -353,7 +358,10 @@ instruction only for the shared rules program and only for the vault's creation 
 close of a wallet that pins the shared program without it, whose check state would keep its deposit. The shared program
 closes the check state only of a paused wallet: the close of a wallet that is not paused pauses it first, one version
 before the vault's own close, and the page signs that pause only in such a close and only for a wallet that is not
-paused on the network.
+paused on the network. A wallet with a check program of its own keeps its check state after the close: no close
+of the rail returns the deposit of that account or of the program. The signing element says so under "You pay" on
+every step of such a wallet that pays into them and on its close, and promises the return of the deposits of the
+wallet's token account and state only.
 
 The page holds the owner's values to the bounds of Core and of the check program (`storedValues`): keys of 1 to 32
 ASCII letters, digits or underscores, at most 32 params, texts of at most 256 bytes, at most 64 list items in one value,

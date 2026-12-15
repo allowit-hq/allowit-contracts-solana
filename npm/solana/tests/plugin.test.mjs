@@ -39,6 +39,7 @@ globalThis.fetch = node({getAccountInfo: {context: {slot: 10}, value: null}});
 const {default: plugin} = await import('../dist/plugin.js');
 const {describe, ownerStep, stepMessage} = await import('../dist/elements/signing.js');
 const {formatUnits} = await import('../dist/elements/display.js');
+const {ownerIntentOf, readStep} = await import('../dist/owner-intent.js');
 const network = plugin.test.network, {fixtures} = plugin.test;
 
 /** An element of `kind` with `data`, connected. */
@@ -413,6 +414,33 @@ test('owner-sign signs every honest step of the crate for its intent, and shows 
       assert.equal(signatureOf(entry.step.hash), entry.settled[0].body.params[0][0], entry.name);
     });
   }
+});
+
+test('dedicated_custom_write_discloses_retained_check_state_deposit', async () => {
+  // The close of a Custom wallet returns the deposit of the account of its values only in the shared rules program.
+  // A wallet with a check program of its own leaves that account with the program: the review says so before the
+  // owner pays the deposit.
+  const {checkProgramOf, customStepMessage, isRulesProgram} = await import('../dist/custom.js');
+  const written = honest('custom create_wallet values'), reading = readStep(network, stepMessage(written.step), ownerIntentOf(written.intent));
+  assert.equal(reading.custom.step.kind, 'write_values');
+  const instance = Uint8Array.from(Buffer.from(written.intent.installation, 'hex'));
+  const ids = {program: reading.custom.program, wallet: reading.wallet, owner: reading.custom.owner, mint: reading.custom.mint, checkProgram: checkProgramOf(reading.custom.owner, instance)};
+  assert.equal(isRulesProgram(ids.checkProgram), false);
+  const funding = 1_500_000n;
+  const bytes = messageBytes(customStepMessage(ids, {...reading.custom.step, funding}, `allowit:owner:${'ef'.repeat(32)}`, v.blockhash));
+  const step = {action: 'create_wallet', payload: base64(bytes), hash: messageHash(bytes), expiresAt: fixture.now + 240};
+  await atFixture(written.reads, async () => {
+    const own = ownerSign({step, intent: written.intent}).textContent;
+    assert.match(own, /Pay 0\.0015 SOL of deposit for the account that holds your values\./);
+    assert.match(own, /The deposit of the account that holds your values stays with the wallet's own check program, and so does the deposit of that program: the close returns neither\./);
+    assert.doesNotMatch(own, /Closing the wallet returns the deposits of its accounts\./);
+    // The shared rules program closes the account of the values with the wallet: its deposit returns.
+    const shared = ownerSign(written).textContent;
+    assert.match(shared, /Closing the wallet returns the deposits of its accounts\./);
+    assert.doesNotMatch(shared, /the close returns neither/);
+    for (const name of ['standard create_wallet', 'simple close', 'custom close'])
+      assert.match(ownerSign(honest(name)).textContent, /Closing the wallet returns the deposits of its accounts\./, name);
+  });
 });
 
 test('owner-sign refuses every changed step before the wallet opens', async () => {
@@ -849,7 +877,7 @@ test('owner-sign opens no wallet prompt for a step that expires while the wallet
   const fields = {...JSON.parse(json), source, sourceHash: hex(sha256(utf8(source))), params, paramsHash: hex(sha256(utf8(canonical(params))))};
   const message = `Allowit: I approve this policy source for my wallet.\n${JSON.stringify(fields)}`;
   const entry = honest('native fund USDC'), key = Uint8Array.from({length: 32}, () => 1);
-  const intent = {action: 'update_params', owner: fixture.owner, walletKind: 'native', agent: v.agent, reviewed: {source, params, asset: USDC}};
+  const intent = {action: 'update_params', owner: fixture.owner, walletKind: 'native', agent: v.agent, installation: fields.policyInstance, reviewed: {source, params, asset: USDC}};
   const [fetchBefore, nowBefore] = [globalThis.fetch, Date.now];
   globalThis.fetch = fixtureLedger(entry.reads);
   now = fixture.now * 1000;
