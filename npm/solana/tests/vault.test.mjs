@@ -108,6 +108,29 @@ test('refuses_unchanged_standard_params_update', async () => {
     {...reviewed, params: {payment_limit: '2000000', call_limit: '10'}}), null);
 });
 
+test('refuses_unchanged_standard_update_with_conflicting_installation_projection', async () => {
+  // A version-4 wallet whose only installed params are its on-chain 1 USDC payment_limit and call_limit of 10. The
+  // version-5 update keeps both, while the whole installation after it states a 2 USDC cap: no off-chain param changes.
+  const rules = ['payment_limit', 'call_limit'], params = {payment_limit: '1000000', call_limit: '10'};
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules, params, currentRules: rules, currentParams: params,
+    currentInstalledParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}},
+    installedParams: {payment_limit: {Int: '2000000'}, call_limit: {Int: '10'}},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(standardPolicy(1_000_000n, 10n)))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n), expected.kind, expected);
+  assert.match(await refusal(reviewed), /changes no installed param/);
+  // Both maps stating another value of a stored param than the vault holds, beside an off-chain change, are no review.
+  const off = {payment_limit: {Int: '2000000'}, call_limit: {Int: '10'}};
+  assert.match(await refusal({...reviewed, currentInstalledParams: {...off, report_limit: {Int: '1'}},
+    installedParams: {...off, report_limit: {Int: '2'}}}), /changes no installed param/);
+  // An off-chain param that changes beside the stored ones, as the vault holds them, is a change.
+  const held = {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}};
+  assert.equal(await refusal({...reviewed, currentInstalledParams: {...held, report_limit: {Int: '1'}},
+    installedParams: {...held, report_limit: {Int: '2'}}}), null);
+});
+
 test('refuses_standard_update_from_stale_values', async () => {
   const reviewed = {
     kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit', 'call_limit'],

@@ -172,7 +172,9 @@ against the finalized vault state before signing. The update keeps the rule list
 an update that changes an installed param. An off-chain parameter change can advance the vault version with the same
 on-chain rules and values: such an update is signed only when `data.expected.currentInstalledParams` and
 `data.expected.installedParams`, every installed param before and after (on-chain and off-chain, by name, in one
-form), have the same names and differ in a value.
+form), have the same names and differ in the value of a param that the vault does not store. Each param that the
+vault stores keeps one value in both maps, the stored one for a number (`{Int: "1000000"}`): a map that differs only
+there states a change that the update does not make.
 
 The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
 each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple`,

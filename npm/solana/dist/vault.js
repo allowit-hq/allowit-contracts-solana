@@ -560,18 +560,35 @@ function canonicalJson(value) {
     return `{${entries.join(',')}}`;
 }
 /**
- * Whether the installed params `after` change one of `before`: both are maps of the same names, as Core's update keeps
- * the installation's names, and one value differs.
+ * Whether the installed params `after` change an off-chain param of `before` while the wallet stores `policy` before
+ * and after: both are maps of the same names, as Core's update keeps the installation's names; each stored rule's
+ * param keeps one value in both, the stored one for a number; and a param that no stored rule holds differs. A map
+ * that differs only in a stored rule's param states a change that the update does not make.
  */
-function installedParamsChange(before, after) {
-    const map = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+function installedParamsChange(before, after, policy) {
+    const map = (value) => !!value && typeof value === 'object' && !Array.isArray(value)
+        && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
     if (!map(before) || !map(after))
         return false;
-    const names = Object.keys(before).sort(), next = Object.keys(after).sort();
-    if (names.length !== next.length || names.some((name, i) => name !== next[i]))
+    const was = before, now = after;
+    const names = Object.keys(was).sort(), next = Object.keys(now).sort();
+    if (names.length !== next.length || names.some((name, i) => name !== next[i])
+        || canonicalJson(was) === null || canonicalJson(now) === null)
         return false;
-    const was = canonicalJson(before), now = canonicalJson(after);
-    return was !== null && now !== null && was !== now;
+    const stored = new Set();
+    for (const [i, rule] of policy.rules.entries()) {
+        const name = STANDARD_PARAMS[rule], param = policy.params[i];
+        if (name === undefined || param === undefined || !Object.hasOwn(was, name))
+            return false;
+        stored.add(name);
+        const value = canonicalJson(was[name]);
+        if (value === null || value !== canonicalJson(now[name]))
+            return false;
+        if ((param.type === 'amount' || param.type === 'count' || param.type === 'expiry')
+            && value !== canonicalJson({ Int: param.value.toString() }))
+            return false;
+    }
+    return names.some(name => !stored.has(name) && canonicalJson(was[name]) !== canonicalJson(now[name]));
 }
 /** A new vault needs a different signing key for each role, as the crate requires. */
 export function vaultRolesCanSign(owner, agent, server) {
@@ -709,9 +726,10 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
                 return "A params update must keep the wallet's current rules in the same order.";
             }
             // An installed off-chain parameter can change while the reviewed on-chain values stay the same. Core takes no
-            // update that changes no installed param, so such an update needs the whole installation before and after.
+            // update that changes no installed param, so such an update needs the whole installation before and after, and
+            // the change it states is of a param that the vault does not store.
             if (step.policy.params.every((param, i) => sameValue(param, live.params[i].value))
-                && !installedParamsChange(expected.currentInstalledParams, expected.installedParams)) {
+                && !installedParamsChange(expected.currentInstalledParams, expected.installedParams, live)) {
                 return 'This update changes no installed param.';
             }
         }
