@@ -464,11 +464,8 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                 };
             }
             self.visit_pat(&local.pat);
-            let pattern = match &local.pat {
-                Pat::Type(typed) => &*typed.pat,
-                pattern => pattern,
-            };
-            if let Some(name) = plain_name(pattern) {
+            // A `ref` binding and a pattern of borrows bind the same text, read as the same key.
+            if let Some(name) = immutable_name(&local.pat) {
                 self.bind_local(name, text);
             }
         }
@@ -1457,6 +1454,23 @@ fn plain_name(pattern: &Pat) -> Option<String> {
     }
 }
 
+/// The name that `pattern` binds immutably to the whole value or to what it borrows: a plain
+/// name, a `ref` name, either with a type, in parentheses or under borrow patterns (`&key`). No
+/// `mut` and no subpattern.
+fn immutable_name(mut pattern: &Pat) -> Option<String> {
+    loop {
+        pattern = match pattern {
+            Pat::Type(typed) => &typed.pat,
+            Pat::Paren(inner) => &inner.pat,
+            Pat::Reference(borrow) if borrow.mutability.is_none() => &borrow.pat,
+            Pat::Ident(name) if name.mutability.is_none() && name.subpat.is_none() => {
+                return Some(name.ident.unraw().to_string());
+            }
+            _ => return None,
+        };
+    }
+}
+
 /// Whether `expr` is `Ok(())`.
 fn is_ok_unit(expr: &Expr) -> bool {
     let Expr::Call(call) = expr else {
@@ -1945,6 +1959,24 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                 "    let key = &\"a-cap\";",
                 "    let inner = \"a-cap\";\n    let key = &inner;",
             ),
+        ] {
+            assert!(
+                plan(&variant).unwrap_err().message.contains("\"a-cap\""),
+                "{variant}"
+            );
+        }
+        assert!(matches!(plan(&source.replace("a-cap", "cap")), Ok(Err(_))));
+    }
+
+    #[test]
+    fn refuses_unreadable_key_bound_by_ref() {
+        let source = "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    let ref key = \"a-cap\";\n    let cap: i128 = allowit::param(ctx, key);\n    assert!(ctx.request.amount <= cap);\n    Ok(())\n}\n";
+        assert!(plan(source).unwrap_err().message.contains("\"a-cap\""));
+        for variant in [
+            source.replace("let ref key", "let ref key: &str"),
+            source.replace("let ref key", "let (ref key)"),
+            source.replace("let ref key = \"a-cap\";", "let &key = &\"a-cap\";"),
+            source.replace("let ref key = \"a-cap\";", "let &ref key = &&\"a-cap\";"),
         ] {
             assert!(
                 plan(&variant).unwrap_err().message.contains("\"a-cap\""),
