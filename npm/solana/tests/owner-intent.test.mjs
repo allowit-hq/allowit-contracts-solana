@@ -357,8 +357,15 @@ test('a step is signed only for the wallet as the network holds it', async () =>
   await mismatch(honest('standard fund'), [], /could not be read/, 'network_unavailable');
   await mismatch(honest('native fund USDC'), [], /could not be read/, 'network_unavailable');
   // The values of a Custom wallet are written once by its creation, and changed only by an update.
-  await mismatch(honest('custom create_wallet values'), honest('custom update_params').reads, /has its values already/);
-  await mismatch(honest('custom update_params'), honest('custom create_wallet values').reads, /creation of this wallet is not complete/);
+  // The creation leaves the wallet at version 0 and its first write moves it to version 1: on the network a wallet with
+  // its values is past the version of the first write, and a wallet without them is before the version of an update.
+  const write = honest('custom create_wallet values'), update = honest('custom update_params'), wallet = update.intent.wallet;
+  await mismatch(write, update.reads, /prepared for another state of the wallet/);
+  await mismatch(update, write.reads, /prepared for another state of the wallet/);
+  // At the version of the step, the values themselves refuse it.
+  const versioned = (reads, version) => withAccount(reads, wallet, data => {new DataView(data.buffer, data.byteOffset).setUint32(4, version, true); return data;});
+  await mismatch(write, versioned(update.reads, 0), /has its values already/);
+  await mismatch(update, versioned(write.reads, 1), /creation of this wallet is not complete/);
 });
 
 /** `reads` with the account at `address` changed by `change`, which takes and returns its data; `null` removes it. */

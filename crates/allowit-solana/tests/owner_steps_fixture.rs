@@ -656,15 +656,24 @@ fn fixture(code: &[u8]) -> Value {
                 // the values of the change with the same plan.
                 let length = 43 + blob(8_000_000).len() + 4;
                 // The write of the creation moves the wallet to its next version first, so that a
-                // write that lands after another one fails.
+                // write that lands after another one fails. The creation leaves the wallet at
+                // version 0, so its first write moves it to version 1, the version of the wallet
+                // with its values.
                 let write = |units: i128| {
                     vec![
                         allowit_solana::loader::transfer(&owner_at, &held.check_state(), RENT),
-                        held.holds_version(false, 2),
+                        held.holds_version(false, 1),
                         held.set_check_values(CREATED, &blob(units)),
                     ]
                 };
-                let unwritten = || active().without(&held.check_state());
+                let unwritten = || {
+                    held_by(Bank::default().with(
+                        &wallet,
+                        &held.program.to_string(),
+                        state(false, 0),
+                    ))
+                    .without(&held.check_state())
+                };
                 let written = active;
                 let update = |units: i128| {
                     vec![
@@ -1088,13 +1097,17 @@ fn committed_fixture() -> Value {
     serde_json::from_slice(&std::fs::read(FIXTURE_PATH).unwrap()).unwrap()
 }
 
-fn custom_write(fixture: &Value) -> &Value {
+fn case_of<'a>(fixture: &'a Value, name: &str) -> &'a Value {
     fixture["cases"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|case| case["name"] == "custom create_wallet values")
+        .find(|case| case["name"] == name)
         .unwrap()
+}
+
+fn custom_write(fixture: &Value) -> &Value {
+    case_of(fixture, "custom create_wallet values")
 }
 
 #[test]
@@ -1183,5 +1196,94 @@ fn honest_custom_write_executes_on_fixture_bank() {
     svm.send_transaction(tx).unwrap();
     let written = svm.get_account(&check_state.unwrap()).unwrap();
     assert_eq!(written.owner, rules);
+    assert_eq!(written.data[0], vault::CHECK_STATE_LAYOUT);
+}
+
+#[test]
+fn honest_custom_first_write_follows_fixture_creation() {
+    // The write of the values is signed for the wallet that the creation leaves, and for no
+    // state that a test states: the creation of the fixture runs first, and the write lands on
+    // what it made.
+    let fixture = committed_fixture();
+    let (creation, write) = (
+        case_of(&fixture, "custom create_wallet"),
+        custom_write(&fixture),
+    );
+    let mut svm = LiteSVM::new().with_blockhash_check(false);
+    svm.warp_to_slot(CREATED);
+    let owner: Address = fixture["owner"].as_str().unwrap().parse().unwrap();
+    svm.airdrop(&owner, 1_000_000_000).unwrap();
+    svm.add_program_from_file(vault::DEVNET_PROGRAM, sbf_file("allowit_vault.so"))
+        .expect("build the vault with scripts/build-sbf.sh or set SBF_OUT_DIR");
+    svm.add_program(vault::RULES_DEVNET, &rules_code(write))
+        .expect("the program-data account must hold runnable rules code");
+    // The token of the wallet, and the owner's token account with the 25 USDC of the creation.
+    let mint: Address = USDC_DEVNET.parse().unwrap();
+    let mut data = vec![0u8; 82];
+    data[0..4].copy_from_slice(&1u32.to_le_bytes());
+    data[4..36].copy_from_slice(owner.as_ref());
+    data[44] = 6;
+    data[45] = 1;
+    let token = |svm: &LiteSVM, data: Vec<u8>| Account {
+        lamports: svm.minimum_balance_for_rent_exemption(data.len()),
+        data,
+        owner: TOKEN_PROGRAM,
+        executable: false,
+        rent_epoch: 0,
+    };
+    let account = token(&svm, data);
+    svm.set_account(mint, account).unwrap();
+    let mut data = vec![0u8; 165];
+    data[0..32].copy_from_slice(mint.as_ref());
+    data[32..64].copy_from_slice(owner.as_ref());
+    data[64..72].copy_from_slice(&25_000_000u64.to_le_bytes());
+    data[108] = 1;
+    let account = token(&svm, data);
+    svm.set_account(vault::associated_token_account(&owner, &mint), account)
+        .unwrap();
+    let send = |svm: &mut LiteSVM, entry: &Value| {
+        let wire = STANDARD.decode(entry["signed"].as_str().unwrap()).unwrap();
+        let tx: Transaction = wincode::deserialize(&wire).unwrap();
+        svm.send_transaction(tx)
+            .unwrap_or_else(|err| panic!("{}: {err:?}", entry["name"]));
+    };
+    send(&mut svm, creation);
+
+    // The wallet that the write's review reads is the wallet that the creation made.
+    let held = Vault {
+        program: vault::DEVNET_PROGRAM,
+        owner,
+        instance: [11; 32],
+        mint,
+        rules: Some(vault::RULES_DEVNET),
+    };
+    let wallet = held.state();
+    let made = svm.get_account(&wallet).unwrap();
+    let state: VaultState = borsh::from_slice(&made.data).unwrap();
+    assert_eq!((state.version, state.created_slot), (0, CREATED));
+    let read = write["reads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|read| read["body"]["params"][0] == wallet.to_string())
+        .expect("the write reads the wallet");
+    let reviewed = STANDARD
+        .decode(
+            read["reply"]["result"]["value"]["data"][0]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        reviewed, made.data,
+        "the write is reviewed for another wallet state than the creation makes"
+    );
+
+    svm.warp_to_slot(SLOT);
+    send(&mut svm, write);
+    let state: VaultState = borsh::from_slice(&svm.get_account(&wallet).unwrap().data).unwrap();
+    assert_eq!((state.version, state.paused), (1, false));
+    let written = svm.get_account(&held.check_state()).unwrap();
+    assert_eq!(written.owner, vault::RULES_DEVNET);
     assert_eq!(written.data[0], vault::CHECK_STATE_LAYOUT);
 }
