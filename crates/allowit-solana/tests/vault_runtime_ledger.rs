@@ -5333,6 +5333,97 @@ fn the_shared_rules_program_runs_the_plans_assertion_on_chain() {
     assert_eq!(f.balance(&f.payee), TOKEN);
 }
 
+/// The owner stages `blob` in parts and commits it to a check state of `size` bytes; whether
+/// the ledger took the commit.
+fn write_staged(f: &VaultFixture, blob: &[u8], size: usize) -> bool {
+    let created = f.state().created_slot;
+    let id = vault::staging_id(blob);
+    let total = blob.len() as u16;
+    let staging = allowit_solana::loader::transfer(
+        &address(&f.owner),
+        &f.vault.check_staging(),
+        f.chain
+            .deposit((vault::CHECK_STAGING_HEAD + blob.len()) as u64)
+            .unwrap(),
+    );
+    for (at, part) in blob.chunks(760).enumerate() {
+        let stage = f
+            .vault
+            .stage_check_values(created, &id, total, (at * 760) as u16, part);
+        let ixs = if at == 0 {
+            vec![staging.clone(), stage]
+        } else {
+            vec![stage]
+        };
+        assert!(try_send(&f.chain, &ixs, &f.owner));
+    }
+    let state = allowit_solana::loader::transfer(
+        &address(&f.owner),
+        &f.vault.check_state(),
+        f.chain.deposit(size as u64).unwrap(),
+    );
+    try_send(
+        &f.chain,
+        &[
+            state,
+            f.vault.commit_check_values(created, f.state().version, &id),
+        ],
+        &f.owner,
+    )
+}
+
+/// A plan may repeat a rule: 32 `operations` steps on one list of 23 custom calls of the System
+/// Program, each of the longest function name, and `transfer`, as much as the check state holds.
+/// A rule answers from the request and its value alone, so the program runs a rule that an
+/// earlier step already passed only once, and the payment stays within its compute budget.
+#[test]
+fn repeated_operations_rules_allow_transfer_within_payment_budget() {
+    let mut source = String::from(
+        "use allowit::prelude::*;
+const OPS: &str = \"ops\";
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+",
+    );
+    for _ in 0..allowit_solana::custom_plan::MAX_STEPS {
+        source.push_str("    allowit::operations(ctx, &ctx.params[OPS].ok())?;\n");
+    }
+    source.push_str("    Ok(())\n}\n");
+    let source: &'static str = Box::leak(source.into_boxed_str());
+    let steps = allowit_solana::custom_plan::plan(source).unwrap().unwrap();
+    assert_eq!(steps.len(), allowit_solana::custom_plan::MAX_STEPS);
+    CHECK.set("allowit_rules.so");
+    VALUES.set(false);
+    SOURCE.set(source);
+    let mut f = custom_fixture(40 * TOKEN);
+    let mut ops: Vec<AllowitValue> = (0..23)
+        .map(|at| {
+            AllowitValue::Str(allowit_core::String::from(
+                format!(
+                    "custom:11111111111111111111111111111111.f{at:02}{}",
+                    "a".repeat(29)
+                )
+                .as_str(),
+            ))
+        })
+        .collect();
+    ops.push(AllowitValue::Str(allowit_core::String::from("transfer")));
+    f.config.params = BTreeMap::from([(
+        "ops".to_string(),
+        allowit_core::policy::PolicyValue(AllowitValue::List(ops.into_iter().collect())),
+    )]);
+    f.config.validate().unwrap();
+    let blob = f.config.check_values().unwrap();
+    let size = vault::check_state_len(source, blob.len()).unwrap();
+    assert!(size > vault::MAX_CHECK_STATE - 100, "{size}");
+    assert!(write_staged(&f, &blob, size));
+    assert_eq!(values_on_the_ledger(&f), Some(blob));
+    let i = f.installed();
+    let (_, signed) = f.signed(&i, 1, TOKEN);
+    assert_eq!(ledger_error(&f, &signed), None);
+    assert_eq!(f.runtime.status(&signed).unwrap(), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), TOKEN);
+}
+
 /// A source of `steps` statements: the rule on the operations, then the rule on the sellers
 /// again and again. Each of its steps reads the longest list that the wallet holds.
 fn repeated_allowlist(steps: usize) -> &'static str {
@@ -5352,8 +5443,8 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
 
 /// The heaviest plan pays within the shared rules program's heap, which the program never frees:
 /// 32 steps, 31 of them the rule on a list of sellers as long as the check state holds, the
-/// payee last; the program reads the list where it is, as a compiled source of these calls takes
-/// no copy of it either (`crates/policy/tests/heap.rs`). One step more is no plan: the rail
+/// payee last; the program reads the list where it is and runs the repeated rule once, as a
+/// compiled source of these calls takes no copy of it either (`crates/policy/tests/heap.rs`). One step more is no plan: the rail
 /// makes none, and the program refuses its bytes at the write, so no payment ever meets it.
 #[test]
 fn the_heaviest_rules_plan_pays_and_one_step_more_is_refused_at_the_write() {
@@ -5413,42 +5504,7 @@ fn the_heaviest_rules_plan_pays_and_one_step_more_is_refused_at_the_write() {
     );
 
     // The owner stages the values in parts and commits them: a write is the commit's.
-    let created = f.state().created_slot;
-    let write = |blob: &[u8]| {
-        let id = vault::staging_id(blob);
-        let total = blob.len() as u16;
-        let staging = allowit_solana::loader::transfer(
-            &address(&f.owner),
-            &f.vault.check_staging(),
-            f.chain
-                .deposit((vault::CHECK_STAGING_HEAD + blob.len()) as u64)
-                .unwrap(),
-        );
-        for (at, part) in blob.chunks(760).enumerate() {
-            let stage = f
-                .vault
-                .stage_check_values(created, &id, total, (at * 760) as u16, part);
-            let ixs = if at == 0 {
-                vec![staging.clone(), stage]
-            } else {
-                vec![stage]
-            };
-            assert!(try_send(&f.chain, &ixs, &f.owner));
-        }
-        let state = allowit_solana::loader::transfer(
-            &address(&f.owner),
-            &f.vault.check_state(),
-            f.chain.deposit(size as u64).unwrap(),
-        );
-        try_send(
-            &f.chain,
-            &[
-                state,
-                f.vault.commit_check_values(created, f.state().version, &id),
-            ],
-            &f.owner,
-        )
-    };
+    let write = |blob: &[u8]| write_staged(&f, blob, size);
     // One step more, with one seller less so that the check state holds it: the program takes
     // no plan of 33 steps.
     let mut plan = allowit_solana::custom_plan::encode(&steps).unwrap();

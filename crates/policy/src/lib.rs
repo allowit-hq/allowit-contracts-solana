@@ -1120,9 +1120,17 @@ pub mod solana {
         /// A failed read and a false assertion stop the program, as the compiled source stops:
         /// `ok` of the binding stops on a read of another type or range, and `assert!` panics.
         pub fn run(ctx: &AllowitContext, steps: &[Step]) -> Result {
-            for step in steps {
+            for (at, step) in steps.iter().enumerate() {
                 match step {
                     Step::Rule { rule, key } => {
+                        // A rule answers from the request and its value alone, and no step
+                        // changes either: a rule that an earlier step of the same rule and key
+                        // passed passes again. It runs once, so that a plan that repeats a rule
+                        // on a long list stays within the payment's compute budget.
+                        let passed = |earlier: &Step| matches!(earlier, Step::Rule { rule: r, key: k } if r == rule && k == key);
+                        if steps[..at].iter().any(passed) {
+                            continue;
+                        }
                         let value = &ctx.params[key.as_str()];
                         match rule {
                             0 => payment_limit(ctx, value).map(drop)?,

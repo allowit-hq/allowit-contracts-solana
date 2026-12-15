@@ -107,7 +107,7 @@ export interface RulesCode {program: string; codeHash: string; vaults: readonly 
  */
 export const RULES_CODES: Readonly<Record<string, readonly RulesCode[]>> = Object.freeze({
   [DEVNET]: Object.freeze([
-    Object.freeze({program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: '66d98cbbac287377d7891004ce2cb4143adf94f63ef64796db4e8bd8fb51d544',
+    Object.freeze({program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: '610db86c01bdbdb99cf2a1fa85f7f0396bb734fe828dd3c18ad844db93171ae6',
       vaults: Object.freeze(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC', '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: true}),
     Object.freeze({program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: '4d2301e91688f2616ed19cdc9469af7503854650a6d85e8a95c6ec59916e20b4',
       vaults: Object.freeze(['4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: false}),

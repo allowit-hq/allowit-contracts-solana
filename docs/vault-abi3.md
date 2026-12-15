@@ -266,8 +266,8 @@ another vault program: such a vault would be created and never get its values. L
 each vault program: the write of the plan and the values, payments, refusals by the plan, and the close.
 
 Deployment state: the code of this revision is not deployed yet. `scripts/build-sbf.sh` gives
-`target/deploy/allowit_rules.so` of 136,328 bytes, SHA-256
-`66d98cbbac287377d7891004ce2cb4143adf94f63ef64796db4e8bd8fb51d544`, which is `vault::RULES_DEVNET_SHA256` and the
+`target/deploy/allowit_rules.so` of 136,600 bytes, SHA-256
+`610db86c01bdbdb99cf2a1fa85f7f0396bb734fe828dd3c18ad844db93171ae6`, which is `vault::RULES_DEVNET_SHA256` and the
 line of the `Vault program` workflow. `vault::RULES_DEVNET` and `RULES_PROGRAMS` of the browser package still name
 `35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx`, the immutable build of an earlier revision (SHA-256
 `4d2301e9…20b4`), as a placeholder: that program takes a state of the earlier vault program only and holds no write
@@ -323,7 +323,11 @@ writes it again, and the program closes the check state only of a paused wallet.
 resume moves its version, so a payment that the agent and the server signed runs under the plan that they signed it
 under, or not at all. A typed read of another type or range and a false assertion stop the program, as `ok` and
 `assert!` of the compiled source stop it: the ledger gives the same error for both forms, and a rule's refusal is error
-3001 in both.
+3001 in both. A rule answers from the request and its value alone, and no step changes either, so the program runs a
+rule that an earlier step of the same rule and key passed only once: the answer is the same, and a plan that repeats
+a rule on a long list (32 `operations` steps on one list of 23 custom calls with 32-character function names and
+`transfer`) pays within the payment's 200,000 compute units. The steps that still run read lists under different
+keys or by different rules, and all of them lie in one check state of at most 2,048 bytes.
 
 The program frees no memory, and its heap is 32 KiB. It decodes the plan and the values once for an instruction and
 checks Core's bounds of a value where the value is (`allowit::values` of `crates/policy`): Core's own `check_value`
@@ -338,8 +342,8 @@ heap: the rules on a list (`destinations`, `tokens`, `operations`) read the list
 and texts in each of the 24 orders to the budget, to Core's 32 params or to a check state of 2,048 bytes, take at most
 11,282 bytes of the heap at the write and 12,678 at a payment (flags first), counted on the host as the program's bump
 allocator counts them; a commit of staged values copies them once more (at most 2 KiB). A ledger test pays through a
-plan of 32 steps, 31 of them the rule on a list of 35 sellers that fills the check state, and the program refuses a
-plan of 33 steps at the write.
+plan of 32 steps, 31 of them the rule on a list of 35 sellers that fills the check state (the program runs that rule
+once), and the program refuses a plan of 33 steps at the write.
 
 The build hook builds nothing for such a source: the wallet code is `allowit-rules-plan-v1\0` and the plan
 (`custom_build::PLAN_CODE`), and its identity is the shared program's code hash. The creation deploys nothing.

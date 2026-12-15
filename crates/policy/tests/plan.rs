@@ -303,16 +303,50 @@ fn the_rules_on_a_list_answer_as_cores_rules() {
                         rule: plan::rule_index(name).unwrap(),
                         key: "v".into(),
                     };
-                    let by_plan = plan::run(&ctx, &[step]);
+                    let by_plan = plan::run(&ctx, std::slice::from_ref(&step));
                     assert_eq!(
                         by_plan,
                         by_core(&ctx, &ctx.params["v"]),
                         "{name} of {value:?} for {operation:?} {token_in:?} {token_out:?}"
                     );
+                    // The program runs a repeated rule once: the plan that repeats it answers
+                    // as the compiled source that calls it twice.
+                    let twice = by_core(&ctx, &ctx.params["v"])
+                        .and_then(|()| by_core(&ctx, &ctx.params["v"]));
+                    assert_eq!(plan::run(&ctx, &[step.clone(), step]), twice);
                     compared += 1;
                 }
             }
         }
     }
     assert_eq!(compared, values.len() * operations.len() * ends.len() * 3);
+}
+
+/// A rule that an earlier step passed passes again, so the program runs it once; the same rule on
+/// another key, and another rule on the same key, still run and still refuse.
+#[test]
+fn a_repeated_rule_runs_once_and_other_rules_still_run() {
+    let text = |text: &str| AllowitValue::Str(text.into());
+    let list = |items: Vec<AllowitValue>| AllowitValue::List(allowit::Vec::from(items));
+    let mut params = AllowitMap::new();
+    params.insert("ops".into(), list(vec![text("transfer")]));
+    params.insert("none".into(), list(vec![text("swap")]));
+    let ctx = context(params, USDC);
+    let rule = |name: &str, key: &str| Step::Rule {
+        rule: plan::rule_index(name).unwrap(),
+        key: key.into(),
+    };
+    let ops = rule("operations", "ops");
+    assert_eq!(plan::run(&ctx, &vec![ops.clone(); plan::MAX_STEPS]), Ok(()));
+    assert_eq!(
+        plan::run(
+            &ctx,
+            &[ops.clone(), ops.clone(), rule("operations", "none")]
+        ),
+        Err(allowit::AllowitError::OperationNotAllowed)
+    );
+    assert_eq!(
+        plan::run(&ctx, &[ops.clone(), rule("destinations", "ops")]),
+        Err(allowit::AllowitError::InvalidParam)
+    );
 }
