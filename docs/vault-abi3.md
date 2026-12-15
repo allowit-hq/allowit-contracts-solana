@@ -294,12 +294,15 @@ typed reads of params (`i128`, `u64`, `u32`), assertions of comparisons joined b
 literals and the request's `amount`, `amount_in`, `min_out` and `spent_units` (each an `i128`). Both sides of a
 comparison have one type, as Rust requires. A literal needs a typed operand on the other side and must fit that
 operand's type. A plan can also express a `match` on the operation, whose
-arm for a transfer is the arm that Rust takes (the vault executes transfers only). `execute` ends with `Ok(())`. Any
+arm for a transfer is the arm that Rust takes (the vault executes transfers only). The other arms add no step, but
+they must still compile: a name that they use for the binding's error or `Address` type must be one that the
+source's `use` of `allowit` brings into scope, or the path `allowit::...` itself. `execute` ends with `Ok(())`. Any
 other statement, a guard, an attribute, an item inside `execute`, a suffixed literal, more than 64 conditions in all or
 a plan over 768 bytes has no plan: the wallet then takes a program of its own. Duplicate constant declarations
 and `let` patterns that name a source or imported constant also have no plan. A read of a param by a text key
 that no values can hold (not 1 to 32 ASCII letters, digits or underscores) makes no wallet at all, including
-when a constant alias or an immutable local binding names the key.
+when a constant alias or an immutable local binding names the key, directly or through borrows (`&"key"`) and
+their dereference.
 
 The translator is part of every wallet that it made a plan for. Before each payment the rail derives the plan with
 the translator for the installation's rules deployment and compares the plan and values with the check state

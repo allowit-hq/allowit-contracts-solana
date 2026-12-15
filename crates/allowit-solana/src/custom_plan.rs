@@ -311,7 +311,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
         items
             .filter_map(|item| {
                 let Item::Const(item) = item else { return None };
-                let value = match unparenthesized(&item.expr) {
+                let value = match unborrowed(&item.expr) {
                     Expr::Lit(lit) if let Lit::Str(text) = &lit.lit => Constant::Text(text.value()),
                     expr => name_of(expr).map_or(Constant::Other, Constant::Alias),
                 };
@@ -457,7 +457,8 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                 if let Some((_, otherwise)) = &init.diverge {
                     self.visit_expr(otherwise);
                 }
-                text = match unparenthesized(&init.expr) {
+                // A borrow of a text, `&"KEY"`, coerces to the same key where it is read.
+                text = match unborrowed(&init.expr) {
                     Expr::Lit(lit) if let Lit::Str(text) = &lit.lit => Some(text.value()),
                     expr => name_of(expr).and_then(|key| self.named_text(&key).map(str::to_owned)),
                 };
@@ -534,7 +535,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
         }
 
         fn visit_expr_index(&mut self, index: &'ast ExprIndex) {
-            self.check_key(&index.index);
+            self.check_key(unborrowed(&index.index));
             syn::visit::visit_expr_index(self, index);
         }
     }
@@ -566,11 +567,17 @@ fn unparenthesized(expr: &Expr) -> &Expr {
     }
 }
 
-/// A key passed to a `&str` argument may be borrowed more than once.
+/// A key passed to a `&str` argument may be borrowed more than once, and a borrowed key may
+/// be dereferenced again: each names the same text.
 fn unborrowed(mut expr: &Expr) -> &Expr {
     loop {
         match unparenthesized(expr) {
             Expr::Reference(reference) => expr = &reference.expr,
+            Expr::Unary(syn::ExprUnary {
+                op: syn::UnOp::Deref(_),
+                expr: inner,
+                ..
+            }) => expr = inner,
             key => return key,
         }
     }
@@ -603,6 +610,7 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
     let mut constants = BTreeMap::new();
     let mut imported_constants = BTreeSet::new();
     let mut imported_errors = BTreeSet::new();
+    let mut imported_addresses = BTreeSet::new();
     let mut execute = None;
     for item in &file.items {
         match item {
@@ -615,6 +623,7 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
                         false,
                         &mut imported_constants,
                         &mut imported_errors,
+                        &mut imported_addresses,
                     );
                 }
             }
@@ -674,6 +683,7 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
         constants,
         imported_constants,
         imported_errors,
+        imported_addresses,
         operation: None,
         reads: BTreeMap::new(),
         rule_amounts: BTreeMap::new(),
@@ -715,17 +725,21 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
     Ok(reader.steps)
 }
 
-/// Resolve the binding's constants in `let` patterns and its error type in discarded arms.
+/// Resolve the binding's constants in `let` patterns and its error and address types in
+/// discarded arms.
 fn collect_allowit_imports(
     tree: &UseTree,
     prelude: bool,
     constants: &mut BTreeSet<String>,
     errors: &mut BTreeSet<String>,
+    addresses: &mut BTreeSet<String>,
 ) {
     let mut remember = |source: &syn::Ident, name: &syn::Ident| {
         let source = source.unraw().to_string();
         if source == "AllowitError" {
             errors.insert(name.unraw().to_string());
+        } else if source == "Address" {
+            addresses.insert(name.unraw().to_string());
         } else if !prelude
             && (source == "DAY" || CANONICAL_KEYS.iter().any(|(key, _)| *key == source))
         {
@@ -737,18 +751,19 @@ fn collect_allowit_imports(
         UseTree::Rename(rename) => remember(&rename.ident, &rename.rename),
         UseTree::Group(group) => {
             for item in &group.items {
-                collect_allowit_imports(item, prelude, constants, errors);
+                collect_allowit_imports(item, prelude, constants, errors, addresses);
             }
         }
         UseTree::Glob(_) => {
             errors.insert("AllowitError".to_owned());
+            addresses.insert("Address".to_owned());
             if !prelude {
                 constants.insert("DAY".to_owned());
                 constants.extend(CANONICAL_KEYS.iter().map(|(name, _)| (*name).to_owned()));
             }
         }
         UseTree::Path(path) if !prelude && path.ident.unraw() == "prelude" => {
-            collect_allowit_imports(&path.tree, true, constants, errors);
+            collect_allowit_imports(&path.tree, true, constants, errors, addresses);
         }
         _ => {}
     }
@@ -759,6 +774,8 @@ struct Reader {
     constants: BTreeMap<String, String>,
     imported_constants: BTreeSet<String>,
     imported_errors: BTreeSet<String>,
+    /// The names under which the source imported the binding's `Address`.
+    imported_addresses: BTreeSet<String>,
     /// The name that `allowit::operations` gave.
     operation: Option<String>,
     /// The names that a typed read of a param bound, with the read.
@@ -849,9 +866,7 @@ impl Reader {
                         if self.operation.as_deref() == Some(bound.as_str()) {
                             self.operation = None;
                         }
-                        if self.discarded
-                            && matches!(&*typed.ty, SynType::Path(ty) if ty.qself.is_none() && ty.path.is_ident("Address"))
-                        {
+                        if self.discarded && self.is_address_type(&typed.ty) {
                             self.addresses.insert(bound);
                             continue;
                         }
@@ -1087,6 +1102,37 @@ impl Reader {
                 }
             }
             _ => refuse("an assertion that is not a comparison"),
+        }
+    }
+
+    /// Whether `ty` names the binding's `Address` as the source can spell it: a name that its
+    /// imports bring into scope, or the path `allowit::Address` or `allowit::prelude::Address`.
+    fn is_address_type(&self, ty: &SynType) -> bool {
+        let SynType::Path(ty) = ty else {
+            return false;
+        };
+        if ty.qself.is_some()
+            || ty
+                .path
+                .segments
+                .iter()
+                .any(|segment| !segment.arguments.is_none())
+        {
+            return false;
+        }
+        let names: Vec<String> = ty
+            .path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.unraw().to_string())
+            .collect();
+        match names.as_slice() {
+            [name] => ty.path.leading_colon.is_none() && self.imported_addresses.contains(name),
+            [binding, name] => binding == "allowit" && name == "Address",
+            [binding, prelude, name] => {
+                binding == "allowit" && prelude == "prelude" && name == "Address"
+            }
+            _ => false,
         }
     }
 
@@ -1662,6 +1708,47 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     }
 
     #[test]
+    fn rejects_unimported_address_in_operation_arm() {
+        let source = r#"
+use allowit::AllowitContext;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
+    match op { "transfer" => {}, _ => { let payee: Address = ctx.params["payee"].ok(); } }
+    Ok(())
+}
+"#;
+        assert!(plan(source).unwrap().is_err());
+        for imported in [
+            source.replace(
+                "use allowit::AllowitContext;",
+                "use allowit::{AllowitContext, Address};",
+            ),
+            source.replace("use allowit::AllowitContext;", "use allowit::prelude::*;"),
+            source.replace("payee: Address", "payee: allowit::Address"),
+        ] {
+            assert_eq!(
+                plan(&imported).unwrap().unwrap(),
+                [rule("operations", "operations")],
+                "{imported}"
+            );
+        }
+        // The source gate takes neither a path from the crate root nor a renamed import; the
+        // translator follows both all the same.
+        assert!(plan_of_part(&source.replace("payee: Address", "payee: ::Address")).is_err());
+        let renamed = source
+            .replace(
+                "use allowit::AllowitContext;",
+                "use allowit::AllowitContext;\nuse allowit::prelude::Address as Payee;",
+            )
+            .replace("payee: Address", "payee: Payee");
+        assert_eq!(
+            plan_of_part(&renamed).unwrap(),
+            [rule("operations", "operations")]
+        );
+        assert!(plan_of_part(&renamed.replace("payee: Payee", "payee: Address")).is_err());
+    }
+
+    #[test]
     fn rejects_constant_used_as_integer_binding() {
         let source = r#"
 use allowit::prelude::*;
@@ -1836,6 +1923,35 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
 "#;
         assert!(plan(source).unwrap_err().message.contains("\"a-cap\""));
         assert!(plan(&source.replace("a-cap", "cap")).unwrap().is_err());
+    }
+
+    #[test]
+    fn refuses_borrowed_key_bound_by_let() {
+        let source = r#"
+use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let key = &"a-cap";
+    let cap: i128 = allowit::param(ctx, key);
+    assert!(ctx.request.amount <= cap);
+    Ok(())
+}
+"#;
+        assert!(plan(source).unwrap_err().message.contains("\"a-cap\""));
+        for variant in [
+            source.replace("allowit::param(ctx, key)", "allowit::param(ctx, *key)"),
+            source.replace("allowit::param(ctx, key)", "ctx.params[*key].ok()"),
+            source.replace("let key = &\"a-cap\";", "let key = &&\"a-cap\";"),
+            source.replace(
+                "    let key = &\"a-cap\";",
+                "    let inner = \"a-cap\";\n    let key = &inner;",
+            ),
+        ] {
+            assert!(
+                plan(&variant).unwrap_err().message.contains("\"a-cap\""),
+                "{variant}"
+            );
+        }
+        assert!(matches!(plan(&source.replace("a-cap", "cap")), Ok(Err(_))));
     }
 
     #[test]
