@@ -723,6 +723,18 @@ impl Chain for Rpc {
     /// full page of one slot leaves no such row, and the read ends there, not complete; so does
     /// a page whose rows are not newest first.
     fn history(&self, address: &Address, start: HistoryStart, min_slot: u64) -> Result<History> {
+        self.history_pages(address, start, min_slot, &mut |_| false)
+    }
+
+    /// [`Self::history`], passing each page's new signatures to `page_read` before the next page is
+    /// read: a caller that finds what it searches for there stops the read.
+    fn history_pages(
+        &self,
+        address: &Address,
+        start: HistoryStart,
+        min_slot: u64,
+        page_read: &mut dyn FnMut(&[[u8; 64]]) -> bool,
+    ) -> Result<History> {
         let bad = || malformed("getSignaturesForAddress");
         let mut history = self.history_bank(min_slot)?;
         let slot = history.slot;
@@ -737,6 +749,7 @@ impl Chain for Rpc {
         let mut found: Vec<[u8; 64]> = Vec::new();
         let mut listed = HashSet::new();
         let mut before: Option<(String, u64)> = None;
+        let mut passed = 0;
         let scanned = (|| -> Result<bool> {
             loop {
                 let mut config =
@@ -756,6 +769,7 @@ impl Chain for Rpc {
                 // cursor's slot.
                 let mut page: Vec<(String, u64)> = Vec::with_capacity(rows.len());
                 let mut newest = before.as_ref().map_or(u64::MAX, |(_, at)| *at);
+                let mut reached = rows.len() < HISTORY_PAGE;
                 for row in rows {
                     let text = row["signature"].as_str().ok_or_else(bad)?;
                     let at = row["slot"].as_u64().ok_or_else(bad)?;
@@ -764,7 +778,8 @@ impl Chain for Rpc {
                     }
                     newest = at;
                     if row["blockTime"].as_u64().is_some_and(|time| time < since) {
-                        return Ok(true);
+                        reached = true;
+                        break;
                     }
                     let signature = decode_signature(text).ok_or_else(bad)?;
                     if listed.insert(signature) {
@@ -772,7 +787,12 @@ impl Chain for Rpc {
                     }
                     page.push((text.into(), at));
                 }
-                if rows.len() < HISTORY_PAGE {
+                // The caller reads this page before the next one is requested.
+                if page_read(&found[passed..]) {
+                    return Ok(false);
+                }
+                passed = found.len();
+                if reached {
                     return Ok(true);
                 }
                 let oldest = page.last().map_or(0, |(_, at)| *at);

@@ -71,16 +71,18 @@ with the authorization. The server then reads the wallet's history for the trans
 the authorization: its receipt settles the operation, and the facilitator paid its fee. Past the blockhash's last
 valid height, by the bank that its history read is of, with no such transaction, the authorization failed and moved
 nothing. A receipt of an authorization holds the facilitator's signature of its message and, in the other places,
-the agent's and the server's signatures. A client reads a named carrier by signature. If the backend is unavailable,
-a verified carrier from the journal restores the authorization for the same proof. A status read may also
-search the wallet's finalized address index for a carrier. Status and receipt reads can also find a carrier
-in finalized blocks. To prove lapse, the rail follows finalized parent slots and hashes through the signed
-blockhash's validity window, even if the address index is unavailable. The first eligible block follows the
+the agent's and the server's signatures. A client reads a named carrier by signature. If the backend is unavailable
+or its reply omits the signed payment, a verified carrier from the journal restores the authorization for the same
+proof. A status read may also search the wallet's finalized address index for a carrier, page by page, and stops
+at the page that holds it. Status and receipt reads can also find a carrier in finalized blocks. To prove lapse,
+the rail follows finalized parent slots and hashes through the signed blockhash's validity window, even if the
+address index is unavailable. The first eligible block follows the
 block that issued the hash. For an older authorization, the reported height is a search hint for the archived
 window. If the hint misses it, the rail follows finalized headers to find the signed hash and then reads the
-transaction blocks of its window. Missing coverage or an unreadable transaction in that window leaves lapse
-unresolved. A receipt can establish settlement when the blockhash validity RPC is unavailable. A fresh
-authorization goes to the seller after a blockhash read, without searching history.
+transaction blocks of its window. Missing coverage or an unreadable transaction in that window, including one
+whose message its fee payer did not sign, leaves lapse unresolved. A receipt can establish settlement when the
+blockhash validity RPC is unavailable. A fresh authorization goes to the seller after a blockhash read, without
+searching history.
 
 The client independently checks that a finalized bank no longer accepts the hash and is later than a bank that
 accepted it. Without a validity observation, it uses a bank whose block time is at least ten minutes after the

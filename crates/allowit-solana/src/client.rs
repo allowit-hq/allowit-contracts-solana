@@ -630,6 +630,14 @@ impl Client<'_> {
             STATUS_PATH,
             json!({"policyId": self.profile.policy_id, "requestId": record.request_id}),
         ) {
+            // A reply without the signed payment says nothing of a carrier that the journal
+            // names: the agent's own read of that carrier decides.
+            Ok(reply) if reply.signed_operation.is_none() => {
+                match self.read_retained_carrier(record).ok().flatten() {
+                    Some(outcome) => Ok(outcome),
+                    None => self.outcome(record, &reply, search),
+                }
+            }
             Ok(reply) => self.outcome(record, &reply, search),
             Err(error) => self
                 .read_retained_carrier(record)
@@ -698,7 +706,8 @@ impl Client<'_> {
     /// authorization, and this call does not wait for the settlement. A contract wallet is
     /// refused such an offer before anything is signed. A new payment needs the cached offer.
     /// If supplied, `offer_expires_at` must agree with the offer's Unix deadline. A retained
-    /// payment uses the offer terms and deadline in its journal.
+    /// payment uses the offer terms, the facilitator and the deadline in its journal; a
+    /// facilitator that the caller names must be the journaled one.
     pub fn pay_seller(
         &self,
         request_id: &str,
@@ -743,8 +752,14 @@ impl Client<'_> {
                 expires_at: offer_expires_at,
             }),
         };
-        let request =
-            agent::purchase_with_guard(self.profile, request_id, context, facilitator, guard)?;
+        // A retained purchase continues with its journaled request: its facilitator too, when
+        // the caller names none. A facilitator that the caller names must be that one.
+        let request = match (&retained, facilitator) {
+            (Some(record), None) => record.request.clone(),
+            (_, facilitator) => {
+                agent::purchase_with_guard(self.profile, request_id, context, facilitator, guard)?
+            }
+        };
         let server_context = match retained {
             Some(record) => record.server_paid_service,
             None => offer

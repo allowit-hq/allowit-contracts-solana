@@ -205,6 +205,43 @@ pub(crate) fn blockhash(message: &[u8]) -> Result<Hash> {
     ))
 }
 
+/// Whether the first signature of the transaction `wire` is its fee payer's signature of the
+/// message that follows the signatures: a legacy or version 0 transaction whose header requires
+/// as many signatures as it holds. Every transaction that the ledger finalized is so. A read
+/// that is not, such as a truncated message, cannot show what the transaction carried.
+pub(crate) fn fee_payer_signed(wire: &[u8]) -> bool {
+    let Some(count) = wire
+        .first()
+        .copied()
+        .filter(|count| (1..128).contains(count))
+    else {
+        return false;
+    };
+    let count = usize::from(count);
+    let Some(message) = wire.get(1 + 64 * count..) else {
+        return false;
+    };
+    // A version 0 message starts with its version byte; a legacy one with its header.
+    let header = match message.first() {
+        Some(0x80) => 1,
+        Some(byte) if byte & 0x80 == 0 => 0,
+        _ => return false,
+    };
+    let (Some(&required), Some(&keys)) = (message.get(header), message.get(header + 3)) else {
+        return false;
+    };
+    if usize::from(required) != count || keys >= 128 || usize::from(keys) < count {
+        return false;
+    }
+    let Some(payer) = message
+        .get(header + 4..header + 36)
+        .and_then(|key| <[u8; 32]>::try_from(key).ok())
+    else {
+        return false;
+    };
+    verify(&Address::new_from_array(payer), message, &wire[1..65]).is_ok()
+}
+
 pub(crate) fn verify(key: &Address, message: &[u8], signature: &[u8]) -> Result<()> {
     let invalid = || Error::usage("A signature of the payment is invalid");
     VerifyingKey::from_bytes(&key.to_bytes())

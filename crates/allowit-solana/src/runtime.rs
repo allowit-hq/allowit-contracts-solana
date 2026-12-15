@@ -93,6 +93,19 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     /// A read can stop at its own bound before reaching `start`: it then
     /// keeps what it read and says that the history is not complete, which proves no absence.
     fn history(&self, address: &Address, start: HistoryStart, min_slot: u64) -> Result<History>;
+    /// [`Self::history`], read a page at a time: after each page the read passes `page` the
+    /// signatures that the page added, and it stops when `page` returns `true`. A read that
+    /// stops early is not complete. A ledger that reads its history at once passes nothing, and
+    /// the caller searches the signatures that it returns.
+    fn history_pages(
+        &self,
+        address: &Address,
+        start: HistoryStart,
+        min_slot: u64,
+        _page: &mut dyn FnMut(&[[u8; 64]]) -> bool,
+    ) -> Result<History> {
+        self.history(address, start, min_slot)
+    }
     /// Read a blockhash's validity window. The prepared height is an optional search hint for
     /// the ledger's implementation. A complete read covers all finalized blocks where the
     /// hash could be used and is taken from a bank past that window.
@@ -544,10 +557,32 @@ impl Runtime {
             .decode(&doc.message)
             .map_err(|_| Error::config("Invalid prepared payment"))?;
         let account = doc.config.token_account()?;
+        // Each page of the address index is searched as it arrives: a carrier on the first page
+        // is found without reading the wallet's older activity.
+        let (mut finalized, mut readable, mut checked) = (None, true, 0);
         let index = self
             .chain
-            .history(&account, HistoryStart::Time(0), min_slot)
-            .map(|history| self.find_carrier(&message, history));
+            .history_pages(&account, HistoryStart::Time(0), min_slot, &mut |page| {
+                checked += page.len();
+                let (found, all_read) = self.find_carrier(&message, page);
+                readable &= all_read;
+                finalized = found;
+                finalized.is_some()
+            })
+            .map(|mut history| {
+                if finalized.is_none() {
+                    let rest = history.signatures.get(checked..).unwrap_or_default();
+                    let (found, all_read) = self.find_carrier(&message, rest);
+                    readable &= all_read;
+                    finalized = found;
+                }
+                history.complete &= readable;
+                Carried {
+                    finalized,
+                    history,
+                    lapsed: false,
+                }
+            });
         if index.as_ref().is_ok_and(|read| read.finalized.is_some()) {
             return index;
         }
@@ -562,23 +597,32 @@ impl Runtime {
         {
             return index;
         }
-        let window = self.chain.authorization_history(
+        let mut window = self.chain.authorization_history(
             &account,
             blockhash,
             doc.last_valid_block_height,
             scan_from,
         )?;
-        let mut read = self.find_carrier(&message, window);
-        read.lapsed = read.finalized.is_none() && read.history.complete;
-        Ok(read)
+        let (finalized, readable) = self.find_carrier(&message, &window.signatures);
+        window.complete &= readable;
+        let lapsed = finalized.is_none() && window.complete;
+        Ok(Carried {
+            finalized,
+            history: window,
+            lapsed,
+        })
     }
 
-    fn find_carrier(&self, message: &[u8], mut history: History) -> Carried {
-        for signature in &history.signatures {
+    /// The finalized transaction among `signatures` that carried `message`, and whether every
+    /// transaction before it could be read. An unreadable transaction might have been the
+    /// carrier: a search that met one proves no absence.
+    fn find_carrier(&self, message: &[u8], signatures: &[[u8; 64]]) -> (Option<Finalized>, bool) {
+        let mut readable = true;
+        for signature in signatures {
             let finalized = match self.chain.transaction(signature) {
                 Ok(Some(finalized)) => finalized,
                 Ok(None) | Err(_) => {
-                    history.complete = false;
+                    readable = false;
                     continue;
                 }
             };
@@ -594,11 +638,16 @@ impl Runtime {
                 .and_then(|count| finalized.wire.get(1 + 64 * usize::from(*count)..))
                 .filter(|message| !message.is_empty())
             else {
-                history.complete = false;
+                readable = false;
                 continue;
             };
-            if finalized.wire.get(1..65) != Some(&signature[..]) {
-                history.complete = false;
+            // The answer must be the transaction of that signature as the ledger holds it: a
+            // message that its fee payer did not sign, such as a truncated one, could be the
+            // carrier's and shows nothing.
+            if finalized.wire.get(1..65) != Some(&signature[..])
+                || !payment::fee_payer_signed(&finalized.wire)
+            {
+                readable = false;
                 continue;
             }
             if carried_message == message {
@@ -613,21 +662,13 @@ impl Runtime {
                     });
                 if !verified {
                     // This answer can prove neither settlement nor absence.
-                    history.complete = false;
+                    readable = false;
                     continue;
                 }
-                return Carried {
-                    finalized: Some(finalized),
-                    history,
-                    lapsed: false,
-                };
+                return (Some(finalized), readable);
             }
         }
-        Carried {
-            finalized: None,
-            history,
-            lapsed: false,
-        }
+        (None, readable)
     }
 
     /// The receipt of the transaction `signature` when it carried the message of the payment
