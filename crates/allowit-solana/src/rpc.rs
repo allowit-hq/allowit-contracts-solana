@@ -168,8 +168,8 @@ impl Rpc {
     /// A transaction whose account keys are exactly `keys` is listed before the others, and
     /// the third value holds those signatures: only such a transaction can carry a message
     /// with these keys, and its lookup comes first however busy the window is. A row that
-    /// lists no account key, no signature, or more signatures than keys is no block's
-    /// transaction: its block is not covered.
+    /// lists no account key, a key that is no address, no signature, or more signatures than
+    /// keys is no block's transaction: its block is not covered, and its other rows still count.
     fn authorization_block_scan(
         &self,
         address: &Address,
@@ -223,38 +223,49 @@ impl Rpc {
                 if blockhash == hash {
                     return Ok(Some(height));
                 }
-                let transactions = (|| -> Result<()> {
-                    let rows = accounts
-                        .as_ref()
-                        .and_then(|block| block["transactions"].as_array())
-                        .ok_or_else(bad)?;
-                    for row in rows {
-                        let transaction = &row["transaction"];
-                        let listed = transaction["accountKeys"]
-                            .as_array()
-                            .filter(|listed| !listed.is_empty())
-                            .ok_or_else(bad)?
-                            .iter()
-                            .map(|key| key["pubkey"].as_str().ok_or_else(bad))
-                            .collect::<Result<Vec<_>>>()?;
-                        let signatures = transaction["signatures"]
-                            .as_array()
-                            .filter(|signatures| {
-                                !signatures.is_empty() && signatures.len() <= listed.len()
-                            })
-                            .ok_or_else(bad)?;
-                        if listed.contains(&address.as_str()) {
-                            let signature = signatures[0]
+                // Each row is read on its own: a malformed row leaves its block uncovered, and
+                // the carriers in the other rows of that block are still found.
+                let read_row = |row: &Value| -> Result<Option<(bool, [u8; 64])>> {
+                    let transaction = &row["transaction"];
+                    let listed = transaction["accountKeys"]
+                        .as_array()
+                        .filter(|listed| !listed.is_empty())
+                        .ok_or_else(bad)?
+                        .iter()
+                        .map(|key| {
+                            key["pubkey"]
                                 .as_str()
-                                .and_then(decode_signature)
-                                .ok_or_else(bad)?;
-                            let exact = !keys.is_empty() && listed == keys;
-                            candidates.push((height, exact, signature));
-                        }
+                                .filter(|text| text.parse::<Address>().is_ok())
+                                .ok_or_else(bad)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let signatures = transaction["signatures"]
+                        .as_array()
+                        .filter(|signatures| {
+                            !signatures.is_empty() && signatures.len() <= listed.len()
+                        })
+                        .ok_or_else(bad)?;
+                    if !listed.contains(&address.as_str()) {
+                        return Ok(None);
                     }
-                    Ok(())
-                })();
-                if transactions.is_err() {
+                    let signature = signatures[0]
+                        .as_str()
+                        .and_then(decode_signature)
+                        .ok_or_else(bad)?;
+                    Ok(Some((!keys.is_empty() && listed == keys, signature)))
+                };
+                let rows = accounts
+                    .as_ref()
+                    .and_then(|block| block["transactions"].as_array());
+                let mut covered = rows.is_some();
+                for row in rows.into_iter().flatten() {
+                    match read_row(row) {
+                        Ok(Some((exact, signature))) => candidates.push((height, exact, signature)),
+                        Ok(None) => {}
+                        Err(_) => covered = false,
+                    }
+                }
+                if !covered {
                     oldest_unreadable = Some(height);
                 }
                 let (Some(parent), Some(parent_hash), Some(parent_height)) = (
@@ -1492,6 +1503,67 @@ mod tests {
                 .unwrap();
             assert_eq!(read.complete, complete);
             assert_eq!(read.signatures, [[1; 64]]);
+        }
+    }
+
+    /// A malformed row leaves its block uncovered, so no absence is proven through it, and
+    /// the carrier in another row of that block is still found.
+    #[test]
+    fn a_malformed_block_row_proves_no_absence_and_hides_no_carrier() {
+        let address = Address::new_from_array([42; 32]);
+        let other = Address::new_from_array([9; 32]).to_string();
+        let hash_at = |height| Hash::new_from_array([height; 32]).to_string();
+        struct Blocks<F>(F);
+        impl<F: Fn(u64) -> Value + Send + Sync> Transport for Blocks<F> {
+            fn call(&self, method: &str, params: Value) -> Result<Value> {
+                match method {
+                    "getEpochInfo" => Ok(json!({"absoluteSlot":352,"blockHeight":202})),
+                    "getBlock" => Ok(self.0(params[0].as_u64().unwrap())),
+                    _ => panic!("unexpected RPC call {method}"),
+                }
+            }
+        }
+        let carrier = json!({"transaction": {
+            "accountKeys": [{"pubkey": address.to_string()}],
+            "signatures": [bs58::encode([1; 64]).into_string()],
+        }});
+        let unreadable_key = json!({"transaction": {
+            "accountKeys": [{"pubkey": other}, {"pubkey": ""}],
+            "signatures": [bs58::encode([2; 64]).into_string()],
+        }});
+        let no_keys = json!({"transaction": {
+            "accountKeys": [],
+            "signatures": [bs58::encode([3; 64]).into_string()],
+        }});
+        for (rows, found) in [
+            (json!([carrier]), vec![[1; 64]]),
+            // A key that is no address could be the wallet's token account.
+            (json!([unreadable_key]), vec![]),
+            // A malformed row before the carrier hides it from neither read.
+            (json!([no_keys, carrier]), vec![[1; 64]]),
+            (json!([unreadable_key, carrier]), vec![[1; 64]]),
+        ] {
+            let (malformed, shown) = (
+                rows.as_array().unwrap().len() > 1 || found.is_empty(),
+                rows.to_string(),
+            );
+            let ledger = Rpc(Arc::new(Blocks(move |slot| {
+                let height = u8::try_from(slot - 150).unwrap();
+                json!({
+                    "blockHeight": height,
+                    "blockhash": hash_at(height),
+                    "parentSlot": slot - 1,
+                    "previousBlockhash": hash_at(height - 1),
+                    "transactions": if height == 80 { rows.clone() } else { json!([]) },
+                    "blockTime": 1,
+                })
+            })));
+            let hash = Hash::new_from_array([51; 32]);
+            let read = ledger
+                .history(&address, HistoryStart::Blockhash(hash), 352)
+                .unwrap();
+            assert_eq!(read.complete, !malformed, "{shown}");
+            assert_eq!(read.signatures, found, "{shown}");
         }
     }
 
