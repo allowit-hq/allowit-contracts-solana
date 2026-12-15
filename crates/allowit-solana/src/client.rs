@@ -707,7 +707,7 @@ impl Client<'_> {
     /// refused such an offer before anything is signed. A new payment needs the cached offer.
     /// If supplied, `offer_expires_at` must agree with the offer's Unix deadline. A retained
     /// payment uses the offer terms, the facilitator and the deadline in its journal; a
-    /// facilitator that the caller names must be the journaled one.
+    /// facilitator or a deadline that the caller names must be the journaled one.
     pub fn pay_seller(
         &self,
         request_id: &str,
@@ -740,7 +740,15 @@ impl Client<'_> {
             }
             offer.expires_at
         } else {
-            retained.as_ref().and_then(|record| record.offer_expires_at)
+            // A retained payment keeps the deadline that its journal holds: a caller that
+            // names another one asks for another payment than the retained one.
+            let kept = retained.as_ref().and_then(|record| record.offer_expires_at);
+            if retained.is_some() && offer_expires_at.is_some() && offer_expires_at != kept {
+                return Err(Error::usage(
+                    "The payment names another deadline than its retained request. Nothing was signed.",
+                ));
+            }
+            kept
         };
         let guard = match &retained {
             Some(record) => record

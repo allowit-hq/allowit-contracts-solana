@@ -93,7 +93,9 @@ pub struct Finalized {
     /// The network fee that the fee payer paid, in lamports.
     pub fee: u64,
     pub slot: u64,
-    /// The time of the block, in seconds: the time that a daily limit counts the payment at.
+    /// The time of the block, in seconds: when the payment settled. The server counts a Native
+    /// wallet's payment in the UTC day in which it is signed, and the rail signs none that can
+    /// settle in another day ([`crate::runtime::DAY_END_MARGIN_SECS`]).
     pub block_time: Option<u64>,
     pub balances: Vec<TokenBalance>,
 }
@@ -240,6 +242,47 @@ pub(crate) fn fee_payer_signed(wire: &[u8]) -> bool {
         return false;
     };
     verify(&Address::new_from_array(payer), message, &wire[1..65]).is_ok()
+}
+
+/// The version byte that a version 1 transaction starts with.
+pub(crate) const V1_PREFIX: u8 = 0x81;
+
+/// Whether `wire` is the version 1 transaction of `signature`: it starts with the version
+/// byte, its header, its config mask, its lifetime hash, its counts of instructions and of
+/// addresses and its addresses, and it ends with as many signatures as its header requires. The
+/// first of them is `signature`, and the first address, the fee payer, signed every byte
+/// before the signatures with it. A read that is not so, such as a truncated one, is not known
+/// to be a version 1 transaction and shows nothing of what the ledger holds.
+pub(crate) fn v1_fee_payer_signed(wire: &[u8], signature: &[u8; 64]) -> bool {
+    /// The version byte, three header bytes, the mask, the hash and the two counts.
+    const ADDRESSES_AT: usize = 1 + 3 + 4 + 32 + 2;
+    if wire.first() != Some(&V1_PREFIX) {
+        return false;
+    }
+    let (Some(&required), Some(&addresses)) = (wire.get(1), wire.get(ADDRESSES_AT - 1)) else {
+        return false;
+    };
+    let (required, addresses) = (usize::from(required), usize::from(addresses));
+    if !(1..=12).contains(&required) || !(required..=64).contains(&addresses) {
+        return false;
+    }
+    let Some(message_len) = wire
+        .len()
+        .checked_sub(64 * required)
+        .filter(|len| *len >= ADDRESSES_AT + 32 * addresses)
+    else {
+        return false;
+    };
+    let payer: [u8; 32] = wire[ADDRESSES_AT..ADDRESSES_AT + 32]
+        .try_into()
+        .expect("32 bytes");
+    wire[message_len..message_len + 64] == signature[..]
+        && verify(
+            &Address::new_from_array(payer),
+            &wire[..message_len],
+            signature,
+        )
+        .is_ok()
 }
 
 pub(crate) fn verify(key: &Address, message: &[u8], signature: &[u8]) -> Result<()> {

@@ -1869,6 +1869,20 @@ fn history_transaction(finalized: &allowit_solana::payment::Finalized) -> serde_
     })
 }
 
+/// A version 1 transaction that `payer` signed, and its signature: the version byte, the
+/// header of one signer, an empty config mask, a lifetime hash, no instruction, one address,
+/// and the signature of all of that at the end.
+fn v1_transaction(payer: &KeySigner) -> (Vec<u8>, [u8; 64]) {
+    let mut wire = vec![0x81, 1, 0, 0];
+    wire.extend_from_slice(&[0; 4]);
+    wire.extend_from_slice(&[9; 32]);
+    wire.extend_from_slice(&[0, 1]);
+    wire.extend_from_slice(&address(payer).to_bytes());
+    let signature: [u8; 64] = payer.sign_bytes(&wire).unwrap()[..].try_into().unwrap();
+    wire.extend_from_slice(&signature);
+    (wire, signature)
+}
+
 #[test]
 fn lapse_recovers_after_ten_minutes_at_normal_block_rate() {
     let w = world();
@@ -1988,6 +2002,7 @@ fn observe_amid_newer_credits(index_available: bool) {
         "meta":{"err":null,"fee":5000,"preTokenBalances":[],"postTokenBalances":[]}
     });
     let rpc = history_rpc(move |method, params| match method {
+        "isBlockhashValid" => Ok(json!({"context":{"slot":1151},"value":false})),
         "getEpochInfo" => Ok(json!({"absoluteSlot":1151,"blockHeight":1151})),
         "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
         "getBlockTime" => Ok(json!(NOW + 80)),
@@ -2524,6 +2539,8 @@ fn a_refused_second_page_preserves_the_first_page_carrier() {
         )),
         "getTransaction" if params[0] == signature => Ok(transaction.clone()),
         "getBlockTime" => Ok(json!(NOW + 80)),
+        // The blocks of the expired window do not answer: the address index is searched.
+        "getBlock" | "getBlocksWithLimit" => Err(Error::uncertain("block archive unavailable")),
         _ => panic!("unexpected RPC request {method}"),
     });
     let read = rpc
@@ -2542,11 +2559,8 @@ fn an_unrelated_v1_credit_does_not_prevent_lapse() {
     authorize(&w, &server, "quickfx.1.1800000000.38ab45", request, true);
     let hash = prepared_blockhash(&server.prepared.borrow()[request]);
     let account = w.f.wallet.token_account().to_string();
-    let signature = bs58::encode([38; 64]).into_string();
-    let mut wire = vec![0; 2_000];
-    wire[0] = 0x81;
-    wire[1] = 1;
-    wire[1_936..].fill(38);
+    let (wire, signature) = v1_transaction(&signer(38));
+    let signature = bs58::encode(signature).into_string();
     let rpc = history_rpc(move |method, params| match method {
         "isBlockhashValid" => Ok(json!({"context":{"slot":1200},"value":false})),
         "getEpochInfo" => Ok(json!({"absoluteSlot":1200,"blockHeight":1200})),
@@ -2927,4 +2941,351 @@ fn retained_exact_retry_uses_journaled_facilitator() {
         "{}",
         refused.message
     );
+}
+
+/// The blocks of an expired authorization's validity window, all readable, with the wallet's
+/// transaction `listed` at the height `at`, and the reply of the lookup of that transaction.
+fn window_rpc(
+    hash: String,
+    account: String,
+    listed: Option<(u64, String)>,
+    lookup: serde_json::Value,
+) -> Runtime {
+    history_rpc(move |method, params| match method {
+        "isBlockhashValid" => Ok(json!({"context":{"slot":1151},"value":false})),
+        "getEpochInfo" => Ok(json!({"absoluteSlot":1151,"blockHeight":1151})),
+        "getSignaturesForAddress" => Ok(json!(
+            listed
+                .iter()
+                .map(|(slot, signature)| json!({"slot":slot,"signature":signature}))
+                .collect::<Vec<_>>()
+        )),
+        "getBlock" => {
+            let height = params[0].as_u64().unwrap();
+            let rows = match &listed {
+                Some((at, signature)) if *at == height => json!([{"transaction": {
+                    "accountKeys": [{"pubkey": account}],
+                    "signatures": [signature],
+                }}]),
+                _ => json!([]),
+            };
+            Ok(history_block(height, &hash, rows))
+        }
+        "getTransaction" if listed.as_ref().is_some_and(|(_, id)| params[0] == *id) => {
+            Ok(lookup.clone())
+        }
+        "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
+        _ => panic!("unexpected RPC request {method}"),
+    })
+}
+
+#[test]
+fn truncated_v1_reply_cannot_prove_lapse() {
+    let w = world();
+    let server = w.server();
+    let request = "call-2001";
+    let (_, _, _, signed) = authorize(&w, &server, "quickfx.1.1800000000.a0a001", request, true);
+    let prepared = server.prepared.borrow()[request].clone();
+    let hash = prepared_blockhash(&prepared);
+    let account = w.f.wallet.token_account().to_string();
+    let (whole, signature) = v1_transaction(&signer(38));
+    let listed = Some((1_020, bs58::encode(signature).into_string()));
+    let reply = |wire: &[u8]| {
+        json!({"slot":1020,"version":1,"transaction":[STANDARD.encode(wire),"base64"],
+            "meta":{"err":null,"fee":5000,"preTokenBalances":[],"postTokenBalances":[]}})
+    };
+    server.claims_lapse.set(true);
+    // The reply keeps only the version byte, then loses its last byte, then states another
+    // signature than the listed one: none is the version 1 transaction of that signature, so
+    // the carrier could stand in its place.
+    let mut other = whole.clone();
+    let end = other.len() - 1;
+    other[end] ^= 1;
+    for wire in [&whole[..1], &whole[..whole.len() - 1], &other[..]] {
+        let rpc = window_rpc(hash.clone(), account.clone(), listed.clone(), reply(wire));
+        assert!(rpc.status(&signed).is_err());
+        assert!(rpc.lapsed(&prepared).is_err());
+        let mut client = w.client(&server, false);
+        client.chain = Some(&rpc);
+        let read = client.status(request, Duration::ZERO).unwrap();
+        assert_eq!(read.status, Status::SubmissionUnknown);
+        assert!(read.document.get("lapsed").is_none(), "{}", read.document);
+    }
+    // The whole transaction, signed by its fee payer, is another transaction than the carrier.
+    let rpc = window_rpc(hash, account, listed, reply(&whole));
+    assert_eq!(rpc.status(&signed).unwrap(), Status::Failed);
+    assert!(rpc.lapsed(&prepared).unwrap());
+}
+
+#[test]
+fn expired_authorization_lapses_before_old_history_exhausts_status_deadline() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The client's longest wait for one answer of the backend, and one lookup's simulated time.
+    const DEADLINE_MS: u64 = 180_000;
+    const LOOKUP_MS: u64 = 200;
+    let w = world();
+    let server = w.server();
+    let request = "call-2002";
+    let (_, _, _, signed) = authorize(&w, &server, "quickfx.1.1800000000.a0a002", request, true);
+    let prepared = server.prepared.borrow()[request].clone();
+    let hash = prepared_blockhash(&prepared);
+    let elapsed = Arc::new(AtomicU64::new(0));
+    let clock = elapsed.clone();
+    // A thousand transactions of the wallet's account from before the blockhash was issued,
+    // and a validity window whose every block is readable and names the account nowhere.
+    let old: Vec<_> = (0..1_000u64)
+        .map(|n| {
+            let mut id = [6; 64];
+            id[..8].copy_from_slice(&n.to_le_bytes());
+            json!({"slot": 900 - n / 10, "signature": bs58::encode(id).into_string()})
+        })
+        .collect();
+    let rpc = history_rpc(move |method, params| match method {
+        "isBlockhashValid" => Ok(json!({"context":{"slot":1151},"value":false})),
+        "getEpochInfo" => Ok(json!({"absoluteSlot":1151,"blockHeight":1151})),
+        "getSignaturesForAddress" if params[1]["before"].is_null() => Ok(json!(old)),
+        "getSignaturesForAddress" => Ok(json!([])),
+        "getTransaction" => {
+            clock.fetch_add(LOOKUP_MS, Ordering::Relaxed);
+            Ok(json!({"slot":900,"version":"legacy",
+                "transaction":[STANDARD.encode([1u8; 200]),"base64"],
+                "meta":{"err":null,"fee":5000,"preTokenBalances":[],"postTokenBalances":[]}}))
+        }
+        "getBlock" => Ok(history_block(params[0].as_u64().unwrap(), &hash, json!([]))),
+        "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
+        _ => panic!("unexpected RPC request {method}"),
+    });
+    assert_eq!(rpc.status(&signed).unwrap(), Status::Failed);
+    assert!(rpc.lapsed(&prepared).unwrap());
+    assert!(rpc.observe(&signed).unwrap().is_none());
+    server.claims_lapse.set(true);
+    let mut client = w.client(&server, false);
+    client.chain = Some(&rpc);
+    let read = client.status(request, Duration::ZERO).unwrap();
+    assert_eq!(read.status, Status::Failed);
+    assert_eq!(read.document["lapsed"], true);
+    let spent = elapsed.load(Ordering::Relaxed);
+    assert!(
+        spent < DEADLINE_MS,
+        "four reads looked old transactions up for {spent} ms"
+    );
+}
+
+#[test]
+fn a_failed_carrier_ends_the_authorization_by_its_receipt_and_not_as_a_lapse() {
+    let w = world();
+    let server = w.server();
+    let seller = w.seller("quickfx.1.1800000000.a0a003", true, false);
+    let challenge = seller.challenge().unwrap();
+    let request = "call-2003";
+    let outcome = w
+        .client(&server, true)
+        .pay_seller(
+            request,
+            &challenge.context(),
+            Some(facilitator_of(&challenge, request)),
+            challenge.expires_at,
+            Duration::ZERO,
+        )
+        .unwrap();
+    let signed = server.signed.borrow()[request].clone();
+    let prepared = server.prepared.borrow()[request].clone();
+    // No transaction yet: the first receipt read finds none, under a live blockhash.
+    assert!(w.f.runtime.observe(&signed).unwrap().is_none());
+    assert_eq!(w.f.runtime.status(&signed).unwrap(), Status::Submitted);
+    // The facilitator's transaction then fails on the ledger, past the offer's deadline, while
+    // the blockhash still lives.
+    w.f.chain.0.lock().unwrap().clock = challenge.expires_at.unwrap();
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    let carrier = seller.settles(&w.f.chain, &w.facilitator, &proof);
+    let finalized = w.f.chain.0.lock().unwrap().finalized[&carrier].clone();
+    assert!(finalized.failed);
+    // The status states no failure without the receipt: a failed status alone is the lapse.
+    assert_eq!(w.f.runtime.status(&signed).unwrap(), Status::Submitted);
+    assert!(!w.f.runtime.lapsed(&prepared).unwrap());
+    // The receipt ends it: failed, with the facilitator's signature and the fee that it paid.
+    let receipt = w.f.runtime.observe(&signed).unwrap().unwrap();
+    receipt.verify_operation(&signed).unwrap();
+    let info = receipt.info().unwrap();
+    assert_eq!(info.status, Status::Failed);
+    let document = serde_json::to_value(&receipt).unwrap();
+    assert_eq!(document["signature"], bs58::encode(carrier).into_string());
+    assert_eq!(document["feeLamports"], finalized.fee);
+    assert!(finalized.fee > 0);
+    // So it stays past the blockhash: the failed transaction is never read as a lapse.
+    w.f.chain.0.lock().unwrap().height = 1_151;
+    assert_eq!(w.f.runtime.status(&signed).unwrap(), Status::Submitted);
+    assert!(!w.f.runtime.lapsed(&prepared).unwrap());
+    let observed = w.f.runtime.observe_authorizations(&[prepared]).unwrap();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].status, Status::Failed);
+    assert_eq!(
+        observed[0].receipt.bytes(),
+        w.f.runtime.observe(&signed).unwrap().unwrap().bytes()
+    );
+}
+
+#[test]
+fn retained_purchase_refuses_a_conflicting_deadline() {
+    let w = world();
+    let server = w.server();
+    let seller = Seller {
+        expires_at: NOW + 600,
+        ..w.seller("quickfx.1.1800000000.a0a004", true, false)
+    };
+    let challenge = seller.challenge().unwrap();
+    let request = "call-2004";
+    let named = facilitator_of(&challenge, request);
+    // The server prepares nothing at the end of its UTC day: the purchase stays retained and
+    // unsigned, with the offer's deadline.
+    server.clock.set(NOW - NOW % 86_400 + 86_399);
+    assert!(
+        w.client(&server, false)
+            .pay_seller(
+                request,
+                &challenge.context(),
+                Some(named.clone()),
+                None,
+                Duration::ZERO,
+            )
+            .is_err()
+    );
+    server.clock.set(NOW);
+    let kept = journal_record(&w, request);
+    assert_eq!(kept["offerExpiresAt"], NOW + 600);
+    assert!(kept["agentSignature"].is_null(), "{kept}");
+    let calls = server.calls.borrow().len();
+    // The retry names an earlier deadline, which has passed at its time: it is another payment
+    // than the retained one, and nothing is asked of the server or signed.
+    let later = || Ok(NOW + 80);
+    let mut client = w.client(&server, false);
+    client.clock = &later;
+    for facilitator in [Some(named.clone()), None] {
+        let refused = client
+            .pay_seller(
+                request,
+                &challenge.context(),
+                facilitator,
+                Some(NOW + 75),
+                Duration::ZERO,
+            )
+            .err()
+            .unwrap();
+        assert!(
+            refused.message.contains("another deadline"),
+            "{}",
+            refused.message
+        );
+    }
+    assert_eq!(server.calls.borrow().len(), calls);
+    assert_eq!(journal_record(&w, request), kept);
+    assert!(server.signed.borrow().get(request).is_none());
+    // The retained deadline, when the caller names it, continues the purchase.
+    server.clock.set(NOW + 80);
+    let outcome = client
+        .pay_seller(
+            request,
+            &challenge.context(),
+            Some(named),
+            Some(NOW + 600),
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert_eq!(outcome.status, Status::Submitted);
+}
+
+#[test]
+fn exact_payment_is_signed_only_where_it_counts_in_its_settlement_day() {
+    const MIDNIGHT: u64 = NOW - NOW % 86_400 + 86_400;
+    let w = world();
+    let server = w.server();
+    let pay = |seller: &Seller, request: &str, at: u64| {
+        server.clock.set(at);
+        w.f.chain.0.lock().unwrap().clock = at;
+        let clock = move || Ok(at);
+        let mut client = w.client(&server, false);
+        client.clock = &clock;
+        let challenge = seller.challenge()?;
+        let outcome = client.pay_seller(
+            request,
+            &challenge.context(),
+            Some(facilitator_of(&challenge, request)),
+            None,
+            Duration::ZERO,
+        )?;
+        Ok::<_, Error>((challenge, outcome))
+    };
+    let seller = |id, issued_at, expires_at| Seller {
+        issued_at,
+        expires_at,
+        ..w.seller(id, true, false)
+    };
+    // 23:57:59: the facilitator could settle this authorization after midnight while its
+    // blockhash lives, and the server would have counted it in the day before. The offer's
+    // deadline is past midnight, so nothing on the ledger ends it with the day: it is refused
+    // through the last twelve minutes, before anyone signs.
+    for (request, at) in [("call-2101", MIDNIGHT - 121), ("call-2102", MIDNIGHT - 720)] {
+        let refused = pay(
+            &seller("quickfx.1.1800000000.a0a101", at, OFFER_EXPIRY),
+            request,
+            at,
+        )
+        .err()
+        .unwrap();
+        assert!(refused.message.contains("UTC day"), "{}", refused.message);
+        assert!(journal_record(&w, request)["agentSignature"].is_null());
+    }
+    assert!(server.signed.borrow().is_empty());
+    // One second earlier it is signed.
+    let (_, outcome) = pay(
+        &seller("quickfx.1.1800000000.a0a102", MIDNIGHT - 721, OFFER_EXPIRY),
+        "call-2103",
+        MIDNIGHT - 721,
+    )
+    .unwrap();
+    assert_eq!(outcome.status, Status::Submitted);
+    // An offer that ends at midnight is signed at 23:57:59 too: its deadline assertion fails
+    // the transaction on the next day, so the next day's allowance loses nothing to it.
+    let at = MIDNIGHT - 121;
+    let dated = seller("quickfx.1.1800000000.a0a103", at, MIDNIGHT);
+    let (challenge, outcome) = pay(&dated, "call-2104", at).unwrap();
+    assert_eq!(outcome.status, Status::Submitted);
+    // The ledger takes it at midnight, under its live blockhash.
+    w.f.chain.0.lock().unwrap().clock = MIDNIGHT;
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    let carrier = dated.settles(&w.f.chain, &w.facilitator, &proof);
+    let finalized = w.f.chain.0.lock().unwrap().finalized[&carrier].clone();
+    assert!(finalized.block_time.is_some_and(|time| time >= MIDNIGHT));
+    assert!(finalized.failed);
+    assert_eq!(w.f.balance(&w.seller_account), 0);
+    // An offer that ends one second after midnight could still move money on the next day.
+    let refused = pay(
+        &seller("quickfx.1.1800000000.a0a104", at, MIDNIGHT + 1),
+        "call-2105",
+        at,
+    )
+    .err()
+    .unwrap();
+    assert!(refused.message.contains("UTC day"), "{}", refused.message);
+    // A payment that the server sends itself keeps the two minutes of every payment.
+    let settled = Seller {
+        issued_at: at,
+        ..w.seller("northwind.0.1800000000.a0a105", false, true)
+    };
+    server.clock.set(at);
+    w.f.chain.0.lock().unwrap().clock = at;
+    let clock = move || Ok(at);
+    let mut client = w.client(&server, false);
+    client.clock = &clock;
+    let outcome = client
+        .pay_seller(
+            "call-2106",
+            &settled.challenge().unwrap().context(),
+            None,
+            None,
+            Duration::ZERO,
+        )
+        .unwrap();
+    assert_eq!(outcome.status, Status::Confirmed);
 }

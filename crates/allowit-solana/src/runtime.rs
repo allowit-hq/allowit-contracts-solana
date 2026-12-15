@@ -167,6 +167,27 @@ struct Carried {
     lapsed: bool,
 }
 
+/// What a read of a payment's blockhash at a finalized bank said ([`Runtime::carried_at`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HashState {
+    /// The bank still takes a transaction with it.
+    Live,
+    /// The bank takes none with it: it expired, or the bank is behind the one that gave it.
+    Expired,
+    /// No bank answered.
+    Unknown,
+}
+
+impl HashState {
+    fn of(read: Option<BlockhashRead>) -> Self {
+        match read {
+            Some(bank) if bank.valid => Self::Live,
+            Some(_) => Self::Expired,
+            None => Self::Unknown,
+        }
+    }
+}
+
 /// The absence of a transaction in a history that the read did not reach to the end.
 fn incomplete() -> Error {
     Error::uncertain(
@@ -221,14 +242,53 @@ pub const OPERATION_REFUSED: &str = "operation_refused";
 /// 7). The daily limits count by UTC day, and a payment signed then can settle on the next day.
 pub const DAY_END_MARGIN_SECS: u64 = 120;
 
+/// A payment authorization that the seller's facilitator settles is not prepared, admitted or
+/// signed in the last twelve minutes of a UTC day, unless its own deadline assertion ends it
+/// with that day. The server counts a payment in the UTC day in which it is signed, and the
+/// facilitator can settle the authorization for as long as its blockhash lives: 150 blocks,
+/// about 75 seconds, and longer on a ledger that runs late. The margin is the two minutes of
+/// every payment and ten more for such a ledger. A ledger that needs longer than that for 150
+/// blocks is outside this bound.
+pub const AUTHORIZATION_DAY_END_MARGIN_SECS: u64 = 720;
+
 /// Refuse at `now`, in Unix seconds, when the UTC day ends within [`DAY_END_MARGIN_SECS`].
 pub fn day_end(now: u64) -> Result<()> {
+    day_end_within(now, DAY_END_MARGIN_SECS)
+}
+
+/// [`day_end`] for the payment of `request`: a payment authorization without a deadline
+/// assertion that ends by the end of the UTC day of `now` takes
+/// [`AUTHORIZATION_DAY_END_MARGIN_SECS`]. With such an assertion the ledger fails its
+/// transaction on the next day, so it moves nothing there, and it takes the margin of every
+/// payment.
+pub(crate) fn payment_day_end(request: &Request, now: u64) -> Result<()> {
+    let day_ends = now - now % 86_400 + 86_400;
+    let settles_later = request.facilitator().is_some()
+        && request
+            .purchase_deadline()
+            .is_none_or(|deadline| deadline > day_ends);
+    day_end_within(
+        now,
+        if settles_later {
+            AUTHORIZATION_DAY_END_MARGIN_SECS
+        } else {
+            DAY_END_MARGIN_SECS
+        },
+    )
+}
+
+fn day_end_within(now: u64, margin: u64) -> Result<()> {
     let left = 86_400 - now % 86_400;
-    if left <= DAY_END_MARGIN_SECS {
+    if left <= margin {
         return Err(Error::coded(
             OPERATION_REFUSED,
             format!(
-                "The Solana rail signs no payment in the last {DAY_END_MARGIN_SECS} seconds of a UTC day, because the daily limits count by UTC day. Nothing was signed. Ask again in {left} seconds."
+                "The Solana rail signs no {what} in the last {margin} seconds of a UTC day, because the daily limits count by UTC day. Nothing was signed. Ask again in {left} seconds.",
+                what = if margin == DAY_END_MARGIN_SECS {
+                    "payment"
+                } else {
+                    "payment that a seller can settle on the next day"
+                }
             ),
         )
         .with_details(json!({"reason": "utc_day_end", "retryAfterSecs": left})));
@@ -544,19 +604,55 @@ impl Runtime {
         Ok(read.finalized)
     }
 
-    /// Search the address index for a carrier, then read finalized blocks unless a complete
-    /// index search found no carrier while the signed hash is still valid. The prepared
-    /// height only helps locate archived blocks.
+    /// The carrier of the prepared payment `doc`, or the proof that it lapsed. `hash` is what a
+    /// read of its blockhash said; without one the blockhash is read here, at `min_slot`.
+    ///
+    /// A blockhash that a finalized bank no longer takes: the finalized blocks of its validity
+    /// window are read first. They hold every transaction that could carry the payment, so a
+    /// complete read of them finds the carrier or proves the lapse, however long the wallet's
+    /// history before that window is. Only when those blocks do not answer is the address
+    /// index searched for a carrier.
+    ///
+    /// A blockhash that is still valid, or that no bank answered for: the address index is
+    /// searched first, and a complete search without a carrier under a valid blockhash is the
+    /// answer. Otherwise the blocks of the window are read. The prepared height only helps
+    /// locate archived blocks.
     fn carried_at(
         &self,
         doc: &PreparedDoc,
         min_slot: u64,
-        blockhash_live: Option<bool>,
+        hash: Option<HashState>,
     ) -> Result<Carried> {
         let message = STANDARD
             .decode(&doc.message)
             .map_err(|_| Error::config("Invalid prepared payment"))?;
         let account = doc.config.token_account()?;
+        let blockhash = payment::blockhash(&message)?;
+        let hash = hash.unwrap_or_else(|| {
+            HashState::of(self.chain.blockhash_valid(&blockhash, min_slot).ok())
+        });
+        let window = |from: u64| -> Result<Carried> {
+            let mut window = self.chain.authorization_history(
+                &account,
+                blockhash,
+                doc.last_valid_block_height,
+                from,
+            )?;
+            let (finalized, readable) = self.find_carrier(&message, &window.signatures);
+            window.complete &= readable;
+            let lapsed = finalized.is_none() && window.complete;
+            Ok(Carried {
+                finalized,
+                history: window,
+                lapsed,
+            })
+        };
+        let expired = (hash == HashState::Expired).then(|| window(min_slot));
+        if let Some(Ok(read)) = &expired
+            && (read.finalized.is_some() || read.lapsed)
+        {
+            return expired.expect("read above");
+        }
         // Each page of the address index is searched as it arrives: a carrier on the first page
         // is found without reading the wallet's older activity.
         let (mut finalized, mut readable, mut checked) = (None, true, 0);
@@ -586,31 +682,15 @@ impl Runtime {
         if index.as_ref().is_ok_and(|read| read.finalized.is_some()) {
             return index;
         }
-        let blockhash = payment::blockhash(&message)?;
-        let scan_from = index.as_ref().map_or(min_slot, |read| read.history.slot);
-        if index.as_ref().is_ok_and(|read| read.history.complete)
-            && blockhash_live.unwrap_or_else(|| {
-                self.chain
-                    .blockhash_valid(&blockhash, scan_from)
-                    .is_ok_and(|bank| bank.valid)
-            })
-        {
+        // The blocks of the window were read and gave neither a carrier nor a proof: the index
+        // held no carrier either, so their answer stands.
+        if let Some(read) = expired {
+            return read;
+        }
+        if hash == HashState::Live && index.as_ref().is_ok_and(|read| read.history.complete) {
             return index;
         }
-        let mut window = self.chain.authorization_history(
-            &account,
-            blockhash,
-            doc.last_valid_block_height,
-            scan_from,
-        )?;
-        let (finalized, readable) = self.find_carrier(&message, &window.signatures);
-        window.complete &= readable;
-        let lapsed = finalized.is_none() && window.complete;
-        Ok(Carried {
-            finalized,
-            history: window,
-            lapsed,
-        })
+        window(index.as_ref().map_or(min_slot, |read| read.history.slot))
     }
 
     /// The finalized transaction among `signatures` that carried `message`, and whether every
@@ -627,8 +707,12 @@ impl Runtime {
                 }
             };
             // Version 1 starts with a version byte and places signatures at the end. A
-            // payment authorization signs a legacy message, so a v1 transaction cannot carry it.
-            if finalized.wire.first() == Some(&0x81) {
+            // payment authorization signs a legacy message, so a v1 transaction cannot carry
+            // it. The answer must be that transaction: its fee payer signed it with the listed
+            // signature. A reply that only starts as one, such as a truncated one, could
+            // stand in the place of the carrier and shows nothing.
+            if finalized.wire.first() == Some(&payment::V1_PREFIX) {
+                readable &= payment::v1_fee_payer_signed(&finalized.wire, signature);
                 continue;
             }
             let Some(carried_message) = finalized
@@ -735,10 +819,16 @@ impl Runtime {
     /// of it in the history, it lapsed: it ended and moved nothing. The height is that of the
     /// bank that the history is of: a node that did not finalize the transaction yet is also
     /// before that height, and proves no lapse.
+    ///
+    /// `Failed` states the lapse and nothing else. A carrier that the ledger failed ends the
+    /// authorization by its receipt, which names the facilitator's signature and the fee that
+    /// it paid: a status has no place for them, and a caller that took `Failed` without a
+    /// receipt for the lapse would lose both. So the authorization of a failed carrier stays
+    /// `Submitted` here, and [`RuntimeProvider::observe`] gives the receipt that ends it.
     fn authorization_status(&self, doc: &PreparedDoc) -> Result<Status> {
         let read = self.carried_at(doc, 0, None)?;
         Ok(match read.finalized {
-            Some(finalized) if finalized.failed => Status::Failed,
+            Some(finalized) if finalized.failed => Status::Submitted,
             Some(_) => Status::Confirmed,
             None if !read.history.complete => return Err(incomplete()),
             None if read.lapsed => {
@@ -810,7 +900,7 @@ impl Runtime {
             });
         }
         let min_slot = bank.map_or(known.valid_at.unwrap_or(0), |bank| bank.slot);
-        let read = match self.carried_at(&doc.prepared, min_slot, Some(valid_at.is_some())) {
+        let read = match self.carried_at(&doc.prepared, min_slot, Some(HashState::of(bank))) {
             Ok(read) => read,
             Err(_) if valid_at.is_some() => {
                 return Ok(AuthorizationRead {
@@ -1543,7 +1633,7 @@ impl RuntimeProvider for Runtime {
         if v.expires_at <= v.now {
             return Err(Error::usage("The payment's validity is already over"));
         }
-        day_end(v.now)?;
+        payment_day_end(&request, v.now)?;
         if config.route == Route::Vault {
             return self.vault_prepare(&config, request, t, a, v);
         }
@@ -1631,7 +1721,7 @@ impl RuntimeProvider for Runtime {
         if now >= doc.expires_at {
             return Err(Error::usage("The prepared payment expired"));
         }
-        day_end(now)?;
+        payment_day_end(&doc.request, now)?;
         if evaluator.is_some() {
             return Err(unsupported(
                 "is admitted by the server's own evaluation; the rail evaluates no policy",
@@ -1663,7 +1753,7 @@ impl RuntimeProvider for Runtime {
         if now >= doc.expires_at || self.chain.bank()?.height > doc.last_valid_block_height {
             return Err(Error::usage("The prepared payment expired"));
         }
-        day_end(now)?;
+        payment_day_end(&doc.request, now)?;
         self.payee_ready(&wallet, &doc.request)?;
         let held = self
             .held(&wallet)?
@@ -1689,7 +1779,7 @@ impl RuntimeProvider for Runtime {
         if doc.vault.is_some() {
             self.vault_revalidate(&doc, now)?;
         }
-        day_end(now)?;
+        payment_day_end(&doc.request, now)?;
         let key = if s.identity() == doc.config.agent {
             wallet.agent
         } else if s.identity() == doc.config.server {
