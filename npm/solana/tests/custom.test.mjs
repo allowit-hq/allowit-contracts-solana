@@ -135,6 +135,31 @@ test('refuses_funding_rules_wallet_under_incompatible_vault_program', {skip: !ea
   assert.equal(await refusal(rulesFile), null);
 });
 
+test('refuses_resume_of_incompatible_rules_wallet', {skip: !existsSync(rulesFile)}, async () => {
+  const {vaultStepOf, vaultStepHolds, vaultStepMessage, vaultStepRefusal} = await import('../dist/vault.js');
+  const ids = {program: vault.program, wallet: vault.wallet, owner: v.owner, mint: v.mint};
+  const bytes = messageBytes(vaultStepMessage(ids, {kind: 'resume', version: 5}, vault.tag, v.blockhash));
+  const facts = vaultStepOf(bytes, readMessage(bytes), v.network, vault.wallet);
+  assert.ok(vaultStepHolds(facts, 'resume', installation));
+  // A paused Custom vault of the program of new wallets, at version 4, that pins the shared rules program.
+  const data = new Uint8Array(240);
+  data.set([3, vault.bump, 3, 1, 4, 0, 0, 0]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
+  data.set(address(v.rules.program), 208);
+  const refusal = file => vaultStepRefusal(v.network, facts, installation, rulesCloseNode(vault.wallet, vault.program, data, file));
+  assert.match(await refusal(null), /does not support this vault program/);
+  if (earlierRulesFile && existsSync(earlierRulesFile)) {
+    assert.match(await refusal(earlierRulesFile), /does not support this vault program/);
+  }
+  assert.equal(await refusal(rulesFile), null);
+  // A pause leaves such a wallet unable to pay: it needs no check of the rules program.
+  const pauseBytes = messageBytes(vaultStepMessage(ids, {kind: 'pause', version: 5}, vault.tag, v.blockhash));
+  const pause = vaultStepOf(pauseBytes, readMessage(pauseBytes), v.network, vault.wallet);
+  const active = data.slice();
+  active[3] = 0;
+  assert.equal(await vaultStepRefusal(v.network, pause, installation, rulesCloseNode(vault.wallet, vault.program, active, null)), null);
+});
+
 test('the addresses of a Custom wallet are the ones that the crate derives', () => {
   assert.equal(checkProgramOf(v.owner, instance), custom.checkProgram);
   assert.equal(checkBufferOf(v.owner, v.server, instance), custom.buffer);

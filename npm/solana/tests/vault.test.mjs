@@ -63,15 +63,49 @@ const paymentLimitPolicy = cap => ({...standardUpdate.policy, rules: [0], params
 
 test('accepts_standard_update_of_offchain_param', async () => {
   // The installation changes its off-chain call_limit from 10 to 20. Both reviewed
-  // projections hold only the on-chain payment_limit, as does the message.
+  // projections hold only the on-chain payment_limit, as does the message; the whole
+  // installation before and after states the off-chain change.
   const reviewed = {
     kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit'],
     params: {payment_limit: '1000000'},
     currentRules: ['payment_limit'], currentParams: {payment_limit: 1_000_000},
+    currentInstalledParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}},
+    installedParams: {call_limit: {Int: '20'}, payment_limit: {Int: '1000000'}},
   };
   const facts = read(base64(messageBytes(standardUpdateMessage(paymentLimitPolicy(1_000_000n)))));
   assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
-  assert.equal(await vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n, null), reviewed.kind, reviewed), null);
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n, null), expected.kind, expected);
+  assert.equal(await refusal(reviewed), null);
+  // Without the whole installation, or with one that changes nothing or names other params, the update changes nothing
+  // that the browser can see.
+  for (const changed of [
+    {installedParams: undefined}, {currentInstalledParams: undefined},
+    {installedParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}}},
+    {installedParams: {payment_limit: {Int: '1000000'}, report_limit: {Int: '20'}}},
+    {installedParams: [1]},
+  ]) {
+    assert.match(await refusal({...reviewed, ...changed}), /changes no installed param/, JSON.stringify(changed));
+  }
+});
+
+test('refuses_unchanged_standard_params_update', async () => {
+  // A version-4 wallet whose only params are a 1 USDC payment_limit and a call_limit of 10, and a version-5 update
+  // and review that keep both.
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit', 'call_limit'],
+    params: {payment_limit: '1000000', call_limit: '10'},
+    currentRules: ['payment_limit', 'call_limit'], currentParams: {call_limit: 10, payment_limit: 1_000_000},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(standardPolicy(1_000_000n, 10n)))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n), expected.kind, expected);
+  assert.match(await refusal(reviewed), /changes no installed param/);
+  const installed = {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}};
+  assert.match(await refusal({...reviewed, currentInstalledParams: installed, installedParams: {...installed}}), /changes no installed param/);
+  // A stored value that changes is a change.
+  const raised = read(base64(messageBytes(standardUpdateMessage(standardPolicy(2_000_000n, 10n)))));
+  assert.equal(await vaultStepRefusal(v.network, raised, installation, standardState(1_000_000n), 'standard',
+    {...reviewed, params: {payment_limit: '2000000', call_limit: '10'}}), null);
 });
 
 test('refuses_standard_update_from_stale_values', async () => {

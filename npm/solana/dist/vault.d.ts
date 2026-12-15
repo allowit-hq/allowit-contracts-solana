@@ -216,6 +216,13 @@ export interface VaultExpected {
     /** The installed rules and values before a Standard params update, in the same form as `rules` and `params`. */
     currentRules?: unknown;
     currentParams?: unknown;
+    /**
+     * Every installed param of the installation after and before a Standard params update, on-chain and off-chain, by
+     * name, in one form for both. Core takes only an update that changes an installed param: an update whose stored
+     * values stay the same is signed only when these state that an off-chain param changes.
+     */
+    installedParams?: unknown;
+    currentInstalledParams?: unknown;
     /** The reviewed amount in base units: a creation's first deposit (0 for none), a deposit, a withdrawal. */
     amount?: unknown;
     recipient?: unknown;
@@ -251,13 +258,15 @@ export declare function vaultInitializationRefusal(network: string, wallet: stri
  * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
  * installation's, which the owner reads. A Simple vault takes no
  * rules, and the vault is of the reviewed `kind` when the host states one. An update on a Standard vault requires
- * the current rules and values of the installation, preserves the rule list in its stored order and changes a value.
- * A creation requires an unused vault address. An unreadable node throws.
+ * the current rules and values of the installation, preserves the rule list in its stored order and changes a stored
+ * value or, as the whole installation before and after states, an off-chain param. A deposit into or a resume of a
+ * rules wallet requires a rules program on the network that serves the wallet's vault program. A creation requires an
+ * unused vault address. An unreadable node throws.
  */
 export declare function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {
     agent: string;
     server: string;
-}, send?: Send, kind?: unknown, expected?: Pick<VaultExpected, 'currentRules' | 'currentParams'> | null): Promise<string | null>;
+}, send?: Send, kind?: unknown, expected?: Pick<VaultExpected, 'currentRules' | 'currentParams' | 'installedParams' | 'currentInstalledParams'> | null): Promise<string | null>;
 /** The rules that a policy stores, one line each: the standard param and its value as the vault will read it. */
 export declare function policyLines(policy: StoredPolicy, symbol: string): string[];
 /**

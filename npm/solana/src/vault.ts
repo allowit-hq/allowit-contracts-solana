@@ -562,6 +562,40 @@ function policyIsReviewed(policy: StoredPolicy, rules: unknown, params: unknown)
   return Object.keys(values).length === rules.length
     && policy.rules.every((rule, i) => rules[i] === STANDARD_PARAMS[rule] && Object.hasOwn(values, rules[i]) && sameValue(policy.params[i], values[rules[i]]));
 }
+/** JSON text of `value` with the keys of every object in their sorted order, or null for a value that JSON lacks. */
+function canonicalJson(value: unknown): string | null {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
+  if (typeof value === 'number') return Number.isFinite(value) ? JSON.stringify(value) : null;
+  if (Array.isArray(value)) {
+    const items: string[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const item = Object.hasOwn(value, i) ? canonicalJson(value[i]) : null;
+      if (item === null) return null;
+      items.push(item);
+    }
+    return `[${items.join(',')}]`;
+  }
+  if (typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) return null;
+  const entries: string[] = [];
+  for (const name of Object.keys(value).sort()) {
+    const item = canonicalJson((value as Record<string, unknown>)[name]);
+    if (item === null) return null;
+    entries.push(`${JSON.stringify(name)}:${item}`);
+  }
+  return `{${entries.join(',')}}`;
+}
+/**
+ * Whether the installed params `after` change one of `before`: both are maps of the same names, as Core's update keeps
+ * the installation's names, and one value differs.
+ */
+function installedParamsChange(before: unknown, after: unknown): boolean {
+  const map = (value: unknown) => !!value && typeof value === 'object' && !Array.isArray(value);
+  if (!map(before) || !map(after)) return false;
+  const names = Object.keys(before as object).sort(), next = Object.keys(after as object).sort();
+  if (names.length !== next.length || names.some((name, i) => name !== next[i])) return false;
+  const was = canonicalJson(before), now = canonicalJson(after);
+  return was !== null && now !== null && was !== now;
+}
 /** A new vault needs a different signing key for each role, as the crate requires. */
 export function vaultRolesCanSign(owner: string, agent: string, server: string): boolean {
   return owner !== agent && owner !== server && agent !== server && [owner, agent, server].every(canSign);
@@ -579,6 +613,13 @@ export interface VaultExpected {
   /** The installed rules and values before a Standard params update, in the same form as `rules` and `params`. */
   currentRules?: unknown;
   currentParams?: unknown;
+  /**
+   * Every installed param of the installation after and before a Standard params update, on-chain and off-chain, by
+   * name, in one form for both. Core takes only an update that changes an installed param: an update whose stored
+   * values stay the same is signed only when these state that an off-chain param changes.
+   */
+  installedParams?: unknown;
+  currentInstalledParams?: unknown;
   /** The reviewed amount in base units: a creation's first deposit (0 for none), a deposit, a withdrawal. */
   amount?: unknown;
   recipient?: unknown;
@@ -642,11 +683,13 @@ export async function vaultInitializationRefusal(network: string, wallet: string
  * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
  * installation's, which the owner reads. A Simple vault takes no
  * rules, and the vault is of the reviewed `kind` when the host states one. An update on a Standard vault requires
- * the current rules and values of the installation, preserves the rule list in its stored order and changes a value.
- * A creation requires an unused vault address. An unreadable node throws.
+ * the current rules and values of the installation, preserves the rule list in its stored order and changes a stored
+ * value or, as the whole installation before and after states, an off-chain param. A deposit into or a resume of a
+ * rules wallet requires a rules program on the network that serves the wallet's vault program. A creation requires an
+ * unused vault address. An unreadable node throws.
  */
 export async function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {agent: string; server: string}, send?: Send, kind?: unknown,
-  expected?: Pick<VaultExpected, 'currentRules' | 'currentParams'> | null): Promise<string | null> {
+  expected?: Pick<VaultExpected, 'currentRules' | 'currentParams' | 'installedParams' | 'currentInstalledParams'> | null): Promise<string | null> {
   if (facts.step.kind === 'create_wallet') return vaultInitializationRefusal(network, facts.wallet, send);
   const state = await account(network, facts.wallet, send);
   // The state's fixed head: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
@@ -700,7 +743,12 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
       if (nextRules.length !== live.rules.length || live.rules.some((rule, i) => rule !== nextRules[i])) {
         return "A params update must keep the wallet's current rules in the same order.";
       }
-      // An installed off-chain parameter can change while the reviewed on-chain values stay the same.
+      // An installed off-chain parameter can change while the reviewed on-chain values stay the same. Core takes no
+      // update that changes no installed param, so such an update needs the whole installation before and after.
+      if (step.policy.params.every((param, i) => sameValue(param, live.params[i].value))
+        && !installedParamsChange(expected.currentInstalledParams, expected.installedParams)) {
+        return 'This update changes no installed param.';
+      }
     }
   }
   // A wallet that pins the shared rules program closes its check state in the same transaction: the shared program
@@ -720,7 +768,8 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
   if (step.kind === 'close' && step.check?.pause && paused) return 'This wallet is paused already.';
   const codes = RULES_CODES[canonicalNetwork(network) ?? ''] ?? [];
   let rules = step.kind === 'close' ? step.check?.program : undefined;
-  if (step.kind === 'fund' && state.data[2] === KIND_BYTES.custom) {
+  // A deposit or a resume makes a rules wallet able to pay again: its pinned rules program must serve its vault program.
+  if ((step.kind === 'fund' || step.kind === 'resume') && state.data[2] === KIND_BYTES.custom) {
     if (state.data.length < 240) return "The wallet's check program is unreadable.";
     const pinned = at(208);
     if (isRulesProgram(pinned)) rules = pinned;
