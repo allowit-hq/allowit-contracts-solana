@@ -181,6 +181,16 @@
           "4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc"
         ],
         "writes": false
+      },
+      {
+        "codeHash": "98af0ae5e40e14252477cabd8f9ab2f952688815e42804e241970542c1f88226",
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "program": "9hCQb3sFXYyQUijNVgDFSwoQtYs7QVMSzjmDdVciWtDy",
+        "vaults": [
+          "49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC",
+          "4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc"
+        ],
+        "writes": false
       }
     ],
     "created": "1108152157446",

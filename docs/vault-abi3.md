@@ -288,6 +288,13 @@ a program that takes the wallet's vault program and the writes of this revision.
 the two builds apart while the placeholder stands, so a review that names the earlier build's code authorizes no
 creation under the vault program of new wallets.
 
+An interim deployment at `9hCQb3sFXYyQUijNVgDFSwoQtYs7QVMSzjmDdVciWtDy` (SHA-256 `98af0ae5…8226`, 135,840 bytes,
+`vault::RULES_DEVNET_INTERIM`) holds the build of an earlier commit of this revision. Its share recovery refuses a
+close whose asset is a listed share mint, so it is not the program of new wallets. Both tables hold it as a program
+that takes the states of both vault programs and no write of the values: the rail and the browser package create
+no wallet of it, nor of a program of the wallet's own with its code, and a close of a wallet that pins it closes
+the check state with its instruction `4`.
+
 The rules plan (`custom_plan` of the rail crate, `allowit::plan` of the on-chain binding) is a pure function of the
 source: Core derives the on-chain part, and the rail reads it. A plan expresses canonical rules on the owner's params,
 typed reads of params (`i128`, `u64`, `u32`), assertions of comparisons joined by `&&` and `||` over such reads, integer

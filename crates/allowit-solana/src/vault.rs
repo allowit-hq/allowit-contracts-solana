@@ -151,6 +151,20 @@ pub const RULES_DEVNET_EARLIER_SHA256: [u8; 32] = [
 ];
 static RULES_DEVNET_EARLIER_VAULTS: [Address; 1] = [DEVNET_EARLIER_PROGRAM];
 
+/// The interim deployment of the shared rules program on Solana Devnet: immutable at this
+/// address, with the code [`RULES_DEVNET_INTERIM_SHA256`], the build of an earlier commit of
+/// this revision. Its share recovery refuses a close whose asset is a listed share mint, so it
+/// is not the program of new wallets. It takes the Custom states of both vault programs and
+/// reads the plan and the values as this revision does. The rail creates no wallet of it and
+/// writes no values to it; a wallet that pins it is served like one of the earlier build, and
+/// its close closes the check state with the program's instruction `4`.
+pub const RULES_DEVNET_INTERIM: Address = address!("9hCQb3sFXYyQUijNVgDFSwoQtYs7QVMSzjmDdVciWtDy");
+/// The SHA-256 of the code of [`RULES_DEVNET_INTERIM`] (135,840 bytes).
+pub const RULES_DEVNET_INTERIM_SHA256: [u8; 32] = [
+    0x98, 0xaf, 0x0a, 0xe5, 0xe4, 0x0e, 0x14, 0x25, 0x24, 0x77, 0xca, 0xbd, 0x8f, 0x9a, 0xb2, 0xf9,
+    0x52, 0x68, 0x88, 0x15, 0xe4, 0x28, 0x04, 0xe2, 0x41, 0x97, 0x05, 0x42, 0xc1, 0xf8, 0x82, 0x26,
+];
+
 /// A shared rules program of a network, as an installation names it by its code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RulesProgram {
@@ -165,7 +179,7 @@ pub struct RulesProgram {
     pub writes: bool,
 }
 
-static DEVNET_RULES: [RulesProgram; 2] = [
+static DEVNET_RULES: [RulesProgram; 3] = [
     RulesProgram {
         program: RULES_DEVNET,
         sha256: RULES_DEVNET_SHA256,
@@ -176,6 +190,12 @@ static DEVNET_RULES: [RulesProgram; 2] = [
         program: RULES_DEVNET_EARLIER,
         sha256: RULES_DEVNET_EARLIER_SHA256,
         vaults: &RULES_DEVNET_EARLIER_VAULTS,
+        writes: false,
+    },
+    RulesProgram {
+        program: RULES_DEVNET_INTERIM,
+        sha256: RULES_DEVNET_INTERIM_SHA256,
+        vaults: &RULES_DEVNET_VAULTS,
         writes: false,
     },
 ];
@@ -1843,6 +1863,12 @@ mod tests {
         );
         assert_eq!(earlier.vaults, [DEVNET_EARLIER_PROGRAM]);
         assert!(rules_serve_of(earlier, &DEVNET_PROGRAM).is_err());
+        let interim = rules_of_code(devnet, &RULES_DEVNET_INTERIM_SHA256).unwrap();
+        assert_eq!(
+            (interim.program, interim.writes),
+            (RULES_DEVNET_INTERIM, false)
+        );
+        assert_eq!(interim.vaults, [DEVNET_PROGRAM, DEVNET_EARLIER_PROGRAM]);
         assert!(rules_of_code(devnet, &[7; 32]).is_none());
         assert!(rules_of_code("solana:unknown", &RULES_DEVNET_SHA256).is_none());
         assert_eq!(rules_programs(devnet).unwrap()[0], *current);

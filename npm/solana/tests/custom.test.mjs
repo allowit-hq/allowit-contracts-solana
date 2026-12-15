@@ -8,7 +8,7 @@ const {base64, concat, hex, sha256, u32, unbase64} = await import('../dist/bytes
 const {address, compile, instructionsOf, messageBytes, readMessage} = await import('../dist/message.js');
 const {UPGRADEABLE_LOADER, checkBufferOf, checkProgramOf, checkStagingOf, checkStateOf, customStepHolds, customStepMessage, customStepOf,
   customStepRefusal, describeCustomStep, planKeys, storedValues} = await import('../dist/custom.js');
-const {programAddress, vaultState} = await import('../dist/vault.js');
+const {isRulesCode, programAddress, vaultState} = await import('../dist/vault.js');
 
 const vault = v.vault, custom = v.custom;
 const hexBytes = text => Uint8Array.from(text.match(/../g), byte => parseInt(byte, 16));
@@ -752,6 +752,15 @@ test('a wallet of the shared rules program is created without a deployment, writ
   assert.equal(plain.step.check, undefined);
   assert.match(await vaultStepRefusal(v.network, plain, installation, pinned({version: plain.step.version - 1})), /rules state of the wallet behind/);
   assert.equal(await vaultStepRefusal(v.network, plain, installation, pinned({check: custom.checkProgram, version: plain.step.version - 1, file: null})), null);
+  // The interim deployment on Devnet is a shared rules program too: a wallet that pins it closes its check state with
+  // the close, and a review of its code makes no wallet of it, nor of a program of the wallet's own (`isRulesCode`).
+  const interim = rules.codes.find(code => code.program === '9hCQb3sFXYyQUijNVgDFSwoQtYs7QVMSzjmDdVciWtDy');
+  assert.deepEqual([interim.codeHash, interim.writes], ['98af0ae5e40e14252477cabd8f9ab2f952688815e42804e241970542c1f88226', false]);
+  assert.ok(rulesCodeOf(interim.program, interim.codeHash) && rulesServe(interim.program, vault.program));
+  assert.match(await vaultStepRefusal(v.network, plain, installation, pinned({check: interim.program, version: plain.step.version - 1, file: null})),
+    /rules state of the wallet behind/);
+  assert.equal(customStepHolds(create, 'create_wallet', installation, {...planned, codeHash: interim.codeHash}), false);
+  assert.equal(isRulesCode(interim.codeHash), true);
   // The write of the plan and values sends exactly what the check state's deposit lacks: its size is the head, the
   // plan's length, the plan, the values and the kept state's length and count.
   const account = (owner, data, lamports = 2_000_000) => ({value: {lamports, owner, data: [base64(data), 'base64']}});

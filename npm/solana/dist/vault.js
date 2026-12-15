@@ -95,8 +95,8 @@ export const RULES_PROGRAMS = Object.freeze({
 });
 /**
  * The shared rules programs of each network that this package knows by their code: the program of new wallets, whose
- * code is this revision's, and an earlier build, whose wallets keep working and take no write of the values that this
- * package makes. The address does not tell them apart: while the program of new wallets is not deployed, its address
+ * code is this revision's, an earlier build and the interim deployment of an earlier commit, whose wallets keep working
+ * and take no write of the values that this package makes. The address does not tell them apart: while the program of new wallets is not deployed, its address
  * is the earlier build's (the placeholder of `RULES_PROGRAMS`). `tests/vectors.json` holds the crate's table.
  */
 export const RULES_CODES = Object.freeze({
@@ -105,6 +105,9 @@ export const RULES_CODES = Object.freeze({
             vaults: Object.freeze(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC', '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: true }),
         Object.freeze({ program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: '4d2301e91688f2616ed19cdc9469af7503854650a6d85e8a95c6ec59916e20b4',
             vaults: Object.freeze(['4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: false }),
+        // The interim deployment of an earlier commit of this revision: no new wallet, and its close closes the check state.
+        Object.freeze({ program: '9hCQb3sFXYyQUijNVgDFSwoQtYs7QVMSzjmDdVciWtDy', codeHash: '98af0ae5e40e14252477cabd8f9ab2f952688815e42804e241970542c1f88226',
+            vaults: Object.freeze(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC', '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: false }),
     ]),
 });
 /** Whether `program` is a known shared rules program, including a deployment for existing wallets. */
