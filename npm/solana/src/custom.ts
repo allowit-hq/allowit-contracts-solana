@@ -82,15 +82,23 @@ const KEY = /^[A-Za-z0-9_]{1,32}$/;
 
 /** The type byte of each type of a value in its stored form. */
 const TYPE_BYTES: Readonly<Record<string, number>> = {Int: 0, Bool: 1, Str: 2, Addr: 3, List: 4};
-/** Read the keys of installed values and the type byte of each, without interpreting the values as policy inputs. */
-function storedKeys(bytes: Uint8Array): Map<string, number> {
+/**
+ * Read the keys of installed values and the type byte of each, without interpreting the values as policy inputs, and into
+ * `ints` each value that is a whole number.
+ */
+function storedKeys(bytes: Uint8Array, ints?: Map<string, bigint>): Map<string, number> {
   const reader = new Reader(bytes);
+  let key = '';
   const word = () => reader.byte() | reader.byte() << 8;
   // Skip one value and give its type byte.
   const skipValue = (depth: number): number => {
     const type = reader.byte();
     switch (type) {
-      case 0: reader.take(16); break;
+      case 0: {
+        const body = reader.take(16);
+        if (depth === 0 && ints) ints.set(key, BigInt.asIntN(128, body.reduceRight((n, b) => n << 8n | BigInt(b), 0n)));
+        break;
+      }
       case 1: reader.take(1); break;
       case 2: reader.take(word()); break;
       case 3: reader.take(reader.byte()); break;
@@ -107,7 +115,7 @@ function storedKeys(bytes: Uint8Array): Map<string, number> {
   const count = word(), keys = new Map<string, number>();
   if (count > MAX_PARAMS) throw new Error('Too many installed parameters.');
   for (let i = 0; i < count; i++) {
-    const key = String.fromCharCode(...reader.take(reader.byte()));
+    key = String.fromCharCode(...reader.take(reader.byte()));
     if (!KEY.test(key) || keys.has(key)) throw new Error('Invalid installed parameter key.');
     keys.set(key, skipValue(0));
   }
@@ -707,7 +715,8 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
         at = planEnd;
       }
       try {
-        const keys = storedKeys(values.data.subarray(at, end));
+        const ints = new Map<string, bigint>();
+        const keys = storedKeys(values.data.subarray(at, end), ints);
         const next = Object.entries(expected.params as Record<string, unknown>);
         if (next.length !== keys.size || next.some(([key]) => !keys.has(key))) return 'An update must preserve the installed parameter keys.';
         // Each value keeps its type, as Core's update keeps it: `operations`, which Core declares as a text (`*`) or
@@ -719,6 +728,19 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
           const installedType = keys.get(key), type = typeOf(value);
           return type !== installedType && !(declared(key, installedType) && declared(key, type));
         })) return 'An update must preserve the type of each installed parameter.';
+        // A wallet's own check program may read a whole number as an i128, a u64 or a u32, each range inside the next,
+        // with a type that nothing here reads. The installed number fits that type, so an update keeps each number in the
+        // narrowest of these ranges that holds the installed one, as the crate prepares it.
+        const outOfRange = ([key, value]: [string, unknown]) => {
+          const held = ints.get(key), body = (value as {Int?: unknown}).Int;
+          if (held === undefined || typeof body !== 'string') return false;
+          const bits = held < 0n ? null : held < 1n << 32n ? 32n : held < 1n << 64n ? 64n : null;
+          const units = BigInt(body);
+          return bits !== null && (units < 0n || units >= 1n << bits);
+        };
+        if (step.kind === 'update_params' && !isRulesProgram(facts.checkProgram) && next.some(outOfRange)) {
+          return 'An update keeps each number of a wallet with its own check program in the range that holds its installed value: the program may read it only in that range.';
+        }
       } catch {
         return 'The installed parameter keys are unreadable.';
       }

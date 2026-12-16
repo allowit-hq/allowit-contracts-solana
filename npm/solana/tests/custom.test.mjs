@@ -559,7 +559,8 @@ test('legacy_rules_close_requires_compatible_vault_program', async () => {
   assert.match(await vaultStepRefusal(v.network, close, installation, rpc, 'custom', archivedDigest), /earlier vault program/);
 });
 
-test('browser_custom_update_refuses_removal_of_required_param', async () => {
+/** A Custom wallet of its own check program on a fake node whose check state holds `params`, and an update to others. */
+function dedicatedUpdate() {
   const created = 600n;
   const state = new Uint8Array(240);
   state.set([3, vault.bump, 3, 0, ...u32(1)]);
@@ -589,6 +590,11 @@ test('browser_custom_update_refuses_removal_of_required_param', async () => {
     assert.equal(customStepHolds(update, 'update_params', installation, review), true);
     return customStepRefusal(v.network, update, installation, review, 'update_params', on);
   };
+  return {ledger, update};
+}
+
+test('browser_custom_update_refuses_removal_of_required_param', async () => {
+  const {ledger, update} = dedicatedUpdate();
   // Core declares `operations` as a text (`*`) or a list: an update keeps either of the two, and no other type.
   const operations = ledger({cap: {Int: '1'}, operations: {Str: '*'}});
   assert.equal(await update({cap: {Int: '1'}, operations: {List: [{Str: 'transfer'}]}}, operations), null);
@@ -599,6 +605,24 @@ test('browser_custom_update_refuses_removal_of_required_param', async () => {
     else if ('cap' in params) assert.match(refusal, /type of each installed parameter/);
     else assert.match(refusal, /installed parameter keys/);
   }
+});
+
+// The program may read a number as a u32, a u64 or an i128 with a type that the browser cannot read: an update keeps
+// each number in the narrowest of these ranges that holds the installed one.
+test('browser_dedicated_custom_update_refuses_out_of_range_u32', async () => {
+  const {ledger, update} = dedicatedUpdate();
+  const outOfRange = /range that holds its installed value/;
+  const retries = ledger({retries: {Int: '3'}});
+  assert.equal(await update({retries: {Int: '0'}}, retries), null);
+  assert.equal(await update({retries: {Int: '4294967295'}}, retries), null);
+  for (const value of ['-1', '4294967296']) assert.match(await update({retries: {Int: value}}, retries), outOfRange);
+  const wide = ledger({retries: {Int: '4294967296'}});
+  assert.equal(await update({retries: {Int: '18446744073709551615'}}, wide), null);
+  assert.equal(await update({retries: {Int: '1'}}, wide), null);
+  for (const value of ['-1', '18446744073709551616']) assert.match(await update({retries: {Int: value}}, wide), outOfRange);
+  // A negative installed number is read as an i128: any number fits.
+  const signed = ledger({retries: {Int: '-5'}});
+  assert.equal(await update({retries: {Int: '170141183460469231731687303715884105727'}}, signed), null);
 });
 
 test('a wallet of the shared rules program under the earlier vault program is written and closed with that program', async () => {

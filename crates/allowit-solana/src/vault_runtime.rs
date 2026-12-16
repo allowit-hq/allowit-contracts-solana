@@ -1579,6 +1579,8 @@ impl Runtime {
             ));
         }
         let mut ixs = self.check_values_write_of(updated, &vault, created, false)?;
+        // A value that a read whose type no reading of the source names would refuse.
+        updated.validate_custom_update_reads(config)?;
         // Values that do not fit one transaction are staged first. A staged part changes
         // nothing that a payment reads, so its transaction leaves the vault's version. The
         // last transaction moves the version and commits the staged values together.

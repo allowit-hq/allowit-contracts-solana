@@ -230,16 +230,46 @@ impl WalletConfig {
         };
         for (ty, key) in reads {
             let fits = match self.params.get(&key) {
-                Some(PolicyValue(AllowitValue::Int(value))) => match ty {
-                    Type::I128 => true,
-                    Type::U64 => u64::try_from(*value).is_ok(),
-                    Type::U32 => u32::try_from(*value).is_ok(),
-                },
+                Some(PolicyValue(AllowitValue::Int(value))) => int_fits(ty, *value),
                 _ => false,
             };
             if !fits {
                 return Err(Error::usage(format!(
                     "The policy param {key:?} must fit its {ty:?} read"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate an update of a Custom wallet with a check program of its own from the values of
+    /// `installed`. Its program may read an integer as `i128`, `u64` or `u32`, each range
+    /// inside the next, with a type that Rust infers and that no reading of the source names.
+    /// The installed value fits the compiled type, so each new integer stays in the narrowest
+    /// of these ranges that holds the installed one: the update never leaves the policy unable
+    /// to read its value. The browser's signing element holds the update to the same rule.
+    pub(crate) fn validate_custom_update_reads(&self, installed: &WalletConfig) -> Result<()> {
+        use crate::custom_plan::Type;
+        use allowit_core::AllowitValue;
+
+        if self.kind() != WalletKind::Custom
+            || self.vault()?.and_then(|vault| vault.rules).is_some()
+        {
+            return Ok(());
+        }
+        for (key, value) in &self.params {
+            let (Some(PolicyValue(AllowitValue::Int(held))), PolicyValue(AllowitValue::Int(value))) =
+                (installed.params.get(key), value)
+            else {
+                continue;
+            };
+            let ty = [Type::U32, Type::U64, Type::I128]
+                .into_iter()
+                .find(|ty| int_fits(*ty, *held))
+                .expect("an i128 holds every integer");
+            if !int_fits(ty, *value) {
+                return Err(Error::usage(format!(
+                    "The policy param {key:?} must stay in the {ty:?} range of its installed value: the wallet's own check program may read it only in that range"
                 )));
             }
         }
@@ -457,6 +487,16 @@ pub fn configuration(network: &str, document: &[u8]) -> Result<Configuration> {
         .and_then(|text| RawValue::from_string(text.into()).ok())
         .ok_or_else(|| invalid("its encoding"))?;
     configured(&config, raw)
+}
+
+/// Whether an integer read of the type `ty` takes `value`.
+fn int_fits(ty: crate::custom_plan::Type, value: i128) -> bool {
+    use crate::custom_plan::Type;
+    match ty {
+        Type::I128 => true,
+        Type::U64 => u64::try_from(value).is_ok(),
+        Type::U32 => u32::try_from(value).is_ok(),
+    }
 }
 
 /// The configuration of `config`, as its canonical document.

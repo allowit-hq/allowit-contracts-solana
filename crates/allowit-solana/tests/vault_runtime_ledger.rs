@@ -5794,7 +5794,31 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
 /// of the shared rules program.
 #[test]
 fn dedicated_custom_update_refuses_out_of_range_u32() {
-    dedicated_update_refuses_out_of_range_u32(DEDICATED_U32_SOURCE, 1, 2);
+    dedicated_update_refuses_out_of_range_u32(DEDICATED_U32_SOURCE, 1, 2, U32_READ);
+}
+
+/// The refusal of a value that the typed read of `retries` cannot hold.
+const U32_READ: &str = "\"retries\" must fit its U32 read";
+
+/// A read whose type Rust infers from a later use is compiled as that type: an update keeps
+/// the value in the range that holds the installed one.
+#[test]
+fn dedicated_custom_update_refuses_out_of_range_inferred_u32() {
+    const SOURCE_TEXT: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let retries = ctx.params[\"retries\"].ok();
+    let checked: u32 = retries;
+    assert!(checked + 1 > 3);
+    Ok(())
+}
+";
+    dedicated_update_refuses_out_of_range_u32(
+        SOURCE_TEXT,
+        3,
+        4,
+        "\"retries\" must stay in the U32 range of its installed value",
+    );
 }
 
 /// The same read with its key in parentheses, as Rust compiles it: the update keeps the
@@ -5809,10 +5833,15 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     Ok(())
 }
 ";
-    dedicated_update_refuses_out_of_range_u32(SOURCE_TEXT, 3, 4);
+    dedicated_update_refuses_out_of_range_u32(SOURCE_TEXT, 3, 4, U32_READ);
 }
 
-fn dedicated_update_refuses_out_of_range_u32(source: &'static str, initial: i128, valid: i128) {
+fn dedicated_update_refuses_out_of_range_u32(
+    source: &'static str,
+    initial: i128,
+    valid: i128,
+    refusal: &str,
+) {
     use allowit_core::policy::PolicyValue;
     use allowit_core::vendor::runtime::ParamsUpdate;
     use allowit_solana::vault_client::check_custom_update;
@@ -5846,11 +5875,7 @@ fn dedicated_update_refuses_out_of_range_u32(source: &'static str, initial: i128
     for units in [-1, i128::from(u32::MAX) + 1] {
         let invalid = update(units);
         let err = prepare(&invalid).unwrap_err();
-        assert!(
-            err.message.contains("\"retries\" must fit its U32 read"),
-            "{}",
-            err.message
-        );
+        assert!(err.message.contains(refusal), "{}", err.message);
         reviewed.params = invalid.apply(&f.config.params).unwrap();
         let checked = check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap_err();
         assert_eq!(checked.message, err.message);
