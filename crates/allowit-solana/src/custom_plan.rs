@@ -292,30 +292,111 @@ fn unreadable_text_key(part: &str) -> Option<String> {
 }
 
 /// Check named keys in param calls and indexes. Items are visible throughout their block.
+///
+/// A key reaches a read through names: a constant, an immutable local binding, or a part of a
+/// tuple, an array, a tuple struct or a struct that a pattern destructures (`let (key,) =
+/// ("KEY",);`), that a field or a literal index takes (`("KEY",).0`), or that a `for` loop over
+/// an array binds. Each is followed to its text where the source fixes it.
 fn unreadable_named_param_key(part: &str) -> Option<String> {
-    enum Constant {
+    /// What an expression or a name is known to hold: a text, a tuple or an array of parts, a
+    /// call of a tuple struct or variant, a struct with named fields, or nothing known.
+    #[derive(Clone)]
+    enum Value {
         Text(String),
-        Alias(String),
-        Other,
+        List(Vec<Value>),
+        Variant(String, Vec<Value>),
+        Record(String, BTreeMap<String, Value>),
+        Unknown,
     }
-    type Constants = BTreeMap<String, Constant>;
-    fn name_of(expr: &Expr) -> Option<String> {
-        match unparenthesized(expr) {
-            Expr::Path(path) if path.qself.is_none() => {
-                Some(path.path.get_ident()?.unraw().to_string())
+    /// An expression as far as a key can pass through it, without its scope: the parts that
+    /// [`Value`] holds, and the names, fields and literal indexes still to be resolved.
+    enum Shape {
+        Text(String),
+        List(Vec<Shape>),
+        Variant(String, Vec<Shape>),
+        Record(String, Vec<(String, Shape)>),
+        Name(String),
+        Field(Box<Shape>, Member),
+        Index(Box<Shape>, usize),
+        Unknown,
+    }
+    enum Member {
+        At(usize),
+        Named(String),
+    }
+    /// How many shapes one resolution follows, which bounds a chain of constants.
+    const BUDGET: u32 = 512;
+    /// The most items of an array that a `for` loop's body is checked for, one by one, and the
+    /// most checks of loop bodies in all, so that nested loops stay bounded.
+    const LOOP_ITEMS: usize = 32;
+    const LOOP_BODIES: usize = 1024;
+    fn last_name(path: &syn::Path) -> Option<String> {
+        path.segments
+            .last()
+            .map(|segment| segment.ident.unraw().to_string())
+    }
+    fn shape(expr: &Expr) -> Shape {
+        let list = |items: &mut dyn Iterator<Item = &Expr>| items.map(shape).collect();
+        // A borrow of a text, `&"KEY"`, coerces to the same key where it is read.
+        match unborrowed(expr) {
+            Expr::Lit(lit) => match &lit.lit {
+                Lit::Str(text) => Shape::Text(text.value()),
+                _ => Shape::Unknown,
+            },
+            Expr::Path(path) if path.qself.is_none() => match path.path.get_ident() {
+                Some(name) => Shape::Name(name.unraw().to_string()),
+                None => Shape::Unknown,
+            },
+            Expr::Tuple(tuple) => Shape::List(list(&mut tuple.elems.iter())),
+            Expr::Array(array) => Shape::List(list(&mut array.elems.iter())),
+            Expr::Call(call) => match unparenthesized(&call.func) {
+                Expr::Path(path) if path.qself.is_none() => match last_name(&path.path) {
+                    Some(name) => Shape::Variant(name, list(&mut call.args.iter())),
+                    None => Shape::Unknown,
+                },
+                _ => Shape::Unknown,
+            },
+            Expr::Struct(record) if record.qself.is_none() && record.rest.is_none() => {
+                let Some(name) = last_name(&record.path) else {
+                    return Shape::Unknown;
+                };
+                let fields = record
+                    .fields
+                    .iter()
+                    .filter_map(|field| match &field.member {
+                        syn::Member::Named(member) => {
+                            Some((member.unraw().to_string(), shape(&field.expr)))
+                        }
+                        syn::Member::Unnamed(_) => None,
+                    })
+                    .collect();
+                Shape::Record(name, fields)
             }
-            _ => None,
+            Expr::Field(field) => {
+                let member = match &field.member {
+                    syn::Member::Unnamed(index) => Member::At(index.index as usize),
+                    syn::Member::Named(member) => Member::Named(member.unraw().to_string()),
+                };
+                Shape::Field(Box::new(shape(&field.base)), member)
+            }
+            Expr::Index(index) => match unparenthesized(&index.index) {
+                Expr::Lit(syn::ExprLit {
+                    lit: Lit::Int(at), ..
+                }) => match at.base10_parse::<usize>() {
+                    Ok(at) => Shape::Index(Box::new(shape(&index.expr)), at),
+                    Err(_) => Shape::Unknown,
+                },
+                _ => Shape::Unknown,
+            },
+            _ => Shape::Unknown,
         }
     }
+    type Constants = BTreeMap<String, Shape>;
     fn constants<'a>(items: impl Iterator<Item = &'a Item>) -> Constants {
         items
             .filter_map(|item| {
                 let Item::Const(item) = item else { return None };
-                let value = match unborrowed(&item.expr) {
-                    Expr::Lit(lit) if let Lit::Str(text) = &lit.lit => Constant::Text(text.value()),
-                    expr => name_of(expr).map_or(Constant::Other, Constant::Alias),
-                };
-                Some((item.ident.unraw().to_string(), value))
+                Some((item.ident.unraw().to_string(), shape(&item.expr)))
             })
             .collect()
     }
@@ -323,48 +404,82 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
     struct Scope {
         constants: Constants,
         // An unknown binding still shadows any text with the same name in an outer scope.
-        locals: BTreeMap<String, Option<String>>,
+        locals: BTreeMap<String, Value>,
+    }
+    /// The value of `shape` where `scopes` are seen, and their local bindings from
+    /// `first_local` on.
+    fn value_in(scopes: &[Scope], first_local: usize, shape: &Shape, budget: &mut u32) -> Value {
+        if *budget == 0 {
+            return Value::Unknown;
+        }
+        *budget -= 1;
+        let mut list = |items: &[Shape]| -> Vec<Value> {
+            items
+                .iter()
+                .map(|item| value_in(scopes, first_local, item, budget))
+                .collect()
+        };
+        match shape {
+            Shape::Text(text) => Value::Text(text.clone()),
+            Shape::List(items) => Value::List(list(items)),
+            Shape::Variant(name, items) => Value::Variant(name.clone(), list(items)),
+            Shape::Record(name, fields) => Value::Record(
+                name.clone(),
+                fields
+                    .iter()
+                    .map(|(field, part)| {
+                        (field.clone(), value_in(scopes, first_local, part, budget))
+                    })
+                    .collect(),
+            ),
+            Shape::Name(name) => named_in(scopes, first_local, name, budget),
+            Shape::Field(base, member) => {
+                match (value_in(scopes, first_local, base, budget), member) {
+                    (Value::List(items) | Value::Variant(_, items), Member::At(at)) => {
+                        items.get(*at).cloned().unwrap_or(Value::Unknown)
+                    }
+                    (Value::Record(_, fields), Member::Named(member)) => {
+                        fields.get(member).cloned().unwrap_or(Value::Unknown)
+                    }
+                    _ => Value::Unknown,
+                }
+            }
+            Shape::Index(base, at) => match value_in(scopes, first_local, base, budget) {
+                Value::List(items) => items.get(*at).cloned().unwrap_or(Value::Unknown),
+                _ => Value::Unknown,
+            },
+            Shape::Unknown => Value::Unknown,
+        }
+    }
+    fn named_in(scopes: &[Scope], first_local: usize, key: &str, budget: &mut u32) -> Value {
+        for (depth, scope) in scopes.iter().enumerate().rev() {
+            if depth >= first_local
+                && let Some(value) = scope.locals.get(key)
+            {
+                return value.clone();
+            }
+            if let Some(constant) = scope.constants.get(key) {
+                // A constant sees items where it was declared, without local bindings.
+                return value_in(&scopes[..=depth], usize::MAX, constant, budget);
+            }
+        }
+        Value::Unknown
     }
     struct Reads {
         scopes: Vec<Scope>,
         first_local_scope: usize,
         unreadable: Option<String>,
+        loop_bodies: usize,
     }
     impl Reads {
-        fn constant_text<'a>(mut scopes: &'a [Scope], key: &str) -> Option<&'a str> {
-            let mut key = key;
-            let mut seen = BTreeSet::new();
-            loop {
-                let (depth, value) = scopes
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find_map(|(depth, scope)| Some((depth, scope.constants.get(key)?)))?;
-                if !seen.insert((depth, key)) {
-                    return None;
-                }
-                // A constant alias sees items where it was declared, without local bindings.
-                scopes = &scopes[..=depth];
-                match value {
-                    Constant::Text(text) => return Some(text),
-                    Constant::Alias(name) => key = name,
-                    Constant::Other => return None,
-                }
-            }
-        }
-
-        fn named_text(&self, key: &str) -> Option<&str> {
-            for (depth, scope) in self.scopes.iter().enumerate().rev() {
-                if depth >= self.first_local_scope
-                    && let Some(text) = scope.locals.get(key)
-                {
-                    return text.as_deref();
-                }
-                if scope.constants.contains_key(key) {
-                    return Self::constant_text(&self.scopes[..=depth], key);
-                }
-            }
-            None
+        fn value(&self, expr: &Expr) -> Value {
+            let mut budget = BUDGET;
+            value_in(
+                &self.scopes,
+                self.first_local_scope,
+                &shape(expr),
+                &mut budget,
+            )
         }
 
         fn scoped(&mut self, scope: Scope, visit: impl FnOnce(&mut Self)) {
@@ -373,17 +488,104 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
             self.scopes.pop();
         }
 
-        fn bind_local(&mut self, name: String, text: Option<String>) {
-            self.scopes.last_mut().unwrap().locals.insert(name, text);
+        fn bind_local(&mut self, name: String, value: Value) {
+            self.scopes.last_mut().unwrap().locals.insert(name, value);
+        }
+
+        /// Bind the names of `pattern` that hold an immutable part of `value`, as Rust matches
+        /// it: a name, a `ref` name, either with a type, in parentheses or under borrow
+        /// patterns, a name bound with `@` and the names of its subpattern, and the parts of
+        /// tuples, arrays, tuple structs and structs. A `mut` name stays unknown, as does a
+        /// part that the value does not fix.
+        fn bind(&mut self, pattern: &Pat, value: Value) {
+            match pattern {
+                Pat::Type(typed) => self.bind(&typed.pat, value),
+                Pat::Paren(inner) => self.bind(&inner.pat, value),
+                Pat::Reference(borrow) if borrow.mutability.is_none() => {
+                    self.bind(&borrow.pat, value)
+                }
+                Pat::Ident(name) if name.mutability.is_none() => {
+                    if let Some((_, subpattern)) = &name.subpat {
+                        self.bind(subpattern, value.clone());
+                    }
+                    self.bind_local(name.ident.unraw().to_string(), value);
+                }
+                Pat::Tuple(tuple) => {
+                    if let Value::List(items) = value {
+                        self.bind_list(&tuple.elems, items);
+                    }
+                }
+                Pat::Slice(slice) => {
+                    if let Value::List(items) = value {
+                        self.bind_list(&slice.elems, items);
+                    }
+                }
+                Pat::TupleStruct(tuple) if tuple.qself.is_none() => {
+                    if let Value::Variant(name, items) = value
+                        && last_name(&tuple.path).as_ref() == Some(&name)
+                    {
+                        self.bind_list(&tuple.elems, items);
+                    }
+                }
+                Pat::Struct(record) if record.qself.is_none() => {
+                    if let Value::Record(name, mut fields) = value
+                        && last_name(&record.path).as_ref() == Some(&name)
+                    {
+                        for field in &record.fields {
+                            if let syn::Member::Named(member) = &field.member
+                                && let Some(part) = fields.remove(&member.unraw().to_string())
+                            {
+                                self.bind(&field.pat, part);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        /// Bind the parts `items` to the patterns of a tuple or an array, around one `..`.
+        fn bind_list(&mut self, patterns: &Punctuated<Pat, Token![,]>, items: Vec<Value>) {
+            let rest = |pattern: &Pat| match pattern {
+                Pat::Rest(_) => true,
+                Pat::Ident(name) => {
+                    matches!(&name.subpat, Some((_, subpattern)) if matches!(**subpattern, Pat::Rest(_)))
+                }
+                _ => false,
+            };
+            let patterns: Vec<&Pat> = patterns.iter().collect();
+            match patterns.iter().position(|pattern| rest(pattern)) {
+                None if patterns.len() == items.len() => {
+                    for (pattern, item) in patterns.into_iter().zip(items) {
+                        self.bind(pattern, item);
+                    }
+                }
+                Some(at) if patterns.len() - 1 <= items.len() => {
+                    let after = patterns.len() - 1 - at;
+                    let back = items.len() - after;
+                    for (pattern, item) in patterns[..at].iter().zip(&items[..at]) {
+                        self.bind(pattern, item.clone());
+                    }
+                    for (pattern, item) in patterns[at + 1..].iter().zip(&items[back..]) {
+                        self.bind(pattern, item.clone());
+                    }
+                    if let Pat::Ident(name) = patterns[at]
+                        && name.mutability.is_none()
+                    {
+                        let middle = Value::List(items[at..back].to_vec());
+                        self.bind_local(name.ident.unraw().to_string(), middle);
+                    }
+                }
+                _ => {}
+            }
         }
 
         fn check_key(&mut self, arg: &Expr) {
             if self.unreadable.is_none()
-                && let Some(key) = name_of(arg)
-                && let Some(text) = self.named_text(&key)
-                && !readable_key(text)
+                && let Value::Text(text) = self.value(arg)
+                && !readable_key(&text)
             {
-                self.unreadable = Some(text.to_owned());
+                self.unreadable = Some(text);
             }
         }
     }
@@ -451,27 +653,20 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
         }
 
         fn visit_local(&mut self, local: &'ast syn::Local) {
-            let mut text = None;
+            let mut value = Value::Unknown;
             if let Some(init) = &local.init {
                 self.visit_expr(&init.expr);
                 if let Some((_, otherwise)) = &init.diverge {
                     self.visit_expr(otherwise);
                 }
-                // A borrow of a text, `&"KEY"`, coerces to the same key where it is read.
-                text = match unborrowed(&init.expr) {
-                    Expr::Lit(lit) if let Lit::Str(text) = &lit.lit => Some(text.value()),
-                    expr => name_of(expr).and_then(|key| self.named_text(&key).map(str::to_owned)),
-                };
+                value = self.value(&init.expr);
             }
             self.visit_pat(&local.pat);
-            // A `ref` binding and a pattern of borrows bind the same text, read as the same key.
-            for name in immutable_names(&local.pat) {
-                self.bind_local(name, text.clone());
-            }
+            self.bind(&local.pat, value);
         }
 
         fn visit_pat_ident(&mut self, pattern: &'ast syn::PatIdent) {
-            self.bind_local(pattern.ident.unraw().to_string(), None);
+            self.bind_local(pattern.ident.unraw().to_string(), Value::Unknown);
             syn::visit::visit_pat_ident(self, pattern);
         }
 
@@ -489,12 +684,42 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
             self.scoped(Scope::default(), |reads| syn::visit::visit_arm(reads, arm));
         }
 
+        fn visit_expr_match(&mut self, expr: &'ast ExprMatch) {
+            self.visit_expr(&expr.expr);
+            let value = self.value(&expr.expr);
+            for arm in &expr.arms {
+                self.scoped(Scope::default(), |reads| {
+                    reads.visit_pat(&arm.pat);
+                    reads.bind(&arm.pat, value.clone());
+                    if let Some((_, guard)) = &arm.guard {
+                        reads.visit_expr(guard);
+                    }
+                    reads.visit_expr(&arm.body);
+                });
+            }
+        }
+
         fn visit_expr_for_loop(&mut self, expr: &'ast syn::ExprForLoop) {
             self.visit_expr(&expr.expr);
-            self.scoped(Scope::default(), |reads| {
-                reads.visit_pat(&expr.pat);
-                reads.visit_block(&expr.body);
-            });
+            // The body runs with each item of an array that the source fixes.
+            let items = match self.value(&expr.expr) {
+                Value::List(items)
+                    if !items.is_empty()
+                        && items.len() <= LOOP_ITEMS
+                        && self.loop_bodies + items.len() <= LOOP_BODIES =>
+                {
+                    items
+                }
+                _ => vec![Value::Unknown],
+            };
+            self.loop_bodies += items.len();
+            for item in items {
+                self.scoped(Scope::default(), |reads| {
+                    reads.visit_pat(&expr.pat);
+                    reads.bind(&expr.pat, item);
+                    reads.visit_block(&expr.body);
+                });
+            }
         }
 
         fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
@@ -515,7 +740,9 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
 
         fn visit_expr_let(&mut self, expr: &'ast syn::ExprLet) {
             self.visit_expr(&expr.expr);
+            let value = self.value(&expr.expr);
             self.visit_pat(&expr.pat);
+            self.bind(&expr.pat, value);
         }
 
         fn visit_expr_call(&mut self, call: &'ast ExprCall) {
@@ -544,6 +771,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
         }],
         first_local_scope: 0,
         unreadable: None,
+        loop_bodies: 0,
     };
     reads.visit_file(&file);
     reads.unreadable
@@ -609,20 +837,28 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
     let mut imported_errors = BTreeSet::new();
     let mut imported_addresses = BTreeSet::new();
     let mut execute = None;
-    // Two items or imports that bind one name do not compile (E0252, E0255, E0428): a plan
-    // stands only for source that Rust takes, so such a part has none. A glob import binds no
-    // name of its own, and an import as `_` binds none.
+    // Two items or imports that bind one name in one namespace do not compile (E0252, E0255,
+    // E0428): a plan stands only for source that Rust takes, so such a part has none. A type
+    // and a value of one name compile, such as an imported `AllowitContext` and a constant of
+    // that name. A glob import binds no name of its own, and an import as `_` binds none.
     let mut bound = BTreeSet::new();
     let mut names = Vec::new();
     for item in &file.items {
         names.clear();
         match item {
-            Item::Use(item) => use_names(&item.tree, None, &mut names),
-            Item::Const(item) => names.push(item.ident.unraw().to_string()),
-            Item::Fn(function) => names.push(function.sig.ident.unraw().to_string()),
+            Item::Use(item) => use_names(&item.tree, &[], &mut names),
+            Item::Const(item) => names.push((item.ident.unraw().to_string(), Namespaces::VALUE)),
+            Item::Fn(function) => {
+                names.push((function.sig.ident.unraw().to_string(), Namespaces::VALUE))
+            }
             _ => {}
         }
-        if names.drain(..).any(|name| !bound.insert(name)) {
+        if names.drain(..).any(|(name, namespaces)| {
+            [Namespaces::TYPE, Namespaces::VALUE]
+                .into_iter()
+                .filter(|namespace| namespaces.0 & namespace.0 != 0)
+                .any(|namespace| !bound.insert((name.clone(), namespace.0)))
+        }) {
             return Err(refuse(
                 "a name of the on-chain part is declared or imported more than once",
             ));
@@ -741,30 +977,147 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
     Ok(reader.steps)
 }
 
-/// Resolve the binding's constants in `let` patterns and its error and address types in
-/// discarded arms.
-/// The names that the import `tree` binds, under the path whose last part is `parent`: a name,
-/// a rename other than `_`, and `self` in a group, which binds the parent's name.
-fn use_names(tree: &UseTree, parent: Option<&syn::Ident>, names: &mut Vec<String>) {
+/// The namespaces of Rust that a name binds in: types (and modules), values, or both.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Namespaces(u8);
+impl Namespaces {
+    const TYPE: Self = Self(1);
+    const VALUE: Self = Self(2);
+    const BOTH: Self = Self(3);
+}
+
+/// The items of the on-chain binding `allowit` that are values only: its constants and
+/// functions. A constant, a function and a `use` of one of them share the value namespace.
+const ALLOWIT_VALUES: [&str; 47] = [
+    "DAY",
+    "PAYMENT_LIMIT",
+    "LIFETIME_SPENDING_LIMIT",
+    "DAILY_SPENDING_LIMIT",
+    "DAILY_VOLUME_LIMIT",
+    "CALL_LIMIT",
+    "DESTINATIONS",
+    "TOKENS",
+    "EXPIRES_AT",
+    "OPERATIONS",
+    "MAX_PARAMS",
+    "MAX_ARGS",
+    "MAX_STATE_KEYS",
+    "MAX_ITEMS",
+    "MAX_TEXT",
+    "KEY_BYTES",
+    "VALUE_BYTES",
+    "MAX_PARAM_BYTES",
+    "MAX_ARG_BYTES",
+    "MAX_STATE_BYTES",
+    "SPENT",
+    "DAY_SPENT",
+    "DAY_TOTAL",
+    "CALLS",
+    "DAY_KEY",
+    "UNPRICED",
+    "DAY_UNPRICED",
+    "RULES",
+    "check_value",
+    "check_params",
+    "check_args",
+    "daily_window_open",
+    "daily_window_end",
+    "payment_limit",
+    "lifetime_spending_limit",
+    "daily_spending_limit",
+    "daily_volume_limit",
+    "call_limit",
+    "destinations",
+    "tokens",
+    "expires_at",
+    "operations",
+    "param",
+    "arg",
+    "get_state",
+    "set_state",
+    "evaluate",
+];
+
+/// The items of the on-chain binding `allowit` that are types or modules only: its structs
+/// with braces or private fields, its enums, type aliases and modules. Such a struct has no
+/// constructor that a source can name, so it binds no value outside the binding.
+const ALLOWIT_TYPES: [&str; 20] = [
+    "Address",
+    "AllowitArgs",
+    "AllowitContext",
+    "AllowitEnv",
+    "AllowitError",
+    "AllowitMap",
+    "AllowitOperation",
+    "AllowitParams",
+    "AllowitRequest",
+    "AllowitRule",
+    "AllowitStandardState",
+    "AllowitTier",
+    "AllowitValue",
+    "Result",
+    "String",
+    "Vec",
+    "prelude",
+    "values",
+    "plan",
+    "solana",
+];
+
+/// The names that the import `tree` binds under the path `parents`, each with its namespaces:
+/// a name, a rename other than `_`, and `self` in a group, which binds the parent's name. A
+/// crate or a module is a type; an item of the binding binds where it is declared; any other
+/// item may bind both a type and a value.
+fn use_names<'a>(
+    tree: &'a UseTree,
+    parents: &[&'a syn::Ident],
+    names: &mut Vec<(String, Namespaces)>,
+) {
+    let namespaces = |item: &syn::Ident| {
+        let item = item.unraw().to_string();
+        match parents.first() {
+            None => Namespaces::TYPE,
+            Some(root) if root.unraw() == "allowit" => {
+                if ALLOWIT_VALUES.contains(&item.as_str()) {
+                    Namespaces::VALUE
+                } else if ALLOWIT_TYPES.contains(&item.as_str()) {
+                    Namespaces::TYPE
+                } else {
+                    Namespaces::BOTH
+                }
+            }
+            Some(_) => Namespaces::BOTH,
+        }
+    };
     match tree {
-        UseTree::Path(path) => use_names(&path.tree, Some(&path.ident), names),
+        UseTree::Path(path) => {
+            let mut parents = parents.to_vec();
+            parents.push(&path.ident);
+            use_names(&path.tree, &parents, names)
+        }
         UseTree::Name(name) if name.ident == "self" => {
-            if let Some(parent) = parent {
-                names.push(parent.unraw().to_string());
+            if let Some(parent) = parents.last() {
+                names.push((parent.unraw().to_string(), Namespaces::TYPE));
             }
         }
-        UseTree::Name(name) => names.push(name.ident.unraw().to_string()),
+        UseTree::Name(name) => {
+            names.push((name.ident.unraw().to_string(), namespaces(&name.ident)))
+        }
         UseTree::Rename(rename) if rename.rename == "_" => {}
-        UseTree::Rename(rename) => names.push(rename.rename.unraw().to_string()),
+        UseTree::Rename(rename) => {
+            names.push((rename.rename.unraw().to_string(), namespaces(&rename.ident)))
+        }
         UseTree::Glob(_) => {}
         UseTree::Group(group) => {
             for item in &group.items {
-                use_names(item, parent, names);
+                use_names(item, parents, names);
             }
         }
     }
 }
 
+/// Resolve the binding's constants in `let` patterns and its error and address types in
+/// discarded arms.
 fn collect_allowit_imports(
     tree: &UseTree,
     prelude: bool,
@@ -1495,29 +1848,6 @@ fn plain_name(pattern: &Pat) -> Option<String> {
     }
 }
 
-/// The names that `pattern` binds immutably to the whole value or to what it borrows: a plain
-/// name, a `ref` name, either with a type, in parentheses or under borrow patterns (`&key`),
-/// and a name bound with `@` (`key @ _`), which names the whole value whatever its subpattern
-/// matches, as do the names of the subpattern of this form. No `mut` name.
-fn immutable_names(mut pattern: &Pat) -> Vec<String> {
-    let mut names = Vec::new();
-    loop {
-        pattern = match pattern {
-            Pat::Type(typed) => &typed.pat,
-            Pat::Paren(inner) => &inner.pat,
-            Pat::Reference(borrow) if borrow.mutability.is_none() => &borrow.pat,
-            Pat::Ident(name) if name.mutability.is_none() => {
-                names.push(name.ident.unraw().to_string());
-                match &name.subpat {
-                    Some((_, subpattern)) => subpattern,
-                    None => return names,
-                }
-            }
-            _ => return names,
-        };
-    }
-}
-
 /// Whether `expr` is `Ok(())`.
 fn is_ok_unit(expr: &Expr) -> bool {
     let Expr::Call(call) = expr else {
@@ -2053,6 +2383,88 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     }
 
     #[test]
+    fn refuses_unreadable_key_bound_by_tuple() {
+        let source = "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    let (key,) = (\"a-cap\",);\n    let cap: i128 = ctx.params[key].ok();\n    assert!(ctx.request.amount <= cap);\n    Ok(())\n}\n";
+        assert!(plan(source).unwrap_err().message.contains("\"a-cap\""));
+        let bound = "let (key,) = (\"a-cap\",);";
+        for variant in [
+            "let [key] = [\"a-cap\"];",
+            "let (_, key) = (\"cap\", \"a-cap\");",
+            "let (key, ..) = (\"a-cap\", \"cap\", \"other\");",
+            "let [.., key] = [\"cap\", \"a-cap\"];",
+            "let [_, rest @ ..] = [\"cap\", \"a-cap\"]; let [key] = rest;",
+            "let ((key, _),) = ((&\"a-cap\", 1),);",
+            "let &(key,) = &(\"a-cap\",);",
+            "let key = (\"a-cap\",).0;",
+            "let pair = (\"cap\", \"a-cap\"); let key = pair.1;",
+            "const PAIR: (&str, &str) = (\"cap\", \"a-cap\"); let (_, key) = PAIR;",
+            "let Some(key) = Some(\"a-cap\") else { return Ok(()) };",
+        ] {
+            let variant = source.replace(bound, variant);
+            let refusal = plan(&variant).unwrap_err().message;
+            assert!(refusal.contains("\"a-cap\""), "{variant}: {refusal}");
+        }
+        // Reads inside `if let`, `match` and `for` over an array bind the same way.
+        for read in [
+            "if let (key,) = (\"a-cap\",) { let cap: i128 = ctx.params[key].ok(); assert!(ctx.request.amount <= cap); }",
+            "match (\"a-cap\",) { (key,) => { let cap: i128 = ctx.params[key].ok(); assert!(ctx.request.amount <= cap); } }",
+            "for key in [\"cap\", \"a-cap\"] { let cap: i128 = ctx.params[key].ok(); assert!(ctx.request.amount <= cap); }",
+        ] {
+            let variant = source.replace(
+                "    let (key,) = (\"a-cap\",);\n    let cap: i128 = ctx.params[key].ok();\n    assert!(ctx.request.amount <= cap);\n",
+                &format!("    {read}\n"),
+            );
+            assert!(
+                plan(&variant).unwrap_err().message.contains("\"a-cap\""),
+                "{variant}"
+            );
+        }
+        // A readable key beside an unreadable text that is never read makes a wallet.
+        for readable in [
+            "let (key,) = (\"cap\",);",
+            "let (key, _) = (\"cap\", \"a-cap\");",
+            "let [key, ..] = [\"cap\", \"a-cap\"];",
+            "let key = (\"cap\", \"a-cap\").0;",
+        ] {
+            let variant = source.replace(bound, readable);
+            assert!(plan(&variant).is_ok(), "{variant}");
+        }
+    }
+
+    #[test]
+    fn allows_type_import_and_value_constant_with_same_name() {
+        let source = "use allowit::AllowitContext;\nconst AllowitContext: &str = \"cap\";\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    allowit::payment_limit(ctx, &ctx.params[AllowitContext])?;\n    Ok(())\n}\n";
+        assert_eq!(
+            plan(source).unwrap().unwrap(),
+            [rule("payment_limit", "cap")]
+        );
+        // A renamed type import and a module import share no namespace with a constant either.
+        for types in [
+            "use allowit::{AllowitContext, Address as Cap};\nconst Cap: &str = \"cap\";",
+            "use allowit::{AllowitContext, prelude::{self}};\nconst prelude: &str = \"cap\";",
+        ] {
+            let variant = source.replace(
+                "use allowit::AllowitContext;\nconst AllowitContext: &str = \"cap\";",
+                types,
+            );
+            let variant = variant.replace(
+                "ctx.params[AllowitContext]",
+                if types.contains("Cap") {
+                    "ctx.params[Cap]"
+                } else {
+                    "ctx.params[prelude]"
+                },
+            );
+            // Core's source gate takes no renamed import: the translator's own check is shown.
+            assert_eq!(
+                plan_of_part(&variant).unwrap(),
+                [rule("payment_limit", "cap")],
+                "{variant}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_duplicate_context_imports() {
         let source = "use allowit::AllowitContext;\nuse allowit::AllowitContext;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    allowit::payment_limit(ctx, &ctx.params[\"cap\"])?;\n    Ok(())\n}\n";
         assert!(plan_of_part(source).is_err());
@@ -2062,7 +2474,8 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             "use allowit::{AllowitContext, prelude::AllowitContext};",
             "use allowit::AllowitContext;\nuse allowit::prelude::Address as AllowitContext;",
             "use allowit::AllowitContext;\nuse allowit::{self};\nuse allowit;",
-            "use allowit::AllowitContext;\nconst AllowitContext: &str = \"cap\";",
+            "use allowit::PAYMENT_LIMIT as Cap;\nconst Cap: &str = \"cap\";",
+            "use allowit::AllowitContext;\nuse allowit::prelude::Result as AllowitContext;",
             "use allowit::AllowitContext;\nuse allowit::payment_limit as execute;",
         ] {
             let source = source.replace(

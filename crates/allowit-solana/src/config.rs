@@ -178,14 +178,33 @@ impl WalletConfig {
         self.check_values_with(crate::custom_plan::plan)
     }
 
-    /// The values and plan that payment preparation must read back from the installed wallet.
-    pub(crate) fn payment_check_values(&self) -> Result<Vec<u8>> {
-        if self.network == networks::DEVNET
-            && self.module_digest == vault::RULES_DEVNET_EARLIER_SHA256
-        {
-            return self.check_values_with(crate::custom_plan::earlier_plan);
+    /// Whether `held`, what the wallet's check state holds, is the values and plan that a
+    /// payment needs: those that the translator of the installation's rules deployment makes.
+    /// A wallet of the earlier Devnet deployment has its plan from that release's translator.
+    /// The interim Devnet deployment had no release of its own: a wallet of it has its plan
+    /// from the earlier translator or the current one, so either plan is its plan, also where
+    /// the current translator has since refused its source.
+    pub(crate) fn payment_check_values_hold(&self, held: &[u8]) -> Result<bool> {
+        if self.network == networks::DEVNET {
+            if self.module_digest == vault::RULES_DEVNET_EARLIER_SHA256 {
+                return Ok(self.check_values_with(crate::custom_plan::earlier_plan)? == held);
+            }
+            if self.module_digest == vault::RULES_DEVNET_INTERIM_SHA256 {
+                let current = self.check_values();
+                if current.as_deref().is_ok_and(|values| values == held) {
+                    return Ok(true);
+                }
+                return match (
+                    current,
+                    self.check_values_with(crate::custom_plan::earlier_plan),
+                ) {
+                    (_, Ok(earlier)) => Ok(earlier == held),
+                    (Ok(_), Err(_)) => Ok(false),
+                    (Err(error), Err(_)) => Err(error),
+                };
+            }
         }
-        self.check_values()
+        Ok(self.check_values()? == held)
     }
 
     fn check_values_with(
@@ -840,6 +859,39 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         held.program = vault::DEVNET_PROGRAM;
         current.wallet = held.state().to_string();
         assert!(current.vault().is_err());
+    }
+
+    /// A wallet of the interim Devnet rules deployment pays with the plan that the earlier
+    /// translator made of its source, where the current translator refuses that source (two
+    /// imports of one name), and with the current translator's plan.
+    #[test]
+    fn an_interim_rules_wallet_pays_with_either_translators_plan() {
+        let mut config = vault_sample(Tier::Simple);
+        config.tier = Some(Tier::Custom);
+        config.module_digest = vault::RULES_DEVNET_INTERIM_SHA256;
+        let source = "use allowit::AllowitContext;\nuse allowit::AllowitContext;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    allowit::payment_limit(ctx, &ctx.params[\"cap\"])?;\n    Ok(())\n}\n";
+        config.policy_source = source.into();
+        config.source_hash = source_hash(source);
+        config.params.insert(
+            "cap".into(),
+            PolicyValue(allowit_core::AllowitValue::Int(5_000_000)),
+        );
+        config.wallet = config.vault().unwrap().unwrap().state().to_string();
+        config.validate().unwrap();
+        assert!(matches!(crate::custom_plan::plan(source), Ok(Err(_))));
+        let values = vault::check_values(&config.params).unwrap();
+        let steps = crate::custom_plan::earlier_plan(source).unwrap().unwrap();
+        let held = crate::custom_plan::values_blob(&steps, &values).unwrap();
+        assert!(config.check_values().is_err());
+        assert!(config.payment_check_values_hold(&held).unwrap());
+        assert!(!config.payment_check_values_hold(&values).unwrap());
+        // A source that both translators take pays with the current plan.
+        let mut both = config.clone();
+        let source = source.replace("use allowit::AllowitContext;\nuse", "use");
+        both.policy_source = source.clone();
+        both.source_hash = source_hash(&source);
+        let current = both.check_values().unwrap();
+        assert!(both.payment_check_values_hold(&current).unwrap());
     }
 
     #[test]

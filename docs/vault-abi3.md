@@ -306,17 +306,23 @@ they must still compile: a name that they use for the binding's error or `Addres
 source's `use` of `allowit` brings into scope, or the path `allowit::...` itself. `execute` ends with `Ok(())`. Any
 other statement, a guard, an attribute, an item inside `execute`, a suffixed literal, more than 64 conditions in all or
 a plan over 768 bytes has no plan: the wallet then takes a program of its own. Duplicate constant declarations,
-two imports or items that bind one name (which Rust refuses) and `let` patterns that name a source or imported
-constant also have no plan. A read of a param by a text key
+two imports or items that bind one name in one namespace (which Rust refuses) and `let` patterns that name a source
+or imported constant also have no plan. A type and a value of one name compile, so an imported type of the binding
+(`use allowit::AllowitContext;`) beside a constant of that name keeps the plan; an import of something outside the
+binding counts in both namespaces. A read of a param by a text key
 that no values can hold (not 1 to 32 ASCII letters, digits or underscores) makes no wallet at all, including
 when a constant alias or an immutable local binding names the key, directly or through borrows (`&"key"`) and
-their dereference, and a binding with `@` (`let key @ _ = "key";`).
+their dereference, a binding with `@` (`let key @ _ = "key";`), a part of a tuple, an array, a tuple struct or a
+struct that a pattern destructures (`let (key,) = ("key",);`, also in `if let`, `let ... else` and `match`), a
+field of such a value (`("key",).0`), a constant of such a value, and the items of an array that a `for` loop binds.
 
 The translator is part of every wallet that it made a plan for. Before each payment the rail derives the plan with
 the translator for the installation's rules deployment and compares the plan and values with the check state
-(`check_values_ready`). Wallets on the earlier Devnet rules deployment use its original translator. New wallets
-use the current translator and its source admission checks. When a deployed translator changes, preserve its
-plan bytes for existing wallets or keep that deployment's translator for payments.
+(`check_values_ready`, `WalletConfig::payment_check_values_hold`). Wallets on the earlier Devnet rules deployment use
+its original translator. The interim Devnet deployment had no release of its own, so a wallet of it pays with the
+plan of the current translator or of the earlier one, also where the current translator now refuses its source.
+New wallets use the current translator and its source admission checks. When a deployed translator changes,
+preserve its plan bytes for existing wallets or keep that deployment's translator for payments.
 
 Stored form of a plan, little-endian: `version u8 = 1`, `count u8`, then the steps. A step is `0` a rule (its index in
 `payment_limit, lifetime_spending_limit, daily_spending_limit, daily_volume_limit, call_limit, destinations, tokens,
