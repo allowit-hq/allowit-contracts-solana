@@ -430,7 +430,9 @@ fn custom_remaining(
 /// payments of amounts of a range from `low` to `high` move `high` for each `low` that `cap`
 /// holds, and at most `cap`. The figure is the most that payments of one range move: nothing
 /// when no amount up to `cap` passes, as when an assertion asks more than the vault holds, or
-/// when an assertion reads a value that its type cannot hold.
+/// when an assertion reads a value that its type cannot hold. The program runs the rules on the
+/// same transfer: a positive payment limit refuses every amount above it, so no payment moves
+/// more than the lowest one.
 fn custom_payable(
     steps: &[custom_plan::Step],
     values: &std::collections::BTreeMap<String, PolicyValue>,
@@ -525,6 +527,20 @@ fn custom_payable(
     if asserts.is_empty() || cap == 0 {
         return cap;
     }
+    // The largest amount of one payment: the lowest positive payment limit, within `cap`.
+    // [`custom_remaining`] leaves nothing where a payment limit is not positive.
+    let top = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Rule { rule, key } if *rule == PAYMENT_LIMIT => match values.get(key) {
+                Some(PolicyValue(AllowitValue::Int(limit))) if *limit > 0 => {
+                    Some(u64::try_from(*limit).unwrap_or(u64::MAX))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .fold(cap, u64::min);
     let passes = |amount: u64| {
         asserts.iter().all(|cond| {
             matches!(
@@ -534,16 +550,16 @@ fn custom_payable(
         })
     };
     // The amounts where a comparison may change: each integer and the one after it, within
-    // 1 to `cap`. Between two of them every assertion passes or fails alike.
+    // 1 to `top`. Between two of them every assertion passes or fails alike.
     let mut found = Vec::new();
     for cond in &asserts {
         integers(cond, values, &mut found);
     }
-    let mut points = vec![1, cap];
+    let mut points = vec![1, top];
     for value in found {
         for point in [value, value.saturating_add(1)] {
             if let Ok(point) = u64::try_from(point)
-                && (1..=cap).contains(&point)
+                && (1..=top).contains(&point)
             {
                 points.push(point);
             }
@@ -554,7 +570,7 @@ fn custom_payable(
     // The ranges of amounts that pass: each from its first amount to its last.
     let mut ranges: Vec<(u64, u64)> = Vec::new();
     for (at, &low) in points.iter().enumerate() {
-        let high = points.get(at + 1).map_or(cap, |next| next - 1);
+        let high = points.get(at + 1).map_or(top, |next| next - 1);
         if !passes(low) {
             continue;
         }
@@ -1229,6 +1245,77 @@ mod tests {
             // Payments of exactly 2 USDC move 4 of the 5.
             (checked("==", Cond::Int(2_000_000), 0), "4000000"),
             (checked("<", Cond::Int(1), 0), "0"),
+        ] {
+            let observed = vault_holding_checked_by(
+                vault::DEVNET_PROGRAM,
+                vault::CUSTOM,
+                false,
+                1,
+                &[],
+                Default::default(),
+                rules,
+                check.clone(),
+            );
+            assert_eq!(observed["balance"], available, "{check:?}");
+            assert_eq!(observed["total"], "5000000");
+        }
+    }
+
+    /// A Custom vault of the shared rules program runs its payment limit and its assertions on
+    /// the same transfer: where the assertions pass only amounts above the limit, nothing is
+    /// available, and no payment moves more than the limit.
+    #[test]
+    fn custom_balance_is_zero_when_payment_limit_is_below_every_asserted_amount() {
+        use crate::custom_plan::{self, Cond, Step};
+        let rules = vault::rules_program(networks::DEVNET).unwrap();
+        let holder = Vault {
+            program: vault::DEVNET_PROGRAM,
+            owner: key(1).identity().parse().unwrap(),
+            instance: [4; 32],
+            mint: USDC_DEVNET.parse().unwrap(),
+            rules: None,
+        }
+        .state();
+        let checked = |op: &'static str, floor: i128, limit: i128| {
+            let steps = [
+                Step::Rule {
+                    rule: PAYMENT_LIMIT,
+                    key: "payment_limit".into(),
+                },
+                Step::Assert(Cond::Compare(
+                    op,
+                    Box::new(Cond::Field("amount")),
+                    Box::new(Cond::Int(floor)),
+                )),
+            ];
+            let values = vault::check_values(
+                &[(
+                    "payment_limit".to_owned(),
+                    PolicyValue(AllowitValue::Int(limit)),
+                )]
+                .into(),
+            )
+            .unwrap();
+            let blob = custom_plan::values_blob(&steps, &values).unwrap();
+            let mut data = vec![vault::CHECK_STATE_LAYOUT];
+            data.extend_from_slice(holder.as_ref());
+            data.extend_from_slice(&1_u64.to_le_bytes());
+            data.extend_from_slice(&u16::try_from(blob.len()).unwrap().to_le_bytes());
+            data.extend_from_slice(&blob);
+            data.extend_from_slice(&0_u16.to_le_bytes());
+            Some((rules, data))
+        };
+        for (check, available) in [
+            // Every payment must move at least 4 USDC and at most 3.
+            (checked(">=", 4_000_000, 3_000_000), "0"),
+            // One payment of 3 USDC; the 2 left are too few for a second.
+            (checked(">=", 3_000_000, 3_000_000), "3000000"),
+            // Payments of 2 to 3 USDC move the whole holding: one of 3 and one of 2.
+            (checked(">=", 2_000_000, 3_000_000), "5000000"),
+            // Payments of at most 2 USDC under a limit of 3 move the whole holding.
+            (checked("<=", 2_000_000, 3_000_000), "5000000"),
+            // A limit above the holding caps nothing.
+            (checked(">=", 4_000_000, 9_000_000), "5000000"),
         ] {
             let observed = vault_holding_checked_by(
                 vault::DEVNET_PROGRAM,
