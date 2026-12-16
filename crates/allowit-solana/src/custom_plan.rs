@@ -32,6 +32,7 @@
 use crate::custom_build::onchain_part;
 use allowit_core::vendor::error::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use syn::ext::IdentExt as _;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
@@ -365,6 +366,12 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
         Name(String),
         Field(Box<Shape>, Member),
         Index(Box<Shape>, usize),
+        /// A block, whose value is the expression that ends it.
+        Block(Box<BlockShape>),
+        /// The branches of an `if` with an `else`: the value is any of theirs.
+        Either(Vec<Shape>),
+        /// A `match` of a value: the value is any arm's, with the arm's pattern bound.
+        Match(Box<Shape>, Vec<(Pattern, Shape)>),
         Unknown,
     }
     enum Member {
@@ -482,6 +489,29 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                 },
                 _ => Shape::Unknown,
             },
+            // A label's `break` with a value is not followed: the value is the block's end.
+            Expr::Block(block) => block_shape(&block.block, Vec::new(), calls),
+            Expr::Unsafe(block) => block_shape(&block.block, Vec::new(), calls),
+            Expr::Const(block) => block_shape(&block.block, Vec::new(), calls),
+            Expr::If(branches) => match &branches.else_branch {
+                Some((_, otherwise)) => Shape::Either(vec![
+                    block_shape(
+                        &branches.then_branch,
+                        condition_lets(&branches.cond, calls),
+                        calls,
+                    ),
+                    shape(otherwise, calls),
+                ]),
+                None => Shape::Unknown,
+            },
+            Expr::Match(matched) => Shape::Match(
+                Box::new(shape(&matched.expr, calls)),
+                matched
+                    .arms
+                    .iter()
+                    .map(|arm| (Pattern::of(&arm.pat), shape(&arm.body, calls)))
+                    .collect(),
+            ),
             _ => Shape::Unknown,
         }
     }
@@ -510,6 +540,250 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
         }
     }
     type Constants = BTreeMap<String, Shape>;
+    /// A pattern as far as a key can pass through it, without its source: what [`bind`]
+    /// follows.
+    enum PatShape {
+        /// A name that is not `mut`, plain or `ref`, with its subpattern after `@`.
+        Name(String, Option<Box<PatShape>>),
+        Tuple(Vec<PatShape>),
+        Slice(Vec<PatShape>),
+        TupleStruct(String, Vec<PatShape>),
+        Struct(String, Vec<(String, PatShape)>),
+        /// The rest of a tuple or an array, `..`, with the name of `NAME @ ..` where it is not
+        /// `mut`.
+        Rest(Option<String>),
+        /// Any other pattern, which fixes no name to a known part.
+        Other,
+    }
+    impl PatShape {
+        fn of(pattern: &Pat) -> Self {
+            let list = |items: &Punctuated<Pat, Token![,]>| items.iter().map(Self::of).collect();
+            match pattern {
+                Pat::Type(typed) => Self::of(&typed.pat),
+                Pat::Paren(inner) => Self::of(&inner.pat),
+                Pat::Reference(borrow) if borrow.mutability.is_none() => Self::of(&borrow.pat),
+                Pat::Rest(_) => Self::Rest(None),
+                Pat::Ident(name) => {
+                    let immutable = name.mutability.is_none();
+                    match &name.subpat {
+                        Some((_, subpattern)) if matches!(**subpattern, Pat::Rest(_)) => {
+                            Self::Rest(immutable.then(|| name.ident.unraw().to_string()))
+                        }
+                        _ if !immutable => Self::Other,
+                        subpattern => Self::Name(
+                            name.ident.unraw().to_string(),
+                            subpattern
+                                .as_ref()
+                                .map(|(_, subpattern)| Box::new(Self::of(subpattern))),
+                        ),
+                    }
+                }
+                Pat::Tuple(tuple) => Self::Tuple(list(&tuple.elems)),
+                Pat::Slice(slice) => Self::Slice(list(&slice.elems)),
+                Pat::TupleStruct(tuple) if tuple.qself.is_none() => match last_name(&tuple.path) {
+                    Some(name) => Self::TupleStruct(name, list(&tuple.elems)),
+                    None => Self::Other,
+                },
+                Pat::Struct(record) if record.qself.is_none() => match last_name(&record.path) {
+                    Some(name) => Self::Struct(
+                        name,
+                        record
+                            .fields
+                            .iter()
+                            .filter_map(|field| match &field.member {
+                                syn::Member::Named(member) => {
+                                    Some((member.unraw().to_string(), Self::of(&field.pat)))
+                                }
+                                syn::Member::Unnamed(_) => None,
+                            })
+                            .collect(),
+                    ),
+                    None => Self::Other,
+                },
+                _ => Self::Other,
+            }
+        }
+    }
+    /// A pattern of a binding inside an expression: its shape, and every name that it binds,
+    /// each of which hides a name of an outer scope.
+    struct Pattern {
+        shape: PatShape,
+        names: Vec<String>,
+    }
+    impl Pattern {
+        fn of(pattern: &Pat) -> Self {
+            struct Names(Vec<String>);
+            impl<'ast> Visit<'ast> for Names {
+                fn visit_pat_ident(&mut self, pattern: &'ast syn::PatIdent) {
+                    self.0.push(pattern.ident.unraw().to_string());
+                    syn::visit::visit_pat_ident(self, pattern);
+                }
+            }
+            let mut names = Names(Vec::new());
+            names.visit_pat(pattern);
+            Pattern {
+                shape: PatShape::of(pattern),
+                names: names.0,
+            }
+        }
+        /// Bind the pattern's names in `locals`: each hides an outer name, and holds the part
+        /// of `value` that it binds where the value fixes it.
+        fn bind(&self, value: Value, locals: &mut BTreeMap<String, Value>) {
+            for name in &self.names {
+                locals.insert(name.clone(), Value::Unknown);
+            }
+            bind(&self.shape, value, locals);
+        }
+    }
+    /// Bind the names of `pattern` that hold an immutable part of `value`, as Rust matches it:
+    /// a name, a `ref` name, either with a type, in parentheses or under borrow patterns, a
+    /// name bound with `@` and the names of its subpattern, and the parts of tuples, arrays,
+    /// tuple structs and structs. A `mut` name stays unknown, as does a part that the value
+    /// does not fix.
+    fn bind(pattern: &PatShape, value: Value, locals: &mut BTreeMap<String, Value>) {
+        match pattern {
+            PatShape::Name(name, subpattern) => {
+                if let Some(subpattern) = subpattern {
+                    bind(subpattern, value.clone(), locals);
+                }
+                locals.insert(name.clone(), value);
+            }
+            PatShape::Tuple(patterns) => {
+                if let Value::List(items) = value {
+                    bind_list(patterns, items, locals);
+                }
+            }
+            PatShape::Slice(patterns) => match value {
+                Value::List(items) => bind_list(patterns, items, locals),
+                Value::Repeat(item, len) => bind_repeat(patterns, *item, len, locals),
+                _ => {}
+            },
+            PatShape::TupleStruct(name, patterns) => {
+                if let Value::Variant(variant, items) = value
+                    && *name == variant
+                {
+                    bind_list(patterns, items, locals);
+                }
+            }
+            PatShape::Struct(name, fields) => {
+                if let Value::Record(record, mut parts) = value
+                    && *name == record
+                {
+                    for (field, pattern) in fields {
+                        if let Some(part) = parts.remove(field) {
+                            bind(pattern, part, locals);
+                        }
+                    }
+                }
+            }
+            PatShape::Rest(_) | PatShape::Other => {}
+        }
+    }
+    /// Bind the items of `[item; len]` to the patterns of an array, around one `..`: each
+    /// pattern takes `item`, and a name of the rest the repeat of what it holds.
+    /// A length that the source does not fix is the one that the patterns take, as Rust
+    /// compiles them.
+    fn bind_repeat(
+        patterns: &[PatShape],
+        item: Value,
+        len: Option<usize>,
+        locals: &mut BTreeMap<String, Value>,
+    ) {
+        let at = patterns
+            .iter()
+            .position(|pattern| matches!(pattern, PatShape::Rest(_)));
+        let fixed = patterns.len() - usize::from(at.is_some());
+        if let Some(len) = len
+            && ((at.is_none() && fixed != len) || fixed > len)
+        {
+            return;
+        }
+        for (index, pattern) in patterns.iter().enumerate() {
+            if Some(index) != at {
+                bind(pattern, item.clone(), locals);
+            } else if let PatShape::Rest(Some(name)) = pattern {
+                let middle = Value::Repeat(Box::new(item.clone()), len.map(|len| len - fixed));
+                locals.insert(name.clone(), middle);
+            }
+        }
+    }
+    /// Bind the parts `items` to the patterns of a tuple or an array, around one `..`.
+    fn bind_list(patterns: &[PatShape], items: Vec<Value>, locals: &mut BTreeMap<String, Value>) {
+        match patterns
+            .iter()
+            .position(|pattern| matches!(pattern, PatShape::Rest(_)))
+        {
+            None if patterns.len() == items.len() => {
+                for (pattern, item) in patterns.iter().zip(items) {
+                    bind(pattern, item, locals);
+                }
+            }
+            Some(at) if patterns.len() - 1 <= items.len() => {
+                let after = patterns.len() - 1 - at;
+                let back = items.len() - after;
+                for (pattern, item) in patterns[..at].iter().zip(&items[..at]) {
+                    bind(pattern, item.clone(), locals);
+                }
+                for (pattern, item) in patterns[at + 1..].iter().zip(&items[back..]) {
+                    bind(pattern, item.clone(), locals);
+                }
+                if let PatShape::Rest(Some(name)) = &patterns[at] {
+                    let middle = Value::List(items[at..back].to_vec());
+                    locals.insert(name.clone(), middle);
+                }
+            }
+            _ => {}
+        }
+    }
+    /// A block as far as a key can pass through it: its items' constants, its `let`
+    /// statements in order (with the bindings of an `if let` before its block), and the
+    /// expression that ends it, which is its value.
+    struct BlockShape {
+        constants: Rc<Constants>,
+        lets: Vec<(Pattern, Option<Shape>)>,
+        tail: Option<Shape>,
+    }
+    fn block_shape(block: &Block, mut lets: Vec<(Pattern, Option<Shape>)>, calls: &Calls) -> Shape {
+        let constants = Rc::new(constants(
+            block.stmts.iter().filter_map(|stmt| match stmt {
+                Stmt::Item(item) => Some(item),
+                _ => None,
+            }),
+            calls,
+        ));
+        for stmt in &block.stmts {
+            if let Stmt::Local(local) = stmt {
+                lets.push((
+                    Pattern::of(&local.pat),
+                    local.init.as_ref().map(|init| shape(&init.expr, calls)),
+                ));
+            }
+        }
+        let tail = match block.stmts.last() {
+            Some(Stmt::Expr(tail, None)) => Some(shape(tail, calls)),
+            _ => None,
+        };
+        Shape::Block(Box::new(BlockShape {
+            constants,
+            lets,
+            tail,
+        }))
+    }
+    /// The bindings of the `let` conditions of an `if`, in order: `let PAT = EXPR` joined by
+    /// `&&`.
+    fn condition_lets(condition: &Expr, calls: &Calls) -> Vec<(Pattern, Option<Shape>)> {
+        match condition {
+            Expr::Let(binding) => {
+                vec![(Pattern::of(&binding.pat), Some(shape(&binding.expr, calls)))]
+            }
+            Expr::Binary(binary) if matches!(binary.op, BinOp::And(_)) => {
+                let mut lets = condition_lets(&binary.left, calls);
+                lets.extend(condition_lets(&binary.right, calls));
+                lets
+            }
+            _ => Vec::new(),
+        }
+    }
     fn constants<'a>(items: impl Iterator<Item = &'a Item>, calls: &Calls) -> Constants {
         items
             .filter_map(|item| {
@@ -520,13 +794,13 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
     }
     #[derive(Default)]
     struct Scope {
-        constants: Constants,
+        constants: Rc<Constants>,
         // An unknown binding still shadows any text with the same name in an outer scope.
         locals: BTreeMap<String, Value>,
     }
     /// The value of `shape` where `scopes` are seen, and their local bindings from
     /// `first_local` on.
-    fn value_in(scopes: &[Scope], first_local: usize, shape: &Shape, budget: &mut u32) -> Value {
+    fn value_in(scopes: &[&Scope], first_local: usize, shape: &Shape, budget: &mut u32) -> Value {
         if *budget == 0 {
             return Value::Unknown;
         }
@@ -570,10 +844,54 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                 Value::Repeat(item, len) if len.is_none_or(|len| *at < len) => *item,
                 _ => Value::Unknown,
             },
+            Shape::Block(block) => {
+                // The block's bindings are seen inside it, also where `scopes` see no local
+                // binding (a constant's value).
+                let visible = first_local.min(scopes.len());
+                let mut scope = Scope {
+                    constants: Rc::clone(&block.constants),
+                    locals: BTreeMap::new(),
+                };
+                let inside = |scope: &Scope, shape: &Shape, budget: &mut u32| {
+                    let mut chain = scopes.to_vec();
+                    chain.push(scope);
+                    value_in(&chain, visible, shape, budget)
+                };
+                for (pattern, init) in &block.lets {
+                    let value = match init {
+                        Some(init) => inside(&scope, init, budget),
+                        None => Value::Unknown,
+                    };
+                    pattern.bind(value, &mut scope.locals);
+                }
+                match &block.tail {
+                    Some(tail) => inside(&scope, tail, budget),
+                    None => Value::Unknown,
+                }
+            }
+            Shape::Either(branches) => branches
+                .iter()
+                .map(|branch| value_in(scopes, first_local, branch, budget))
+                .reduce(merged)
+                .unwrap_or(Value::Unknown),
+            Shape::Match(matched, arms) => {
+                let value = value_in(scopes, first_local, matched, budget);
+                let visible = first_local.min(scopes.len());
+                arms.iter()
+                    .map(|(pattern, body)| {
+                        let mut scope = Scope::default();
+                        pattern.bind(value.clone(), &mut scope.locals);
+                        let mut chain = scopes.to_vec();
+                        chain.push(&scope);
+                        value_in(&chain, visible, body, budget)
+                    })
+                    .reduce(merged)
+                    .unwrap_or(Value::Unknown)
+            }
             Shape::Unknown => Value::Unknown,
         }
     }
-    fn named_in(scopes: &[Scope], first_local: usize, key: &str, budget: &mut u32) -> Value {
+    fn named_in(scopes: &[&Scope], first_local: usize, key: &str, budget: &mut u32) -> Value {
         for (depth, scope) in scopes.iter().enumerate().rev() {
             if depth >= first_local
                 && let Some(value) = scope.locals.get(key)
@@ -597,8 +915,9 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
     impl Reads {
         fn value(&self, expr: &Expr) -> Value {
             let mut budget = BUDGET;
+            let scopes: Vec<&Scope> = self.scopes.iter().collect();
             value_in(
-                &self.scopes,
+                &scopes,
                 self.first_local_scope,
                 &shape(expr, &self.calls),
                 &mut budget,
@@ -616,114 +935,10 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
         }
 
         /// Bind the names of `pattern` that hold an immutable part of `value`, as Rust matches
-        /// it: a name, a `ref` name, either with a type, in parentheses or under borrow
-        /// patterns, a name bound with `@` and the names of its subpattern, and the parts of
-        /// tuples, arrays, tuple structs and structs. A `mut` name stays unknown, as does a
-        /// part that the value does not fix.
+        /// it ([`bind`]).
         fn bind(&mut self, pattern: &Pat, value: Value) {
-            match pattern {
-                Pat::Type(typed) => self.bind(&typed.pat, value),
-                Pat::Paren(inner) => self.bind(&inner.pat, value),
-                Pat::Reference(borrow) if borrow.mutability.is_none() => {
-                    self.bind(&borrow.pat, value)
-                }
-                Pat::Ident(name) if name.mutability.is_none() => {
-                    if let Some((_, subpattern)) = &name.subpat {
-                        self.bind(subpattern, value.clone());
-                    }
-                    self.bind_local(name.ident.unraw().to_string(), value);
-                }
-                Pat::Tuple(tuple) => {
-                    if let Value::List(items) = value {
-                        self.bind_list(&tuple.elems, items);
-                    }
-                }
-                Pat::Slice(slice) => match value {
-                    Value::List(items) => self.bind_list(&slice.elems, items),
-                    Value::Repeat(item, len) => self.bind_repeat(&slice.elems, *item, len),
-                    _ => {}
-                },
-                Pat::TupleStruct(tuple) if tuple.qself.is_none() => {
-                    if let Value::Variant(name, items) = value
-                        && last_name(&tuple.path).as_ref() == Some(&name)
-                    {
-                        self.bind_list(&tuple.elems, items);
-                    }
-                }
-                Pat::Struct(record) if record.qself.is_none() => {
-                    if let Value::Record(name, mut fields) = value
-                        && last_name(&record.path).as_ref() == Some(&name)
-                    {
-                        for field in &record.fields {
-                            if let syn::Member::Named(member) = &field.member
-                                && let Some(part) = fields.remove(&member.unraw().to_string())
-                            {
-                                self.bind(&field.pat, part);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        /// Bind the items of `[item; len]` to the patterns of an array, around one `..`: each
-        /// pattern takes `item`, and a name of the rest the repeat of what it holds.
-        /// A length that the source does not fix is the one that the patterns take, as Rust
-        /// compiles them.
-        fn bind_repeat(
-            &mut self,
-            patterns: &Punctuated<Pat, Token![,]>,
-            item: Value,
-            len: Option<usize>,
-        ) {
-            let patterns: Vec<&Pat> = patterns.iter().collect();
-            let at = patterns.iter().position(|pattern| rest(pattern));
-            let fixed = patterns.len() - usize::from(at.is_some());
-            if let Some(len) = len
-                && ((at.is_none() && fixed != len) || fixed > len)
-            {
-                return;
-            }
-            for (index, pattern) in patterns.into_iter().enumerate() {
-                if Some(index) != at {
-                    self.bind(pattern, item.clone());
-                } else if let Pat::Ident(name) = pattern
-                    && name.mutability.is_none()
-                {
-                    let middle = Value::Repeat(Box::new(item.clone()), len.map(|len| len - fixed));
-                    self.bind_local(name.ident.unraw().to_string(), middle);
-                }
-            }
-        }
-
-        /// Bind the parts `items` to the patterns of a tuple or an array, around one `..`.
-        fn bind_list(&mut self, patterns: &Punctuated<Pat, Token![,]>, items: Vec<Value>) {
-            let patterns: Vec<&Pat> = patterns.iter().collect();
-            match patterns.iter().position(|pattern| rest(pattern)) {
-                None if patterns.len() == items.len() => {
-                    for (pattern, item) in patterns.into_iter().zip(items) {
-                        self.bind(pattern, item);
-                    }
-                }
-                Some(at) if patterns.len() - 1 <= items.len() => {
-                    let after = patterns.len() - 1 - at;
-                    let back = items.len() - after;
-                    for (pattern, item) in patterns[..at].iter().zip(&items[..at]) {
-                        self.bind(pattern, item.clone());
-                    }
-                    for (pattern, item) in patterns[at + 1..].iter().zip(&items[back..]) {
-                        self.bind(pattern, item.clone());
-                    }
-                    if let Pat::Ident(name) = patterns[at]
-                        && name.mutability.is_none()
-                    {
-                        let middle = Value::List(items[at..back].to_vec());
-                        self.bind_local(name.ident.unraw().to_string(), middle);
-                    }
-                }
-                _ => {}
-            }
+            let locals = &mut self.scopes.last_mut().unwrap().locals;
+            bind(&PatShape::of(pattern), value, locals);
         }
 
         fn check_key(&mut self, arg: &Expr) {
@@ -813,16 +1028,6 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
             }
         }
     }
-    /// Whether `pattern` is the rest of a tuple or an array, `..` or `NAME @ ..`.
-    fn rest(pattern: &Pat) -> bool {
-        match pattern {
-            Pat::Rest(_) => true,
-            Pat::Ident(name) => {
-                matches!(&name.subpat, Some((_, subpattern)) if matches!(**subpattern, Pat::Rest(_)))
-            }
-            _ => false,
-        }
-    }
     impl<'ast> Visit<'ast> for Reads {
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
             use syn::parse::{ParseStream, Parser};
@@ -880,7 +1085,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
             );
             self.scoped(
                 Scope {
-                    constants,
+                    constants: Rc::new(constants),
                     ..Scope::default()
                 },
                 |reads| {
@@ -1025,7 +1230,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
     let mut reads = Reads {
         calls,
         scopes: vec![Scope {
-            constants,
+            constants: Rc::new(constants),
             ..Scope::default()
         }],
         first_local_scope: 0,
@@ -1112,6 +1317,16 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
             }
             _ => {}
         }
+        // An import of a value that the binding does not declare as a constant or a function
+        // may be a constant, which Rust resolves as a pattern where a `let` names it.
+        if matches!(item, Item::Use(_)) {
+            imported_constants.extend(
+                names
+                    .iter()
+                    .filter(|(_, namespaces)| *namespaces == Namespaces::BOTH)
+                    .map(|(name, _)| name.clone()),
+            );
+        }
         if names.drain(..).any(|(name, namespaces)| {
             [Namespaces::TYPE, Namespaces::VALUE]
                 .into_iter()
@@ -1122,6 +1337,14 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
                 "a name of the on-chain part is declared or imported more than once",
             ));
         }
+    }
+    // The parameter `ctx` of `execute` is a pattern: where a constant or an imported value of
+    // that name is in scope, Rust resolves it as that value, a pattern of another type than the
+    // context, and the source does not compile.
+    if bound.contains(&("ctx".to_owned(), Namespaces::VALUE.0)) {
+        return Err(refuse(
+            "a constant or an import of the on-chain part is named `ctx`, the policy context",
+        ));
     }
     for item in &file.items {
         match item {
@@ -2628,6 +2851,106 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         }
         let unimported = source.replace("use allowit::PAYMENT_LIMIT;", "");
         assert!(matches!(plan(&unimported), Ok(Ok(_))));
+    }
+
+    #[test]
+    fn rejects_constant_as_execute_context_pattern() {
+        let source = r#"
+use allowit::prelude::*;
+const ctx: &str = "cap";
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params["cap"])?;
+    Ok(())
+}
+"#;
+        assert!(matches!(plan(source), Ok(Err(_))));
+        for import in [
+            "use allowit::PAYMENT_LIMIT as ctx;",
+            "use allowit::{DAY as ctx};",
+            "use other::ctx;",
+            "use other::Value as ctx;",
+        ] {
+            let imported = source.replace("const ctx: &str = \"cap\";", import);
+            // Core's gate takes no such import; the translator refuses it too.
+            assert!(plan_of_part(&imported).is_err(), "{import}");
+        }
+        let other = source.replace("const ctx:", "const CAP:");
+        assert!(matches!(plan(&other), Ok(Ok(_))));
+    }
+
+    #[test]
+    fn rejects_let_of_value_imported_from_outside_binding() {
+        let source = r#"
+use allowit::prelude::*;
+use other::LIMIT;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let LIMIT: i128 = ctx.params["cap"].ok();
+    assert!(ctx.request.amount <= LIMIT);
+    Ok(())
+}
+"#;
+        // Core's gate takes no import from outside the binding; the translator refuses this
+        // one too.
+        assert!(plan(source).is_err());
+        assert!(plan_of_part(source).is_err());
+        let renamed = source.replace("use other::LIMIT;", "use other::Ceiling as LIMIT;");
+        assert!(plan_of_part(&renamed).is_err());
+        let unimported = source.replace("use other::LIMIT;\n", "");
+        assert!(plan_of_part(&unimported).is_ok());
+    }
+
+    #[test]
+    fn refuses_unreadable_key_returned_by_block() {
+        let source = r#"
+use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let key = { let inner = "a-cap"; inner };
+    let cap: i128 = ctx.params[key].ok();
+    assert!(ctx.request.amount <= cap);
+    Ok(())
+}
+"#;
+        let refused = |source: &str| matches!(plan(source), Err(error) if error.message.contains("\"a-cap\""));
+        assert!(refused(source));
+        for block in [
+            "{ const INNER: &str = \"a-cap\"; INNER }",
+            "{ let (inner, _) = (\"a-cap\", 1); inner }",
+            "{ let inner = { let deeper = \"a-cap\"; deeper }; inner }",
+            "const { let inner = \"a-cap\"; inner }",
+            "{ let inner = \"cap\"; let inner = \"a-cap\"; inner }",
+            "if ctx.request.amount > 1 { \"cap\" } else { let inner = \"a-cap\"; inner }",
+            "if ctx.request.amount > 1 { \"a-cap\" } else { \"cap\" }",
+            "if let Some(inner) = Some(\"a-cap\") { inner } else { \"cap\" }",
+            "match ctx.request.amount { 0 => \"cap\", _ => { let inner = \"a-cap\"; inner } }",
+            "match (\"a-cap\",) { (inner,) => inner }",
+        ] {
+            let source = source.replace("{ let inner = \"a-cap\"; inner }", block);
+            assert!(refused(&source), "{block}");
+        }
+        let constant = source
+            .replace(
+                "let key = { let inner = \"a-cap\"; inner };",
+                "let key = KEY;",
+            )
+            .replace(
+                "pub fn execute",
+                "const KEY: &str = { let inner = \"a-cap\"; inner };\npub fn execute",
+            );
+        assert!(refused(&constant));
+        // A binding inside the block hides the outer one, and a block of readable keys is no
+        // refusal.
+        for block in [
+            "{ let inner = \"a-cap\"; let inner = \"cap\"; inner }",
+            "{ let inner = \"a-cap\"; let mut inner = \"cap\"; inner }",
+            "if ctx.request.amount > 1 { \"cap\" } else { \"limit\" }",
+            "match (\"a-cap\",) { (_,) => \"cap\" }",
+        ] {
+            let source = source.replace("{ let inner = \"a-cap\"; inner }", block);
+            assert!(
+                !matches!(plan(&source), Err(error) if error.message.contains("\"a-cap\"")),
+                "{block}"
+            );
+        }
     }
 
     #[test]

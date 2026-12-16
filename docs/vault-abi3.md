@@ -310,15 +310,21 @@ compile and has no plan. `execute` ends with `Ok(())`. Any
 other statement, a guard, an attribute, an item inside `execute`, a suffixed literal, more than 64 conditions in all or
 a plan over 768 bytes has no plan: the wallet then takes a program of its own. Duplicate constant declarations,
 two imports or items that bind one name in one namespace (which Rust refuses) and `let` patterns that name a source
-or imported constant also have no plan. A type and a value of one name compile, so an imported type of the binding
+or imported constant, or a value that an import of something outside the binding brings, also have no plan; so has a
+part where a constant or an imported value is named `ctx`, which Rust would resolve as the pattern of `execute`'s
+parameter. A type and a value of one name compile, so an imported type of the binding
 (`use allowit::AllowitContext;`) beside a constant of that name keeps the plan; an import of something outside the
 binding counts in both namespaces. A read of a param by a text key
 that no values can hold (not 1 to 32 ASCII letters, digits or underscores) makes no wallet at all, including
 when a constant alias or an immutable local binding names the key, directly or through borrows (`&"key"`) and
 their dereference, a binding with `@` (`let key @ _ = "key";`), a part of a tuple, an array (a repeat
 `["key"; N]` too, whatever constant fixes `N`), a tuple struct or a struct that a pattern destructures (`let (key,) = ("key",);`, also in `if let`, `let ... else` and `match`), a
-field of such a value (`("key",).0`), a constant of such a value, and the items of an array that a `for` loop binds, however many (past 32 kinds of
-items the loop body is checked once with the items merged part by part). Brackets after a block that ends its
+field of such a value (`("key",).0`), a constant of such a value, the value that ends a block (with the block's own
+bindings and constants, `{ let inner = "key"; inner }`, also a `const` block), either branch of an `if ... else`
+(with the bindings of its `if let`), any arm of a `match` (with the arm's pattern bound to the matched value), and the
+items of an array that a `for` loop binds, however many (past 32 kinds of
+items the loop body is checked once with the items merged part by part). A value that a `break` gives a block or a loop,
+and the result of a function or a closure, fix no key. Brackets after a block that ends its
 statement (`if c { ... } ["key"];`) are an array of a statement of their own, as Rust parses them, and no read. A call is a tuple struct or a variant, whose
 arguments are its parts, when the source declares that name as one, or when it starts with an upper-case letter and
 the source declares no function of that name; any other call is a function, whose result fixes no part, so a key
