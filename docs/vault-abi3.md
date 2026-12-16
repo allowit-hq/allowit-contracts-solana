@@ -318,10 +318,12 @@ binding counts in both namespaces. A read of a param by a text key
 that no values can hold (not 1 to 32 ASCII letters, digits or underscores) makes no wallet at all, including
 when a constant alias or an immutable local binding names the key, directly or through borrows (`&"key"`) and
 their dereference, a binding with `@` (`let key @ _ = "key";`), a part of a tuple, an array (a repeat
-`["key"; N]` too, whatever constant fixes `N`), a tuple struct or a struct that a pattern destructures (`let (key,) = ("key",);`, also in `if let`, `let ... else` and `match`), a
+`["key"; N]` too, whatever constant fixes `N`), a tuple struct or a struct that a pattern destructures (`let (key,) = ("key",);`, also in `if let`, `let ... else` and `match`, and
+in any alternative of a `|` pattern), a
 field of such a value (`("key",).0`), a constant of such a value, the value that ends a block (with the block's own
 bindings and constants, `{ let inner = "key"; inner }`, also a `const` block), either branch of an `if ... else`
-(with the bindings of its `if let`), any arm of a `match` (with the arm's pattern bound to the matched value), the
+(with the bindings of its `if let`, whose initializers see the names outside the `then` block, not its constants;
+branches of different shapes, such as `Ok("key")` and `Err("key")`, are each followed), any arm of a `match` (with the arm's pattern bound to the matched value), the
 guard of a `matches!` (with its pattern bound to the matched value), and the
 items of an array that a `for` loop binds, however many (past 32 kinds of
 items the loop body is checked once with the items merged part by part). One resolution of a key follows at most 512

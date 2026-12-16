@@ -393,6 +393,9 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
         /// A part past the bound of one resolution ([`BUDGET`]): it may hold any text, so a
         /// read by it is checked as a read by an unreadable key.
         Unchecked,
+        /// Values of different shapes, such as two variants, that each hold an unreadable
+        /// text: the value is any of them ([`merged`]).
+        Any(Vec<Value>),
         Unknown,
     }
     /// An expression as far as a key can pass through it, without its scope: the parts that
@@ -528,16 +531,18 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
                 _ => Shape::Unknown,
             },
             // A label's `break` with a value is not followed: the value is the block's end.
-            Expr::Block(block) => block_shape(&block.block, Vec::new(), calls),
-            Expr::Unsafe(block) => block_shape(&block.block, Vec::new(), calls),
-            Expr::Const(block) => block_shape(&block.block, Vec::new(), calls),
+            Expr::Block(block) => block_shape(&block.block, calls),
+            Expr::Unsafe(block) => block_shape(&block.block, calls),
+            Expr::Const(block) => block_shape(&block.block, calls),
+            // The bindings of an `if let` are seen in the `then` block, but the condition is
+            // outside it: the block's constants do not reach the condition's initializers.
             Expr::If(branches) => match &branches.else_branch {
                 Some((_, otherwise)) => Shape::Either(vec![
-                    block_shape(
-                        &branches.then_branch,
-                        condition_lets(&branches.cond, calls),
-                        calls,
-                    ),
+                    Shape::Block(Box::new(BlockShape {
+                        constants: Rc::default(),
+                        lets: condition_lets(&branches.cond, calls),
+                        tail: Some(block_shape(&branches.then_branch, calls)),
+                    })),
                     shape(otherwise, calls),
                 ]),
                 None => Shape::Unknown,
@@ -590,6 +595,8 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
         /// The rest of a tuple or an array, `..`, with the name of `NAME @ ..` where it is not
         /// `mut`.
         Rest(Option<String>),
+        /// Alternatives, `A | B`: a name holds the part of whichever alternative matched.
+        Or(Vec<PatShape>),
         /// Any other pattern, which fixes no name to a known part.
         Other,
     }
@@ -601,6 +608,7 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
                 Pat::Paren(inner) => Self::of(&inner.pat),
                 Pat::Reference(borrow) if borrow.mutability.is_none() => Self::of(&borrow.pat),
                 Pat::Rest(_) => Self::Rest(None),
+                Pat::Or(or) => Self::Or(or.cases.iter().map(Self::of).collect()),
                 Pat::Ident(name) => {
                     let immutable = name.mutability.is_none();
                     match &name.subpat {
@@ -679,6 +687,16 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
     /// tuple structs and structs. A `mut` name stays unknown, as does a part that the value
     /// does not fix.
     fn bind(pattern: &PatShape, value: Value, locals: &mut BTreeMap<String, Value>) {
+        // Each alternative of a pattern, or of a value, may be the one that matches: a name
+        // holds what any of them binds to it.
+        if let PatShape::Or(cases) = pattern {
+            bind_alternatives(cases.iter().map(|case| (case, value.clone())), locals);
+            return;
+        }
+        if let Value::Any(values) = value {
+            bind_alternatives(values.into_iter().map(|value| (pattern, value)), locals);
+            return;
+        }
         if value == Value::Unchecked {
             // A value past the bound may hold anything: so may each name that it binds.
             match pattern {
@@ -703,7 +721,7 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
                 PatShape::Rest(Some(name)) => {
                     locals.insert(name.clone(), Value::Unchecked);
                 }
-                PatShape::Rest(None) | PatShape::Other => {}
+                PatShape::Rest(None) | PatShape::Or(_) | PatShape::Other => {}
             }
             return;
         }
@@ -742,8 +760,28 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
                     }
                 }
             }
-            PatShape::Rest(_) | PatShape::Other => {}
+            PatShape::Rest(_) | PatShape::Or(_) | PatShape::Other => {}
         }
+    }
+    /// Bind each pattern to its value apart, and each name that any of them binds to what
+    /// any binds it to, merged ([`merged`]).
+    fn bind_alternatives<'a>(
+        alternatives: impl Iterator<Item = (&'a PatShape, Value)>,
+        locals: &mut BTreeMap<String, Value>,
+    ) {
+        let mut bound: BTreeMap<String, Value> = BTreeMap::new();
+        for (pattern, value) in alternatives {
+            let mut names = BTreeMap::new();
+            bind(pattern, value, &mut names);
+            for (name, value) in names {
+                let value = match bound.remove(&name) {
+                    Some(earlier) => merged(earlier, value),
+                    None => value,
+                };
+                bound.insert(name, value);
+            }
+        }
+        locals.extend(bound);
     }
     /// Bind the items of `[item; len]` to the patterns of an array, around one `..`: each
     /// pattern takes `item`, and a name of the rest the repeat of what it holds.
@@ -802,14 +840,14 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
         }
     }
     /// A block as far as a key can pass through it: its items' constants, its `let`
-    /// statements in order (with the bindings of an `if let` before its block), and the
-    /// expression that ends it, which is its value.
+    /// statements in order, and the expression that ends it, which is its value. The
+    /// conditions of an `if let` are such a block without constants around its `then` block.
     struct BlockShape {
         constants: Rc<Constants>,
         lets: Vec<(Pattern, Option<Shape>)>,
         tail: Option<Shape>,
     }
-    fn block_shape(block: &Block, mut lets: Vec<(Pattern, Option<Shape>)>, calls: &Calls) -> Shape {
+    fn block_shape(block: &Block, calls: &Calls) -> Shape {
         let constants = Rc::new(constants(
             block.stmts.iter().filter_map(|stmt| match stmt {
                 Stmt::Item(item) => Some(item),
@@ -817,6 +855,7 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
             }),
             calls,
         ));
+        let mut lets = Vec::new();
         for stmt in &block.stmts {
             if let Stmt::Local(local) = stmt {
                 lets.push((
@@ -894,8 +933,9 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
                 Value::Repeat(Box::new(value_in(scopes, first_local, item, budget)), *len)
             }
             Shape::Name(name) => named_in(scopes, first_local, name, budget),
-            Shape::Field(base, member) => {
-                match (value_in(scopes, first_local, base, budget), member) {
+            Shape::Field(base, member) => each(
+                value_in(scopes, first_local, base, budget),
+                &|base| match (base, member) {
                     (Value::Unchecked, _) => Value::Unchecked,
                     (Value::List(items) | Value::Variant(_, items), Member::At(at)) => {
                         items.get(*at).cloned().unwrap_or(Value::Unknown)
@@ -904,14 +944,19 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
                         fields.get(member).cloned().unwrap_or(Value::Unknown)
                     }
                     _ => Value::Unknown,
-                }
+                },
+            ),
+            Shape::Index(base, at) => {
+                each(
+                    value_in(scopes, first_local, base, budget),
+                    &|base| match base {
+                        Value::Unchecked => Value::Unchecked,
+                        Value::List(items) => items.get(*at).cloned().unwrap_or(Value::Unknown),
+                        Value::Repeat(item, len) if len.is_none_or(|len| *at < len) => *item,
+                        _ => Value::Unknown,
+                    },
+                )
             }
-            Shape::Index(base, at) => match value_in(scopes, first_local, base, budget) {
-                Value::Unchecked => Value::Unchecked,
-                Value::List(items) => items.get(*at).cloned().unwrap_or(Value::Unknown),
-                Value::Repeat(item, len) if len.is_none_or(|len| *at < len) => *item,
-                _ => Value::Unknown,
-            },
             Shape::Block(block) => {
                 // The block's bindings are seen inside it, also where `scopes` see no local
                 // binding (a constant's value).
@@ -957,6 +1002,27 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
                     .unwrap_or(Value::Unknown)
             }
             Shape::Unknown => Value::Unknown,
+        }
+    }
+    /// `part` of `value`, and of each of its alternatives where it is [`Value::Any`], merged.
+    fn each(value: Value, part: &dyn Fn(Value) -> Value) -> Value {
+        match value {
+            Value::Any(values) => values
+                .into_iter()
+                .map(|value| each(value, part))
+                .reduce(merged)
+                .unwrap_or(Value::Unknown),
+            value => part(value),
+        }
+    }
+    /// What a read by `value` as a key finds that makes no wallet: an unreadable text or a
+    /// part past the bound, in the value or in any of its alternatives.
+    fn unreadable_key(value: &Value) -> Option<NamedKey> {
+        match value {
+            Value::Text(text) if !readable_key(text) => Some(NamedKey::Unreadable(text.clone())),
+            Value::Unchecked => Some(NamedKey::Unchecked),
+            Value::Any(values) => values.iter().find_map(unreadable_key),
+            _ => None,
         }
     }
     fn named_in(scopes: &[&Scope], first_local: usize, key: &str, budget: &mut u32) -> Value {
@@ -1011,13 +1077,7 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
 
         fn check_key(&mut self, arg: &Expr) {
             if self.unreadable.is_none() {
-                match self.value(arg) {
-                    Value::Text(text) if !readable_key(&text) => {
-                        self.unreadable = Some(NamedKey::Unreadable(text));
-                    }
-                    Value::Unchecked => self.unreadable = Some(NamedKey::Unchecked),
-                    _ => {}
-                }
+                self.unreadable = unreadable_key(&self.value(arg));
             }
         }
     }
@@ -1039,6 +1099,7 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
                     .collect(),
             ),
             Value::Repeat(item, len) => Value::Repeat(Box::new(kind(item)), *len),
+            Value::Any(values) => Value::Any(values.iter().map(kind).collect()),
             Value::Unchecked => Value::Unchecked,
             Value::Unknown => Value::Unknown,
         }
@@ -1050,13 +1111,29 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
             Value::List(items) | Value::Variant(_, items) => items.iter().any(holds_unreadable),
             Value::Record(_, fields) => fields.values().any(holds_unreadable),
             Value::Repeat(item, _) => holds_unreadable(item),
+            Value::Any(values) => values.iter().any(holds_unreadable),
             Value::Unchecked => true,
             Value::Unknown => false,
         }
     }
-    /// Two items of one array as one value that holds, at each part, an unreadable text of
-    /// either where one has it, and a known part over an unknown one. Parts of two different
-    /// shapes (two variants) keep the one that holds an unreadable text.
+    /// Whether `first` and `second` have one shape that [`merged`] merges part by part.
+    fn alike(first: &Value, second: &Value) -> bool {
+        match (first, second) {
+            (Value::Text(_), Value::Text(_)) | (Value::Repeat(..), Value::Repeat(..)) => true,
+            (Value::List(first), Value::List(second)) => first.len() == second.len(),
+            (Value::Variant(name, first), Value::Variant(other, second)) => {
+                name == other && first.len() == second.len()
+            }
+            (Value::Record(name, _), Value::Record(other, _)) => name == other,
+            _ => false,
+        }
+    }
+    /// Two values as one value that holds, at each part, an unreadable text of either where
+    /// one has it, and a known part over an unknown one. Of two parts of different shapes (two
+    /// variants), one that holds no unreadable text is dropped, since no part of it makes a
+    /// read refused; where both hold one, the value is either ([`Value::Any`]), each merged
+    /// with an alternative of its shape. Past [`LOOP_ITEMS`] shapes the part is past the
+    /// bound ([`Value::Unchecked`]).
     fn merged(first: Value, second: Value) -> Value {
         let parts = |first: Vec<Value>, second: Vec<Value>| -> Vec<Value> {
             first
@@ -1093,13 +1170,33 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
             ),
             (Value::Unchecked, _) | (_, Value::Unchecked) => Value::Unchecked,
             (Value::Unknown, known) | (known, Value::Unknown) => known,
-            (first, second) => {
-                if holds_unreadable(&first) {
-                    first
-                } else {
-                    second
+            (first, second) => match (holds_unreadable(&first), holds_unreadable(&second)) {
+                (true, true) => {
+                    let mut alternatives: Vec<Value> = Vec::new();
+                    for value in [first, second] {
+                        let values = match value {
+                            Value::Any(values) => values,
+                            value => vec![value],
+                        };
+                        for value in values {
+                            match alternatives.iter().position(|other| alike(other, &value)) {
+                                Some(at) => {
+                                    let other = alternatives.remove(at);
+                                    alternatives.insert(at, merged(other, value));
+                                }
+                                None => alternatives.push(value),
+                            }
+                        }
+                    }
+                    if alternatives.len() > LOOP_ITEMS {
+                        Value::Unchecked
+                    } else {
+                        Value::Any(alternatives)
+                    }
                 }
-            }
+                (true, false) => first,
+                (false, _) => second,
+            },
         }
     }
     impl<'ast> Visit<'ast> for Reads {
@@ -1226,7 +1323,24 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
             // checked once. Past `LOOP_ITEMS` kinds, or past the budget of bodies, the body is
             // checked once with all the items merged part by part ([`merged`]), which holds an
             // unreadable text wherever any item holds one.
-            let items = match self.value(&expr.expr) {
+            // Where the array is any of several values ([`Value::Any`]), the body runs with the
+            // items of each.
+            let value = match self.value(&expr.expr) {
+                Value::Any(values) => {
+                    let mut items = Vec::new();
+                    for value in values {
+                        match value {
+                            Value::List(list) => items.extend(list),
+                            Value::Repeat(item, len) if len != Some(0) => items.push(*item),
+                            Value::Unchecked => items.push(Value::Unchecked),
+                            _ => {}
+                        }
+                    }
+                    Value::List(items)
+                }
+                value => value,
+            };
+            let items = match value {
                 Value::List(items) if !items.is_empty() => {
                     let mut kinds = Vec::new();
                     let mut distinct = Vec::new();
@@ -4133,6 +4247,125 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         // A readable key bound there makes a wallet (with a program of its own: the guard has
         // no plan).
         assert!(matches!(plan(&source.replace("a-cap", "cap")), Ok(Err(_))));
+    }
+
+    /// A source that reads `ctx.params[key]` as the payment limit, with `key` bound by `binding`
+    /// and `outside` before `execute`.
+    fn read_by_key(outside: &str, binding: &str) -> String {
+        format!(
+            "use allowit::prelude::*;\n{outside}pub fn execute(ctx: &AllowitContext) -> allowit::Result {{\n    {binding}\n    let cap: i128 = ctx.params[key].ok();\n    assert!(ctx.request.amount <= cap);\n    Ok(())\n}}\n"
+        )
+    }
+
+    fn refused_for(source: &str, key: &str) -> bool {
+        named_param_key(source) == Some(NamedKey::Unreadable(key.to_owned()))
+            && matches!(plan(source), Err(error) if error.message.contains(&format!("\"{key}\"")))
+    }
+
+    #[test]
+    fn refuses_unreadable_key_bound_by_alternative_pattern() {
+        let source = read_by_key(
+            "",
+            "let key = match (0, \"a-cap\") { (0, key) | (1, key) => key, _ => \"cap\" };",
+        );
+        assert!(refused_for(&source, "a-cap"), "{source}");
+        // Either alternative may be the one that binds the name.
+        for binding in [
+            "let key = match (0, \"a-cap\", \"cap\") { (0, key, _) | (1, _, key) => key, _ => \"cap\" };",
+            "let key = match (0, \"cap\", \"a-cap\") { (0, key, _) | (1, _, key) => key, _ => \"cap\" };",
+            "let key = match Some(\"a-cap\") { None | Some(_) if false => \"cap\", Some(key) | Some(key) => key };",
+            "let (Ok(key) | Err(key)) = Ok::<&str, &str>(\"a-cap\");",
+        ] {
+            let source = read_by_key("", binding);
+            assert_eq!(
+                named_param_key(&source),
+                Some(NamedKey::Unreadable("a-cap".to_owned())),
+                "{source}"
+            );
+        }
+        // Readable keys in every alternative are no refusal.
+        let readable = read_by_key(
+            "",
+            "let key = match (0, \"cap\") { (0, key) | (1, key) => key, _ => \"cap\" };",
+        );
+        assert_eq!(named_param_key(&readable), None);
+    }
+
+    #[test]
+    fn refuses_unreadable_key_from_if_let_initializer() {
+        let source = read_by_key(
+            "const KEY: &str = \"a-cap\";\n",
+            "let key = if let Some(inner) = Some(KEY) { const KEY: &str = \"cap\"; inner } else { \"cap\" };",
+        );
+        // The initializer is outside the `then` block: its `KEY` is the outer constant.
+        assert!(refused_for(&source, "a-cap"), "{source}");
+        // Inside the block, the block's constant hides the outer one.
+        let inside = read_by_key(
+            "const KEY: &str = \"a-cap\";\n",
+            "let key = if let Some(_) = Some(KEY) { const KEY: &str = \"cap\"; KEY } else { \"cap\" };",
+        );
+        assert_eq!(named_param_key(&inside), None, "{inside}");
+        let swapped = read_by_key(
+            "const KEY: &str = \"cap\";\n",
+            "let key = if let Some(_) = Some(KEY) { const KEY: &str = \"a-cap\"; KEY } else { \"cap\" };",
+        );
+        assert!(refused_for(&swapped, "a-cap"), "{swapped}");
+    }
+
+    #[test]
+    fn refuses_unreadable_key_from_second_variant() {
+        let source = read_by_key(
+            "",
+            "let item = if ctx.request.amount == 0 { Ok(\"a-cap\") } else { Err(\"b-cap\") };\n    let key = match item { Ok(_) => \"cap\", Err(key) => key };",
+        );
+        assert!(refused_for(&source, "b-cap"), "{source}");
+        // Either variant is followed, also through a match and in a loop.
+        let first = read_by_key(
+            "",
+            "let item = if ctx.request.amount == 0 { Ok(\"a-cap\") } else { Err(\"b-cap\") };\n    let key = match item { Ok(key) => key, Err(_) => \"cap\" };",
+        );
+        assert_eq!(
+            named_param_key(&first),
+            Some(NamedKey::Unreadable("a-cap".to_owned()))
+        );
+        let third = read_by_key(
+            "",
+            "let item = match ctx.request.amount { 0 => Err(\"b-cap\"), 1 => Ok(\"a-cap\"), _ => Err(\"cap\") };\n    let key = match item { Ok(_) => \"cap\", Err(key) => key };",
+        );
+        assert_eq!(
+            named_param_key(&third),
+            Some(NamedKey::Unreadable("b-cap".to_owned()))
+        );
+        let lists = read_by_key(
+            "",
+            "let item = if ctx.request.amount == 0 { (\"a-cap\",) } else { (\"cap\", \"b-cap\") };\n    let key = match item { (_, key) => key, _ => \"cap\" };",
+        );
+        assert_eq!(
+            named_param_key(&lists),
+            Some(NamedKey::Unreadable("b-cap".to_owned()))
+        );
+        let looped = read_by_key(
+            "",
+            "let key = \"cap\";\n    for item in if ctx.request.amount == 0 { [Ok(\"a-cap\")] } else { [Err(\"b-cap\")] } { let k = match item { Ok(_) => \"cap\", Err(k) => k }; let _: i128 = ctx.params[k].ok(); }",
+        );
+        assert_eq!(
+            named_param_key(&looped),
+            Some(NamedKey::Unreadable("b-cap".to_owned()))
+        );
+        let lengths = read_by_key(
+            "",
+            "let key = \"cap\";\n    for item in if ctx.request.amount == 0 { [\"a-cap\"] } else { [\"cap\", \"b-cap\"] } { let _: i128 = ctx.params[item].ok(); }",
+        );
+        assert!(
+            matches!(named_param_key(&lengths), Some(NamedKey::Unreadable(_))),
+            "{lengths}"
+        );
+        // A variant that holds only readable keys is no refusal.
+        let readable = read_by_key(
+            "",
+            "let item = if ctx.request.amount == 0 { Ok(\"a-cap\") } else { Err(\"b_cap\") };\n    let key = match item { Ok(_) => \"cap\", Err(key) => key };",
+        );
+        assert_eq!(named_param_key(&readable), None);
     }
 
     #[test]
