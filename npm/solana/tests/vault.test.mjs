@@ -130,6 +130,50 @@ test('refuses_unchanged_simple_params_update', async () => {
   assert.equal(await refusal({...reviewed, installedParams: {call_limit: {Int: '20'}}}), null);
 });
 
+test('refuses_offchain_update_that_changes_param_type', async () => {
+  // A version-4 Standard wallet with its on-chain 1 USDC payment_limit, and a version-5 update that keeps it while the
+  // reviewed installation changes only its off-chain call_limit from {Int: "10"} to {Bool: true}: Core refuses it.
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit'], params: {payment_limit: '1000000'},
+    currentRules: ['payment_limit'], currentParams: {payment_limit: 1_000_000},
+    currentInstalledParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}},
+    installedParams: {payment_limit: {Int: '1000000'}, call_limit: {Bool: true}},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(paymentLimitPolicy(1_000_000n)))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n, null), expected.kind, expected);
+  assert.match(await refusal(reviewed), /another type/);
+  assert.equal(await refusal({...reviewed, installedParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '20'}}}), null);
+  // A raised on-chain cap beside the retyped param is refused as well.
+  const raised = read(base64(messageBytes(standardUpdateMessage(paymentLimitPolicy(2_000_000n)))));
+  assert.match(await vaultStepRefusal(v.network, raised, installation, standardState(1_000_000n, null), 'standard',
+    {...reviewed, params: {payment_limit: '2000000'}, installedParams: {payment_limit: {Int: '2000000'}, call_limit: {Bool: true}}}), /another type/);
+  // operations takes a text or a list, which Core declares for it.
+  assert.equal(await refusal({...reviewed,
+    currentInstalledParams: {...reviewed.currentInstalledParams, operations: {Str: 'transfer'}},
+    installedParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}, operations: {List: [{Str: 'transfer'}]}}}), null);
+  assert.match(await refusal({...reviewed,
+    currentInstalledParams: {...reviewed.currentInstalledParams, report: {Str: 'a'}},
+    installedParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '20'}, report: {List: []}}}), /another type/);
+
+  // The same off-chain retyping on a version-4 Simple wallet.
+  const policy = {...standardUpdate.policy, rules: [], params: []};
+  const message = vaultStepMessage(ids, {...standardUpdate, policy}, vault.tag, v.blockhash);
+  const head = new Uint8Array(312);
+  head.set([3, vault.bump, 1, 0, 4, 0, 0, 0]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
+  head.set(hexBytes(vault.sourceHash), 176);
+  const data = concat(head, instructionsOf(message)[0].data.subarray(133));
+  const simpleState = node({getAccountInfo: {value: {owner: vault.program, data: [base64(data), 'base64'], lamports: 2_000_000}}});
+  const simpleFacts = read(base64(messageBytes(message)));
+  const simple = {sourceHash: vault.sourceHash, rules: [], params: {},
+    currentInstalledParams: {call_limit: {Int: '10'}}, installedParams: {call_limit: {Bool: true}}};
+  assert.ok(vaultStepHolds(simpleFacts, 'update_params', installation, simple));
+  const simpleRefusal = expected => vaultStepRefusal(v.network, simpleFacts, installation, simpleState, 'simple', expected);
+  assert.match(await simpleRefusal(simple), /another type/);
+  assert.equal(await simpleRefusal({...simple, installedParams: {call_limit: {Int: '20'}}}), null);
+});
+
 test('refuses_unchanged_standard_update_with_conflicting_installation_projection', async () => {
   // A version-4 wallet whose only installed params are its on-chain 1 USDC payment_limit and call_limit of 10. The
   // version-5 update keeps both, while the whole installation after it states a 2 USDC cap: no off-chain param changes.

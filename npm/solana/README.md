@@ -175,7 +175,9 @@ on-chain rules and values: such an update is signed only when `data.expected.cur
 form), have the same names and differ in the value of a param that the vault does not store. Each param that the
 vault stores keeps one value in both maps, the stored one for a number (`{Int: "1000000"}`): a map that differs only
 there states a change that the update does not make. A Simple params update stores no values, so it is signed only
-when those two maps state such a change.
+when those two maps state such a change. Core also keeps each param's type: where both maps are stated, no update is
+signed whose map after gives a param another type than before (`{Int: "10"}` to `{Bool: true}`), except a text and
+a list for `operations`, which Core declares with both types.
 
 The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
 each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple`,

@@ -593,6 +593,35 @@ function installedParamsChange(before, after, policy) {
     }
     return names.some(name => !stored.has(name) && canonicalJson(was[name]) !== canonicalJson(now[name]));
 }
+/** The storage types that Core declares for a canonical param of more than one type. Every other param keeps its type. */
+const DECLARED_TYPES = { operations: ['Str', 'List'] };
+/** The storage type of an installed param value in its stated form, `{Int: "10"}`, or null for another form. */
+function storageType(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        return null;
+    const names = Object.keys(value);
+    return names.length === 1 && ['Int', 'Bool', 'Str', 'Addr', 'List'].includes(names[0]) ? names[0] : null;
+}
+/**
+ * Whether the installation `after` gives a param of `before` another type than Core's update takes: each value keeps
+ * its storage type, or both types are ones that Core declares for that canonical param (`operations`: a text or a
+ * list). Core refuses the whole update otherwise, so the crate builds no step for it. Maps that are not both stated
+ * change no type here; a value of no stated type is another type.
+ */
+function installedParamRetyped(before, after) {
+    const map = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+    if (!map(before) || !map(after))
+        return false;
+    return Object.keys(after).some(name => {
+        if (!Object.hasOwn(before, name))
+            return false;
+        const was = storageType(before[name]), now = storageType(after[name]);
+        if (was === null || now === null)
+            return true;
+        const declared = Object.hasOwn(DECLARED_TYPES, name) ? DECLARED_TYPES[name] : [];
+        return was !== now && !(declared.includes(was) && declared.includes(now));
+    });
+}
 /** A new vault needs a different signing key for each role, as the crate requires. */
 export function vaultRolesCanSign(owner, agent, server) {
     return owner !== agent && owner !== server && agent !== server && [owner, agent, server].every(canSign);
@@ -717,6 +746,11 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
         }
         catch {
             return "The wallet's current policy is unreadable.";
+        }
+        // Core keeps the type of every installed param: a review whose installation after the update gives one another type
+        // states an update that Core refuses, whatever the vault stores.
+        if (installedParamRetyped(expected?.currentInstalledParams, expected?.installedParams)) {
+            return 'This update gives an installed param another type than the installed value.';
         }
         if (liveKind === 'standard') {
             if (expected?.currentRules == null || expected.currentParams == null) {

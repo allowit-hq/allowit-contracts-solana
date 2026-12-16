@@ -217,9 +217,10 @@ export interface VaultExpected {
     currentRules?: unknown;
     currentParams?: unknown;
     /**
-     * Every installed param of the installation after and before a Standard params update, on-chain and off-chain, by
-     * name, in one form for both. Core takes only an update that changes an installed param: an update whose stored
-     * values stay the same is signed only when these state that an off-chain param changes.
+     * Every installed param of the installation after and before a Simple or Standard params update, on-chain and
+     * off-chain, by name, in one form for both (`{Int: "10"}`). Core takes only an update that changes an installed param
+     * and keeps its type: an update whose stored values stay the same is signed only when these state that an off-chain
+     * param changes, and no update is signed when they give a param another type than Core takes.
      */
     installedParams?: unknown;
     currentInstalledParams?: unknown;
