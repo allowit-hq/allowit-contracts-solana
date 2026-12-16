@@ -529,13 +529,15 @@ function statedReads(expected?: CustomExpected | null): Read[] | null | undefine
     ? reads as Read[] : null;
 }
 /**
- * Whether every read of `reads` takes its value of `params`: a named integer type its whole number, `unnamed` any whole
- * number from 0 to 4294967295, and a read of another type a value of that type, `addresses` a list of addresses only.
+ * Whether every read of `reads` takes its value of `params`: a named integer type its whole number, `unnamed` a value of
+ * any type and a whole number only from 0 to 4294967295, and a read of another type a value of that type, `addresses` a
+ * list of addresses only. Every read needs its value: the program stops a payment at a read of a param that it lacks.
  */
 function readsHold(reads: Read[], params: unknown): boolean {
   if (!params || typeof params !== 'object') return false;
   const values = params as Record<string, {Int?: unknown} | undefined>;
   return reads.every(({key, type}) => {
+    if (!Object.hasOwn(values, key)) return false;
     if (Object.hasOwn(SHAPES, type)) {
       const value = Object.hasOwn(values, key) ? values[key] : undefined;
       return !!value && typeof value === 'object' && SHAPES[type](value as Record<string, unknown>);
@@ -794,11 +796,17 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
         const keys = storedKeys(values.data.subarray(at, end), ints, addressLists);
         const next = Object.entries(expected.params as Record<string, unknown>);
         if (next.length !== keys.size || next.some(([key]) => !keys.has(key))) return 'An update must preserve the installed parameter keys.';
+        // Without the reviewed reads, and for a reviewed read whose type Rust infers (`unnamed`), the program may read a
+        // param with the type of its installed value and no other.
+        const stated = statedReads(expected);
+        const inferred = (key: string) => stated === undefined || !!stated?.some(read => read.key === key && read.type === 'unnamed');
         // Each value keeps its type, as Core's update keeps it: `operations`, which Core declares as a text (`*`) or
-        // a list, keeps either of the two.
+        // a list, keeps either of the two where the rules program or the reviewed reads take either; a read whose type
+        // is inferred takes the installed one only.
         const typeOf = (value: unknown) => value && typeof value === 'object' && !Array.isArray(value)
           && Object.keys(value).length === 1 && Object.hasOwn(TYPE_BYTES, Object.keys(value)[0]) ? TYPE_BYTES[Object.keys(value)[0]] : undefined;
-        const declared = (key: string, type: number | undefined) => key === 'operations' ? type === 2 || type === 4 : false;
+        const declared = (key: string, type: number | undefined) => key === 'operations'
+          && (isRulesProgram(facts.checkProgram) || !inferred(key)) ? type === 2 || type === 4 : false;
         if (next.some(([key, value]) => {
           const installedType = keys.get(key), type = typeOf(value);
           return type !== installedType && !(declared(key, installedType) && declared(key, type));
@@ -818,8 +826,7 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
         }
         // Without the reviewed reads, and for a reviewed read whose type Rust infers (`unnamed`), a list that holds addresses
         // only may be read as a `Vec<Address>`, which takes no other item: an update keeps such a list a list of addresses only.
-        const addressesOnly = SHAPES.addresses, stated = statedReads(expected);
-        const inferred = (key: string) => stated === undefined || !!stated?.some(read => read.key === key && read.type === 'unnamed');
+        const addressesOnly = SHAPES.addresses;
         if (!isRulesProgram(facts.checkProgram)
           && next.some(([key, value]) => inferred(key) && addressLists.has(key) && !addressesOnly(value as Record<string, unknown>))) {
           return 'An update keeps each list of addresses of a wallet with its own check program a list of addresses only: the program may read it as a list of addresses.';

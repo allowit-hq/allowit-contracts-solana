@@ -257,14 +257,22 @@ impl WalletConfig {
                 }
             }
             // A read whose type the source does not name may be compiled as any integer type
-            // that it reads: its integer value fits each of them.
+            // that it reads: its integer value fits each of them. The read needs its value as
+            // any other read does: the program stops a payment at a read of a param that the
+            // values lack.
             for key in crate::custom_plan::unnamed_reads(&self.policy_source)? {
-                if let Some(PolicyValue(AllowitValue::Int(value))) = self.params.get(&key)
-                    && !int_fits(Type::U32, *value)
-                {
-                    return Err(Error::usage(format!(
-                        "The policy param {key:?} is read with a type that the policy does not name, which may be a u32: it must be a whole number from 0 to 4294967295, or the read must name its type"
-                    )));
+                match self.params.get(&key) {
+                    None => {
+                        return Err(Error::usage(format!(
+                            "The policy reads the param {key:?}: the values must hold it"
+                        )));
+                    }
+                    Some(PolicyValue(AllowitValue::Int(value))) if !int_fits(Type::U32, *value) => {
+                        return Err(Error::usage(format!(
+                            "The policy param {key:?} is read with a type that the policy does not name, which may be a u32: it must be a whole number from 0 to 4294967295, or the read must name its type"
+                        )));
+                    }
+                    Some(_) => {}
                 }
             }
         }

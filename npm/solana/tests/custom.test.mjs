@@ -618,16 +618,43 @@ function dedicatedUpdate() {
 
 test('browser_custom_update_refuses_removal_of_required_param', async () => {
   const {ledger, update} = dedicatedUpdate();
-  // Core declares `operations` as a text (`*`) or a list: an update keeps either of the two, and no other type.
+  // Core declares `operations` as a text (`*`) or a list: where the reviewed reads do not read it with an inferred type,
+  // an update keeps either of the two, and no other type.
   const operations = ledger({cap: {Int: '1'}, operations: {Str: '*'}});
-  assert.equal(await update({cap: {Int: '1'}, operations: {List: [{Str: 'transfer'}]}}, operations), null);
-  assert.match(await update({cap: {Int: '1'}, operations: {Int: '1'}}, operations), /type of each installed parameter/);
+  const reads = {reads: [{key: 'cap', type: 'u64'}]};
+  assert.equal(await update({cap: {Int: '1'}, operations: {List: [{Str: 'transfer'}]}}, operations, reads), null);
+  assert.match(await update({cap: {Int: '1'}, operations: {Int: '1'}}, operations, reads), /type of each installed parameter/);
   for (const params of [{}, {renamed: {Int: '1000000'}}, {cap: {Int: '2000000'}}, {cap: {Bool: true}}, {cap: {Str: '1000000'}}]) {
     const refusal = await update(params);
     if (params.cap?.Int) assert.equal(refusal, null);
     else if ('cap' in params) assert.match(refusal, /type of each installed parameter/);
     else assert.match(refusal, /installed parameter keys/);
   }
+});
+
+// A policy may read `operations` with a type that Rust infers, a `String` as `let name: String = ops;` does: the canonical
+// rule takes a text or a list, but the compiled read takes the installed text only. Without the reviewed reads the
+// browser cannot tell, and an update keeps the installed type.
+test('browser_dedicated_custom_update_preserves_inferred_operations_type', async () => {
+  const {ledger, update} = dedicatedUpdate();
+  const operations = ledger({operations: {Str: '*'}});
+  const list = {operations: {List: [{Str: 'transfer'}]}};
+  const inferred = {reads: [{key: 'operations', type: 'unnamed'}]};
+  assert.match(await update(list, operations, inferred), /type of each installed parameter/);
+  assert.match(await update(list, operations), /type of each installed parameter/);
+  assert.equal(await update({operations: {Str: 'transfer'}}, operations, inferred), null);
+  // A read that takes any value takes the list.
+  assert.equal(await update(list, operations, {reads: [{key: 'operations', type: 'any'}]}), null);
+});
+
+// The first write supplies each value that the program reads, one whose type Rust infers included: the program stops a
+// payment at a read of a param that its values lack.
+test('dedicated_custom_first_write_refuses_missing_inferred_param', () => {
+  const [present] = Object.keys(custom.params);
+  const holds = reads => customStepHolds(facts(2), 'create_wallet', installation, {...reviewed, reads});
+  assert.equal(holds([{key: present, type: 'unnamed'}]), true);
+  assert.equal(holds([{key: present, type: 'unnamed'}, {key: 'retries', type: 'unnamed'}]), false);
+  assert.equal(holds([{key: 'retries', type: 'u32'}]), false);
 });
 
 // The program may read a number as a u32, a u64 or an i128 with a type that the browser cannot read: an update keeps
