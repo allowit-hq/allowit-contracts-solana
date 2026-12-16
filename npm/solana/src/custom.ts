@@ -94,7 +94,8 @@ function storedValue(value: unknown, depth: number, items: Counted): Uint8Array 
   items.bytes += VALUE_BYTES;
   switch (type) {
     case 'Int': {
-      if (typeof body !== 'string' || !/^-?(0|[1-9][0-9]{0,39})$/.test(body)) throw new Error('A number is unreadable.');
+      // Core takes the canonical decimal text only: no sign on zero (`-0`), no leading zero.
+      if (typeof body !== 'string' || !/^(0|-?[1-9][0-9]{0,39})$/.test(body)) throw new Error('A number is unreadable.');
       return concat([0], i128(BigInt(body)));
     }
     case 'Bool':

@@ -64,6 +64,20 @@ test('refuses_authored_creation_with_shared_rules_digest', () => {
   }
 });
 
+test('refuses_noncanonical_custom_integer_before_creation', () => {
+  // The authored creation with its 200,000-base-unit first deposit, reviewed with a cap of {Int: "-0"}: Core takes the
+  // canonical decimal text only, so no creation is prepared for it.
+  const ids = facts(1);
+  const create = read(base64(messageBytes(customStepMessage(ids, {...ids.step, deposit: 200_000n}, vault.tag, v.blockhash))));
+  assert.ok(create);
+  assert.equal(customStepHolds(create, 'create_wallet', installation, {...reviewed, params: {cap: {Int: '0'}}}), true);
+  for (const cap of ['-0', '-00', '00', '+1']) {
+    assert.equal(customStepHolds(create, 'create_wallet', installation, {...reviewed, params: {cap: {Int: cap}}}), false, cap);
+    assert.throws(() => storedValues({cap: {Int: cap}}), /number is unreadable/, cap);
+  }
+  assert.doesNotThrow(() => storedValues({cap: {Int: '-1'}}));
+});
+
 test('refuses_unchanged_custom_params_update', () => {
   const {codeHash, plan, params, program: checkProgram, stored} = v.rules;
   const ids = {...facts(6), checkProgram};

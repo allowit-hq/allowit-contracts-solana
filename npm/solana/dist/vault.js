@@ -689,6 +689,17 @@ function installedParamRetyped(before, after) {
         return was !== now && !(declared.includes(was) && declared.includes(now));
     });
 }
+/**
+ * Whether the installations `before` and `after` a params update hold other param names: Core applies an update's
+ * changes to the installed params, so a name is never dropped or added. Maps that are not both stated hold no names here.
+ */
+function installedNamesDiffer(before, after) {
+    const map = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+    if (!map(before) || !map(after))
+        return false;
+    const names = Object.keys(before);
+    return names.length !== Object.keys(after).length || names.some(name => !Object.hasOwn(after, name));
+}
 /** A new vault needs a different signing key for each role, as the crate requires. */
 export function vaultRolesCanSign(owner, agent, server) {
     return owner !== agent && owner !== server && agent !== server && [owner, agent, server].every(canSign);
@@ -818,6 +829,11 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
         // states an update that Core refuses, whatever the vault stores.
         if (installedParamRetyped(expected?.currentInstalledParams, expected?.installedParams)) {
             return 'This update gives an installed param another type than the installed value.';
+        }
+        // Core's update changes installed params only: the installation after it holds the same names as before, with no
+        // param dropped and none added, whatever the vault stores.
+        if (installedNamesDiffer(expected?.currentInstalledParams, expected?.installedParams)) {
+            return 'This update drops or adds an installed param: Core keeps the names of the installed params.';
         }
         // A stated installation holds each value in the form that Core takes, and the values that the vault stores before
         // and after the update: the crate builds the update's stored values from the installation's new ones.

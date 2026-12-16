@@ -76,16 +76,18 @@ test('accepts_standard_update_of_offchain_param', async () => {
   assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
   const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n, null), expected.kind, expected);
   assert.equal(await refusal(reviewed), null);
-  // Without the whole installation, or with one that changes nothing or names other params, the update changes nothing
-  // that the browser can see.
+  // Without the whole installation, or with one that changes nothing, the update changes nothing that the browser can
+  // see.
   for (const changed of [
     {installedParams: undefined}, {currentInstalledParams: undefined},
     {installedParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}}},
-    {installedParams: {payment_limit: {Int: '1000000'}, report_limit: {Int: '20'}}},
     {installedParams: [1]},
   ]) {
     assert.match(await refusal({...reviewed, ...changed}), /changes no installed param/, JSON.stringify(changed));
   }
+  // An installation after it that names other params is no update that Core takes.
+  assert.match(await refusal({...reviewed, installedParams: {payment_limit: {Int: '1000000'}, report_limit: {Int: '20'}}}),
+    /drops or adds an installed param/);
 });
 
 test('refuses_unchanged_standard_params_update', async () => {
@@ -106,6 +108,26 @@ test('refuses_unchanged_standard_params_update', async () => {
   const raised = read(base64(messageBytes(standardUpdateMessage(standardPolicy(2_000_000n, 10n)))));
   assert.equal(await vaultStepRefusal(v.network, raised, installation, standardState(1_000_000n), 'standard',
     {...reviewed, params: {payment_limit: '2000000', call_limit: '10'}}), null);
+});
+
+test('refuses_standard_update_that_drops_an_installed_param', async () => {
+  // A version-4 wallet with a live 1 USDC payment_limit and an installed off-chain call_limit of 10, and a version-5
+  // update that raises the cap to 2 USDC while the reviewed installation after it drops call_limit: Core keeps the
+  // installed names, so it takes no such update.
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit'], params: {payment_limit: '2000000'},
+    currentRules: ['payment_limit'], currentParams: {payment_limit: 1_000_000},
+    currentInstalledParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}},
+    installedParams: {payment_limit: {Int: '2000000'}},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(paymentLimitPolicy(2_000_000n)))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n, null), 'standard', expected);
+  assert.match(await refusal(reviewed), /drops or adds an installed param/);
+  // A param that the installation after it adds is refused as well; the same names are signed.
+  assert.match(await refusal({...reviewed, installedParams: {payment_limit: {Int: '2000000'}, call_limit: {Int: '10'}, report_limit: {Int: '1'}}}),
+    /drops or adds an installed param/);
+  assert.equal(await refusal({...reviewed, installedParams: {payment_limit: {Int: '2000000'}, call_limit: {Int: '10'}}}), null);
 });
 
 test('refuses_unchanged_simple_params_update', async () => {
