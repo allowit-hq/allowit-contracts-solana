@@ -6077,6 +6077,17 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
 /// signed, by the preparation and by the owner's check alike.
 #[test]
 fn dedicated_custom_update_refuses_non_address_items_for_inferred_read() {
+    refuses_non_address_items_for_inferred_read(false);
+}
+
+/// A list installed empty may be read as a `Vec<Address>` as well: an update keeps it a list of
+/// addresses only.
+#[test]
+fn dedicated_custom_update_refuses_non_address_items_for_inferred_read_of_empty_list() {
+    refuses_non_address_items_for_inferred_read(true);
+}
+
+fn refuses_non_address_items_for_inferred_read(installed_empty: bool) {
     use allowit_core::policy::PolicyValue;
     use allowit_core::vendor::runtime::ParamsUpdate;
     use allowit_solana::vault_client::check_custom_update;
@@ -6101,9 +6112,12 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     assert!(f.vault.rules.is_none());
     let owner = AllowitValue::Addr(allowit_core::Address::new(f.config.owner.clone()));
     let list = |items: Vec<AllowitValue>| PolicyValue(AllowitValue::List(items.into()));
-    f.config
-        .params
-        .insert("suppliers".into(), list(vec![owner.clone()]));
+    let installed = if installed_empty {
+        vec![]
+    } else {
+        vec![owner.clone()]
+    };
+    f.config.params.insert("suppliers".into(), list(installed));
     hold_values(&f.chain, &f.vault, &f.config);
     let update = |value: PolicyValue| ParamsUpdate {
         policy_id: "policy-1".into(),

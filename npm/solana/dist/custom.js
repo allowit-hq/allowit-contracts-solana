@@ -82,8 +82,8 @@ const KEY = /^[A-Za-z0-9_]{1,32}$/;
 const TYPE_BYTES = { Int: 0, Bool: 1, Str: 2, Addr: 3, List: 4 };
 /**
  * Read the keys of installed values and the type byte of each, without interpreting the values as policy inputs, into
- * `ints` each value that is a whole number, and into `addressLists` the key of each list that holds addresses only and at
- * least one.
+ * `ints` each value that is a whole number, and into `addressLists` the key of each list that holds addresses only, an
+ * empty list among them: a `Vec<Address>` takes an empty list.
  */
 function storedKeys(bytes, ints, addressLists) {
     const reader = new Reader(bytes);
@@ -112,7 +112,7 @@ function storedKeys(bytes, ints, addressLists) {
                 const count = word();
                 if (depth === 4 || count > MAX_ITEMS)
                     throw new Error('Invalid installed list.');
-                let addresses = count > 0;
+                let addresses = true;
                 for (let i = 0; i < count; i++)
                     addresses = skipValue(depth + 1) === 3 && addresses;
                 if (depth === 0 && addresses && addressLists)

@@ -692,6 +692,12 @@ test('dedicated_custom_update_refuses_non_address_list_items', async () => {
   assert.equal(await update({suppliers: {List: [owner, owner]}}, suppliers, inferred), null);
   assert.match(await update({suppliers: {List: [{Bool: true}]}}, suppliers, inferred), /list of addresses only/);
   assert.equal(await update({suppliers: {List: [{Bool: true}]}}, mixed, inferred), null);
+  // A list installed empty may be read as a `Vec<Address>` too: an update keeps it a list of addresses only.
+  const empty = ledger({suppliers: {List: []}});
+  assert.equal(await update({suppliers: {List: [owner]}}, empty, inferred), null);
+  assert.match(await update({suppliers: {List: [{Bool: true}]}}, empty, inferred), /list of addresses only/);
+  assert.match(await update({suppliers: {List: [{Bool: true}]}}, empty), /list of addresses only/);
+  assert.equal(await update({suppliers: {List: [{Bool: true}]}}, empty, {reads: [{key: 'suppliers', type: 'list'}]}), null);
   // The other reads take a value of their type only.
   const flag = ledger({flag: {Bool: true}});
   assert.equal(await update({flag: {Bool: false}}, flag, {reads: [{key: 'flag', type: 'bool'}]}), null);
