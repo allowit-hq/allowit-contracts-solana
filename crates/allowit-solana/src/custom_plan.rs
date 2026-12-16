@@ -541,6 +541,7 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
                     Shape::Block(Box::new(BlockShape {
                         constants: Rc::default(),
                         lets: condition_lets(&branches.cond, calls),
+                        assigns: Vec::new(),
                         tail: Some(block_shape(&branches.then_branch, calls)),
                     })),
                     shape(otherwise, calls),
@@ -647,6 +648,75 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
                     None => Self::Other,
                 },
                 _ => Self::Other,
+            }
+        }
+        /// The pattern that the left side of an assignment, `(a, b) = ...`, destructures its
+        /// value by, as Rust reads the expression as a pattern.
+        fn assignee(expr: &Expr) -> Self {
+            let list =
+                |items: &Punctuated<Expr, Token![,]>| items.iter().map(Self::assignee).collect();
+            match expr {
+                Expr::Paren(inner) => Self::assignee(&inner.expr),
+                Expr::Group(inner) => Self::assignee(&inner.expr),
+                Expr::Path(path) if path.qself.is_none() => match path.path.get_ident() {
+                    Some(name) => Self::Name(name.unraw().to_string(), None),
+                    None => Self::Other,
+                },
+                Expr::Range(range) if range.start.is_none() && range.end.is_none() => {
+                    Self::Rest(None)
+                }
+                Expr::Tuple(tuple) => Self::Tuple(list(&tuple.elems)),
+                Expr::Array(array) => Self::Slice(list(&array.elems)),
+                Expr::Call(call) => match unparenthesized(&call.func) {
+                    Expr::Path(path) if path.qself.is_none() => match last_name(&path.path) {
+                        Some(name) => Self::TupleStruct(name, list(&call.args)),
+                        None => Self::Other,
+                    },
+                    _ => Self::Other,
+                },
+                Expr::Struct(record) if record.qself.is_none() => match last_name(&record.path) {
+                    Some(name) => Self::Struct(
+                        name,
+                        record
+                            .fields
+                            .iter()
+                            .filter_map(|field| match &field.member {
+                                syn::Member::Named(member) => {
+                                    Some((member.unraw().to_string(), Self::assignee(&field.expr)))
+                                }
+                                syn::Member::Unnamed(_) => None,
+                            })
+                            .collect(),
+                    ),
+                    None => Self::Other,
+                },
+                _ => Self::Other,
+            }
+        }
+        /// The names that the pattern binds to an immutable part.
+        fn names(&self, names: &mut Vec<String>) {
+            match self {
+                Self::Name(name, subpattern) => {
+                    names.push(name.clone());
+                    if let Some(subpattern) = subpattern {
+                        subpattern.names(names);
+                    }
+                }
+                Self::Tuple(patterns)
+                | Self::Slice(patterns)
+                | Self::TupleStruct(_, patterns)
+                | Self::Or(patterns) => {
+                    for pattern in patterns {
+                        pattern.names(names);
+                    }
+                }
+                Self::Struct(_, fields) => {
+                    for (_, pattern) in fields {
+                        pattern.names(names);
+                    }
+                }
+                Self::Rest(Some(name)) => names.push(name.clone()),
+                Self::Rest(None) | Self::Other => {}
             }
         }
     }
@@ -845,7 +915,170 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
     struct BlockShape {
         constants: Rc<Constants>,
         lets: Vec<(Pattern, Option<Shape>)>,
+        /// The assignments in the block's statements that may initialize a name that a `let`
+        /// of the block declared without a value.
+        assigns: Vec<Assign>,
         tail: Option<Shape>,
+    }
+    /// An assignment `PATTERN = VALUE` in a statement of a block, which runs before the
+    /// block's `let` number `at`. `hidden` holds the names that a scope inside the statement
+    /// binds around the assignment: a name of them that the pattern assigns is not the
+    /// block's. A value that names one of them is not followed (`None`): it is past the
+    /// bound ([`Value::Unchecked`]).
+    struct Assign {
+        at: usize,
+        pattern: PatShape,
+        value: Option<Shape>,
+        hidden: BTreeSet<String>,
+    }
+    /// The assignments in a statement, with the names that the scopes inside it bind around
+    /// each. Items are skipped: their code cannot assign a local binding of the block.
+    struct Assigns<'c> {
+        calls: &'c Calls,
+        at: usize,
+        hidden: Vec<BTreeSet<String>>,
+        found: Vec<Assign>,
+    }
+    impl Assigns<'_> {
+        fn hide(&mut self, pattern: &Pat) {
+            let names = Pattern::of(pattern).names;
+            self.hidden
+                .last_mut()
+                .expect("a scope inside the statement")
+                .extend(names);
+        }
+        fn scoped(&mut self, visit: impl FnOnce(&mut Self)) {
+            self.hidden.push(BTreeSet::new());
+            visit(self);
+            self.hidden.pop();
+        }
+    }
+    impl<'ast> Visit<'ast> for Assigns<'_> {
+        fn visit_item(&mut self, _: &'ast Item) {}
+        fn visit_block(&mut self, block: &'ast Block) {
+            self.scoped(|assigns| {
+                for stmt in &block.stmts {
+                    if let Stmt::Item(Item::Const(item)) = stmt {
+                        let name = item.ident.unraw().to_string();
+                        assigns.hidden.last_mut().expect("a scope").insert(name);
+                    }
+                }
+                syn::visit::visit_block(assigns, block);
+            });
+        }
+        fn visit_local(&mut self, local: &'ast syn::Local) {
+            if let Some(init) = &local.init {
+                self.visit_expr(&init.expr);
+                if let Some((_, otherwise)) = &init.diverge {
+                    self.visit_expr(otherwise);
+                }
+            }
+            self.hide(&local.pat);
+        }
+        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+            self.scoped(|assigns| {
+                assigns.hide(&arm.pat);
+                if let Some((_, guard)) = &arm.guard {
+                    assigns.visit_expr(guard);
+                }
+                assigns.visit_expr(&arm.body);
+            });
+        }
+        fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
+            self.scoped(|assigns| {
+                assigns.visit_expr(&expr.cond);
+                assigns.visit_block(&expr.then_branch);
+            });
+            if let Some((_, otherwise)) = &expr.else_branch {
+                self.visit_expr(otherwise);
+            }
+        }
+        fn visit_expr_while(&mut self, expr: &'ast syn::ExprWhile) {
+            self.scoped(|assigns| {
+                assigns.visit_expr(&expr.cond);
+                assigns.visit_block(&expr.body);
+            });
+        }
+        fn visit_expr_let(&mut self, expr: &'ast syn::ExprLet) {
+            self.visit_expr(&expr.expr);
+            self.hide(&expr.pat);
+        }
+        fn visit_expr_for_loop(&mut self, expr: &'ast syn::ExprForLoop) {
+            self.visit_expr(&expr.expr);
+            self.scoped(|assigns| {
+                assigns.hide(&expr.pat);
+                assigns.visit_block(&expr.body);
+            });
+        }
+        fn visit_expr_closure(&mut self, expr: &'ast syn::ExprClosure) {
+            self.scoped(|assigns| {
+                for input in &expr.inputs {
+                    assigns.hide(input);
+                }
+                assigns.visit_expr(&expr.body);
+            });
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if let Some((value, pattern, guard)) = matches_args(mac) {
+                self.visit_expr(&value);
+                if let Some(guard) = &guard {
+                    self.scoped(|assigns| {
+                        assigns.hide(&pattern);
+                        assigns.visit_expr(guard);
+                    });
+                }
+            } else if let Some(args) = assert_args(mac) {
+                for arg in &args {
+                    self.visit_expr(arg);
+                }
+            }
+        }
+        fn visit_expr_assign(&mut self, expr: &'ast syn::ExprAssign) {
+            // The value runs before the assignment.
+            self.visit_expr(&expr.right);
+            let hidden: BTreeSet<String> = self.hidden.iter().flatten().cloned().collect();
+            let value = shape(&expr.right, self.calls);
+            let value = (!mentions(&value, &hidden)).then_some(value);
+            self.found.push(Assign {
+                at: self.at,
+                pattern: PatShape::assignee(&expr.left),
+                value,
+                hidden,
+            });
+        }
+    }
+    /// Whether `shape` names one of `names` anywhere.
+    fn mentions(shape: &Shape, names: &BTreeSet<String>) -> bool {
+        let any = |shapes: &[Shape]| shapes.iter().any(|shape| mentions(shape, names));
+        match shape {
+            Shape::Name(name) => names.contains(name),
+            Shape::Text(_) | Shape::Unknown => false,
+            Shape::List(items) | Shape::Variant(_, items) | Shape::Either(items) => any(items),
+            Shape::Record(_, fields) => fields.iter().any(|(_, part)| mentions(part, names)),
+            Shape::Repeat(part, _) | Shape::Field(part, _) | Shape::Index(part, _) => {
+                mentions(part, names)
+            }
+            Shape::Block(block) => {
+                block.constants.values().any(|part| mentions(part, names))
+                    || block
+                        .lets
+                        .iter()
+                        .any(|(_, init)| init.as_ref().is_some_and(|init| mentions(init, names)))
+                    || block.assigns.iter().any(|assign| {
+                        assign
+                            .value
+                            .as_ref()
+                            .is_some_and(|value| mentions(value, names))
+                    })
+                    || block
+                        .tail
+                        .as_ref()
+                        .is_some_and(|tail| mentions(tail, names))
+            }
+            Shape::Match(matched, arms) => {
+                mentions(matched, names) || arms.iter().any(|(_, body)| mentions(body, names))
+            }
+        }
     }
     fn block_shape(block: &Block, calls: &Calls) -> Shape {
         let constants = Rc::new(constants(
@@ -856,12 +1089,30 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
             calls,
         ));
         let mut lets = Vec::new();
+        let mut assigns = Assigns {
+            calls,
+            at: 0,
+            hidden: vec![BTreeSet::new()],
+            found: Vec::new(),
+        };
         for stmt in &block.stmts {
-            if let Stmt::Local(local) = stmt {
-                lets.push((
-                    Pattern::of(&local.pat),
-                    local.init.as_ref().map(|init| shape(&init.expr, calls)),
-                ));
+            assigns.at = lets.len();
+            match stmt {
+                Stmt::Local(local) => {
+                    if let Some(init) = &local.init {
+                        assigns.visit_expr(&init.expr);
+                        if let Some((_, otherwise)) = &init.diverge {
+                            assigns.visit_expr(otherwise);
+                        }
+                    }
+                    lets.push((
+                        Pattern::of(&local.pat),
+                        local.init.as_ref().map(|init| shape(&init.expr, calls)),
+                    ));
+                }
+                Stmt::Expr(expr, _) => assigns.visit_expr(expr),
+                Stmt::Macro(mac) => assigns.visit_macro(&mac.mac),
+                Stmt::Item(_) => {}
             }
         }
         let tail = match block.stmts.last() {
@@ -871,6 +1122,7 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
         Shape::Block(Box::new(BlockShape {
             constants,
             lets,
+            assigns: assigns.found,
             tail,
         }))
     }
@@ -902,6 +1154,56 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
         constants: Rc<Constants>,
         // An unknown binding still shadows any text with the same name in an outer scope.
         locals: BTreeMap<String, Value>,
+        /// The immutable names that a `let` without a value declared: an assignment
+        /// initializes each, once on any path, so each holds what any assignment gives it.
+        deferred: BTreeSet<String>,
+    }
+    impl Scope {
+        /// Bind `pattern` of a `let`, which declares its immutable names without a value
+        /// where `value` is `None`.
+        fn declare(&mut self, pattern: &Pattern, value: Option<Value>) {
+            for name in &pattern.names {
+                self.deferred.remove(name);
+            }
+            if value.is_none() {
+                let mut names = Vec::new();
+                pattern.shape.names(&mut names);
+                self.deferred.extend(names);
+            }
+            pattern.bind(value.unwrap_or(Value::Unknown), &mut self.locals);
+        }
+    }
+    /// Assign `value` by `pattern`: each name that it binds holds the part of the value that
+    /// it takes, and each name that a `let` declared without a value, in the nearest scope
+    /// that binds the name, holds that part besides what it held ([`merged`]). `scopes` are
+    /// from the innermost outward, as far as local bindings are seen.
+    fn assign<'s>(
+        scopes: impl Iterator<Item = &'s mut Scope>,
+        pattern: &PatShape,
+        value: Value,
+        hidden: &BTreeSet<String>,
+    ) {
+        let mut parts = BTreeMap::new();
+        bind(pattern, value, &mut parts);
+        parts.retain(|name, _| !hidden.contains(name));
+        for scope in scopes {
+            if parts.is_empty() {
+                break;
+            }
+            parts.retain(|name, part| {
+                if !scope.locals.contains_key(name) {
+                    return true;
+                }
+                if scope.deferred.contains(name) {
+                    let earlier = scope.locals.remove(name).unwrap_or(Value::Unknown);
+                    scope.locals.insert(
+                        name.clone(),
+                        merged(earlier, std::mem::replace(part, Value::Unknown)),
+                    );
+                }
+                false
+            });
+        }
     }
     /// The value of `shape` where `scopes` are seen, and their local bindings from
     /// `first_local` on.
@@ -963,19 +1265,32 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
                 let visible = first_local.min(scopes.len());
                 let mut scope = Scope {
                     constants: Rc::clone(&block.constants),
-                    locals: BTreeMap::new(),
+                    ..Scope::default()
                 };
                 let inside = |scope: &Scope, shape: &Shape, budget: &mut u32| {
                     let mut chain = scopes.to_vec();
                     chain.push(scope);
                     value_in(&chain, visible, shape, budget)
                 };
-                for (pattern, init) in &block.lets {
-                    let value = match init {
-                        Some(init) => inside(&scope, init, budget),
-                        None => Value::Unknown,
+                let mut assigns = block.assigns.iter().peekable();
+                for at in 0..=block.lets.len() {
+                    while let Some(found) = assigns.next_if(|found| found.at <= at) {
+                        let value = match &found.value {
+                            Some(value) => inside(&scope, value, budget),
+                            None => Value::Unchecked,
+                        };
+                        assign(
+                            std::iter::once(&mut scope),
+                            &found.pattern,
+                            value,
+                            &found.hidden,
+                        );
+                    }
+                    let Some((pattern, init)) = block.lets.get(at) else {
+                        break;
                     };
-                    pattern.bind(value, &mut scope.locals);
+                    let value = init.as_ref().map(|init| inside(&scope, init, budget));
+                    scope.declare(pattern, value);
                 }
                 match &block.tail {
                     Some(tail) => inside(&scope, tail, budget),
@@ -1201,22 +1516,8 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
     }
     impl<'ast> Visit<'ast> for Reads {
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-            use syn::parse::{ParseStream, Parser};
             if mac.path.is_ident("matches") {
-                let args = |input: ParseStream<'_>| -> syn::Result<_> {
-                    let value = input.parse::<Expr>()?;
-                    input.parse::<Token![,]>()?;
-                    let pattern = syn::Pat::parse_multi_with_leading_vert(input)?;
-                    let guard = if input.peek(Token![if]) {
-                        input.parse::<Token![if]>()?;
-                        Some(input.parse::<Expr>()?)
-                    } else {
-                        None
-                    };
-                    input.parse::<Option<Token![,]>>()?;
-                    Ok((value, pattern, guard))
-                };
-                if let Ok((value, pattern, guard)) = args.parse2(mac.tokens.clone()) {
+                if let Some((value, pattern, guard)) = matches_args(mac) {
                     self.visit_expr(&value);
                     if let Some(guard) = &guard {
                         // The guard sees the pattern bound to the matched value, as an arm
@@ -1231,19 +1532,7 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
                 }
                 return;
             }
-            if mac.path.get_ident().is_some_and(|name| {
-                matches!(
-                    name.unraw().to_string().as_str(),
-                    "assert"
-                        | "assert_eq"
-                        | "assert_ne"
-                        | "debug_assert"
-                        | "debug_assert_eq"
-                        | "debug_assert_ne"
-                )
-            }) && let Ok(args) =
-                Punctuated::<Expr, Token![,]>::parse_terminated.parse2(mac.tokens.clone())
-            {
+            if let Some(args) = assert_args(mac) {
                 for arg in &args {
                     self.visit_expr(arg);
                 }
@@ -1270,16 +1559,31 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
         }
 
         fn visit_local(&mut self, local: &'ast syn::Local) {
-            let mut value = Value::Unknown;
+            let mut value = None;
             if let Some(init) = &local.init {
                 self.visit_expr(&init.expr);
                 if let Some((_, otherwise)) = &init.diverge {
                     self.visit_expr(otherwise);
                 }
-                value = self.value(&init.expr);
+                value = Some(self.value(&init.expr));
             }
             self.visit_pat(&local.pat);
-            self.bind(&local.pat, value);
+            self.scopes
+                .last_mut()
+                .unwrap()
+                .declare(&Pattern::of(&local.pat), value);
+        }
+
+        fn visit_expr_assign(&mut self, expr: &'ast syn::ExprAssign) {
+            syn::visit::visit_expr_assign(self, expr);
+            let value = self.value(&expr.right);
+            let first = self.first_local_scope;
+            assign(
+                self.scopes[first..].iter_mut().rev(),
+                &PatShape::assignee(&expr.left),
+                value,
+                &BTreeSet::new(),
+            );
         }
 
         fn visit_pat_ident(&mut self, pattern: &'ast syn::PatIdent) {
@@ -1432,6 +1736,48 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
     };
     reads.visit_file(&file);
     reads.unreadable
+}
+
+/// The value, the pattern and the guard of a `matches!`.
+fn matches_args(mac: &syn::Macro) -> Option<(Expr, Pat, Option<Expr>)> {
+    use syn::parse::{ParseStream, Parser};
+    if !mac.path.is_ident("matches") {
+        return None;
+    }
+    let args = |input: ParseStream<'_>| -> syn::Result<_> {
+        let value = input.parse::<Expr>()?;
+        input.parse::<Token![,]>()?;
+        let pattern = syn::Pat::parse_multi_with_leading_vert(input)?;
+        let guard = if input.peek(Token![if]) {
+            input.parse::<Token![if]>()?;
+            Some(input.parse::<Expr>()?)
+        } else {
+            None
+        };
+        input.parse::<Option<Token![,]>>()?;
+        Ok((value, pattern, guard))
+    };
+    args.parse2(mac.tokens.clone()).ok()
+}
+
+/// The arguments of an assertion macro.
+fn assert_args(mac: &syn::Macro) -> Option<Punctuated<Expr, Token![,]>> {
+    use syn::parse::Parser;
+    let name = mac.path.get_ident()?.unraw().to_string();
+    if !matches!(
+        name.as_str(),
+        "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+    ) {
+        return None;
+    }
+    Punctuated::<Expr, Token![,]>::parse_terminated
+        .parse2(mac.tokens.clone())
+        .ok()
 }
 
 /// An expression without parentheses or a block containing only that expression.
@@ -1653,6 +1999,7 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
         reads: BTreeMap::new(),
         rule_amounts: BTreeMap::new(),
         addresses: Default::default(),
+        moved: Default::default(),
         discarded: false,
         steps: Vec::new(),
     };
@@ -2072,6 +2419,9 @@ struct Reader {
     rule_amounts: BTreeMap<String, Type>,
     /// Address reads used only while checking a discarded arm.
     addresses: std::collections::BTreeSet<String>,
+    /// The address names that a discarded arm's `Some(name)` moved: `Address` is not `Copy`, so
+    /// a later use of the name does not compile.
+    moved: std::cell::RefCell<BTreeSet<String>>,
     discarded: bool,
     steps: Vec<Step>,
 }
@@ -2150,6 +2500,7 @@ impl Reader {
                         let key = self.typed_read(&init.expr)?;
                         self.rule_amounts.remove(&bound);
                         self.addresses.remove(&bound);
+                        self.moved.borrow_mut().remove(&bound);
                         self.reads.remove(&bound);
                         if self.operation.as_deref() == Some(bound.as_str()) {
                             self.operation = None;
@@ -2173,6 +2524,7 @@ impl Reader {
                     // same name is read through it.
                     self.reads.remove(&bound);
                     self.addresses.remove(&bound);
+                    self.moved.borrow_mut().remove(&bound);
                     self.rule_amounts.remove(&bound);
                     if matches!(
                         step,
@@ -2335,6 +2687,15 @@ impl Reader {
                                 .address_type(left)
                                 .is_some_and(|ty| self.address_type(right) == Some(ty))
                         {
+                            // `Some(name)` moves the name's address, left side first: a name
+                            // moved twice, or used after its move, does not compile.
+                            for side in [left, right] {
+                                if let Some(name) = moved_address(side)
+                                    && !self.moved.borrow_mut().insert(name)
+                                {
+                                    return refuse("an address used after it was moved");
+                                }
+                            }
                             // This comparison is checked for its type only. Its arm emits no plan.
                             return Ok(Cond::Int(0));
                         }
@@ -2429,7 +2790,8 @@ impl Reader {
         match unparenthesized(expr) {
             Expr::Path(path) if path.qself.is_none() => {
                 let name = path.path.get_ident()?.unraw().to_string();
-                self.addresses.contains(&name).then_some(false)
+                (self.addresses.contains(&name) && !self.moved.borrow().contains(&name))
+                    .then_some(false)
             }
             Expr::Field(field) => {
                 let Expr::Field(request) = &*field.base else {
@@ -2448,8 +2810,11 @@ impl Reader {
                     _ => None,
                 }
             }
+            // `Some` takes its address by value: a field of the borrowed request cannot move
+            // into it, a local name can.
             Expr::Call(call) if is_name(&call.func, "Some") && call.args.len() == 1 => {
-                (self.address_type(&call.args[0]) == Some(false)).then_some(true)
+                (moved_address(expr).is_some() && self.address_type(&call.args[0]) == Some(false))
+                    .then_some(true)
             }
             _ => None,
         }
@@ -2473,10 +2838,12 @@ impl Reader {
             },
             Expr::Unary(unary) if matches!(unary.op, UnOp::Neg(_)) => match &*unary.expr {
                 Expr::Lit(lit) => match &lit.lit {
+                    // The magnitude of `i128::MIN` fits no `i128`: the sign applies to the
+                    // magnitude as Rust applies it to the literal.
                     Lit::Int(int) if int.suffix().is_empty() => int
-                        .base10_parse::<i128>()
+                        .base10_parse::<u128>()
                         .ok()
-                        .and_then(i128::checked_neg)
+                        .and_then(|magnitude| 0i128.checked_sub_unsigned(magnitude))
                         .map(Cond::Int)
                         .ok_or_else(|| PlanRefusal("an integer out of range".to_owned())),
                     _ => refuse("a literal that is not an integer"),
@@ -2576,6 +2943,7 @@ impl Reader {
         }
         let mut exhaustive = false;
         let mut transfer = None;
+        let mut moved = BTreeSet::new();
         for arm in &matched.arms {
             if !arm.attrs.is_empty() {
                 return refuse("an arm of the operation's `match` has attributes");
@@ -2609,6 +2977,8 @@ impl Reader {
                         return refuse("an arm of the operation's `match` has an unsupported body");
                     }
                 }
+                // An address that any arm moved may be moved after the `match`.
+                moved.extend(discarded.moved.into_inner());
             }
         }
         if !exhaustive {
@@ -2624,7 +2994,25 @@ impl Reader {
         arm.steps.clear();
         arm.block(&block.block, false)?;
         self.steps.extend(arm.steps);
+        moved.extend(arm.moved.into_inner());
+        self.moved.get_mut().extend(moved);
         Ok(())
+    }
+}
+
+/// The local name that `Some(name)` moves.
+fn moved_address(expr: &Expr) -> Option<String> {
+    let Expr::Call(call) = unparenthesized(expr) else {
+        return None;
+    };
+    if !is_name(&call.func, "Some") || call.args.len() != 1 {
+        return None;
+    }
+    match unparenthesized(&call.args[0]) {
+        Expr::Path(path) if path.qself.is_none() => {
+            Some(path.path.get_ident()?.unraw().to_string())
+        }
+        _ => None,
     }
 }
 
@@ -4395,5 +4783,115 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             items.join(", ")
         );
         assert_eq!(named_param_key(&unused), None);
+    }
+
+    #[test]
+    fn refuses_unreadable_key_initialized_after_declaration() {
+        let source = r#"
+use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let key: &str;
+    key = "a-cap";
+    let cap: i128 = ctx.params[key].ok();
+    assert!(ctx.request.amount <= cap);
+    Ok(())
+}
+"#;
+        let refused = |source: &str| matches!(plan(source), Err(error) if error.message.contains("\"a-cap\""));
+        assert!(refused(source));
+        for initialized in [
+            // Either branch may initialize it, also by destructuring.
+            "let key: &str;\n    if ctx.request.amount > 1 { key = \"cap\"; } else { key = \"a-cap\"; }",
+            "let key;\n    match ctx.request.amount { 0 => key = \"a-cap\", _ => key = \"cap\" }",
+            "let (key, other);\n    (key, other) = (\"a-cap\", 1);",
+            "let key;\n    [_, key] = [\"cap\", \"a-cap\"];",
+            "let key;\n    let _ = { key = \"a-cap\"; 1 };",
+            "let key;\n    assert!({ key = \"a-cap\"; true });",
+            // A block's own binding, initialized inside it, is its value.
+            "let key = { let inner; inner = \"a-cap\"; inner };",
+            "let key = { let inner; if ctx.request.amount > 1 { inner = \"cap\"; } else { inner = \"a-cap\"; } inner };",
+            "let key = { let inner; let text = \"a-cap\"; inner = text; inner };",
+            "let key = { let (inner, _); (inner, _) = (\"a-cap\", 1); inner };",
+        ] {
+            let source = source.replace("let key: &str;\n    key = \"a-cap\";", initialized);
+            assert!(refused(&source), "{initialized}");
+        }
+        // A value named by a binding inside a nested scope of a block is not followed: such a
+        // read makes no wallet either.
+        let nested = source.replace(
+            "let key: &str;\n    key = \"a-cap\";",
+            "let key = { let inner; if ctx.request.amount > 1 { let text = \"cap\"; inner = text; } else { inner = \"b\"; } inner };",
+        );
+        assert!(matches!(plan(&nested), Err(error) if error.message.contains("cannot follow")));
+        // Readable keys, an inner binding of the same name and a `mut` binding are no refusal.
+        for initialized in [
+            "let key: &str;\n    key = \"cap\";",
+            "let key;\n    { let mut key = \"\"; key = \"a-cap\"; let _ = key; }\n    key = \"cap\";",
+            "let key = { let inner; inner = \"cap\"; { let mut inner = \"\"; inner = \"a-cap\"; let _ = inner; } inner };",
+        ] {
+            let source = source.replace("let key: &str;\n    key = \"a-cap\";", initialized);
+            assert!(
+                !matches!(plan(&source), Err(error) if error.message.contains("\"a-cap\"")),
+                "{initialized}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_address_move_in_discarded_operation_arm() {
+        let source = r#"
+use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
+    match op { "transfer" => {}, _ => { assert!(ctx.request.token_out == Some(ctx.request.token_in)); } }
+    Ok(())
+}
+"#;
+        assert!(plan(source).unwrap().is_err());
+        // A local address moves into `Some` once.
+        let local = source.replace(
+            "assert!(ctx.request.token_out == Some(ctx.request.token_in));",
+            "let output: Address = ctx.params[\"out\"].ok(); assert!(ctx.request.token_out == Some(output));",
+        );
+        assert_eq!(
+            plan(&local).unwrap().unwrap(),
+            [rule("operations", "operations")]
+        );
+        for twice in [
+            "assert!(ctx.request.token_out == Some(output)); assert!(ctx.request.token_out != Some(output));",
+            "assert!(Some(output) == Some(output));",
+            "assert!(ctx.request.token_out == Some(output) || output == ctx.request.asset);",
+            "match op { \"transfer\" => {}, _ => { assert!(ctx.request.token_out == Some(output)); } } assert!(output == ctx.request.asset);",
+        ] {
+            let source = local.replace("assert!(ctx.request.token_out == Some(output));", twice);
+            assert!(plan(&source).unwrap().is_err(), "{twice}");
+        }
+        // A new binding of the name holds a new address.
+        let rebound = local.replace(
+            "assert!(ctx.request.token_out == Some(output));",
+            "assert!(ctx.request.token_out == Some(output)); let output: Address = ctx.params[\"out\"].ok(); assert!(output == ctx.request.asset);",
+        );
+        assert!(plan(&rebound).unwrap().is_ok());
+    }
+
+    #[test]
+    fn plans_comparison_with_i128_minimum() {
+        let source = r#"
+use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    assert!(ctx.request.amount > -170141183460469231731687303715884105728);
+    Ok(())
+}
+"#;
+        assert_eq!(
+            plan(source).unwrap().unwrap(),
+            [Step::Assert(Cond::Compare(
+                ">",
+                Box::new(Cond::Field("amount")),
+                Box::new(Cond::Int(i128::MIN))
+            ))]
+        );
+        let below = source.replace("105728", "105729");
+        assert!(plan(&below).unwrap().is_err());
     }
 }

@@ -302,7 +302,9 @@ comparison have one type, as Rust requires. A literal needs a typed operand on t
 operand's type. A plan can also express a `match` on the operation, whose
 arm for a transfer is the arm that Rust takes (the vault executes transfers only). The other arms add no step, but
 they must still compile: a name that they use for the binding's error or `Address` type must be one that the
-source's `use` of `allowit` brings into scope, or the path `allowit::...` itself. `execute` is declared as `fn execute(ctx: &AllowitContext) -> allowit::Result` (or `Result<()>`), with both types
+source's `use` of `allowit` brings into scope, or the path `allowit::...` itself. `Some(name)` takes a local address by
+value (`Address` is not `Copy`): a field of the borrowed request cannot move into it, and a moved name is not used
+again until a new `let` binds it. `execute` is declared as `fn execute(ctx: &AllowitContext) -> allowit::Result` (or `Result<()>`), with both types
 brought into scope by an import of the binding (a name, a rename, or a glob of `allowit` or `allowit::prelude` that
 no other import or glob may shadow) or named by their path in the binding; a type that no import resolves does not
 compile and has no plan. `execute` ends with `Ok(())`. Any
@@ -324,7 +326,10 @@ field of such a value (`("key",).0`), a constant of such a value, the value that
 bindings and constants, `{ let inner = "key"; inner }`, also a `const` block), either branch of an `if ... else`
 (with the bindings of its `if let`, whose initializers see the names outside the `then` block, not its constants;
 branches of different shapes, such as `Ok("key")` and `Err("key")`, are each followed), any arm of a `match` (with the arm's pattern bound to the matched value), the
-guard of a `matches!` (with its pattern bound to the matched value), and the
+guard of a `matches!` (with its pattern bound to the matched value), any assignment that initializes an immutable
+binding declared without a value (`let key; key = "key";`, also by destructuring and in either branch; where a block's
+own such binding is its value, an assignment whose value names a binding of a scope inside the block is not followed,
+and a read by it makes no wallet, as one past the bound below), and the
 items of an array that a `for` loop binds, however many (past 32 kinds of
 items the loop body is checked once with the items merged part by part). One resolution of a key follows at most 512
 parts: a read by a key past them (an item after the 511th of a long array that a loop binds, a cycle of constants)
