@@ -212,8 +212,11 @@ impl WalletConfig {
     /// are of the type that the read takes, a `Vec<Address>` a list of addresses only, and
     /// [`crate::custom_plan::unnamed_reads`], whose integer values fit every integer type that a
     /// read takes). A value that its read's type cannot hold would stop every payment that runs
-    /// the read.
-    pub(crate) fn validate_custom_param_reads(&self) -> Result<()> {
+    /// the read. The `first` values of a wallet hold a whole number from 0 to 4294967295 for a
+    /// read whose type the source does not name: nothing here tells that type, and a value of
+    /// another kind is one that an integer read cannot decode. An update keeps the kind of the
+    /// installed value instead ([`Self::validate_inferred_update`]).
+    pub(crate) fn validate_custom_param_reads(&self, first: bool) -> Result<()> {
         use crate::custom_plan::{Step, Type};
         use allowit_core::AllowitValue;
 
@@ -270,6 +273,12 @@ impl WalletConfig {
                     Some(PolicyValue(AllowitValue::Int(value))) if !int_fits(Type::U32, *value) => {
                         return Err(Error::usage(format!(
                             "The policy param {key:?} is read with a type that the policy does not name, which may be a u32: it must be a whole number from 0 to 4294967295, or the read must name its type"
+                        )));
+                    }
+                    Some(PolicyValue(AllowitValue::Int(_))) => {}
+                    Some(_) if first => {
+                        return Err(Error::usage(format!(
+                            "The policy param {key:?} is read with a type that the policy does not name, which may be a u32: the first values hold a whole number from 0 to 4294967295 for it, or the read must name its type"
                         )));
                     }
                     Some(_) => {}

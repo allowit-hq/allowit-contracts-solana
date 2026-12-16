@@ -430,7 +430,7 @@ impl Runtime {
         }
         // Values that the check state cannot hold are refused before the first transaction:
         // that one deploys the program and funds the vault, and the values come after it.
-        config.validate_custom_param_reads()?;
+        config.validate_custom_param_reads(true)?;
         vault::check_state_len(&config.policy_source, config.check_values()?.len())?;
         let vault = config.vault()?.expect("a vault document");
         let program = vault.check_program();
@@ -1400,7 +1400,7 @@ impl Runtime {
         created: u64,
         first: bool,
     ) -> Result<Vec<Instruction>> {
-        config.validate_custom_param_reads()?;
+        config.validate_custom_param_reads(first)?;
         let values = config.check_values()?;
         let roles = config.roles()?;
         let check_state = vault.check_state();

@@ -657,6 +657,16 @@ test('dedicated_custom_first_write_refuses_missing_inferred_param', () => {
   assert.equal(holds([{key: 'retries', type: 'u32'}]), false);
 });
 
+// The first write holds a whole number for a read whose type Rust infers: a `u32` read, as `let checked: u32 = retries;`
+// makes it, cannot decode a flag. An update keeps the kind of the installed value instead.
+test('dedicated_custom_first_write_refuses_bool_for_inferred_u32', () => {
+  const holds = (at, action, reads) => customStepHolds(facts(at), action, installation, {...reviewed, reads});
+  assert.equal(holds(2, 'create_wallet', [{key: 'flag', type: 'unnamed'}]), false);
+  assert.equal(holds(2, 'create_wallet', [{key: 'daily_spending_limit', type: 'unnamed'}]), true);
+  assert.equal(holds(2, 'create_wallet', [{key: 'flag', type: 'bool'}]), true);
+  assert.equal(holds(6, 'update_params', [{key: 'flag', type: 'unnamed'}]), true);
+});
+
 // The program may read a number as a u32, a u64 or an i128 with a type that the browser cannot read: an update keeps
 // each number in the narrowest of these ranges that holds the installed one.
 test('browser_dedicated_custom_update_refuses_out_of_range_u32', async () => {

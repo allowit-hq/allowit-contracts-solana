@@ -6262,6 +6262,38 @@ fn dedicated_custom_first_write_refuses_missing_inferred_param() {
     }
 }
 
+/// The first values hold a whole number for a read whose type Rust infers: the compiled read of
+/// `retries` is a `u32`, which a flag cannot fill, so the creation is refused before its first
+/// transaction.
+#[test]
+fn dedicated_custom_first_write_refuses_bool_for_inferred_u32() {
+    use allowit_core::policy::PolicyValue;
+
+    CHECK.set("authored_policy.so");
+    SOURCE.set(INFERRED_U32_SOURCE);
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    f.config.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(5_000_000)),
+    );
+    f.config
+        .params
+        .insert("retries".into(), PolicyValue(AllowitValue::Bool(true)));
+    let error = f.runtime.check_program_deployment(&f.config).unwrap_err();
+    assert!(
+        error.message.contains(INFERRED_READ) && error.message.contains("first values"),
+        "{}",
+        error.message
+    );
+    f.config
+        .params
+        .insert("retries".into(), PolicyValue(AllowitValue::Int(3)));
+    if let Err(error) = f.runtime.check_program_deployment(&f.config) {
+        assert!(!error.message.contains("retries"), "{}", error.message);
+    }
+}
+
 /// A read whose type the source names as an `i128` takes any integer: an update of its value
 /// from 3 to -1 is prepared and checked, and the payment limit that a canonical rule reads as
 /// the value itself keeps its amount.

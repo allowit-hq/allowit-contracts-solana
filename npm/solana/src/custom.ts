@@ -532,8 +532,10 @@ function statedReads(expected?: CustomExpected | null): Read[] | null | undefine
  * Whether every read of `reads` takes its value of `params`: a named integer type its whole number, `unnamed` a value of
  * any type and a whole number only from 0 to 4294967295, and a read of another type a value of that type, `addresses` a
  * list of addresses only. Every read needs its value: the program stops a payment at a read of a param that it lacks.
+ * The `first` values of a wallet hold a whole number for an `unnamed` read: nothing here tells its type, and a value of
+ * another kind is one that an integer read cannot decode. An update keeps the kind of the installed value instead.
  */
-function readsHold(reads: Read[], params: unknown): boolean {
+function readsHold(reads: Read[], params: unknown, first = false): boolean {
   if (!params || typeof params !== 'object') return false;
   const values = params as Record<string, {Int?: unknown} | undefined>;
   return reads.every(({key, type}) => {
@@ -543,7 +545,7 @@ function readsHold(reads: Read[], params: unknown): boolean {
       return !!value && typeof value === 'object' && SHAPES[type](value as Record<string, unknown>);
     }
     const value = Object.hasOwn(values, key) ? values[key]?.Int : undefined;
-    if (typeof value !== 'string' || !/^-?(0|[1-9][0-9]*)$/.test(value)) return type === 'unnamed';
+    if (typeof value !== 'string' || !/^-?(0|[1-9][0-9]*)$/.test(value)) return type === 'unnamed' && !first;
     const units = BigInt(value);
     return type === 'i128' ? units >= -(1n << 127n) && units < 1n << 127n
       : units >= 0n && units < 1n << (type === 'u64' ? 64n : 32n);
@@ -559,8 +561,9 @@ function reviewedPlan(expected?: CustomExpected | null): Uint8Array | null {
 /**
  * The bytes that the owner writes to the check state for the review, or null when the host states none that this module
  * reads: the stored form of the params, and for a wallet of the shared rules program the plan's length and the plan before it.
+ * The `first` values of a wallet are held to the reads as `readsHold` holds a first write.
  */
-function reviewedValues(expected?: CustomExpected | null): Uint8Array | null {
+function reviewedValues(expected?: CustomExpected | null, first = false): Uint8Array | null {
   try {
     if (expected?.params === undefined || expected.params === null) return null;
     const values = storedValues(expected.params);
@@ -568,7 +571,7 @@ function reviewedValues(expected?: CustomExpected | null): Uint8Array | null {
       // A wallet of its own check program: values that a stated read of the program cannot take stop every payment that
       // runs the read.
       const reads = statedReads(expected);
-      return reads === null || (reads && !readsHold(reads, expected.params)) ? null : values;
+      return reads === null || (reads && !readsHold(reads, expected.params, first)) ? null : values;
     }
     const plan = reviewedPlan(expected);
     // Values that lack a param that the plan reads stop every payment at that step: the crate refuses to prepare them.
@@ -652,7 +655,8 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
   if (planned !== isRulesProgram(facts.checkProgram) || (planned && !reviewedPlan(expected))) return false;
   if (expected.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint) return false;
   if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash)) return false;
-  const step = facts.step, reviewed = reviewedValues(expected);
+  // The creation's steps write the wallet's first values.
+  const step = facts.step, reviewed = reviewedValues(expected, action === 'create_wallet');
   // Values that no check state of the rail holds are no review, for any step that writes or stages them.
   const stored = reviewed && CHECK_STATE_HEAD + reviewed.length + KEPT_MIN <= MAX_CHECK_STATE ? reviewed : null;
   const part = (staged: Extract<CustomStep, {kind: 'stage_values'}>) => !!stored && stored.length > DIRECT_VALUES && staged.total === stored.length
@@ -712,7 +716,7 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
   if (step.kind !== 'create_wallet' && !isRulesProgram(facts.checkProgram)) {
     const reads = statedReads(expected);
     if (reads === null) return 'The reviewed reads of the check program are unreadable.';
-    if (reads && !readsHold(reads, expected.params)) return 'A reviewed value does not fit a read of the check program of this wallet: every payment that runs the read would stop.';
+    if (reads && !readsHold(reads, expected.params, action === 'create_wallet' && step.kind !== 'update_params')) return 'A reviewed value does not fit a read of the check program of this wallet: every payment that runs the read would stop.';
   }
   if (step.kind === 'create_wallet' && step.deployment) {
     const instance = hash32(step.instance);
