@@ -307,7 +307,8 @@ source's `use` of `allowit` brings into scope, or the path `allowit::...` itself
 brought into scope by an import of the binding (a name, a rename, or a glob of `allowit` or `allowit::prelude` that
 no other import or glob may shadow) or named by their path in the binding; a type that no import resolves does not
 compile and has no plan. `execute` ends with `Ok(())`. Any
-other statement, a guard, an attribute, an item inside `execute`, a suffixed literal, more than 64 conditions in all or
+other statement, a guard, an attribute, an item inside `execute`, a suffixed text, byte or character literal
+(`"cap"u32`, which Rust refuses; also in a macro's tokens), more than 64 conditions in all or
 a plan over 768 bytes has no plan: the wallet then takes a program of its own. Duplicate constant declarations,
 two imports or items that bind one name in one namespace (which Rust refuses) and `let` patterns that name a source
 or imported constant, or a value that an import of something outside the binding brings, also have no plan; so has a
@@ -321,9 +322,12 @@ their dereference, a binding with `@` (`let key @ _ = "key";`), a part of a tupl
 `["key"; N]` too, whatever constant fixes `N`), a tuple struct or a struct that a pattern destructures (`let (key,) = ("key",);`, also in `if let`, `let ... else` and `match`), a
 field of such a value (`("key",).0`), a constant of such a value, the value that ends a block (with the block's own
 bindings and constants, `{ let inner = "key"; inner }`, also a `const` block), either branch of an `if ... else`
-(with the bindings of its `if let`), any arm of a `match` (with the arm's pattern bound to the matched value), and the
+(with the bindings of its `if let`), any arm of a `match` (with the arm's pattern bound to the matched value), the
+guard of a `matches!` (with its pattern bound to the matched value), and the
 items of an array that a `for` loop binds, however many (past 32 kinds of
-items the loop body is checked once with the items merged part by part). A value that a `break` gives a block or a loop,
+items the loop body is checked once with the items merged part by part). One resolution of a key follows at most 512
+parts: a read by a key past them (an item after the 511th of a long array that a loop binds, a cycle of constants)
+makes no wallet either, since the check cannot tell what it holds. A value that a `break` gives a block or a loop,
 and the result of a function or a closure, fix no key. Brackets after a block that ends its
 statement (`if c { ... } ["key"];`) are an array of a statement of their own, as Rust parses them, and no read. A call is a tuple struct or a variant, whose
 arguments are its parts, when the source declares that name as one, or when it starts with an upper-case letter and

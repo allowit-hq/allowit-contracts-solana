@@ -129,10 +129,21 @@ pub fn plan(source: &str) -> Result<std::result::Result<Vec<Step>, PlanRefusal>>
     // A param whose key no owner's values can hold stops every payment that reads it, in the
     // shared program and in a program of the wallet's own alike: a source that reads one by a
     // text, anywhere in its on-chain part, or whose plan stops at one makes no wallet.
-    if let Some(key) = unreadable_text_key(&part).or_else(|| unreadable_named_param_key(&part)) {
-        return Err(Error::usage(format!(
-            "The policy reads {UNREADABLE_KEY}: {key:?}, which no values can hold"
-        )));
+    let found = unreadable_text_key(&part)
+        .map(NamedKey::Unreadable)
+        .or_else(|| named_param_key(&part));
+    match found {
+        Some(NamedKey::Unreadable(key)) => {
+            return Err(Error::usage(format!(
+                "The policy reads {UNREADABLE_KEY}: {key:?}, which no values can hold"
+            )));
+        }
+        Some(NamedKey::Unchecked) => {
+            return Err(Error::usage(format!(
+                "The policy reads a param by a key that the check of keys cannot follow to its text within {BUDGET} parts, such as an item of a long array or a chain of constants"
+            )));
+        }
+        None => {}
     }
     match plan_of_part(&part) {
         Err(refusal) if refusal.0.starts_with(UNREADABLE_KEY) => Err(Error::usage(format!(
@@ -333,13 +344,39 @@ fn unreadable_text_key(part: &str) -> Option<String> {
     scan(tokens.parse().ok()?, false)
 }
 
+/// The unreadable key that [`named_param_key`] finds, if any.
+#[cfg(test)]
+fn unreadable_named_param_key(part: &str) -> Option<String> {
+    match named_param_key(part)? {
+        NamedKey::Unreadable(key) => Some(key),
+        NamedKey::Unchecked => None,
+    }
+}
+
+/// How many shapes one resolution of a named key follows, which bounds a chain of constants. A
+/// part past it is unchecked, and a read by it makes no wallet.
+const BUDGET: u32 = 512;
+
+/// What a check of named keys found that makes no wallet.
+#[derive(Debug, PartialEq, Eq)]
+enum NamedKey {
+    /// A read by a key that no values can hold.
+    Unreadable(String),
+    /// A read by a key past the bound of one resolution ([`BUDGET`] parts), such as an item at
+    /// the end of a long array that a loop binds: the check cannot tell that it is readable.
+    Unchecked,
+}
+
 /// Check named keys in param calls and indexes. Items are visible throughout their block.
 ///
 /// A key reaches a read through names: a constant, an immutable local binding, or a part of a
 /// tuple, an array, a tuple struct or a struct that a pattern destructures (`let (key,) =
 /// ("KEY",);`), that a field or a literal index takes (`("KEY",).0`), or that a `for` loop over
 /// an array binds. Each is followed to its text where the source fixes it.
-fn unreadable_named_param_key(part: &str) -> Option<String> {
+///
+/// The result is the first read by a key that no values can hold, or by a key that the check
+/// cannot follow to its end.
+fn named_param_key(part: &str) -> Option<NamedKey> {
     /// What an expression or a name is known to hold: a text, a tuple or an array of parts, a
     /// call of a tuple struct or variant, a struct with named fields, or nothing known.
     #[derive(Clone, PartialEq)]
@@ -353,6 +390,9 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
         /// length (a constant, a call of a `const fn`), which Rust still fixes at compile
         /// time: a pattern or an index that compiles fits it.
         Repeat(Box<Value>, Option<usize>),
+        /// A part past the bound of one resolution ([`BUDGET`]): it may hold any text, so a
+        /// read by it is checked as a read by an unreadable key.
+        Unchecked,
         Unknown,
     }
     /// An expression as far as a key can pass through it, without its scope: the parts that
@@ -378,8 +418,6 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
         At(usize),
         Named(String),
     }
-    /// How many shapes one resolution follows, which bounds a chain of constants.
-    const BUDGET: u32 = 512;
     /// The most items of an array that a `for` loop's body is checked for, one by one, and the
     /// most checks of loop bodies in all, so that nested loops stay bounded.
     const LOOP_ITEMS: usize = 32;
@@ -641,6 +679,34 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
     /// tuple structs and structs. A `mut` name stays unknown, as does a part that the value
     /// does not fix.
     fn bind(pattern: &PatShape, value: Value, locals: &mut BTreeMap<String, Value>) {
+        if value == Value::Unchecked {
+            // A value past the bound may hold anything: so may each name that it binds.
+            match pattern {
+                PatShape::Name(name, subpattern) => {
+                    if let Some(subpattern) = subpattern {
+                        bind(subpattern, Value::Unchecked, locals);
+                    }
+                    locals.insert(name.clone(), Value::Unchecked);
+                }
+                PatShape::Tuple(patterns)
+                | PatShape::Slice(patterns)
+                | PatShape::TupleStruct(_, patterns) => {
+                    for pattern in patterns {
+                        bind(pattern, Value::Unchecked, locals);
+                    }
+                }
+                PatShape::Struct(_, fields) => {
+                    for (_, pattern) in fields {
+                        bind(pattern, Value::Unchecked, locals);
+                    }
+                }
+                PatShape::Rest(Some(name)) => {
+                    locals.insert(name.clone(), Value::Unchecked);
+                }
+                PatShape::Rest(None) | PatShape::Other => {}
+            }
+            return;
+        }
         match pattern {
             PatShape::Name(name, subpattern) => {
                 if let Some(subpattern) = subpattern {
@@ -802,7 +868,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
     /// `first_local` on.
     fn value_in(scopes: &[&Scope], first_local: usize, shape: &Shape, budget: &mut u32) -> Value {
         if *budget == 0 {
-            return Value::Unknown;
+            return Value::Unchecked;
         }
         *budget -= 1;
         let mut list = |items: &[Shape]| -> Vec<Value> {
@@ -830,6 +896,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
             Shape::Name(name) => named_in(scopes, first_local, name, budget),
             Shape::Field(base, member) => {
                 match (value_in(scopes, first_local, base, budget), member) {
+                    (Value::Unchecked, _) => Value::Unchecked,
                     (Value::List(items) | Value::Variant(_, items), Member::At(at)) => {
                         items.get(*at).cloned().unwrap_or(Value::Unknown)
                     }
@@ -840,6 +907,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                 }
             }
             Shape::Index(base, at) => match value_in(scopes, first_local, base, budget) {
+                Value::Unchecked => Value::Unchecked,
                 Value::List(items) => items.get(*at).cloned().unwrap_or(Value::Unknown),
                 Value::Repeat(item, len) if len.is_none_or(|len| *at < len) => *item,
                 _ => Value::Unknown,
@@ -909,7 +977,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
         calls: Calls,
         scopes: Vec<Scope>,
         first_local_scope: usize,
-        unreadable: Option<String>,
+        unreadable: Option<NamedKey>,
         loop_bodies: usize,
     }
     impl Reads {
@@ -942,11 +1010,14 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
         }
 
         fn check_key(&mut self, arg: &Expr) {
-            if self.unreadable.is_none()
-                && let Value::Text(text) = self.value(arg)
-                && !readable_key(&text)
-            {
-                self.unreadable = Some(text);
+            if self.unreadable.is_none() {
+                match self.value(arg) {
+                    Value::Text(text) if !readable_key(&text) => {
+                        self.unreadable = Some(NamedKey::Unreadable(text));
+                    }
+                    Value::Unchecked => self.unreadable = Some(NamedKey::Unchecked),
+                    _ => {}
+                }
             }
         }
     }
@@ -968,6 +1039,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                     .collect(),
             ),
             Value::Repeat(item, len) => Value::Repeat(Box::new(kind(item)), *len),
+            Value::Unchecked => Value::Unchecked,
             Value::Unknown => Value::Unknown,
         }
     }
@@ -978,6 +1050,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
             Value::List(items) | Value::Variant(_, items) => items.iter().any(holds_unreadable),
             Value::Record(_, fields) => fields.values().any(holds_unreadable),
             Value::Repeat(item, _) => holds_unreadable(item),
+            Value::Unchecked => true,
             Value::Unknown => false,
         }
     }
@@ -1018,6 +1091,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                 Box::new(merged(*first, *second)),
                 if len == other { len } else { None },
             ),
+            (Value::Unchecked, _) | (_, Value::Unchecked) => Value::Unchecked,
             (Value::Unknown, known) | (known, Value::Unknown) => known,
             (first, second) => {
                 if holds_unreadable(&first) {
@@ -1048,8 +1122,12 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                 if let Ok((value, pattern, guard)) = args.parse2(mac.tokens.clone()) {
                     self.visit_expr(&value);
                     if let Some(guard) = &guard {
+                        // The guard sees the pattern bound to the matched value, as an arm
+                        // of a `match` does.
+                        let matched = self.value(&value);
                         self.scoped(Scope::default(), |reads| {
                             reads.visit_pat(&pattern);
+                            reads.bind(&pattern, matched);
                             reads.visit_expr(guard);
                         });
                     }
@@ -1171,6 +1249,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                 }
                 // Every item of `[item; len]` is the same: one check of the body holds for all.
                 Value::Repeat(item, len) if len != Some(0) => vec![*item],
+                Value::Unchecked => vec![Value::Unchecked],
                 _ => vec![Value::Unknown],
             };
             self.loop_bodies += items.len();
@@ -1295,6 +1374,39 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
     attributes.visit_file(&file);
     if attributes.0 {
         return Err(refuse("the on-chain part has an attribute"));
+    }
+    // Rust refuses a suffix on a text, a byte, a character or a byte text (`"cap"u32`), which
+    // syn parses and whose value drops it: a plan stands only for source that compiles, so a
+    // part with such a literal has none, also inside the tokens of a macro.
+    struct Suffixes(bool);
+    impl Suffixes {
+        fn tokens(&mut self, tokens: proc_macro2::TokenStream) {
+            for token in tokens {
+                match token {
+                    proc_macro2::TokenTree::Literal(literal) => self.lit(&Lit::new(literal)),
+                    proc_macro2::TokenTree::Group(group) => self.tokens(group.stream()),
+                    _ => {}
+                }
+            }
+        }
+        fn lit(&mut self, lit: &Lit) {
+            if !matches!(lit, Lit::Int(_) | Lit::Float(_)) && !lit.suffix().is_empty() {
+                self.0 = true;
+            }
+        }
+    }
+    impl<'ast> Visit<'ast> for Suffixes {
+        fn visit_lit(&mut self, lit: &'ast Lit) {
+            self.lit(lit);
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            self.tokens(mac.tokens.clone());
+        }
+    }
+    let mut suffixes = Suffixes(false);
+    suffixes.visit_file(&file);
+    if suffixes.0 {
+        return Err(refuse("the on-chain part has a suffixed literal"));
     }
     let mut constants = BTreeMap::new();
     let mut imported_constants = BTreeSet::new();
@@ -3014,7 +3126,8 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             );
         assert!(plan(&shadowed).unwrap_err().message.contains("\"a-cap\""));
         let cycle = source.replace("const CAP: &str = \"a-cap\";", "const CAP: &str = KEY;");
-        assert!(matches!(plan(&cycle), Ok(Err(_))));
+        // A cycle of constants does not compile, and its key cannot be followed to a text.
+        assert!(plan(&cycle).unwrap_err().message.contains("cannot follow"));
     }
 
     #[test]
@@ -3968,5 +4081,86 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                 "{variant}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_suffixed_string_key() {
+        let source = "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    allowit::payment_limit(ctx, &ctx.params[\"cap\"u32])?;\n    Ok(())\n}\n";
+        let planned = plan(source).unwrap();
+        assert_eq!(
+            planned,
+            Err(PlanRefusal(
+                "the on-chain part has a suffixed literal".to_owned()
+            ))
+        );
+        // A suffix on a byte text, a character or a text inside a macro, and on a constant.
+        for variant in [
+            source.replace("\"cap\"u32", "\"cap\"_x"),
+            source.replace(
+                "allowit::payment_limit(ctx, &ctx.params[\"cap\"u32])?;",
+                "let cap: i128 = ctx.params[\"cap\"].ok();\n    assert!(ctx.request.amount <= cap, \"{}\", 'c'u8);",
+            ),
+            source.replace(
+                "allowit::payment_limit(ctx, &ctx.params[\"cap\"u32])?;",
+                "let cap: i128 = ctx.params[\"cap\"].ok();\n    assert!(ctx.request.amount <= cap || b\"x\"s == b\"x\");",
+            ),
+            format!(
+                "const CAP: &str = \"cap\"suffix;\n{}",
+                source.replace("\"cap\"u32", "CAP")
+            ),
+        ] {
+            // Core's gate refuses some of them (it reads `_x` as a name); none has a plan.
+            assert!(!has_plan(&variant), "{variant}");
+        }
+        // The same source without the suffix keeps its plan.
+        assert!(has_plan(&source.replace("\"cap\"u32", "\"cap\"")));
+    }
+
+    #[test]
+    fn refuses_unreadable_key_bound_in_matches_guard() {
+        let source = "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    assert!(matches!(Some(\"a-cap\"), Some(key) if allowit::param::<bool>(ctx, key)));\n    Ok(())\n}\n";
+        // Core's gate refuses this exact source: it takes no name that a pattern in a macro
+        // binds as declared.
+        assert!(plan(source).is_err());
+        // Where the file declares the name before, the gate takes it, and the guard's name is
+        // the pattern's, bound to the matched value.
+        let source = source.replace(
+            "    assert!(matches!",
+            "    let key = \"cap\";\n    allowit::payment_limit(ctx, &ctx.params[key])?;\n    assert!(matches!",
+        );
+        let refusal = plan(&source).unwrap_err().message;
+        assert!(refusal.contains("\"a-cap\""), "{refusal}");
+        // A readable key bound there makes a wallet (with a program of its own: the guard has
+        // no plan).
+        assert!(matches!(plan(&source.replace("a-cap", "cap")), Ok(Err(_))));
+    }
+
+    #[test]
+    fn refuses_unreadable_key_at_end_of_512_item_loop() {
+        let mut items = vec!["\"cap\""; 511];
+        items.push("\"a-cap\"");
+        let source = format!(
+            "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {{\n    for key in [{}] {{ let cap: i128 = ctx.params[key].ok(); assert!(ctx.request.amount <= cap); }}\n    Ok(())\n}}\n",
+            items.join(", ")
+        );
+        assert!(plan(&source).is_err(), "{source}");
+        assert_eq!(named_param_key(&source), Some(NamedKey::Unchecked));
+        // Within the bound, the last item is followed to its text.
+        let short = source.replace(&"\"cap\", ".repeat(400), "");
+        assert_eq!(
+            named_param_key(&short),
+            Some(NamedKey::Unreadable("a-cap".to_owned()))
+        );
+        assert!(plan(&short).unwrap_err().message.contains("\"a-cap\""));
+        // A long array of readable keys past the bound makes no wallet either: the check
+        // cannot tell what its last items hold.
+        let readable = source.replace("\"a-cap\"", "\"cap\"");
+        assert_eq!(named_param_key(&readable), Some(NamedKey::Unchecked));
+        // A long array that no read takes a key from is no refusal.
+        let unused = format!(
+            "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {{\n    let _names = [{}];\n    Ok(())\n}}\n",
+            items.join(", ")
+        );
+        assert_eq!(named_param_key(&unused), None);
     }
 }
