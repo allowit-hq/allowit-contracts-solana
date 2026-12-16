@@ -81,10 +81,11 @@ const KEY = /^[A-Za-z0-9_]{1,32}$/;
 /** The type byte of each type of a value in its stored form. */
 const TYPE_BYTES = { Int: 0, Bool: 1, Str: 2, Addr: 3, List: 4 };
 /**
- * Read the keys of installed values and the type byte of each, without interpreting the values as policy inputs, and into
- * `ints` each value that is a whole number.
+ * Read the keys of installed values and the type byte of each, without interpreting the values as policy inputs, into
+ * `ints` each value that is a whole number, and into `addressLists` the key of each list that holds addresses only and at
+ * least one.
  */
-function storedKeys(bytes, ints) {
+function storedKeys(bytes, ints, addressLists) {
     const reader = new Reader(bytes);
     let key = '';
     const word = () => reader.byte() | reader.byte() << 8;
@@ -111,8 +112,11 @@ function storedKeys(bytes, ints) {
                 const count = word();
                 if (depth === 4 || count > MAX_ITEMS)
                     throw new Error('Invalid installed list.');
+                let addresses = count > 0;
                 for (let i = 0; i < count; i++)
-                    skipValue(depth + 1);
+                    addresses = skipValue(depth + 1) === 3 && addresses;
+                if (depth === 0 && addresses && addressLists)
+                    addressLists.add(key);
                 break;
             }
             default: throw new Error('Invalid installed value.');
@@ -496,6 +500,15 @@ function planReads(plan) {
         return null;
     }
 }
+/** The value that each read of another type than an integer takes. */
+const SHAPES = {
+    bool: value => Object.hasOwn(value, 'Bool'),
+    text: value => Object.hasOwn(value, 'Str'),
+    address: value => Object.hasOwn(value, 'Addr'),
+    list: value => Object.hasOwn(value, 'List'),
+    addresses: value => Array.isArray(value.List) && Array.from(value.List).every(item => !!item && typeof item === 'object' && Object.hasOwn(item, 'Addr')),
+    any: () => true,
+};
 /** The reviewed reads of a wallet of its own check program: undefined when the host states none, null when unreadable. */
 function statedReads(expected) {
     const reads = expected?.reads;
@@ -503,16 +516,23 @@ function statedReads(expected) {
         return undefined;
     if (!Array.isArray(reads))
         return null;
-    const known = ['i128', 'u64', 'u32', 'unnamed'];
+    const known = ['i128', 'u64', 'u32', 'unnamed', ...Object.keys(SHAPES)];
     return reads.every(read => read && typeof read === 'object' && typeof read.key === 'string' && known.includes(read.type))
         ? reads : null;
 }
-/** Whether every read of `reads` takes its value of `params`: a named type its whole number, `unnamed` any whole number from 0 to 4294967295. */
+/**
+ * Whether every read of `reads` takes its value of `params`: a named integer type its whole number, `unnamed` any whole
+ * number from 0 to 4294967295, and a read of another type a value of that type, `addresses` a list of addresses only.
+ */
 function readsHold(reads, params) {
     if (!params || typeof params !== 'object')
         return false;
     const values = params;
     return reads.every(({ key, type }) => {
+        if (Object.hasOwn(SHAPES, type)) {
+            const value = Object.hasOwn(values, key) ? values[key] : undefined;
+            return !!value && typeof value === 'object' && SHAPES[type](value);
+        }
         const value = Object.hasOwn(values, key) ? values[key]?.Int : undefined;
         if (typeof value !== 'string' || !/^-?(0|[1-9][0-9]*)$/.test(value))
             return type === 'unnamed';
@@ -798,8 +818,8 @@ export async function customStepRefusal(network, facts, installation, expected, 
                 at = planEnd;
             }
             try {
-                const ints = new Map();
-                const keys = storedKeys(values.data.subarray(at, end), ints);
+                const ints = new Map(), addressLists = new Set();
+                const keys = storedKeys(values.data.subarray(at, end), ints, addressLists);
                 const next = Object.entries(expected.params);
                 if (next.length !== keys.size || next.some(([key]) => !keys.has(key)))
                     return 'An update must preserve the installed parameter keys.';
@@ -826,6 +846,13 @@ export async function customStepRefusal(network, facts, installation, expected, 
                 };
                 if (!isRulesProgram(facts.checkProgram) && statedReads(expected) === undefined && next.some(outOfRange)) {
                     return 'An update keeps each number of a wallet with its own check program in the range that holds its installed value: the program may read it only in that range.';
+                }
+                // Without the reviewed reads, a list that holds addresses only may be read as a `Vec<Address>`, which takes no other
+                // item: an update keeps such a list a list of addresses only.
+                const addressesOnly = SHAPES.addresses;
+                if (!isRulesProgram(facts.checkProgram) && statedReads(expected) === undefined
+                    && next.some(([key, value]) => addressLists.has(key) && !addressesOnly(value))) {
+                    return 'An update keeps each list of addresses of a wallet with its own check program a list of addresses only: the program may read it as a list of addresses.';
                 }
             }
             catch {

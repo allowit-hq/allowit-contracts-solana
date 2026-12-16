@@ -669,6 +669,29 @@ test('browser_dedicated_custom_update_accepts_signed_offset', async () => {
   }
 });
 
+// A read of a `Vec<Address>` takes a list of addresses only: an update that keeps the list but puts a flag in it would stop
+// every payment at the read. With the reviewed reads the step holds no such values; without them, a list that holds
+// addresses only stays one.
+test('dedicated_custom_update_refuses_non_address_list_items', async () => {
+  const {ledger, update} = dedicatedUpdate();
+  const owner = {Addr: v.owner};
+  const suppliers = ledger({suppliers: {List: [owner]}});
+  const reads = {reads: [{key: 'suppliers', type: 'addresses'}]};
+  assert.equal(await update({suppliers: {List: [owner, owner]}}, suppliers, reads), null);
+  assert.equal(await update({suppliers: {List: []}}, suppliers, reads), null);
+  assert.equal(await update({suppliers: {List: [{Bool: true}]}}, suppliers, reads), 'not held');
+  assert.equal(await update({suppliers: {List: [owner]}}, suppliers), null);
+  assert.match(await update({suppliers: {List: [{Bool: true}]}}, suppliers), /list of addresses only/);
+  assert.match(await update({suppliers: {List: [owner, {Str: 'x'}]}}, suppliers), /list of addresses only/);
+  // A read of a list of any values takes the flag; so does a list installed with other items, without the reads.
+  assert.equal(await update({suppliers: {List: [{Bool: true}]}}, suppliers, {reads: [{key: 'suppliers', type: 'list'}]}), null);
+  const mixed = ledger({suppliers: {List: [owner, {Bool: false}]}});
+  assert.equal(await update({suppliers: {List: [{Bool: true}]}}, mixed), null);
+  // The other reads take a value of their type only.
+  const flag = ledger({flag: {Bool: true}});
+  assert.equal(await update({flag: {Bool: false}}, flag, {reads: [{key: 'flag', type: 'bool'}]}), null);
+});
+
 // Values that need staging are held to the program's reads before the first part: the owner never pays the fee and the
 // deposit of a staging that the update would refuse to finish.
 test('browser_dedicated_custom_staging_refuses_out_of_range_u32', async () => {

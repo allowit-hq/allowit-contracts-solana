@@ -83,10 +83,11 @@ const KEY = /^[A-Za-z0-9_]{1,32}$/;
 /** The type byte of each type of a value in its stored form. */
 const TYPE_BYTES: Readonly<Record<string, number>> = {Int: 0, Bool: 1, Str: 2, Addr: 3, List: 4};
 /**
- * Read the keys of installed values and the type byte of each, without interpreting the values as policy inputs, and into
- * `ints` each value that is a whole number.
+ * Read the keys of installed values and the type byte of each, without interpreting the values as policy inputs, into
+ * `ints` each value that is a whole number, and into `addressLists` the key of each list that holds addresses only and at
+ * least one.
  */
-function storedKeys(bytes: Uint8Array, ints?: Map<string, bigint>): Map<string, number> {
+function storedKeys(bytes: Uint8Array, ints?: Map<string, bigint>, addressLists?: Set<string>): Map<string, number> {
   const reader = new Reader(bytes);
   let key = '';
   const word = () => reader.byte() | reader.byte() << 8;
@@ -105,7 +106,9 @@ function storedKeys(bytes: Uint8Array, ints?: Map<string, bigint>): Map<string, 
       case 4: {
         const count = word();
         if (depth === 4 || count > MAX_ITEMS) throw new Error('Invalid installed list.');
-        for (let i = 0; i < count; i++) skipValue(depth + 1);
+        let addresses = count > 0;
+        for (let i = 0; i < count; i++) addresses = skipValue(depth + 1) === 3 && addresses;
+        if (depth === 0 && addresses && addressLists) addressLists.add(key);
         break;
       }
       default: throw new Error('Invalid installed value.');
@@ -431,11 +434,14 @@ export interface CustomExpected {
    */
   plan?: unknown;
   /**
-   * For a wallet of its own check program: the integer reads of the reviewed source, as a list of `{key, type}`
-   * (`custom_plan::typed_reads` and `custom_plan::unnamed_reads` of the crate). `type` is `i128`, `u64` or `u32` for a read
-   * whose type the source names, whose value must be a whole number of that range, and `unnamed` for a read whose type Rust
-   * infers, whose whole number must fit each of the three (0 to 4294967295). Without it, an update keeps each whole number
-   * in the narrowest of the three ranges that holds the installed one.
+   * For a wallet of its own check program: the reads of the reviewed source, as a list of `{key, type}`
+   * (`custom_plan::typed_reads`, `custom_plan::shaped_reads` and `custom_plan::unnamed_reads` of the crate). `type` is
+   * `i128`, `u64` or `u32` for a read whose type the source names, whose value must be a whole number of that range,
+   * `unnamed` for a read whose type Rust infers, whose whole number must fit each of the three (0 to 4294967295), and
+   * `bool`, `text`, `address`, `list`, `addresses` or `any` for a read of a `bool`, a `String`, an `Address`, a
+   * `Vec<AllowitValue>`, a `Vec<Address>` (a list of addresses only) or an `AllowitValue`. Without it, an update keeps each
+   * whole number in the narrowest of the three ranges that holds the installed one, and a list that holds addresses only
+   * a list of addresses only.
    */
   reads?: unknown;
   /** A creation's first deposit in base units (0 for none). */
@@ -500,22 +506,39 @@ function planReads(plan: Uint8Array): {key: string; integer?: number}[] | null {
     return null;
   }
 }
-/** An integer read of a wallet's own check program: the type that the source names, or `unnamed`. */
-type Read = {key: string; type: 'i128' | 'u64' | 'u32' | 'unnamed'};
+/** A read of a wallet's own check program: the type that the source names, or `unnamed` for an integer of another. */
+type Read = {key: string; type: 'i128' | 'u64' | 'u32' | 'unnamed' | 'bool' | 'text' | 'address' | 'list' | 'addresses' | 'any'};
+/** The value that each read of another type than an integer takes. */
+const SHAPES: Readonly<Record<string, (value: Record<string, unknown>) => boolean>> = {
+  bool: value => Object.hasOwn(value, 'Bool'),
+  text: value => Object.hasOwn(value, 'Str'),
+  address: value => Object.hasOwn(value, 'Addr'),
+  list: value => Object.hasOwn(value, 'List'),
+  addresses: value => Array.isArray(value.List) && Array.from(value.List as unknown[]).every(item =>
+    !!item && typeof item === 'object' && Object.hasOwn(item as object, 'Addr')),
+  any: () => true,
+};
 /** The reviewed reads of a wallet of its own check program: undefined when the host states none, null when unreadable. */
 function statedReads(expected?: CustomExpected | null): Read[] | null | undefined {
   const reads = expected?.reads;
   if (reads === undefined || reads === null) return undefined;
   if (!Array.isArray(reads)) return null;
-  const known = ['i128', 'u64', 'u32', 'unnamed'];
+  const known = ['i128', 'u64', 'u32', 'unnamed', ...Object.keys(SHAPES)];
   return reads.every(read => read && typeof read === 'object' && typeof read.key === 'string' && known.includes(read.type))
     ? reads as Read[] : null;
 }
-/** Whether every read of `reads` takes its value of `params`: a named type its whole number, `unnamed` any whole number from 0 to 4294967295. */
+/**
+ * Whether every read of `reads` takes its value of `params`: a named integer type its whole number, `unnamed` any whole
+ * number from 0 to 4294967295, and a read of another type a value of that type, `addresses` a list of addresses only.
+ */
 function readsHold(reads: Read[], params: unknown): boolean {
   if (!params || typeof params !== 'object') return false;
   const values = params as Record<string, {Int?: unknown} | undefined>;
   return reads.every(({key, type}) => {
+    if (Object.hasOwn(SHAPES, type)) {
+      const value = Object.hasOwn(values, key) ? values[key] : undefined;
+      return !!value && typeof value === 'object' && SHAPES[type](value as Record<string, unknown>);
+    }
     const value = Object.hasOwn(values, key) ? values[key]?.Int : undefined;
     if (typeof value !== 'string' || !/^-?(0|[1-9][0-9]*)$/.test(value)) return type === 'unnamed';
     const units = BigInt(value);
@@ -766,8 +789,8 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
         at = planEnd;
       }
       try {
-        const ints = new Map<string, bigint>();
-        const keys = storedKeys(values.data.subarray(at, end), ints);
+        const ints = new Map<string, bigint>(), addressLists = new Set<string>();
+        const keys = storedKeys(values.data.subarray(at, end), ints, addressLists);
         const next = Object.entries(expected.params as Record<string, unknown>);
         if (next.length !== keys.size || next.some(([key]) => !keys.has(key))) return 'An update must preserve the installed parameter keys.';
         // Each value keeps its type, as Core's update keeps it: `operations`, which Core declares as a text (`*`) or
@@ -791,6 +814,13 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
         };
         if (!isRulesProgram(facts.checkProgram) && statedReads(expected) === undefined && next.some(outOfRange)) {
           return 'An update keeps each number of a wallet with its own check program in the range that holds its installed value: the program may read it only in that range.';
+        }
+        // Without the reviewed reads, a list that holds addresses only may be read as a `Vec<Address>`, which takes no other
+        // item: an update keeps such a list a list of addresses only.
+        const addressesOnly = SHAPES.addresses;
+        if (!isRulesProgram(facts.checkProgram) && statedReads(expected) === undefined
+          && next.some(([key, value]) => addressLists.has(key) && !addressesOnly(value as Record<string, unknown>))) {
+          return 'An update keeps each list of addresses of a wallet with its own check program a list of addresses only: the program may read it as a list of addresses.';
         }
       } catch {
         return 'The installed parameter keys are unreadable.';

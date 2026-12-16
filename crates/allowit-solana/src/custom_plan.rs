@@ -94,6 +94,38 @@ pub enum Type {
     U32,
 }
 
+/// The value that a param read of another type than an integer takes, as Core's `TryFrom`
+/// reads it: a `bool`, a `String`, an `Address`, a `Vec<AllowitValue>` (a list of any values),
+/// a `Vec<Address>` (a list of addresses only), or an `AllowitValue` (any value).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Bool,
+    Text,
+    Address,
+    List,
+    Addresses,
+    Any,
+}
+
+impl Shape {
+    /// Whether a read of this shape takes `value`.
+    pub fn takes(self, value: &allowit_core::AllowitValue) -> bool {
+        use allowit_core::AllowitValue as V;
+        match (self, value) {
+            (Shape::Any, _)
+            | (Shape::Bool, V::Bool(_))
+            | (Shape::Text, V::Str(_))
+            | (Shape::Address, V::Addr(_))
+            | (Shape::List, V::List(_)) => true,
+            (Shape::Addresses, V::List(items)) => items
+                .as_slice()
+                .iter()
+                .all(|item| matches!(item, V::Addr(_))),
+            _ => false,
+        }
+    }
+}
+
 /// A condition of an assertion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cond {
@@ -844,7 +876,17 @@ fn pattern_texts(pattern: &Pat) -> Option<Vec<String>> {
 /// own compiles these reads: a value that its type cannot hold stops every payment that runs
 /// the read.
 pub fn typed_reads(source: &str) -> Result<Vec<(Type, String)>> {
-    reads_of(source).map(|(typed, _)| typed)
+    reads_of(source).map(|reads| reads.typed)
+}
+
+/// The reads of the owner's params in the on-chain part of `source` whose type is another than
+/// an integer, each with the value that its type takes ([`Shape`]): the reads of [`typed_reads`]
+/// with a type argument or a binding of `bool`, `String`, `Address`, `Vec<AllowitValue>`,
+/// `Vec<Address>` or `AllowitValue`. A program of the wallet's own compiles these reads: a value
+/// of another type, or a list with an item that is no address for a `Vec<Address>`, stops every
+/// payment that runs the read. A source with a plan has none: its plan reads integers only.
+pub fn shaped_reads(source: &str) -> Result<Vec<(Shape, String)>> {
+    reads_of(source).map(|reads| reads.shaped)
 }
 
 /// The keys of the reads `ctx.params[KEY].ok()` and `allowit::param(ctx, KEY)` in the on-chain
@@ -855,40 +897,65 @@ pub fn typed_reads(source: &str) -> Result<Vec<(Type, String)>> {
 /// so an integer value of such a read must fit all three: from 0 to `u32::MAX`. A source with a
 /// plan has none: its plan names the type of each read.
 pub fn unnamed_reads(source: &str) -> Result<Vec<String>> {
-    reads_of(source).map(|(_, unnamed)| unnamed)
+    reads_of(source).map(|reads| reads.unnamed)
 }
 
-/// Whether `ty` names a type other than an integer that `AllowitValue::ok` reads.
-fn other_than_integer(ty: &SynType) -> bool {
+/// The value that `ty` takes where it names a type other than an integer that
+/// `AllowitValue::ok` reads, or `None`.
+fn shape_of(ty: &SynType) -> Option<Shape> {
     match ty {
-        SynType::Paren(inner) => other_than_integer(&inner.elem),
-        SynType::Group(inner) => other_than_integer(&inner.elem),
+        SynType::Paren(inner) => shape_of(&inner.elem),
+        SynType::Group(inner) => shape_of(&inner.elem),
         SynType::Path(path) if path.qself.is_none() => {
-            let segments: Vec<String> = path
-                .path
-                .segments
+            let segments: Vec<&syn::PathSegment> = path.path.segments.iter().collect();
+            let names: Vec<String> = segments
                 .iter()
                 .map(|segment| segment.ident.unraw().to_string())
                 .collect();
-            matches!(
-                segments
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .as_slice(),
-                ["bool"]
-                    | ["String"]
-                    | ["Address"]
-                    | ["AllowitValue"]
-                    | ["allowit", "String" | "Address" | "AllowitValue"]
-            )
+            let plain = segments[..segments.len().saturating_sub(1)]
+                .iter()
+                .all(|segment| segment.arguments.is_none());
+            let last = segments.last()?;
+            if !plain {
+                return None;
+            }
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            match names.as_slice() {
+                ["bool"] if last.arguments.is_none() => Some(Shape::Bool),
+                ["String"] | ["allowit", "String"] if last.arguments.is_none() => Some(Shape::Text),
+                ["Address"] | ["allowit", "Address"] if last.arguments.is_none() => {
+                    Some(Shape::Address)
+                }
+                ["AllowitValue"] | ["allowit", "AllowitValue"] if last.arguments.is_none() => {
+                    Some(Shape::Any)
+                }
+                ["Vec"] => {
+                    let syn::PathArguments::AngleBracketed(arguments) = &last.arguments else {
+                        return None;
+                    };
+                    match arguments.args.iter().collect::<Vec<_>>().as_slice() {
+                        [syn::GenericArgument::Type(item)] => match shape_of(item)? {
+                            Shape::Address => Some(Shape::Addresses),
+                            Shape::Any => Some(Shape::List),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
         }
-        _ => false,
+        _ => None,
     }
 }
 
-/// The typed reads and the unnamed reads of a source ([`typed_reads`], [`unnamed_reads`]).
-type ReadLists = (Vec<(Type, String)>, Vec<String>);
+/// The reads of a source ([`typed_reads`], [`shaped_reads`], [`unnamed_reads`]).
+#[derive(Default)]
+struct ReadLists {
+    typed: Vec<(Type, String)>,
+    shaped: Vec<(Shape, String)>,
+    unnamed: Vec<String>,
+}
 
 fn reads_of(source: &str) -> Result<ReadLists> {
     let part = onchain_part(source)?;
@@ -900,10 +967,13 @@ fn reads_of(source: &str) -> Result<ReadLists> {
                 _ => None,
             })
             .collect();
-        return Ok((typed, Vec::new()));
+        return Ok(ReadLists {
+            typed,
+            ..Default::default()
+        });
     }
     let Ok(file) = syn::parse_file(&part) else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(ReadLists::default());
     };
     let constants: BTreeMap<String, String> = file
         .items
@@ -922,6 +992,7 @@ fn reads_of(source: &str) -> Result<ReadLists> {
     struct Reads<'c> {
         constants: &'c BTreeMap<String, String>,
         found: Vec<(Type, String)>,
+        shaped: Vec<(Shape, String)>,
         unnamed: Vec<String>,
     }
     impl Reads<'_> {
@@ -1047,9 +1118,9 @@ fn reads_of(source: &str) -> Result<ReadLists> {
         /// Record a read of `key` whose type argument is `named`: an integer read of that type,
         /// no integer read, or an unnamed read when no type is named or it is `_`.
         fn record(&mut self, key: String, named: Option<&SynType>) {
-            match named.map(|ty| (integer_type(ty), other_than_integer(ty))) {
+            match named.map(|ty| (integer_type(ty), shape_of(ty))) {
                 Some((Some(ty), _)) => self.found.push((ty, key)),
-                Some((None, true)) => {}
+                Some((None, Some(shape))) => self.shaped.push((shape, key)),
                 _ => self.unnamed.push(key),
             }
         }
@@ -1062,7 +1133,9 @@ fn reads_of(source: &str) -> Result<ReadLists> {
                 // The binding names the type of the read.
                 if let Some(ty) = integer_type(&typed.ty) {
                     self.found.push((ty, key));
-                } else if !other_than_integer(&typed.ty) {
+                } else if let Some(shape) = shape_of(&typed.ty) {
+                    self.shaped.push((shape, key));
+                } else {
                     self.unnamed.push(key);
                 }
                 self.visit_pat(&local.pat);
@@ -1120,10 +1193,15 @@ fn reads_of(source: &str) -> Result<ReadLists> {
     let mut reads = Reads {
         constants: &constants,
         found: Vec::new(),
+        shaped: Vec::new(),
         unnamed: Vec::new(),
     };
     reads.visit_file(&file);
-    Ok((reads.found, reads.unnamed))
+    Ok(ReadLists {
+        typed: reads.found,
+        shaped: reads.shaped,
+        unnamed: reads.unnamed,
+    })
 }
 
 /// Whether `expr` is the plain name `name`, raw or not.
@@ -1897,5 +1975,51 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             ]
         );
         assert_eq!(unnamed_reads(source).unwrap(), ["floor".to_owned()]);
+        assert_eq!(
+            shaped_reads(source).unwrap(),
+            [
+                (Shape::Bool, "note".to_owned()),
+                (Shape::Text, "text".to_owned()),
+            ]
+        );
+    }
+
+    /// A read of another type than an integer takes a value of that type, and a read of a
+    /// `Vec<Address>` a list of addresses only.
+    #[test]
+    fn shaped_reads_name_the_value_that_each_read_takes() {
+        use allowit_core::{Address, AllowitValue as V};
+        let source = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let suppliers: Vec<Address> = allowit::param(ctx, \"suppliers\");
+    let items: Vec<AllowitValue> = ctx.params[\"items\"].ok();
+    let any: AllowitValue = ctx.params[\"any\"].ok();
+    let payee: allowit::Address = allowit::param(ctx, \"payee\");
+    let _ = suppliers;
+    let _ = items;
+    let _ = any;
+    let _ = payee;
+    Ok(())
+}
+";
+        assert_eq!(
+            shaped_reads(source).unwrap(),
+            [
+                (Shape::Addresses, "suppliers".to_owned()),
+                (Shape::List, "items".to_owned()),
+                (Shape::Any, "any".to_owned()),
+                (Shape::Address, "payee".to_owned()),
+            ]
+        );
+        assert!(unnamed_reads(source).unwrap().is_empty());
+        let owner = V::Addr(Address::new("owner".to_owned()));
+        let list = |items: Vec<V>| V::List(items.into());
+        assert!(Shape::Addresses.takes(&list(vec![owner.clone()])));
+        assert!(Shape::Addresses.takes(&list(Vec::new())));
+        assert!(!Shape::Addresses.takes(&list(vec![V::Bool(true)])));
+        assert!(!Shape::Addresses.takes(&owner));
+        assert!(Shape::List.takes(&list(vec![V::Bool(true)])));
+        assert!(!Shape::Bool.takes(&V::Int(1)));
+        assert!(Shape::Any.takes(&V::Int(1)));
     }
 }

@@ -206,11 +206,13 @@ impl WalletConfig {
     }
 
     /// Validate values against the typed reads before creating a vault or writing its values:
-    /// the reads of the rules plan for a wallet of the shared rules program, and the integer
-    /// reads that the policy compiles for a program of the wallet's own
-    /// ([`crate::custom_plan::typed_reads`], and [`crate::custom_plan::unnamed_reads`], whose
-    /// integer values fit every integer type that a read takes). A value that its read's type
-    /// cannot hold would stop every payment that runs the read.
+    /// the reads of the rules plan for a wallet of the shared rules program, and the reads that
+    /// the policy compiles for a program of the wallet's own
+    /// ([`crate::custom_plan::typed_reads`], [`crate::custom_plan::shaped_reads`], whose values
+    /// are of the type that the read takes, a `Vec<Address>` a list of addresses only, and
+    /// [`crate::custom_plan::unnamed_reads`], whose integer values fit every integer type that a
+    /// read takes). A value that its read's type cannot hold would stop every payment that runs
+    /// the read.
     pub(crate) fn validate_custom_param_reads(&self) -> Result<()> {
         use crate::custom_plan::{Step, Type};
         use allowit_core::AllowitValue;
@@ -241,6 +243,19 @@ impl WalletConfig {
             }
         }
         if self.vault()?.and_then(|vault| vault.rules).is_none() {
+            // A read of another type than an integer takes a value of that type only, and a
+            // read of a `Vec<Address>` a list of addresses only.
+            for (shape, key) in crate::custom_plan::shaped_reads(&self.policy_source)? {
+                if !self
+                    .params
+                    .get(&key)
+                    .is_some_and(|PolicyValue(value)| shape.takes(value))
+                {
+                    return Err(Error::usage(format!(
+                        "The policy param {key:?} must fit its {shape:?} read"
+                    )));
+                }
+            }
             // A read whose type the source does not name may be compiled as any integer type
             // that it reads: its integer value fits each of them.
             for key in crate::custom_plan::unnamed_reads(&self.policy_source)? {
