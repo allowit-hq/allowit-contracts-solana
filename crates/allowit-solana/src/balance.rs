@@ -238,6 +238,37 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
                 custom_rules = Some((custom_plan_of(held.values), state.figures.clone()));
             }
         }
+        // A Standard vault that may deposit into the tokenized vaults that its destinations
+        // list: read their share prices with the vault and its holding, in one bank, so that
+        // the figure describes one finalized slot.
+        let mut tokenized = None;
+        if state.kind == vault::STANDARD
+            && standard_operations(&state).1
+            && vault::runs_vault_ops(&program)
+            && let Some(keys) = listed_destinations(&state)
+                .filter(|keys| !keys.is_empty())
+                .cloned()
+        {
+            if keys.len() > MAX_LISTED {
+                return Err("The vault lists more destinations than one read holds".into());
+            }
+            let mut addresses = vec![holder, ata];
+            addresses.extend(keys.iter().map(|key| Address::new_from_array(*key)));
+            let (bank, again) = rpc
+                .accounts_of_one_bank(&addresses)
+                .map_err(|e| e.to_string())?;
+            let (latest, latest_total, latest_frozen) = vault_parts(&again[..2])?;
+            if bank < slot
+                || latest.kind != state.kind
+                || latest.created_slot != state.created_slot
+                || listed_destinations(&latest) != Some(&keys)
+            {
+                return Err("The vault changed during the balance read. Read again.".into());
+            }
+            slot = bank;
+            (state, total, frozen) = (latest, latest_total, latest_frozen);
+            tokenized = Some(tokenized_prices(&addresses[2..], &again[2..], &mint));
+        }
         let available = if state.paused || frozen || !values_held {
             0
         } else {
@@ -246,7 +277,7 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
         (
             available,
             total,
-            (state.kind == vault::STANDARD).then_some(state),
+            (state.kind == vault::STANDARD).then_some((state, tokenized)),
             custom_rules,
         )
     };
@@ -254,35 +285,20 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
         .block_time(slot)
         .map_err(|e| e.to_string())?
         .ok_or("The RPC did not date the finalized balance observation")?;
-    if let Some(state) = standard_state {
+    if let Some((state, tokenized)) = standard_state {
         let daily_remaining =
             |limit: i128, used| daily_left(limit, used, state.figures.day, observed_at);
-        // The vault spends its token by a transfer or, where its program runs vault operations,
-        // a deposit into a tokenized vault. Without a list of operations it runs both.
-        let (transfers, deposits) = state
-            .rules
-            .iter()
-            .zip(&state.params)
-            .find_map(|(&rule, param)| {
-                match (STANDARD_PARAMS.get(usize::from(rule)).copied(), param) {
-                    (
-                        Some(OPERATIONS),
-                        vault::Param::Operations(vault::Operations::Names(names)),
-                    ) => {
-                        let named = |op: &str| names.iter().any(|name| name == op);
-                        Some((named("transfer"), named("deposit")))
-                    }
-                    _ => None,
-                }
-            })
-            .unwrap_or((true, true));
+        let (transfers, deposits) = standard_operations(&state);
         // The tokenized vaults that a deposit may go to, each with its share price and the
-        // share units of one share.
+        // share units of one share: those that its destinations list, read with the vault, or
+        // without a list any vault of the mint, and anyone may open one at par, whose deposits
+        // lose nothing (one share for one unit). An empty list refuses every operation, which
+        // the rules below count.
         let deposit_vaults = if deposits
             && vault::runs_vault_ops(&account.owner)
             && lossless_deposit_fits(&state, observed_at)
         {
-            deposit_vaults(rpc, &state, &mint)?
+            tokenized.unwrap_or_else(|| vec![(1, 1)])
         } else {
             Vec::new()
         };
@@ -418,61 +434,76 @@ fn lossless_deposit_fits(state: &VaultState, observed_at: u64) -> bool {
     })
 }
 
-/// The tokenized vaults that the destinations rule of the Standard vault `state` admits a
-/// deposit of its mint `mint` to, each as its share price and the share units of one share: a
-/// deposit names the state of the tokenized vault as its recipient, so a list of destinations
-/// admits the states that it lists of tokenized vaults of the approved program for that mint.
-/// Without the rule a deposit may go to any tokenized vault of the mint, and anyone may open
-/// one at par, whose deposits lose nothing: one share for one unit. An empty list refuses every
-/// operation, which the caller counts. The share price is the one that the read observes.
-fn deposit_vaults(
-    rpc: &Rpc,
-    state: &VaultState,
-    mint: &Address,
-) -> Result<Vec<(u64, u64)>, String> {
-    let listed = state
+/// Whether the Standard vault `state` makes transfers and whether it deposits into a tokenized
+/// vault, where its program runs vault operations. Without a list of operations it runs both.
+fn standard_operations(state: &VaultState) -> (bool, bool) {
+    state
         .rules
         .iter()
         .zip(&state.params)
-        .find_map(|(&rule, param)| {
-            match (STANDARD_PARAMS.get(usize::from(rule)).copied(), param) {
+        .find_map(
+            |(&rule, param)| match (STANDARD_PARAMS.get(usize::from(rule)).copied(), param) {
+                (Some(OPERATIONS), vault::Param::Operations(vault::Operations::Names(names))) => {
+                    let named = |op: &str| names.iter().any(|name| name == op);
+                    Some((named("transfer"), named("deposit")))
+                }
+                _ => None,
+            },
+        )
+        .unwrap_or((true, true))
+}
+
+/// The destinations that the Standard vault `state` lists, or `None` without the rule.
+fn listed_destinations(state: &VaultState) -> Option<&Vec<[u8; 32]>> {
+    state
+        .rules
+        .iter()
+        .zip(&state.params)
+        .find_map(
+            |(&rule, param)| match (STANDARD_PARAMS.get(usize::from(rule)).copied(), param) {
                 (Some(DESTINATIONS), vault::Param::Addresses(keys)) => Some(keys),
                 _ => None,
-            }
-        });
-    let Some(keys) = listed.filter(|keys| !keys.is_empty()) else {
-        return Ok(vec![(1, 1)]);
-    };
-    let keys: Vec<Address> = keys
-        .iter()
-        .map(|key| Address::new_from_array(*key))
-        .collect();
+            },
+        )
+}
+
+/// The most destinations that the balance read takes in one bank with the vault and its token
+/// account: the RPC reads at most 100 accounts at once.
+const MAX_LISTED: usize = 98;
+
+/// The tokenized vaults among the listed destinations `keys`, whose `accounts` one bank holds,
+/// that a deposit of the mint `mint` may go to, each as its share price and the share units of
+/// one share: a deposit names the state of the tokenized vault as its recipient, so a list
+/// admits the states that it lists of tokenized vaults of the approved program for that mint.
+fn tokenized_prices(
+    keys: &[Address],
+    accounts: &[Option<Account>],
+    mint: &Address,
+) -> Vec<(u64, u64)> {
     let mut found = Vec::new();
-    for chunk in keys.chunks(100) {
-        let (_, accounts) = rpc.accounts_of_one_bank(chunk).map_err(|e| e.to_string())?;
-        for (address, account) in chunk.iter().zip(&accounts) {
-            let Some(account) = account
-                .as_ref()
-                .filter(|account| account.owner == vault::TOKENIZED_VAULT_PROGRAM)
-            else {
-                continue;
-            };
-            if let Ok(tokenized) =
-                crate::price::TestVault::decode(address, &account.owner, &account.data)
-                && tokenized.asset_mint == *mint
-                && !found.contains(&(tokenized.share_price, tokenized.one_share()))
-            {
-                found.push((tokenized.share_price, tokenized.one_share()));
-            }
+    for (address, account) in keys.iter().zip(accounts) {
+        let Some(account) = account
+            .as_ref()
+            .filter(|account| account.owner == vault::TOKENIZED_VAULT_PROGRAM)
+        else {
+            continue;
+        };
+        if let Ok(tokenized) =
+            crate::price::TestVault::decode(address, &account.owner, &account.data)
+            && tokenized.asset_mint == *mint
+            && !found.contains(&(tokenized.share_price, tokenized.one_share()))
+        {
+            found.push((tokenized.share_price, tokenized.one_share()));
         }
     }
-    Ok(found)
+    found
 }
 
 /// The shares that a deposit of `amount` mints into a tokenized vault of share price `price`
 /// and `share` share units in one share, and the loss of the deposit against what those shares
 /// redeem for: both rounded down, as the tokenized vault computes them. The vault program
 /// asks at least one share of each deposit.
+#[cfg(test)]
 fn deposit_loss((price, share): (u64, u64), amount: u64) -> (u128, u64) {
     let shares = u128::from(amount) * u128::from(share) / u128::from(price);
     let value = shares * u128::from(price) / u128::from(share);
@@ -492,9 +523,105 @@ fn lossless_unit((price, share): (u64, u64)) -> u64 {
     price / a
 }
 
-/// How many of the largest amounts of a payment [`deposit_reach`] tries for a deposit that loses
-/// some units.
-const LOSSY_AMOUNTS: u64 = 64;
+/// The largest amount of at most `most` whose deposit into the tokenized vault `vault` mints a
+/// share and loses at most `loss`, or `None`. The amounts that mint `s` shares run from
+/// `ceil(s price / share)` up, and each loses its excess over `floor(s price / share)`, what the
+/// shares redeem for: so the amount is `most` where its loss fits, else, within the shares that
+/// `most` mints, `floor(s price / share) + loss` where that still mints them, else (where no
+/// loss is allowed) the largest lossless amount, a multiple of the vault's [`lossless_unit`].
+fn deposit_within(vault: (u64, u64), most: u64, loss: u64) -> Option<u64> {
+    let (price, share) = (u128::from(vault.0), u128::from(vault.1));
+    let shares = u128::from(most) * share / price;
+    if shares == 0 {
+        return None;
+    }
+    let value = u64::try_from(shares * price / share).expect("at most `most`");
+    if most - value <= loss {
+        return Some(most);
+    }
+    if u128::from(value) + u128::from(loss) >= (shares * price).div_ceil(share) {
+        return Some(value + loss);
+    }
+    let unit = lossless_unit(vault);
+    let lossless = most / unit * unit;
+    (lossless > 0).then_some(lossless)
+}
+
+/// How many counts of equal deposits that lose some units [`deposit_reach`] tries in a row,
+/// from one payment on.
+const LOSSY_COUNTS: u64 = 256;
+
+/// The most of `cap` that at most `calls` deposits that lose nothing move, each into one of the
+/// tokenized vaults whose lossless units are `units`, each payment at most `top`, and the
+/// payments that the sum takes. A payment into a vault of unit `u` moves a multiple of `u` up to
+/// `j u`, with `j = top / u`: so `m` units of it take `ceil(m / j)` payments, and payments into
+/// several vaults add up. The search tries the counts of units of each vault, the vaults whose
+/// largest payment moves the most first, and stops at `cap`; past its budget of steps the figure
+/// is the most that it found, which the deposits do move.
+fn lossless_reach(units: &[u64], top: u64, cap: u64, calls: u64) -> (u64, u64) {
+    // Each vault's unit and the units of its largest payment, the largest payments first.
+    let mut vaults: Vec<(u64, u64)> = units
+        .iter()
+        .filter(|unit| (1..=top).contains(*unit))
+        .map(|&unit| (unit, top / unit))
+        .collect();
+    vaults.sort_by(|a, b| {
+        (u128::from(b.0) * u128::from(b.1))
+            .cmp(&(u128::from(a.0) * u128::from(a.1)))
+            .then(b.cmp(a))
+    });
+    vaults.dedup();
+    struct Free<'v> {
+        vaults: &'v [(u64, u64)],
+        cap: u64,
+        /// The most moved and, as a negative count, the fewest payments that take it.
+        best: (u64, i128),
+        steps: u32,
+    }
+    impl Free<'_> {
+        fn run(&mut self, at: usize, room: u64, calls: u64, moved: u64, used: u64) {
+            self.best = self.best.max((moved, -i128::from(used)));
+            if room == 0 || calls == 0 || at == self.vaults.len() || self.best.0 == self.cap {
+                return;
+            }
+            self.steps += 1;
+            if self.steps > SEARCH_STEPS {
+                return;
+            }
+            let (unit, per) = self.vaults[at];
+            // The vaults from `at` on add at most the largest payment for each call left.
+            let bound = calls.saturating_mul(unit * per).min(room);
+            if moved + bound < self.best.0 {
+                return;
+            }
+            let most = (room / unit).min(calls.saturating_mul(per));
+            // The last vault adds the most with as many units as fit.
+            let least = if at + 1 == self.vaults.len() { most } else { 0 };
+            for count in (least..=most).rev() {
+                let payments = count.div_ceil(per);
+                self.run(
+                    at + 1,
+                    room - count * unit,
+                    calls - payments,
+                    moved + count * unit,
+                    used + payments,
+                );
+                if self.best.0 == self.cap || self.steps > SEARCH_STEPS {
+                    return;
+                }
+            }
+        }
+    }
+    let mut search = Free {
+        vaults: &vaults,
+        cap,
+        best: (0, 0),
+        steps: 0,
+    };
+    search.run(0, cap, calls, 0, 0);
+    let (free, used) = search.best;
+    (free, u64::try_from(-used).expect("a count of payments"))
+}
 
 /// The most that a Standard vault that deposits into one of the tokenized vaults `vaults`, and
 /// makes transfers where `transfers`, moves of `cap`, the holding within its other limits, with
@@ -504,12 +631,14 @@ const LOSSY_AMOUNTS: u64 = 64;
 ///
 /// Without a spending limit a deposit moves any amount that mints a share, so the payments
 /// take their amounts from those ranges ([`most_moved`]). With one, the deposits that lose
-/// nothing (the multiples of each vault's [`lossless_unit`]) move what they reach for free; the
-/// room then pays for transfers, which move any amount it holds, or for payments of what the
-/// free deposits leave: transfers, or deposits of one amount, as many as their loss
-/// fits the room, among the [`LOSSY_AMOUNTS`] largest amounts of a payment. A sum that payments
-/// of several such amounts make up together is not counted: the figure is then less than the
-/// vault may move, never more.
+/// nothing (the multiples of each vault's [`lossless_unit`]) move what they reach for free
+/// ([`lossless_reach`] under a call limit); the room then pays for transfers, which move any
+/// amount it holds, or for payments of what the free deposits leave: transfers, or equal
+/// deposits into one vault, each of the largest amount whose loss its share of the room pays
+/// ([`deposit_within`]), for the first [`LOSSY_COUNTS`] counts of payments, the fewest payments
+/// of the largest amount that cover what is left and the most payments that the calls, the room
+/// and what is left allow. A sum that lossy payments of unequal amounts make up together is not
+/// counted: the figure is then less than the vault may move, never more.
 fn deposit_reach(
     vaults: &[(u64, u64)],
     transfers: bool,
@@ -551,15 +680,7 @@ fn deposit_reach(
             let points: Vec<(u64, u64)> = units.iter().map(|&unit| (unit, unit)).collect();
             (most_moved(&points, cap, u64::MAX), 0)
         }
-        Some(calls) => units
-            .iter()
-            .map(|&unit| {
-                let chunk = top / unit * unit;
-                let free = cap.min(calls.saturating_mul(chunk)) / unit * unit;
-                (free, free.div_ceil(chunk))
-            })
-            .max()
-            .unwrap_or((0, 0)),
+        Some(calls) => lossless_reach(&units, top, cap, calls),
     };
     let mut best = free;
     if transfers {
@@ -574,19 +695,16 @@ fn deposit_reach(
         } else {
             0
         };
-        // Deposits of one amount that loses some units, as many as the room pays: the largest
-        // amounts that one payment may take, down to the next lossless amount.
-        let most = left.min(top);
+        // Equal deposits into one vault that lose some units, as many as the room pays.
         for &vault in vaults {
-            let span = lossless_unit(vault).min(LOSSY_AMOUNTS);
-            for amount in (most.saturating_sub(span - 1).max(1)..=most).rev() {
-                let (shares, loss) = deposit_loss(vault, amount);
-                if shares == 0 {
-                    break;
+            let least = u64::try_from(u128::from(vault.0).div_ceil(u128::from(vault.1)))
+                .unwrap_or(u64::MAX);
+            let most = calls_after.min(room).min(left / least);
+            let counts = (1..=most.min(LOSSY_COUNTS)).chain([left.div_ceil(top), most]);
+            for count in counts.filter(|count| (1..=most).contains(count)) {
+                if let Some(amount) = deposit_within(vault, top.min(left / count), room / count) {
+                    extra = extra.max(count * amount);
                 }
-                let paid = room.checked_div(loss).unwrap_or(u64::MAX);
-                let count = paid.min(calls_after).min(left / amount);
-                extra = extra.max(count.saturating_mul(amount));
             }
         }
         best = best.max(free + extra);
@@ -860,9 +978,9 @@ fn custom_payable(
 /// the most for their least amount first and stops at `cap`. Where it exceeds its budget of
 /// steps and the calls do not bind (each payment moves at least the least amount `m`, so at
 /// most `cap / m` payments fit), [`most_moved_by_residues`] gives the exact figure for an `m` of
-/// at most [`MAX_RESIDUES`]; otherwise, where few counts of payments are left to try,
-/// [`most_moved_by_counts`] does. Otherwise the figure is the most that the search found, which
-/// payments do move.
+/// at most [`MAX_RESIDUES`]; otherwise [`most_moved_by_counts`] tries the counts of payments
+/// from the most down, which gives it where it reaches `cap` or tries every count. Otherwise
+/// the figure is the most that the searches found, which payments do move.
 fn most_moved(ranges: &[(u64, u64)], cap: u64, calls: u64) -> u64 {
     moved(ranges, cap, calls, true)
 }
@@ -945,7 +1063,8 @@ fn moved(ranges: &[(u64, u64)], cap: u64, calls: u64, by_counts: bool) -> u64 {
                 .iter()
                 .map(|&(low, high)| (low as u64, high as u64))
                 .collect();
-            most_moved_by_counts(&ranges, cap, calls).map_or(found, |exact| exact.max(found))
+            most_moved_by_counts(&ranges, cap, calls)
+                .map_or(found, |(counted, _)| counted.max(found))
         }
         _ => found,
     }
@@ -955,20 +1074,20 @@ fn moved(ranges: &[(u64, u64)], cap: u64, calls: u64, by_counts: bool) -> u64 {
 const MAX_COUNTS: u64 = 256;
 
 /// The largest sum of at most `cap` that at most `calls` payments move, each of an amount of
-/// one of `ranges` (each with its least amount at most `cap`), or `None` where more than
-/// [`MAX_COUNTS`] counts of payments are to be tried. With `l` the least amount of a range and
-/// `h` the largest, `n` payments that all take `h` move `n h`, the most for `n`, while `n h`
-/// fits `cap`. A larger `n`, up to `cap / l`, moves `n l` and what at most `n` payments add on
-/// top of it, each of an amount of a range less `l` (the payment of `l` adds nothing): the
-/// search of [`most_moved`] over those smaller amounts, within `cap - n l`.
-fn most_moved_by_counts(ranges: &[(u64, u64)], cap: u64, calls: u64) -> Option<u64> {
+/// one of `ranges` (each with its least amount at most `cap`), as far as the counts of payments
+/// that it tries reach, with whether it reached `cap` or tried every count; `None` without a
+/// range. With
+/// `l` the least amount of a range and `h` the largest, `n` payments that all take `h` move
+/// `n h`, the most for `n`, while `n h` fits `cap`. A larger `n`, up to `cap / l`, moves `n l` and
+/// what at most `n` payments add on top of it, each of an amount of a range less `l` (the
+/// payment of `l` adds nothing): the search of [`most_moved`] over those smaller amounts, within
+/// `cap - n l`. The counts go from the most down and stop at `cap`, after at most
+/// [`MAX_COUNTS`] of them.
+fn most_moved_by_counts(ranges: &[(u64, u64)], cap: u64, calls: u64) -> Option<(u64, bool)> {
     let least = ranges.iter().map(|range| range.0).min()?;
     let top = ranges.iter().map(|range| range.1).max()?.min(cap);
     let most = (cap / least).min(calls);
     let all_top = (cap / top).min(most);
-    if most - all_top > MAX_COUNTS {
-        return None;
-    }
     let added: Vec<(u64, u64)> = ranges
         .iter()
         .filter_map(|&(low, high)| {
@@ -978,15 +1097,20 @@ fn most_moved_by_counts(ranges: &[(u64, u64)], cap: u64, calls: u64) -> Option<u
         })
         .collect();
     let mut best = all_top * top;
+    let mut tried = 0;
     for count in (all_top + 1..=most).rev() {
-        let base = count * least;
-        let more = moved(&added, cap - base, count, false);
-        best = best.max(base + more);
         if best == cap {
             break;
         }
+        if tried == MAX_COUNTS {
+            return Some((best, false));
+        }
+        tried += 1;
+        let base = count * least;
+        let more = moved(&added, cap - base, count, false);
+        best = best.max(base + more);
     }
-    Some(best)
+    Some((best, true))
 }
 
 /// The budget of steps of the search of [`most_moved`].
@@ -1214,9 +1338,12 @@ mod tests {
     }
 
     thread_local! {
-        /// The exchanges of a read after the observation's block time: the accounts that a
-        /// Standard vault's destinations list, read for a deposit.
+        /// The read of the accounts that a Standard vault's destinations list, for a deposit:
+        /// the vault test helpers read them again with the vault and its token account, in one
+        /// bank, whose slot the observation reports.
         static AFTER: std::cell::RefCell<Vec<Exchange>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Whether the vault is paused in the bank of that read.
+        static PAUSED_AFTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     fn read(holder: Address, banks: impl IntoIterator<Item = Exchange>, slot: u64) -> Value {
@@ -1225,11 +1352,15 @@ mod tests {
             json!([]),
             json!(DEVNET.trim_start_matches("solana:")),
         );
+        let after = AFTER.take();
+        let slot = after.last().map_or(slot, |(_, _, reply)| {
+            reply["context"]["slot"].as_u64().unwrap()
+        });
         let time = ("getBlockTime", json!([slot]), json!(OBSERVED_AT));
         let exchanges = std::iter::once(genesis)
             .chain(banks)
+            .chain(after)
             .chain([time])
-            .chain(AFTER.take())
             .collect();
         let rpc = Arc::new(FakeRpc(Mutex::new(exchanges)));
         let observed = observe(&Rpc(rpc.clone()), DEVNET, &holder.to_string(), USDC_DEVNET)
@@ -1569,6 +1700,23 @@ mod tests {
             account(TOKEN_PROGRAM, &holding),
         ];
         if kind != vault::CUSTOM {
+            // The read of the listed destinations takes the vault and its token account first.
+            let mut later = state.clone();
+            later.paused = PAUSED_AFTER.take();
+            let later = account(vault.program, &borsh::to_vec(&later).unwrap());
+            AFTER.with_borrow_mut(|after| {
+                for (_, params, reply) in after.iter_mut() {
+                    let mut named = vec![
+                        json!(holder.to_string()),
+                        json!(vault.token_account().to_string()),
+                    ];
+                    named.extend(params[0].as_array().unwrap().iter().cloned());
+                    params[0] = Value::Array(named);
+                    let mut values = vec![later.clone(), accounts[1].clone()];
+                    values.extend(reply["value"].as_array().unwrap().iter().cloned());
+                    reply["value"] = Value::Array(values);
+                }
+            });
             return read(
                 holder,
                 [bank(10, holder, vault.token_account(), accounts)],
@@ -2398,6 +2546,107 @@ mod tests {
         }
     }
 
+    /// The share prices of the listed tokenized vaults are read with the vault and its holding,
+    /// in one bank, whose slot the figure names: an active deposit-only vault with an exhausted
+    /// lifetime limit and payments of at most 2 units moves nothing into a vault of 1.5 units a
+    /// share unit, and everything into one at par. A vault paused in the bank of the prices
+    /// moves nothing, whatever the price.
+    #[test]
+    fn standard_balance_uses_deposit_price_from_the_reported_slot() {
+        let mint: Address = USDC_DEVNET.parse().unwrap();
+        let figures = vault::Figures {
+            spent: 2_000_000,
+            ..Default::default()
+        };
+        for (price, paused, available) in [
+            (1_500_000, false, "0"),
+            (1_000_000, false, "5000000"),
+            (1_000_000, true, "0"),
+        ] {
+            let (tokenized, data) = tokenized_state_at(&mint, price);
+            let listing = AllowitValue::List(
+                vec![AllowitValue::Addr(allowit_core::Address::new(
+                    tokenized.to_string(),
+                ))]
+                .into(),
+            );
+            AFTER.set(vec![(
+                "getMultipleAccounts",
+                json!([[tokenized.to_string()], {"encoding": "base64", "commitment": "finalized"}]),
+                json!({"context": {"slot": 13}, "value": [account(vault::TOKENIZED_VAULT_PROGRAM, &data)]}),
+            )]);
+            PAUSED_AFTER.set(paused);
+            let observed = vault_holding_in(
+                vault::DEVNET_PROGRAM,
+                vault::STANDARD,
+                false,
+                1,
+                &[
+                    (OPERATIONS, op_names(&["deposit"])),
+                    (DESTINATIONS, listing),
+                    (PAYMENT_LIMIT, AllowitValue::Int(2)),
+                    (LIFETIME_SPENDING_LIMIT, AllowitValue::Int(2_000_000)),
+                ],
+                figures.clone(),
+                None,
+            );
+            assert_eq!(
+                observed["balance"], available,
+                "price {price}, paused {paused}"
+            );
+            assert_eq!(observed["source"], "Solana finalized slot 13");
+        }
+    }
+
+    /// ABI 3 takes any deposit whose conversion loss fits the spending room: with one unit of
+    /// room, a deposit of 5000001 units into a vault of 100000000001 units a million share units
+    /// mints 50 shares that redeem for 5000000, so it loses one unit and goes, while the
+    /// largest amounts below 5050000 lose more.
+    #[test]
+    fn standard_balance_counts_affordable_deposit_below_search_window() {
+        let vault = (100_000_000_001, 1_000_000);
+        assert_eq!(deposit_loss(vault, 5_000_001), (50, 1));
+        assert_eq!(deposit_loss(vault, 5_050_000), (50, 50_000));
+        assert_eq!(
+            deposit_reach(&[vault], false, None, None, 5_050_000, 1),
+            5_000_001
+        );
+        // With no room only lossless deposits go, and this vault has none up to the holding.
+        assert_eq!(deposit_reach(&[vault], false, None, None, 5_050_000, 0), 0);
+        assert_eq!(deposit_within(vault, 5_050_000, 1), Some(5_000_001));
+        assert_eq!(deposit_within(vault, 5_050_000, 50_000), Some(5_050_000));
+        assert_eq!(deposit_within(vault, 100_000, 1_000), None);
+        assert_eq!(deposit_within((3, 2), 5, 0), Some(3));
+    }
+
+    /// The calls left may deposit into different listed vaults: two calls, payments of at most
+    /// 3000001 units and no spending room move 5000002 units as lossless deposits of 2000001
+    /// and 3000001 into two vaults.
+    #[test]
+    fn standard_balance_combines_lossless_deposits_with_call_limit() {
+        let vaults = [
+            (2_000_001_000_000, 1_000_000),
+            (3_000_001_000_000, 1_000_000),
+        ];
+        assert_eq!(lossless_unit(vaults[0]), 2_000_001);
+        assert_eq!(lossless_unit(vaults[1]), 3_000_001);
+        assert_eq!(
+            deposit_reach(&vaults, false, Some(3_000_001), Some(2), 5_000_002, 0),
+            5_000_002
+        );
+        assert_eq!(
+            deposit_reach(&vaults, false, Some(3_000_001), Some(1), 5_000_002, 0),
+            3_000_001
+        );
+        assert_eq!(
+            lossless_reach(&[2_000_001, 3_000_001], 3_000_001, 5_000_002, 2),
+            (5_000_002, 2)
+        );
+        // A vault of unit 2 under payments of at most 6 takes 3 units a payment.
+        assert_eq!(lossless_reach(&[2, 5], 6, 17, 3), (17, 3));
+        assert_eq!(lossless_reach(&[2, 5], 6, 17, 2), (12, 2));
+    }
+
     /// A lossless deposit passes a spending limit only while the recorded spending fits it: a
     /// limit lowered below the spending refuses deposits too.
     #[test]
@@ -2495,17 +2744,57 @@ mod tests {
                 330_000_899_999,
                 u64::MAX
             ),
-            Some(330_000_399_995)
+            Some((330_000_399_995, true))
         );
         assert_eq!(
             most_moved_by_counts(&[(4, 4), (6, 6)], 13, u64::MAX),
-            Some(12)
+            Some((12, true))
         );
-        assert_eq!(most_moved_by_counts(&[(4, 4), (6, 6)], 13, 1), Some(6));
-        assert_eq!(most_moved_by_counts(&[(5, 6)], 19, u64::MAX), Some(18));
+        assert_eq!(
+            most_moved_by_counts(&[(4, 4), (6, 6)], 13, 1),
+            Some((6, true))
+        );
+        assert_eq!(
+            most_moved_by_counts(&[(5, 6)], 19, u64::MAX),
+            Some((18, true))
+        );
+        // A million payments of 1 move it all, the first count tried.
         assert_eq!(
             most_moved_by_counts(&[(1, 1_000)], 1_000_000, u64::MAX),
-            None
+            Some((1_000_000, true))
+        );
+    }
+
+    /// Payments of exactly 1100003 or 1101104 base units reach a holding of 330000900000 in
+    /// 300000 payments of 1100003: more counts of payments than the counts tried lie between
+    /// the payments of the largest amount and those of the least, but the first count tried
+    /// moves the full sum.
+    #[test]
+    fn custom_balance_finds_full_sum_above_count_limit() {
+        use crate::custom_plan::{Cond, Step};
+        let exactly = |units: i128| {
+            Box::new(Cond::Compare(
+                "==",
+                Box::new(Cond::Field("amount")),
+                Box::new(Cond::Int(units)),
+            ))
+        };
+        let steps = [Step::Assert(Cond::Or(
+            exactly(1_100_003),
+            exactly(1_101_104),
+        ))];
+        let values = std::collections::BTreeMap::new();
+        assert_eq!(
+            custom_payable(&steps, &values, 330_000_900_000, u64::MAX),
+            330_000_900_000
+        );
+        assert_eq!(
+            most_moved_by_counts(
+                &[(1_100_003, 1_100_003), (1_101_104, 1_101_104)],
+                330_000_900_000,
+                u64::MAX
+            ),
+            Some((330_000_900_000, true))
         );
     }
 
