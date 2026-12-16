@@ -9,8 +9,8 @@ use crate::{
     vault::{self, Vault, VaultState},
 };
 use allowit_core::{
-    AllowitValue, CALL_LIMIT, DAILY_SPENDING_LIMIT, DAILY_VOLUME_LIMIT, DAY, EXPIRES_AT,
-    LIFETIME_SPENDING_LIMIT, OPERATIONS, PAYMENT_LIMIT,
+    AllowitValue, CALL_LIMIT, DAILY_SPENDING_LIMIT, DAILY_VOLUME_LIMIT, DAY, DESTINATIONS,
+    EXPIRES_AT, LIFETIME_SPENDING_LIMIT, OPERATIONS, PAYMENT_LIMIT, TOKENS,
     policy::PolicyValue,
     vendor::{kinds::STANDARD_PARAMS, plugin::RailPlugin as _},
 };
@@ -176,20 +176,58 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
                 "The balance holder is neither a token account nor an Allowit vault".into(),
             );
         }
-        let state = VaultState::decode(&account.data).map_err(|e| e.to_string())?;
-        let vault = Vault {
-            program: account.owner,
-            owner: state.owner.into(),
-            instance: state.instance_id,
-            mint,
-            rules: None,
-        };
-        if state.mint != mint.to_bytes() || vault.state_and_bump() != (holder, state.bump) {
-            return Err("The balance holder differs from the vault state or its mint".into());
+        let program = account.owner;
+        // The vault state, its holding and whether that is frozen, from one bank's accounts.
+        let vault_parts =
+            |accounts: &[Option<Account>]| -> Result<(VaultState, u64, bool), String> {
+                let account = accounts[0]
+                    .as_ref()
+                    .filter(|account| account.owner == program)
+                    .ok_or("The vault changed during the balance read. Read again.")?;
+                let state = VaultState::decode(&account.data).map_err(|e| e.to_string())?;
+                let vault = Vault {
+                    program,
+                    owner: state.owner.into(),
+                    instance: state.instance_id,
+                    mint,
+                    rules: None,
+                };
+                if state.mint != mint.to_bytes() || vault.state_and_bump() != (holder, state.bump) {
+                    return Err(
+                        "The balance holder differs from the vault state or its mint".into(),
+                    );
+                }
+                let data = token_data(accounts[1].as_ref(), &mint, Some(&holder))?;
+                let frozen = data[108] == 2;
+                Ok((state, units_at(data, 64), frozen))
+            };
+        let (mut state, mut total, mut frozen) = vault_parts(&accounts)?;
+        // A Custom vault pays only once its check state holds the owner's values for this
+        // creation of the vault: read the check state with the vault, in one bank.
+        let mut values_held = true;
+        if state.kind == vault::CUSTOM {
+            let check_program = Address::new_from_array(state.check_program);
+            let check = vault::check_state_address(&holder, &check_program);
+            let (bank, again) = rpc
+                .accounts_of_one_bank(&[holder, ata, check])
+                .map_err(|e| e.to_string())?;
+            let (latest, latest_total, latest_frozen) = vault_parts(&again)?;
+            if bank < slot
+                || latest.kind != state.kind
+                || latest.check_program != state.check_program
+                || latest.created_slot != state.created_slot
+            {
+                return Err("The vault changed during the balance read. Read again.".into());
+            }
+            slot = bank;
+            (state, total, frozen) = (latest, latest_total, latest_frozen);
+            values_held = again[2]
+                .as_ref()
+                .filter(|account| account.owner == check_program)
+                .and_then(|account| vault::check_state_parts(&account.data, &holder))
+                .is_some_and(|held| held.created_slot == state.created_slot);
         }
-        let data = token_data(accounts[1].as_ref(), &mint, Some(&holder))?;
-        let total = units_at(data, 64);
-        let available = if state.paused || data[108] == 2 {
+        let available = if state.paused || frozen || !values_held {
             0
         } else {
             total
@@ -234,6 +272,15 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
                 }
                 // The vault spends its token by a transfer or a deposit into a tokenized vault:
                 // an allowlist of neither refuses every operation that moves the holdings out.
+                // Every operation names a destination: an empty list refuses them all.
+                (Some(DESTINATIONS), vault::Param::Addresses(keys)) if keys.is_empty() => 0,
+                // Every operation of the vault moves its own mint: a list without it refuses
+                // them all.
+                (Some(TOKENS), vault::Param::Addresses(keys))
+                    if !keys.contains(&mint.to_bytes()) =>
+                {
+                    0
+                }
                 (Some(OPERATIONS), vault::Param::Operations(vault::Operations::Names(names)))
                     if !names
                         .iter()
@@ -593,6 +640,24 @@ mod tests {
         policy: &[(&str, AllowitValue)],
         figures: vault::Figures,
     ) -> Value {
+        vault_holding_of(vault::STANDARD, paused, status, policy, figures, None)
+    }
+
+    /// The program of a Custom vault's checks in these tests.
+    fn check_program() -> Address {
+        key(7).identity().parse().unwrap()
+    }
+
+    /// A vault of `kind` that holds 5 USDC. A Custom vault is read again with its check state,
+    /// `check` when the account is there: its owner and data.
+    fn vault_holding_of(
+        kind: u8,
+        paused: bool,
+        status: u8,
+        policy: &[(&str, AllowitValue)],
+        figures: vault::Figures,
+        check: Option<(Address, Vec<u8>)>,
+    ) -> Value {
         let vault = Vault {
             program: vault::DEVNET_EARLIER_PROGRAM,
             owner: key(1).identity().parse().unwrap(),
@@ -615,7 +680,7 @@ mod tests {
         let state = VaultState {
             abi: vault::ABI,
             bump,
-            kind: vault::STANDARD,
+            kind,
             paused,
             version: 1,
             owner: vault.owner.to_bytes(),
@@ -625,7 +690,11 @@ mod tests {
             server: [0; 32],
             created_slot: 1,
             source_hash: [0; 32],
-            check_program: [0; 32],
+            check_program: if kind == vault::CUSTOM {
+                check_program().to_bytes()
+            } else {
+                [0; 32]
+            },
             nonce: 0,
             figures,
             rules,
@@ -637,11 +706,103 @@ mod tests {
             account(vault.program, &borsh::to_vec(&state).unwrap()),
             account(TOKEN_PROGRAM, &holding),
         ];
+        if kind != vault::CUSTOM {
+            return read(
+                holder,
+                [bank(10, holder, vault.token_account(), accounts)],
+                10,
+            );
+        }
+        let check_state = vault::check_state_address(&holder, &check_program());
+        let check = check.map_or(Value::Null, |(owner, data)| account(owner, &data));
+        let again = (
+            "getMultipleAccounts",
+            json!([[holder.to_string(), vault.token_account().to_string(), check_state.to_string()], {"encoding": "base64", "commitment": "finalized"}]),
+            json!({"context": {"slot": 11}, "value": [accounts[0].clone(), accounts[1].clone(), check]}),
+        );
         read(
             holder,
-            [bank(10, holder, vault.token_account(), accounts)],
-            10,
+            [bank(10, holder, vault.token_account(), accounts), again],
+            11,
         )
+    }
+
+    /// Check state bytes as a check program writes them for the vault at `state`, created in
+    /// the slot `created`, with no values and no kept state.
+    fn check_state_bytes(state: &Address, created: u64) -> Vec<u8> {
+        let mut data = vec![vault::CHECK_STATE_LAYOUT];
+        data.extend_from_slice(state.as_ref());
+        data.extend_from_slice(&created.to_le_bytes());
+        data.extend_from_slice(&0_u16.to_le_bytes());
+        data.extend_from_slice(&0_u16.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn custom_balance_is_zero_until_values_are_installed() {
+        let holder = Vault {
+            program: vault::DEVNET_EARLIER_PROGRAM,
+            owner: key(1).identity().parse().unwrap(),
+            instance: [4; 32],
+            mint: USDC_DEVNET.parse().unwrap(),
+            rules: None,
+        }
+        .state();
+        let other: Address = key(8).identity().parse().unwrap();
+        for (check, available) in [
+            (None, "0"),
+            // The check state of an earlier vault at this address.
+            (Some((check_program(), check_state_bytes(&holder, 0))), "0"),
+            // An account at the address that the check program does not own.
+            (Some((other, check_state_bytes(&holder, 1))), "0"),
+            // Bytes that are not a check state of this vault.
+            (Some((check_program(), check_state_bytes(&other, 1))), "0"),
+            (
+                Some((check_program(), vec![vault::CHECK_STATE_LAYOUT])),
+                "0",
+            ),
+            (
+                Some((check_program(), check_state_bytes(&holder, 1))),
+                "5000000",
+            ),
+        ] {
+            let observed = vault_holding_of(
+                vault::CUSTOM,
+                false,
+                1,
+                &[],
+                Default::default(),
+                check.clone(),
+            );
+            assert_eq!(observed["balance"], available, "{check:?}");
+            assert_eq!(observed["total"], "5000000");
+        }
+    }
+
+    #[test]
+    fn standard_balance_is_zero_when_address_rules_block_all_outflows() {
+        let addresses = |keys: &[&str]| {
+            AllowitValue::List(
+                keys.iter()
+                    .map(|key| AllowitValue::Addr(allowit_core::Address::new((*key).to_owned())))
+                    .collect::<Vec<_>>()
+                    .into(),
+            )
+        };
+        let other_key = key(8);
+        let other = other_key.identity();
+        for (rule, keys, available) in [
+            (DESTINATIONS, addresses(&[]), "0"),
+            (DESTINATIONS, addresses(&[other]), "5000000"),
+            (TOKENS, addresses(&[]), "0"),
+            (TOKENS, addresses(&[other]), "0"),
+            (TOKENS, addresses(&[other, USDC_DEVNET]), "5000000"),
+        ] {
+            let observed =
+                vault_holding_with(false, 1, &[(rule, keys.clone())], Default::default());
+            assert_eq!(observed["balance"], available, "{rule} {keys:?}");
+            assert_eq!(observed["total"], "5000000");
+        }
     }
 
     #[test]
