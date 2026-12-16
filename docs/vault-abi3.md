@@ -303,7 +303,10 @@ comparison have one type, as Rust requires. A literal needs a typed operand on t
 operand's type. A plan can also express a `match` on the operation, whose
 arm for a transfer is the arm that Rust takes (the vault executes transfers only). The other arms add no step, but
 they must still compile: a name that they use for the binding's error or `Address` type must be one that the
-source's `use` of `allowit` brings into scope, or the path `allowit::...` itself. `execute` ends with `Ok(())`. Any
+source's `use` of `allowit` brings into scope, or the path `allowit::...` itself. `execute` is declared as `fn execute(ctx: &AllowitContext) -> allowit::Result` (or `Result<()>`), with both types
+brought into scope by an import of the binding (a name, a rename, or a glob of `allowit` or `allowit::prelude` that
+no other import or glob may shadow) or named by their path in the binding; a type that no import resolves does not
+compile and has no plan. `execute` ends with `Ok(())`. Any
 other statement, a guard, an attribute, an item inside `execute`, a suffixed literal, more than 64 conditions in all or
 a plan over 768 bytes has no plan: the wallet then takes a program of its own. Duplicate constant declarations,
 two imports or items that bind one name in one namespace (which Rust refuses) and `let` patterns that name a source
@@ -312,9 +315,12 @@ or imported constant also have no plan. A type and a value of one name compile, 
 binding counts in both namespaces. A read of a param by a text key
 that no values can hold (not 1 to 32 ASCII letters, digits or underscores) makes no wallet at all, including
 when a constant alias or an immutable local binding names the key, directly or through borrows (`&"key"`) and
-their dereference, a binding with `@` (`let key @ _ = "key";`), a part of a tuple, an array, a tuple struct or a
-struct that a pattern destructures (`let (key,) = ("key",);`, also in `if let`, `let ... else` and `match`), a
-field of such a value (`("key",).0`), a constant of such a value, and the items of an array that a `for` loop binds.
+their dereference, a binding with `@` (`let key @ _ = "key";`), a part of a tuple, an array (a repeat
+`["key"; N]` too), a tuple struct or a struct that a pattern destructures (`let (key,) = ("key",);`, also in `if let`, `let ... else` and `match`), a
+field of such a value (`("key",).0`), a constant of such a value, and the items of an array that a `for` loop binds. A call is a tuple struct or a variant, whose
+arguments are its parts, when the source declares that name as one, or when it starts with an upper-case letter and
+the source declares no function of that name; any other call is a function, whose result fixes no part, so a key
+that a helper only takes as an argument is not read as that key.
 
 The translator is part of every wallet that it made a plan for. Before each payment the rail derives the plan with
 the translator for the installation's rules deployment and compares the plan and values with the check state
