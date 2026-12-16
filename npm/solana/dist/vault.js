@@ -586,7 +586,7 @@ function installedValue(value) {
         }
         case 'Bool': return typeof item === 'boolean' ? canonicalJson({ Bool: item }) : null;
         case 'Str':
-        case 'Addr': return typeof item === 'string' ? canonicalJson({ [name]: item }) : null;
+        case 'Addr': return typeof item === 'string' && wellFormed(item) ? canonicalJson({ [name]: item }) : null;
         case 'List': {
             if (!Array.isArray(item))
                 return null;
@@ -602,6 +602,10 @@ function installedValue(value) {
         default: return null;
     }
 }
+/** Whether `text` is text that UTF-8 encodes, as Core takes a text: no UTF-16 surrogate without its pair. */
+function wellFormed(text) {
+    return !/\p{Surrogate}/u.test(text);
+}
 /** The installed form of a value that the vault stores, as the crate reads it (`vault::param`), in canonical JSON. */
 function storedAsInstalled(param) {
     switch (param.type) {
@@ -616,6 +620,7 @@ function storedAsInstalled(param) {
 function installedMap(value) {
     return !!value && typeof value === 'object' && !Array.isArray(value)
         && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
+        && Object.keys(value).every(wellFormed)
         && Object.values(value).every(item => installedValue(item) !== null);
 }
 /**

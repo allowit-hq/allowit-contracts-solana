@@ -283,6 +283,31 @@ test('refuses_noncanonical_offchain_integer_in_unchanged_standard_update', async
     report_limit: {Int: '-170141183460469231731687303715884105728'}}}), null);
 });
 
+test('refuses_unpaired_surrogate_in_standard_offchain_param', async () => {
+  // An unchanged 1 USDC on-chain cap, while the off-chain note goes from {Str: "old"} to a text of one unpaired UTF-16
+  // surrogate: Core takes UTF-8 text only and refuses the update, so it is no change that a version advance makes.
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit'], params: {payment_limit: '1000000'},
+    currentRules: ['payment_limit'], currentParams: {payment_limit: '1000000'},
+    currentInstalledParams: {payment_limit: {Int: '1000000'}, note: {Str: 'old'}},
+    installedParams: {payment_limit: {Int: '1000000'}, note: {Str: '\uD800'}},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(paymentLimitPolicy(1_000_000n)))));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n, null), expected.kind, expected);
+  assert.match(await refusal(reviewed), /form that Core does not take/);
+  for (const text of ['\uDC00', 'a\uD800b', '\uDC00\uD800', '\uD83D']) {
+    assert.match(await refusal({...reviewed, installedParams: {payment_limit: {Int: '1000000'}, note: {Str: text}}}),
+      /form that Core does not take/, JSON.stringify(text));
+    assert.match(await refusal({...reviewed, installedParams: {payment_limit: {Int: '1000000'}, note: {List: [{Str: text}]}},
+      currentInstalledParams: {payment_limit: {Int: '1000000'}, note: {List: [{Str: 'old'}]}}}), /form that Core does not take/);
+  }
+  // An unpaired surrogate in a param's name is no UTF-8 text either.
+  assert.match(await refusal({...reviewed, currentInstalledParams: {payment_limit: {Int: '1000000'}, ['\uD800']: {Str: 'old'}},
+    installedParams: {payment_limit: {Int: '1000000'}, ['\uD800']: {Str: 'new'}}}), /form that Core does not take/);
+  // A pair of surrogates is one character of UTF-8 text: a change of the note to it is a change.
+  assert.equal(await refusal({...reviewed, installedParams: {payment_limit: {Int: '1000000'}, note: {Str: '\uD83D\uDE00'}}}), null);
+});
+
 test('refuses_standard_update_from_stale_values', async () => {
   const reviewed = {
     kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit', 'call_limit'],
