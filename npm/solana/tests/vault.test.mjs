@@ -152,6 +152,28 @@ test('refuses_unchanged_simple_params_update', async () => {
   assert.equal(await refusal({...reviewed, installedParams: {call_limit: {Int: '20'}}}), null);
 });
 
+test('refuses_simple_update_with_33_changed_params', async () => {
+  // A live version-4 Simple vault and a version-5 update whose review changes 33 installed Int values from "1" to "2":
+  // Core changes at most 32 params in one update, so the fee-bearing version advance would be for no update it takes.
+  const policy = {...standardUpdate.policy, rules: [], params: []};
+  const message = vaultStepMessage(ids, {...standardUpdate, policy}, vault.tag, v.blockhash);
+  const head = new Uint8Array(312);
+  head.set([3, vault.bump, 1, 0, 4, 0, 0, 0]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
+  head.set(hexBytes(vault.sourceHash), 176);
+  const data = concat(head, instructionsOf(message)[0].data.subarray(133));
+  const simpleState = node({getAccountInfo: {value: {owner: vault.program, data: [base64(data), 'base64'], lamports: 2_000_000}}});
+  const facts = read(base64(messageBytes(message)));
+  const installed = Object.fromEntries(Array.from({length: 33}, (_, i) => [`p_${i}`, {Int: '1'}]));
+  const changed = count => Object.fromEntries(Object.entries(installed).map(([key, value], i) => [key, i < count ? {Int: '2'} : value]));
+  const review = count => ({sourceHash: vault.sourceHash, rules: [], params: {}, currentInstalledParams: installed, installedParams: changed(count)});
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, review(33)));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, simpleState, 'simple', expected);
+  assert.match(await refusal(review(33)), /more than 32 installed params/);
+  assert.equal(await refusal(review(32)), null);
+  assert.equal(await refusal(review(1)), null);
+});
+
 test('refuses_offchain_update_that_changes_param_type', async () => {
   // A version-4 Standard wallet with its on-chain 1 USDC payment_limit, and a version-5 update that keeps it while the
   // reviewed installation changes only its off-chain call_limit from {Int: "10"} to {Bool: true}: Core refuses it.

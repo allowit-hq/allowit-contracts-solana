@@ -23,6 +23,13 @@ export declare function programRefusal(network: string, program: string, codeHas
 export declare const vaultProgram: (network: string) => string | null;
 /** Every vault program that the rail serves on a network, the program of new wallets first. */
 export declare const vaultPrograms: (network: string) => readonly string[];
+/**
+ * The SHA-256 of the ELF of each vault program of `PROGRAMS` (`vault::programs` of the crate; `tests/vectors.json`
+ * holds the crate's table). A Custom wallet's check program is never one of them: the crate refuses such a code.
+ */
+export declare const VAULT_CODES: Readonly<Record<string, string>>;
+/** Whether the digest identifies the executable of any vault program that the rail serves. */
+export declare const isVaultCode: (codeHash: unknown) => boolean;
 /** The tokenized vault program that the vault program calls for a deposit and a redeem: the Devnet test vault. */
 export declare const TEST_VAULT_PROGRAM = "EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H";
 /** Whether a wallet of `program` deposits, redeems and recovers shares. */
@@ -201,6 +208,13 @@ export interface VaultStepFacts extends VaultIds {
  * makes exactly them from what was read: every account is then the vault's own, its token account or the owner's.
  */
 export declare function vaultStepOf(messageBytesIn: Uint8Array, parsed: Message, network: string, wallet: string, mint?: string | null): VaultStepFacts | null;
+/** The most params that one update changes: Core refuses an update of more (`ParamsUpdate::MAX_CHANGES`). */
+export declare const MAX_PARAM_CHANGES = 32;
+/**
+ * How many params of `before` the installed params `after` give another value, as Core decodes them (a value that Core
+ * does not take is compared as stated). No change is counted where either is no map.
+ */
+export declare function changedParams(before: unknown, after: unknown): number;
 /** A new vault needs a different signing key for each role, as the crate requires. */
 export declare function vaultRolesCanSign(owner: string, agent: string, server: string): boolean;
 /** What the host states of the request beside the installation: the review that the step is held to. */

@@ -8,7 +8,7 @@ const {base64, concat, hex, sha256, u32, unbase64} = await import('../dist/bytes
 const {address, compile, instructionsOf, messageBytes, readMessage} = await import('../dist/message.js');
 const {UPGRADEABLE_LOADER, checkBufferOf, checkProgramOf, checkStagingOf, checkStateOf, customStepHolds, customStepMessage, customStepOf,
   customStepRefusal, describeCustomStep, planKeys, storedValues} = await import('../dist/custom.js');
-const {isRulesCode, programAddress, vaultState} = await import('../dist/vault.js');
+const {VAULT_CODES, isRulesCode, isVaultCode, programAddress, vaultPrograms, vaultState} = await import('../dist/vault.js');
 
 const vault = v.vault, custom = v.custom;
 const hexBytes = text => Uint8Array.from(text.match(/../g), byte => parseInt(byte, 16));
@@ -64,6 +64,26 @@ test('refuses_authored_creation_with_shared_rules_digest', () => {
   for (const {codeHash} of v.rules.codes) {
     assert.equal(customStepHolds(create, 'create_wallet', installation, {...reviewed, codeHash}), false);
   }
+});
+
+test('refuses_authored_creation_with_vault_program_digest', async () => {
+  // The vault programs' codes are the crate's, one for each program that the rail serves.
+  assert.deepEqual(Object.entries(VAULT_CODES).map(([program, codeHash]) => ({network: v.network, program, codeHash})), vault.codes);
+  assert.deepEqual(Object.keys(VAULT_CODES), [...vaultPrograms(v.network)]);
+  // The authored creation with its 200,000-base-unit first deposit, reviewed with the code of a vault program as its
+  // check program: the crate refuses such an installation, and the owner would pay for a program that writes nothing.
+  const ids = facts(1);
+  const create = read(base64(messageBytes(customStepMessage(ids, {...ids.step, deposit: 200_000n}, vault.tag, v.blockhash))));
+  assert.ok(create);
+  assert.equal(customStepHolds(create, 'create_wallet', installation, reviewed), true);
+  for (const {codeHash} of vault.codes) {
+    assert.ok(isVaultCode(codeHash));
+    assert.equal(customStepHolds(create, 'create_wallet', installation, {...reviewed, codeHash}), false);
+    // The creation that deploys it is refused before the buffer is read: the node holds nothing here.
+    const refusal = await customStepRefusal(v.network, facts(0), installation, {...reviewed, codeHash}, 'create_wallet', node({}));
+    assert.match(refusal, /is a vault program/);
+  }
+  assert.equal(isVaultCode(reviewed.codeHash), false);
 });
 
 test('refuses_noncanonical_custom_integer_before_creation', () => {

@@ -17,7 +17,7 @@ import {address, compile, instructionsOf, messageBytes, withSeed, type AccountMe
 import {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} from './native-wallet.js';
 import {assets} from './networks.js';
 import {account, accounts, deposit as rentOf, type Send} from './rpc.js';
-import {ASSOCIATED_TOKEN_PROGRAM, MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER, VAULT_DECIMALS, associatedTokenAccount, isRulesCode, isRulesProgram, programAddress, programDataOf, programRefusal, rulesCodeOf, rulesServe, vaultInitializationRefusal, vaultProgram, vaultPrograms, vaultRolesCanSign, vaultState} from './vault.js';
+import {ASSOCIATED_TOKEN_PROGRAM, MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER, VAULT_DECIMALS, associatedTokenAccount, isRulesCode, isRulesProgram, isVaultCode, programAddress, programDataOf, programRefusal, rulesCodeOf, rulesServe, vaultInitializationRefusal, vaultProgram, vaultPrograms, vaultRolesCanSign, vaultState} from './vault.js';
 export {RULES_CODES, RULES_PROGRAMS, UPGRADEABLE_LOADER, isRulesProgram, rulesCodeOf, rulesServe} from './vault.js';
 const RENT_SYSVAR = 'SysvarRent111111111111111111111111111111111';
 const CLOCK_SYSVAR = 'SysvarC1ock11111111111111111111111111111111';
@@ -545,6 +545,9 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
   } else if (isRulesCode(expected.codeHash)) {
     return false;
   }
+  // The executable of a vault program is no check program: it cannot write the wallet's values, and the crate refuses
+  // a Custom installation that names its code.
+  if (isVaultCode(expected.codeHash)) return false;
   if (expected.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint) return false;
   if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash)) return false;
   const step = facts.step, reviewed = reviewedValues(expected), kept = keptBytes(expected, planned);
@@ -610,6 +613,7 @@ const wholeAccount = (network: string, at: string, send?: Send) => account(netwo
 export async function customStepRefusal(network: string, facts: CustomStepFacts, installation: {agent: string; server: string}, expected: CustomExpected, action: string, send?: Send): Promise<string | null> {
   const step = facts.step, code = typeof expected.codeHash === 'string' ? expected.codeHash : '';
   const otherCode = 'The check program on the network is not the code that was reviewed.';
+  if (isVaultCode(code)) return 'The reviewed check program is a vault program, which cannot write the values of this wallet.';
   if (step.kind === 'create_wallet') {
     const refusal = await vaultInitializationRefusal(network, facts.wallet, send);
     if (refusal) return refusal;

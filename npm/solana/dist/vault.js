@@ -50,6 +50,16 @@ const PROGRAMS = {
 export const vaultProgram = (network) => PROGRAMS[canonicalNetwork(network) ?? '']?.[0] ?? null;
 /** Every vault program that the rail serves on a network, the program of new wallets first. */
 export const vaultPrograms = (network) => PROGRAMS[canonicalNetwork(network) ?? ''] ?? [];
+/**
+ * The SHA-256 of the ELF of each vault program of `PROGRAMS` (`vault::programs` of the crate; `tests/vectors.json`
+ * holds the crate's table). A Custom wallet's check program is never one of them: the crate refuses such a code.
+ */
+export const VAULT_CODES = Object.freeze({
+    '49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC': '23e538ce9cb13da0aadadc3cfe920196bd8f742a0349d0d566a84186791b57e1',
+    '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc': '4d3dd61dad875131f39329c94e7e3165ac487be5c2322a40e82a4f1461eeea7b',
+});
+/** Whether the digest identifies the executable of any vault program that the rail serves. */
+export const isVaultCode = (codeHash) => Object.values(VAULT_CODES).some(code => code === codeHash);
 /** The tokenized vault program that the vault program calls for a deposit and a redeem: the Devnet test vault. */
 export const TEST_VAULT_PROGRAM = 'EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H';
 /**
@@ -664,6 +674,19 @@ function installedParamsChange(before, after, policy) {
     }
     return names.some(name => !stored.has(name) && installedValue(was[name]) !== installedValue(now[name]));
 }
+/** The most params that one update changes: Core refuses an update of more (`ParamsUpdate::MAX_CHANGES`). */
+export const MAX_PARAM_CHANGES = 32;
+/**
+ * How many params of `before` the installed params `after` give another value, as Core decodes them (a value that Core
+ * does not take is compared as stated). No change is counted where either is no map.
+ */
+export function changedParams(before, after) {
+    const map = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+    if (!map(before) || !map(after))
+        return 0;
+    const form = (value) => installedValue(value) ?? JSON.stringify(value);
+    return Object.keys(before).filter(name => Object.hasOwn(after, name) && form(before[name]) !== form(after[name])).length;
+}
 /** The storage types that Core declares for a canonical param of more than one type. Every other param keeps its type. */
 const DECLARED_TYPES = { operations: ['Str', 'List'] };
 /** The storage type of an installed param value in its stated form, `{Int: "10"}`, or null for another form. */
@@ -838,6 +861,10 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
         // param dropped and none added, whatever the vault stores.
         if (installedNamesDiffer(expected?.currentInstalledParams, expected?.installedParams)) {
             return 'This update drops or adds an installed param: Core keeps the names of the installed params.';
+        }
+        // Core changes at most 32 params in one update: an installation after it that differs in more is no update it takes.
+        if (changedParams(expected?.currentInstalledParams, expected?.installedParams) > MAX_PARAM_CHANGES) {
+            return `This update changes more than ${MAX_PARAM_CHANGES} installed params: Core takes at most ${MAX_PARAM_CHANGES} changes in one update.`;
         }
         // A stated installation holds each value in the form that Core takes, and the values that the vault stores before
         // and after the update: the crate builds the update's stored values from the installation's new ones.

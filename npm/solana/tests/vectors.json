@@ -301,6 +301,18 @@
   "tokenSeed": "t:90eef5877cbeeaa16b8ee533a6a2ff",
   "vault": {
     "bump": 253,
+    "codes": [
+      {
+        "codeHash": "23e538ce9cb13da0aadadc3cfe920196bd8f742a0349d0d566a84186791b57e1",
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "program": "49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC"
+      },
+      {
+        "codeHash": "4d3dd61dad875131f39329c94e7e3165ac487be5c2322a40e82a4f1461eeea7b",
+        "network": "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+        "program": "4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc"
+      }
+    ],
     "conditionalClose": {
       "action": "close",
       "hash": "a27de1b551768113a5d2612f14149f1e1bf6466d327b8bf5fc59a4aedc2735eb",

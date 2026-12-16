@@ -508,6 +508,16 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         },
         "vault": {
             "program": held.program.to_string(),
+            // Every vault program that the rail serves on each network, by the SHA-256 of its ELF.
+            "codes": vault::programs(allowit_solana::networks::DEVNET)
+                .unwrap()
+                .iter()
+                .map(|(program, digest)| serde_json::json!({
+                    "network": allowit_solana::networks::DEVNET,
+                    "program": program.to_string(),
+                    "codeHash": hex(digest),
+                }))
+                .collect::<Vec<_>>(),
             "instance": hex(&held.instance),
             "wallet": held.state().to_string(),
             "bump": held.state_and_bump().1,
