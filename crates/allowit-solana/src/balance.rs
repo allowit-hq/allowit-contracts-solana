@@ -281,10 +281,12 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
                 {
                     0
                 }
+                // An earlier vault program makes transfers only: there a deposit moves nothing.
                 (Some(OPERATIONS), vault::Param::Operations(vault::Operations::Names(names)))
-                    if !names
-                        .iter()
-                        .any(|name| name == "transfer" || name == "deposit") =>
+                    if !names.iter().any(|name| {
+                        name == "transfer"
+                            || (name == "deposit" && vault::runs_vault_ops(&account.owner))
+                    }) =>
                 {
                     0
                 }
@@ -643,6 +645,19 @@ mod tests {
         vault_holding_of(vault::STANDARD, paused, status, policy, figures, None)
     }
 
+    /// A Standard vault of `program` that holds 5 USDC.
+    fn vault_holding_on(program: Address, policy: &[(&str, AllowitValue)]) -> Value {
+        vault_holding_in(
+            program,
+            vault::STANDARD,
+            false,
+            1,
+            policy,
+            Default::default(),
+            None,
+        )
+    }
+
     /// The program of a Custom vault's checks in these tests.
     fn check_program() -> Address {
         key(7).identity().parse().unwrap()
@@ -658,8 +673,30 @@ mod tests {
         figures: vault::Figures,
         check: Option<(Address, Vec<u8>)>,
     ) -> Value {
+        vault_holding_in(
+            vault::DEVNET_EARLIER_PROGRAM,
+            kind,
+            paused,
+            status,
+            policy,
+            figures,
+            check,
+        )
+    }
+
+    /// A vault of `kind` of the vault program `program` that holds 5 USDC, read as
+    /// `vault_holding_of` reads it.
+    fn vault_holding_in(
+        program: Address,
+        kind: u8,
+        paused: bool,
+        status: u8,
+        policy: &[(&str, AllowitValue)],
+        figures: vault::Figures,
+        check: Option<(Address, Vec<u8>)>,
+    ) -> Value {
         let vault = Vault {
-            program: vault::DEVNET_EARLIER_PROGRAM,
+            program,
             owner: key(1).identity().parse().unwrap(),
             instance: [4; 32],
             mint: USDC_DEVNET.parse().unwrap(),
@@ -928,7 +965,9 @@ mod tests {
             (names(&[]), "0"),
             (names(&["redeem"]), "0"),
             (names(&["transfer"]), "5000000"),
-            (names(&["deposit"]), "5000000"),
+            // The earlier program of these vaults makes transfers only.
+            (names(&["deposit"]), "0"),
+            (names(&["deposit", "transfer"]), "5000000"),
             (AllowitValue::Str("*".into()), "5000000"),
         ] {
             let observed = vault_holding_with(
@@ -938,6 +977,19 @@ mod tests {
                 Default::default(),
             );
             assert_eq!(observed["balance"], available, "{operations:?}");
+            assert_eq!(observed["total"], "5000000");
+        }
+    }
+
+    #[test]
+    fn standard_balance_counts_a_deposit_only_where_the_program_runs_it() {
+        let deposit = AllowitValue::List(vec![AllowitValue::Str("deposit".into())].into());
+        for (program, available) in [
+            (vault::DEVNET_EARLIER_PROGRAM, "0"),
+            (vault::DEVNET_PROGRAM, "5000000"),
+        ] {
+            let observed = vault_holding_on(program, &[(OPERATIONS, deposit.clone())]);
+            assert_eq!(observed["balance"], available, "{program}");
             assert_eq!(observed["total"], "5000000");
         }
     }
