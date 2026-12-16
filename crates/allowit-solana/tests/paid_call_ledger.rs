@@ -2108,6 +2108,17 @@ fn empty_block_account_keys_cannot_prove_lapse() {
 
 #[test]
 fn busy_validity_window_returns_carrier_before_status_timeout() {
+    busy_window_returns_carrier(false);
+}
+
+/// The newer transactions of the window have the authorization's account keys but other
+/// messages: the carrier is still looked up first.
+#[test]
+fn busy_window_with_identical_account_keys_returns_the_carrier_before_timeout() {
+    busy_window_returns_carrier(true);
+}
+
+fn busy_window_returns_carrier(same_keys: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let w = world();
     let server = w.server();
@@ -2165,12 +2176,20 @@ fn busy_validity_window_returns_carrier_before_status_timeout() {
         }
         "getBlock" => {
             let height = params[0].as_u64().unwrap();
+            let credit_keys: Vec<_> = if same_keys {
+                carrier_keys
+                    .iter()
+                    .map(|key| json!({"pubkey": key}))
+                    .collect()
+            } else {
+                vec![json!({"pubkey": account})]
+            };
             let mut rows: Vec<_> = credits
                 .iter()
                 .filter(|(slot, _)| *slot == height)
                 .map(|(_, credit)| {
                     json!({"transaction":{
-                        "accountKeys":[{"pubkey":account}], "signatures":[credit]
+                        "accountKeys": credit_keys, "signatures":[credit]
                     }})
                 })
                 .collect();
@@ -2196,6 +2215,96 @@ fn busy_validity_window_returns_carrier_before_status_timeout() {
         expected.bytes()
     );
     assert_eq!(lookups.load(Ordering::SeqCst), 1);
+}
+
+/// The first page of the address index lists the carrier and then a row with an invalid
+/// signature: the carrier listed before it is still read.
+#[test]
+fn malformed_first_page_row_preserves_readable_carrier() {
+    let w = world();
+    let server = w.server();
+    let request = "call-1708";
+    let (seller, challenge, outcome, signed) =
+        authorize(&w, &server, "quickfx.1.1800000000.8eaa19", request, false);
+    w.f.chain.0.lock().unwrap().height = 1020;
+    let carrier = seller.settles(
+        &w.f.chain,
+        &w.facilitator,
+        &x402::proof(&challenge, &outcome.document).unwrap(),
+    );
+    let transaction = history_transaction(&w.f.chain.0.lock().unwrap().finalized[&carrier]);
+    let signature = bs58::encode(carrier).into_string();
+    let rpc = history_rpc(move |method, params| match method {
+        "isBlockhashValid" => Ok(json!({"context":{"slot":1021},"value":true})),
+        "getEpochInfo" => Ok(json!({"absoluteSlot":1021,"blockHeight":1021})),
+        "getSignaturesForAddress" => Ok(json!([
+            {"slot":1020,"signature":signature},
+            {"slot":1020,"signature":"not-a-signature"},
+        ])),
+        "getTransaction" if params[0] == signature => Ok(transaction.clone()),
+        "getBlockTime" => Ok(json!(NOW)),
+        "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
+        "getBlock" | "getBlocksWithLimit" => Err(Error::uncertain("block archive unavailable")),
+        _ => panic!("unexpected RPC request {method}"),
+    });
+    let expected = rpc.observe_carrier(&signed, &carrier).unwrap().unwrap();
+    assert_eq!(
+        rpc.observe(&signed).unwrap().unwrap().bytes(),
+        expected.bytes()
+    );
+    assert_eq!(rpc.status(&signed).unwrap(), Status::Confirmed);
+}
+
+/// A client without its own RPC reads a verified receipt from the backend: the journal keeps
+/// its carrier, and a later read through the agent's RPC recovers the payment while the
+/// backend is unavailable.
+#[test]
+fn backend_receipt_preserves_carrier_for_offline_recovery() {
+    use allowit_solana::client::{Backend, STATUS_PATH, Sent};
+
+    struct Offline;
+    impl Backend for Offline {
+        fn origin(&self) -> &str {
+            "https://allowit.example"
+        }
+        fn post(&self, path: &str, _: &serde_json::Value) -> Result<Sent> {
+            assert_eq!(path, STATUS_PATH);
+            Ok(Sent::Unanswered)
+        }
+    }
+
+    let w = world();
+    let server = w.server();
+    let request = "call-1709";
+    let (seller, challenge, outcome, _) =
+        authorize(&w, &server, "quickfx.1.1800000000.8eaa20", request, false);
+    let proof = x402::proof(&challenge, &outcome.document).unwrap();
+    let carrier = seller.settles(&w.f.chain, &w.facilitator, &proof);
+    let mut client = w.client(&server, false);
+    let online = client.status(request, Duration::ZERO).unwrap();
+    assert_eq!(online.status, Status::Confirmed);
+    let signature = bs58::encode(carrier).into_string();
+    assert_eq!(online.document["signature"], signature);
+    assert_eq!(journal_record(&w, request)["settlement"], signature);
+
+    let transaction = history_transaction(&w.f.chain.0.lock().unwrap().finalized[&carrier]);
+    let rpc_signature = signature.clone();
+    let rpc = history_rpc(move |method, params| match method {
+        "getTransaction" if params[0] == rpc_signature => Ok(transaction.clone()),
+        "getEpochInfo" => Ok(json!({"absoluteSlot":1000,"blockHeight":1000})),
+        "getBlockTime" if params[0] == 1000 => Ok(json!(NOW)),
+        "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
+        _ => panic!("unexpected RPC request {method}"),
+    });
+    client.backend = &Offline;
+    client.chain = Some(&rpc);
+    let read = client.status(request, Duration::ZERO).unwrap();
+    assert_eq!(read.status, Status::Confirmed);
+    assert_eq!(read.document["signature"], signature);
+    assert_eq!(read.document["paidService"], online.document["paidService"]);
+    let recovered = x402::proof(&challenge, &read.document).unwrap();
+    assert_eq!(recovered.header, proof.header);
+    assert_eq!(recovered.value, proof.value);
 }
 
 #[test]

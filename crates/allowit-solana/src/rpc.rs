@@ -165,15 +165,17 @@ impl Rpc {
     /// the validity window, only transaction accounts within that window matter for
     /// coverage. The finalized bank must be past the window to prove absence.
     ///
-    /// A transaction whose account keys are exactly `keys` is listed before the others, and
-    /// the third value holds those signatures: only such a transaction can carry a message
-    /// with these keys, and its lookup comes first however busy the window is. A row that
+    /// A transaction whose account keys are exactly those of `message` and whose first
+    /// signature is the fee payer's signature of `message` is listed before the others, and
+    /// the third value holds those signatures: the block holds only transactions that their
+    /// signers signed, so such a transaction carries `message`, and its lookup comes first
+    /// however busy the window is, even among transactions with the same keys. A row that
     /// lists no account key, a key that is no address, no signature, or more signatures than
     /// keys is no block's transaction: its block is not covered, and its other rows still count.
     fn authorization_block_scan(
         &self,
         address: &Address,
-        keys: &[Address],
+        message: &[u8],
         hash: Hash,
         (mut slot, mut height): (u64, u64),
         mut history: History,
@@ -184,7 +186,9 @@ impl Rpc {
         let mut candidates = Vec::new();
         let mut oldest_unreadable = None;
         let address = address.to_string();
-        let keys: Vec<String> = keys.iter().map(Address::to_string).collect();
+        let message_keys = crate::payment::account_keys(message).unwrap_or_default();
+        let payer = message_keys.first().copied();
+        let keys: Vec<String> = message_keys.iter().map(Address::to_string).collect();
         let hash = hash.to_string();
         let issuing_height = (|| -> Result<Option<u64>> {
             for _ in 0..HISTORY_BLOCKS {
@@ -252,7 +256,11 @@ impl Rpc {
                         .as_str()
                         .and_then(decode_signature)
                         .ok_or_else(bad)?;
-                    Ok(Some((!keys.is_empty() && listed == keys, signature)))
+                    let carries = listed == keys
+                        && payer.is_some_and(|payer| {
+                            crate::payment::verify(&payer, message, &signature).is_ok()
+                        });
+                    Ok(Some((carries, signature)))
                 };
                 let rows = accounts
                     .as_ref()
@@ -745,7 +753,9 @@ impl Chain for Rpc {
     /// of the bank read just before, which is at `min_slot` or past it. That bank is the one
     /// that the history states. The scan ends at the first row older than `start`, or at a
     /// short page. This finds candidate transactions. A failed continuation or a page limit
-    /// leaves the history incomplete and preserves the signatures already read.
+    /// leaves the history incomplete and preserves the signatures already read. A row without
+    /// a slot or a valid signature is passed over: the other rows of its page still count, and
+    /// the history is not complete.
     ///
     /// A page after the first may come from another node, which may order the rows of one slot
     /// otherwise: a cursor in that slot could pass over a row that the first node listed after
@@ -782,6 +792,9 @@ impl Chain for Rpc {
         let mut listed = HashSet::new();
         let mut before: Option<(String, u64)> = None;
         let mut passed = 0;
+        // A row without a slot or a signature names no transaction that a lookup could read:
+        // the read passes over it and the other rows of its page, and it is not complete.
+        let mut skipped = false;
         let scanned = (|| -> Result<bool> {
             loop {
                 let mut config =
@@ -803,8 +816,10 @@ impl Chain for Rpc {
                 let mut newest = before.as_ref().map_or(u64::MAX, |(_, at)| *at);
                 let mut reached = rows.len() < HISTORY_PAGE;
                 for row in rows {
-                    let text = row["signature"].as_str().ok_or_else(bad)?;
-                    let at = row["slot"].as_u64().ok_or_else(bad)?;
+                    let Some(at) = row["slot"].as_u64() else {
+                        skipped = true;
+                        continue;
+                    };
                     if at > newest {
                         return Err(bad());
                     }
@@ -813,7 +828,13 @@ impl Chain for Rpc {
                         reached = true;
                         break;
                     }
-                    let signature = decode_signature(text).ok_or_else(bad)?;
+                    let Some((text, signature)) = row["signature"]
+                        .as_str()
+                        .and_then(|text| Some((text, decode_signature(text)?)))
+                    else {
+                        skipped = true;
+                        continue;
+                    };
                     if listed.insert(signature) {
                         found.push(signature);
                     }
@@ -839,7 +860,7 @@ impl Chain for Rpc {
         })();
         history.complete = match scanned {
             Err(error) if before.is_none() => return Err(error),
-            Ok(true) => true,
+            Ok(true) => !skipped,
             _ => false,
         };
         history.signatures = found;
@@ -849,7 +870,7 @@ impl Chain for Rpc {
     fn authorization_history(
         &self,
         address: &Address,
-        keys: &[Address],
+        message: &[u8],
         hash: Hash,
         last_valid_hint: u64,
         min_slot: u64,
@@ -863,8 +884,13 @@ impl Chain for Rpc {
         if bank.height.saturating_sub(end_hint) >= HISTORY_BLOCKS - BLOCKHASH_LIFE_BLOCKS - 1
             && let Ok(Some(slot)) = self.finalized_slot_at_height(end_hint, &bank)
         {
-            let (archived, _, carriers) =
-                self.authorization_block_scan(address, keys, hash, (slot, end_hint), bank.clone());
+            let (archived, _, carriers) = self.authorization_block_scan(
+                address,
+                message,
+                hash,
+                (slot, end_hint),
+                bank.clone(),
+            );
             if archived.complete {
                 return Ok(archived);
             }
@@ -872,7 +898,7 @@ impl Chain for Rpc {
             exact.extend(carriers);
         }
         let (mut recent, found_hash, carriers) =
-            self.authorization_block_scan(address, keys, hash, tip, bank.clone());
+            self.authorization_block_scan(address, message, hash, tip, bank.clone());
         if recent.complete {
             return Ok(recent);
         }
@@ -881,7 +907,7 @@ impl Chain for Rpc {
         // to locate the actual window. Only its linked transaction blocks can prove absence.
         if !found_hash && let Ok(Some(start)) = self.archived_authorization_start(hash, &bank) {
             let (archived, _, carriers) =
-                self.authorization_block_scan(address, keys, hash, start, bank);
+                self.authorization_block_scan(address, message, hash, start, bank);
             if archived.complete {
                 return Ok(archived);
             }
@@ -1437,11 +1463,23 @@ mod tests {
             .unwrap();
         assert!(!partial.complete);
         assert_eq!(partial.signatures.len(), HISTORY_PAGE * 4);
+        // A row without a slot or a valid signature names no transaction: the read passes
+        // over it, keeps the other rows, and is not complete.
+        for row_without in [
+            json!({"slot":10}),
+            json!({"slot":10,"signature":"short"}),
+            json!({"signature":bs58::encode([1u8; 64]).into_string()}),
+        ] {
+            let page = json!([row(3, json!(2_000)), row_without, row(4, json!(2_000))]);
+            let (ledger, _) = rpc(vec![epoch.clone(), ("getSignaturesForAddress", page)]);
+            let read = ledger
+                .history(&address, HistoryStart::Time(1_000), 0)
+                .unwrap();
+            assert!(!read.complete);
+            assert_eq!(read.signatures, [[3u8; 64], [4u8; 64]]);
+        }
         for bad in [
             json!(null),
-            json!([{"slot":1}]),
-            json!([{"signature":"short"}]),
-            json!([{"signature":bs58::encode([1u8; 64]).into_string()}]),
             // Rows that are not newest first.
             json!([row(1, json!(2_000)), {"signature":bs58::encode([2u8; 64]).into_string(),
                 "slot":11,"err":null,"blockTime":2_000}]),

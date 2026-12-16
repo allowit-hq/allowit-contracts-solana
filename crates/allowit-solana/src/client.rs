@@ -407,6 +407,12 @@ impl Client<'_> {
                 }
             } else if let Some(claimed) = &reply.receipt {
                 PACKETS.verify_receipt(&packets::receipt(claimed)?.0, &packet.0)?;
+                // The journal keeps the carrier that the verified receipt names: a later read
+                // with the agent's own RPC recovers the payment from it while the backend is
+                // unavailable.
+                if seller_settles {
+                    self.keep(record, Some(claimed.signature.clone()), None)?;
+                }
                 receipt = Some(claimed.clone());
             }
         } else if reply.receipt.is_some() {
@@ -592,6 +598,13 @@ impl Client<'_> {
         let carrier = read
             .carrier
             .map(|carrier| bs58::encode(carrier).into_string());
+        self.keep(record, carrier, read.valid_at)?;
+        Ok((receipt, read.lapsed))
+    }
+
+    /// Add to the journal of `record` the carrier and the bank observation that a read showed.
+    /// A carrier replaces the one kept; a bank observation already kept stays.
+    fn keep(&self, record: &Record, carrier: Option<String>, valid_at: Option<u64>) -> Result<()> {
         // The journal as it stands: a read of an earlier round may have added to it.
         let kept = self
             .load(&record_name(&record.request))?
@@ -599,13 +612,13 @@ impl Client<'_> {
             .unwrap_or_else(|| record.clone());
         let next = Record {
             settlement: carrier.or_else(|| kept.settlement.clone()),
-            valid_at: kept.valid_at.or(read.valid_at),
+            valid_at: kept.valid_at.or(valid_at),
             ..kept.clone()
         };
         if next != kept {
             self.save(&next)?;
         }
-        Ok((receipt, read.lapsed))
+        Ok(())
     }
 
     fn read(&self, record: &Record, search: bool) -> Result<Outcome> {

@@ -77,7 +77,9 @@ A receipt of an authorization holds the facilitator's signature of its message a
 the agent's and the server's signatures. A client reads a named carrier by signature. If the backend is unavailable
 or its reply omits the signed payment, a verified carrier from the journal restores the authorization for the same
 proof. While the blockhash is valid, or when no bank says whether it is, a status read searches the wallet's
-finalized address index for a carrier, page by page, and stops at the page that holds it. Once a finalized bank
+finalized address index for a carrier, page by page, and stops at the page that holds it. A row without a slot
+or a valid signature is passed over: the other rows of its page are still read, and the search proves no absence.
+Once a finalized bank
 no longer takes the blockhash, status and receipt reads read the finalized blocks of its validity window first:
 they hold every transaction that could carry the authorization, so the wallet's older activity delays neither the
 carrier nor the lapse, and the address index is searched only when those blocks do not answer. To prove lapse,
@@ -87,8 +89,9 @@ block that issued the hash. For an older authorization, the reported height is a
 window. If the hint misses it, the rail follows finalized headers to find the signed hash and then reads the
 transaction blocks of its window. Missing coverage or an unreadable transaction in that window leaves lapse
 unresolved. A block row that lists no account key, no signature, or more signatures than account keys is missing
-coverage. A transaction of the window whose account keys are exactly those of the authorization's message is read
-first, so newer activity in a busy window does not delay its carrier. A transaction is unreadable when its lookup fails, when the fee payer did not sign its message, and
+coverage. A transaction of the window whose account keys are exactly those of the authorization's message, and whose
+first listed signature is the fee payer's signature of that message, is read first, so newer activity in a busy
+window, even with the same account keys, does not delay its carrier. A transaction is unreadable when its lookup fails, when the fee payer did not sign its message, and
 when a reply that starts as a version 1 transaction is not one that its fee payer signed with the listed
 signature. A receipt can establish settlement when the
 blockhash validity RPC is unavailable. A fresh authorization goes to the seller after a blockhash read, without
@@ -104,7 +107,8 @@ bound.
 The client independently checks that a finalized bank no longer accepts the hash and is later than a bank that
 accepted it. Without a validity observation, it uses a bank whose block time is at least ten minutes after the
 agent signed or, for older journals, after the first status read. It saves the first read's time before contacting
-either endpoint. The client records the carrier, including a failed transaction, and retains a successful validity
+either endpoint. The client records the carrier, including a failed transaction and the carrier that a verified receipt of the
+backend names, and retains a successful validity
 observation for future reads even when history is unavailable.
 
 Both offer forms use a digest of the accepted terms, including the deadline, as the local challenge ID. The

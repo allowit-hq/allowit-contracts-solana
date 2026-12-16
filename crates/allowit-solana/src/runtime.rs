@@ -108,14 +108,14 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     }
     /// Read a blockhash's validity window. The prepared height is an optional search hint for
     /// the ledger's implementation. A complete read covers all finalized blocks where the
-    /// hash could be used and is taken from a bank past that window. `keys` are the account
-    /// keys of the message that a carrier holds: a read that sees the keys of each transaction
-    /// lists those with exactly these keys first, since only they can carry it; the rest stay
-    /// newest first.
+    /// hash could be used and is taken from a bank past that window. `message` is the message
+    /// that a carrier holds: a read that sees the account keys and signatures of each
+    /// transaction lists first those with exactly its keys whose fee payer signed `message`,
+    /// since only they carry it; the rest stay newest first.
     fn authorization_history(
         &self,
         address: &Address,
-        _keys: &[Address],
+        _message: &[u8],
         hash: Hash,
         _last_valid_hint: u64,
         min_slot: u64,
@@ -632,14 +632,13 @@ impl Runtime {
             .map_err(|_| Error::config("Invalid prepared payment"))?;
         let account = doc.config.token_account()?;
         let blockhash = payment::blockhash(&message)?;
-        let keys = payment::account_keys(&message)?;
         let hash = hash.unwrap_or_else(|| {
             HashState::of(self.chain.blockhash_valid(&blockhash, min_slot).ok())
         });
         let window = |from: u64| -> Result<Carried> {
             let mut window = self.chain.authorization_history(
                 &account,
-                &keys,
+                &message,
                 blockhash,
                 doc.last_valid_block_height,
                 from,
