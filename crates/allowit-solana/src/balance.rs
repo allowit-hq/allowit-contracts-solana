@@ -257,28 +257,63 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
     if let Some(state) = standard_state {
         let daily_remaining =
             |limit: i128, used| daily_left(limit, used, state.figures.day, observed_at);
+        // The vault spends its token by a transfer or, where its program runs vault operations,
+        // a deposit into a tokenized vault. Without a list of operations it runs both.
+        let (transfers, deposits) = state
+            .rules
+            .iter()
+            .zip(&state.params)
+            .find_map(|(&rule, param)| {
+                match (STANDARD_PARAMS.get(usize::from(rule)).copied(), param) {
+                    (
+                        Some(OPERATIONS),
+                        vault::Param::Operations(vault::Operations::Names(names)),
+                    ) => {
+                        let named = |op: &str| names.iter().any(|name| name == op);
+                        Some((named("transfer"), named("deposit")))
+                    }
+                    _ => None,
+                }
+            })
+            .unwrap_or((true, true));
+        let deposits = deposits && vault::runs_vault_ops(&account.owner);
+        // A deposit charges its conversion loss to the spending limits, as ABI 3 runs it: a
+        // deposit at the vault's own price charges nothing. Where the vault deposits, the
+        // spending limits cap its transfers only, and its holding can still move by deposits.
+        let spending_caps = !deposits;
+        if !transfers && !deposits {
+            balance = 0;
+        }
+        // The calls left and the largest payment: together they cap what the vault moves.
+        let mut calls_left = None::<u64>;
+        let mut largest = None::<u64>;
         for (&rule, param) in state.rules.iter().zip(&state.params) {
             let remaining = match (STANDARD_PARAMS.get(usize::from(rule)).copied(), param) {
                 (Some(PAYMENT_LIMIT), vault::Param::Amount(limit)) if *limit <= 0 => 0,
-                (Some(LIFETIME_SPENDING_LIMIT), vault::Param::Amount(limit)) => {
+                (Some(PAYMENT_LIMIT), vault::Param::Amount(limit)) => {
+                    let limit = u64::try_from(*limit).unwrap_or(u64::MAX);
+                    largest = Some(largest.map_or(limit, |was| was.min(limit)));
+                    continue;
+                }
+                (Some(LIFETIME_SPENDING_LIMIT), vault::Param::Amount(limit)) if spending_caps => {
                     limit.saturating_sub(state.figures.spent)
                 }
-                (Some(DAILY_SPENDING_LIMIT), vault::Param::Amount(limit)) => {
+                (Some(DAILY_SPENDING_LIMIT), vault::Param::Amount(limit)) if spending_caps => {
                     daily_remaining(*limit, state.figures.day_spent)
                 }
                 (Some(DAILY_VOLUME_LIMIT), vault::Param::Amount(limit)) => {
                     daily_remaining(*limit, state.figures.day_total)
                 }
-                (Some(CALL_LIMIT), vault::Param::Count(limit)) if state.figures.calls >= *limit => {
-                    0
+                (Some(CALL_LIMIT), vault::Param::Count(limit)) => {
+                    let left = limit.saturating_sub(state.figures.calls);
+                    calls_left = Some(calls_left.map_or(left, |was| was.min(left)));
+                    continue;
                 }
                 (Some(EXPIRES_AT), vault::Param::Expiry(end))
                     if i128::from(*end) <= i128::from(observed_at) =>
                 {
                     0
                 }
-                // The vault spends its token by a transfer or a deposit into a tokenized vault:
-                // an allowlist of neither refuses every operation that moves the holdings out.
                 // Every operation names a destination: an empty list refuses them all.
                 (Some(DESTINATIONS), vault::Param::Addresses(keys)) if keys.is_empty() => 0,
                 // Every operation of the vault moves its own mint: a list without it refuses
@@ -288,25 +323,24 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
                 {
                     0
                 }
-                // An earlier vault program makes transfers only: there a deposit moves nothing.
-                (Some(OPERATIONS), vault::Param::Operations(vault::Operations::Names(names)))
-                    if !names.iter().any(|name| {
-                        name == "transfer"
-                            || (name == "deposit" && vault::runs_vault_ops(&account.owner))
-                    }) =>
-                {
-                    0
-                }
                 _ => continue,
             };
             balance = balance.min(u64::try_from(remaining.max(0)).unwrap_or(u64::MAX));
+        }
+        if let Some(calls) = calls_left {
+            // Each call moves at most the payment limit, and nothing once the calls are used.
+            let most = largest.map_or(if calls == 0 { 0 } else { u64::MAX }, |limit| {
+                calls.saturating_mul(limit)
+            });
+            balance = balance.min(most);
         }
     }
     if let Some((rules, figures)) = custom_rules {
         balance = match rules {
             Some((steps, values)) => {
                 let remaining = custom_remaining(&steps, &values, &figures, observed_at, &mint);
-                custom_payable(&steps, &values, balance.min(remaining))
+                let calls = custom_calls_left(&steps, &values, &figures);
+                custom_payable(&steps, &values, balance.min(remaining), calls)
             }
             None => 0,
         };
@@ -422,21 +456,21 @@ fn custom_remaining(
     left
 }
 
-/// The most of `cap` that payments under the assertions of the shared rules plan `steps` move,
-/// on the owner's `values`. The check program runs a transfer of `a` units with the request's
-/// `amount`, `amount_in` and `spent_units` of `a` and `min_out` of 0, and an assertion compares
-/// only integers, params and these fields: whether it passes changes only at the integers that
-/// it compares with. So the amounts from 1 to `cap` that every assertion passes are ranges, and
-/// payments of amounts of a range from `low` to `high` move `high` for each `low` that `cap`
-/// holds, and at most `cap`. The figure is the most that payments of one range move: nothing
-/// when no amount up to `cap` passes, as when an assertion asks more than the vault holds, or
-/// when an assertion reads a value that its type cannot hold. The program runs the rules on the
-/// same transfer: a positive payment limit refuses every amount above it, so no payment moves
-/// more than the lowest one.
+/// The most of `cap` that at most `calls` payments under the assertions of the shared rules plan
+/// `steps` move, on the owner's `values`. The check program runs a transfer of `a` units with the
+/// request's `amount`, `amount_in` and `spent_units` of `a` and `min_out` of 0, and an assertion
+/// compares only integers, params and these fields: whether it passes changes only at the
+/// integers that it compares with. So the amounts from 1 to `cap` that every assertion passes
+/// are ranges, and payments may take their amounts from any of them ([`most_moved`]). The figure
+/// is nothing when no amount up to `cap` passes, as when an assertion asks more than the vault
+/// holds, or when an assertion reads a value that its type cannot hold. The program runs the
+/// rules on the same transfer: a positive payment limit refuses every amount above it, so no
+/// payment moves more than the lowest one.
 fn custom_payable(
     steps: &[custom_plan::Step],
     values: &std::collections::BTreeMap<String, PolicyValue>,
     cap: u64,
+    calls: u64,
 ) -> u64 {
     use custom_plan::{Cond, Step, Type};
 
@@ -524,8 +558,8 @@ fn custom_payable(
             _ => None,
         })
         .collect();
-    if asserts.is_empty() || cap == 0 {
-        return cap;
+    if cap == 0 || calls == 0 {
+        return 0;
     }
     // The largest amount of one payment: the lowest positive payment limit, within `cap`.
     // [`custom_remaining`] leaves nothing where a payment limit is not positive.
@@ -579,14 +613,97 @@ fn custom_payable(
             _ => ranges.push((low, high)),
         }
     }
-    ranges
-        .into_iter()
-        .map(|(low, high)| {
-            let moved = u128::from(cap / low) * u128::from(high);
-            u64::try_from(moved.min(u128::from(cap))).unwrap_or(cap)
+    most_moved(&ranges, cap, calls)
+}
+
+/// The most of `cap` that at most `calls` payments move, each of an amount of one of `ranges`,
+/// each a range of amounts from its first to its last, the payments together at most `cap`.
+/// Payments of `n_k` amounts of each range `(l_k, h_k)` move any whole sum from `Σ n_k l_k` to
+/// `Σ n_k h_k`: so the figure is `cap` where counts that `cap` holds (`Σ n_k l_k <= cap`) reach it,
+/// and otherwise the largest `Σ n_k h_k` of such counts. The search takes the ranges that move
+/// the most for their least amount first and stops at `cap`; a search that exceeds its budget of
+/// steps gives the most that it found, which payments do move.
+fn most_moved(ranges: &[(u64, u64)], cap: u64, calls: u64) -> u64 {
+    // Each range's least and largest amount, the ranges that move the most per unit first.
+    let mut items: Vec<(u128, u128)> = ranges
+        .iter()
+        .filter(|(low, _)| *low >= 1 && *low <= cap)
+        .map(|&(low, high)| (u128::from(low), u128::from(high)))
+        .collect();
+    items.sort_by(|a, b| (b.1 * a.0).cmp(&(a.1 * b.0)).then(b.1.cmp(&a.1)));
+    let cap = u128::from(cap);
+    struct Search<'i> {
+        items: &'i [(u128, u128)],
+        cap: u128,
+        best: u128,
+        steps: u32,
+    }
+    impl Search<'_> {
+        fn run(&mut self, at: usize, room: u128, calls: u128, moved: u128) {
+            self.best = self.best.max(moved.min(self.cap));
+            if self.best >= self.cap || calls == 0 || at == self.items.len() {
+                return;
+            }
+            self.steps += 1;
+            if self.steps > 200_000 {
+                return;
+            }
+            // What the ranges from `at` on can still add: the most per unit of the first of
+            // them over the room left, and the largest amount for each call left.
+            let rest = &self.items[at..];
+            let per_unit = room * rest[0].1 / rest[0].0;
+            let per_call = calls * rest.iter().map(|item| item.1).max().unwrap_or(0);
+            if moved + per_unit.min(per_call) <= self.best {
+                return;
+            }
+            let (low, high) = self.items[at];
+            let most = (room / low).min(calls);
+            // The last range adds the most with as many payments as fit.
+            let least = if at + 1 == self.items.len() { most } else { 0 };
+            for count in (least..=most).rev() {
+                self.run(
+                    at + 1,
+                    room - count * low,
+                    calls - count,
+                    moved + count * high,
+                );
+                if self.best >= self.cap || self.steps > 200_000 {
+                    return;
+                }
+            }
+        }
+    }
+    let mut search = Search {
+        items: &items,
+        cap,
+        best: 0,
+        steps: 0,
+    };
+    search.run(0, cap, u128::from(calls), 0);
+    u64::try_from(search.best).unwrap_or(u64::MAX)
+}
+
+/// The calls that the rules of the shared rules plan `steps` leave on the owner's `values` and
+/// the vault's `figures`: the least of each call limit less the calls made, or no bound.
+fn custom_calls_left(
+    steps: &[custom_plan::Step],
+    values: &std::collections::BTreeMap<String, PolicyValue>,
+    figures: &vault::Figures,
+) -> u64 {
+    steps
+        .iter()
+        .filter_map(|step| match step {
+            custom_plan::Step::Rule { rule, key } if *rule == CALL_LIMIT => match values.get(key) {
+                Some(PolicyValue(AllowitValue::Int(limit))) => Some(
+                    u64::try_from(limit.saturating_sub(i128::from(figures.calls)).max(0))
+                        .unwrap_or(u64::MAX),
+                ),
+                _ => Some(0),
+            },
+            _ => None,
         })
-        .max()
-        .unwrap_or(0)
+        .min()
+        .unwrap_or(u64::MAX)
 }
 
 fn token_data<'a>(
@@ -1507,6 +1624,218 @@ mod tests {
             let observed = vault_holding_on(program, &[(OPERATIONS, deposit.clone())]);
             assert_eq!(observed["balance"], available, "{program}");
             assert_eq!(observed["total"], "5000000");
+        }
+    }
+
+    /// The check state of the shared rules wallet of these tests, created in slot 1, that holds
+    /// the plan `steps` and the owner's `values`.
+    fn rules_check_state(
+        steps: &[crate::custom_plan::Step],
+        values: &[(&str, AllowitValue)],
+    ) -> Option<(Address, Vec<u8>)> {
+        let holder = Vault {
+            program: vault::DEVNET_PROGRAM,
+            owner: key(1).identity().parse().unwrap(),
+            instance: [4; 32],
+            mint: USDC_DEVNET.parse().unwrap(),
+            rules: None,
+        }
+        .state();
+        let values = vault::check_values(
+            &values
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), PolicyValue(value.clone())))
+                .collect(),
+        )
+        .unwrap();
+        let blob = crate::custom_plan::values_blob(steps, &values).unwrap();
+        let mut data = vec![vault::CHECK_STATE_LAYOUT];
+        data.extend_from_slice(holder.as_ref());
+        data.extend_from_slice(&1_u64.to_le_bytes());
+        data.extend_from_slice(&u16::try_from(blob.len()).unwrap().to_le_bytes());
+        data.extend_from_slice(&blob);
+        data.extend_from_slice(&0_u16.to_le_bytes());
+        Some((vault::rules_program(networks::DEVNET).unwrap(), data))
+    }
+
+    /// A shared rules wallet of these tests that holds 5 USDC, with the check state `check`.
+    fn rules_vault_holding(figures: vault::Figures, check: Option<(Address, Vec<u8>)>) -> Value {
+        vault_holding_checked_by(
+            vault::DEVNET_PROGRAM,
+            vault::CUSTOM,
+            false,
+            1,
+            &[],
+            figures,
+            vault::rules_program(networks::DEVNET).unwrap(),
+            check,
+        )
+    }
+
+    /// Each call moves at most the payment limit: one call left under a limit of 3 USDC moves
+    /// 3 of the 5 USDC held, in a Standard vault and in a shared rules wallet alike.
+    #[test]
+    fn balance_caps_available_units_by_remaining_calls() {
+        use crate::custom_plan::Step;
+        for (calls, limit, available) in [
+            (1, 2, "3000000"),
+            (0, 2, "5000000"),
+            (2, 2, "0"),
+            (0, 1, "3000000"),
+        ] {
+            let figures = vault::Figures {
+                calls,
+                ..Default::default()
+            };
+            let standard = vault_holding_at_the_state_slot(
+                false,
+                1,
+                &[(PAYMENT_LIMIT, 3_000_000), (CALL_LIMIT, limit)],
+                figures.clone(),
+            );
+            assert_eq!(standard["balance"], available, "calls {calls} of {limit}");
+            assert_eq!(standard["total"], "5000000");
+            let steps = [
+                Step::Rule {
+                    rule: PAYMENT_LIMIT,
+                    key: PAYMENT_LIMIT.into(),
+                },
+                Step::Rule {
+                    rule: CALL_LIMIT,
+                    key: CALL_LIMIT.into(),
+                },
+            ];
+            let check = rules_check_state(
+                &steps,
+                &[
+                    (PAYMENT_LIMIT, AllowitValue::Int(3_000_000)),
+                    (CALL_LIMIT, AllowitValue::Int(limit)),
+                ],
+            );
+            let custom = rules_vault_holding(figures, check);
+            assert_eq!(custom["balance"], available, "calls {calls} of {limit}");
+            assert_eq!(custom["total"], "5000000");
+        }
+    }
+
+    /// Payments may take their amounts from different ranges that the assertions pass: one of
+    /// exactly 2 USDC and one of exactly 3 USDC move the whole 5 USDC held.
+    #[test]
+    fn custom_balance_combines_disjoint_allowed_amounts() {
+        use crate::custom_plan::{Cond, Step};
+        let exactly = |units: i128| {
+            Box::new(Cond::Compare(
+                "==",
+                Box::new(Cond::Field("amount")),
+                Box::new(Cond::Int(units)),
+            ))
+        };
+        let either = |a: i128, b: i128| [Step::Assert(Cond::Or(exactly(a), exactly(b)))];
+        for (a, b, calls, available) in [
+            (2_000_000, 3_000_000, None, "5000000"),
+            // One call left moves the larger amount only.
+            (2_000_000, 3_000_000, Some(1), "3000000"),
+            // 3 + 1 + 1, or 2 + 2 + 1, reach the holding.
+            (1_000_000, 3_000_000, None, "5000000"),
+            // Payments of 4 or 6 USDC: one of 4.
+            (4_000_000, 6_000_000, None, "4000000"),
+            // Payments of 2 or 4 USDC: 4 of the 5, as 2 + 2 or 4.
+            (2_000_000, 4_000_000, None, "4000000"),
+        ] {
+            let mut steps = either(a, b).to_vec();
+            let mut values = Vec::new();
+            if let Some(limit) = calls {
+                steps.push(Step::Rule {
+                    rule: CALL_LIMIT,
+                    key: CALL_LIMIT.into(),
+                });
+                values.push((CALL_LIMIT, AllowitValue::Int(limit + 1)));
+            }
+            let figures = vault::Figures {
+                calls: 1,
+                ..Default::default()
+            };
+            let observed = rules_vault_holding(figures, rules_check_state(&steps, &values));
+            assert_eq!(observed["balance"], available, "{a} or {b}, {calls:?}");
+            assert_eq!(observed["total"], "5000000");
+        }
+    }
+
+    /// The search over amounts of several ranges stays exact where many payments make the sum.
+    #[test]
+    fn most_moved_reaches_the_largest_sum_of_the_ranges() {
+        assert_eq!(most_moved(&[(2, 2), (3, 3)], 5, u64::MAX), 5);
+        assert_eq!(most_moved(&[(2, 2), (3, 3)], 1, u64::MAX), 0);
+        assert_eq!(most_moved(&[(4, 4), (6, 6)], 13, u64::MAX), 12);
+        assert_eq!(most_moved(&[(4, 4), (6, 6)], 13, 1), 6);
+        assert_eq!(
+            most_moved(
+                &[(2_000_000, 2_000_000), (3_000_000, 3_000_000)],
+                7_000_001,
+                3
+            ),
+            7_000_000
+        );
+        assert_eq!(most_moved(&[(1, 3)], 5_000_000, 1), 3);
+        assert_eq!(most_moved(&[(2, 3)], 5_000_000, u64::MAX), 5_000_000);
+        assert_eq!(most_moved(&[(3, 3)], 5, u64::MAX), 3);
+        // Two prime amounts whose sums miss the holding by one: the search finds the largest.
+        assert_eq!(
+            most_moved(
+                &[(1_000_003, 1_000_003), (1_000_033, 1_000_033)],
+                4_000_101,
+                u64::MAX
+            ),
+            4_000_072
+        );
+    }
+
+    /// A deposit charges only its conversion loss to the spending limits: a vault whose program
+    /// deposits still moves its holding at an exhausted lifetime or daily spending limit, while
+    /// one that only transfers moves nothing.
+    #[test]
+    fn standard_balance_includes_a_lossless_deposit_at_the_spending_limit() {
+        let names = |names: &[&str]| {
+            AllowitValue::List(
+                names
+                    .iter()
+                    .map(|name| AllowitValue::Str((*name).into()))
+                    .collect::<Vec<_>>()
+                    .into(),
+            )
+        };
+        let today = OBSERVED_AT / allowit_core::DAY;
+        let figures = vault::Figures {
+            spent: 2_000_000,
+            day: today,
+            day_spent: 2_000_000,
+            ..Default::default()
+        };
+        for limit in [LIFETIME_SPENDING_LIMIT, DAILY_SPENDING_LIMIT] {
+            for (program, operations, available) in [
+                (vault::DEVNET_PROGRAM, Some(names(&["deposit"])), "5000000"),
+                (vault::DEVNET_PROGRAM, None, "5000000"),
+                (vault::DEVNET_PROGRAM, Some(names(&["transfer"])), "0"),
+                // The earlier program makes transfers only.
+                (vault::DEVNET_EARLIER_PROGRAM, None, "0"),
+            ] {
+                let mut policy = vec![(limit, AllowitValue::Int(2_000_000))];
+                policy.extend(operations.clone().map(|ops| (OPERATIONS, ops)));
+                let observed = vault_holding_in(
+                    program,
+                    vault::STANDARD,
+                    false,
+                    1,
+                    &policy,
+                    figures.clone(),
+                    None,
+                );
+                assert_eq!(
+                    observed["balance"], available,
+                    "{limit} {program} {operations:?}"
+                );
+                assert_eq!(observed["total"], "5000000");
+            }
         }
     }
 }
