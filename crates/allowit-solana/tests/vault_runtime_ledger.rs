@@ -6202,8 +6202,9 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
 }
 ";
 
-/// The first values of a wallet with a check program of its own hold no integer that a read of
-/// an inferred type may not take: the creation is refused before its first transaction.
+/// The first values of a wallet with a check program of its own hold no value for a read of an
+/// inferred type, whatever its range: the creation is refused before its first transaction, and
+/// the same read with its type named takes the values that fit it.
 #[test]
 fn dedicated_custom_first_write_refuses_out_of_range_inferred_u32() {
     use allowit_core::policy::PolicyValue;
@@ -6213,19 +6214,24 @@ fn dedicated_custom_first_write_refuses_out_of_range_inferred_u32() {
     assert!(!allowit_solana::custom_plan::has_plan(INFERRED_U32_SOURCE));
     let mut f = custom_fixture(3 * TOKEN);
     assert!(f.vault.rules.is_none());
-    for units in [-1, i128::from(u32::MAX) + 1] {
+    for units in [-1, 0, 3, i128::from(u32::MAX), i128::from(u32::MAX) + 1] {
         f.config
             .params
             .insert("retries".into(), PolicyValue(AllowitValue::Int(units)));
         let error = f.runtime.check_program_deployment(&f.config).unwrap_err();
-        assert!(error.message.contains(INFERRED_READ), "{}", error.message);
+        assert!(
+            error.message.contains(INFERRED_READ) && error.message.contains("first values"),
+            "{}",
+            error.message
+        );
     }
+    f.config.policy_source = DEDICATED_U32_SOURCE.into();
     for units in [0, 3, i128::from(u32::MAX)] {
         f.config
             .params
             .insert("retries".into(), PolicyValue(AllowitValue::Int(units)));
         if let Err(error) = f.runtime.check_program_deployment(&f.config) {
-            assert!(!error.message.contains(INFERRED_READ), "{}", error.message);
+            assert!(!error.message.contains("retries"), "{}", error.message);
         }
     }
 }
@@ -6257,14 +6263,13 @@ fn dedicated_custom_first_write_refuses_missing_inferred_param() {
     f.config
         .params
         .insert("retries".into(), PolicyValue(AllowitValue::Int(3)));
-    if let Err(error) = f.runtime.check_program_deployment(&f.config) {
-        assert!(!error.message.contains("retries"), "{}", error.message);
-    }
+    let error = f.runtime.check_program_deployment(&f.config).unwrap_err();
+    assert!(error.message.contains(INFERRED_READ), "{}", error.message);
 }
 
-/// The first values hold a whole number for a read whose type Rust infers: the compiled read of
+/// The first values hold no value for a read whose type Rust infers: the compiled read of
 /// `retries` is a `u32`, which a flag cannot fill, so the creation is refused before its first
-/// transaction.
+/// transaction, and a number too, which the check cannot tell a `u32` read from another.
 #[test]
 fn dedicated_custom_first_write_refuses_bool_for_inferred_u32() {
     use allowit_core::policy::PolicyValue;
@@ -6289,9 +6294,129 @@ fn dedicated_custom_first_write_refuses_bool_for_inferred_u32() {
     f.config
         .params
         .insert("retries".into(), PolicyValue(AllowitValue::Int(3)));
-    if let Err(error) = f.runtime.check_program_deployment(&f.config) {
-        assert!(!error.message.contains("retries"), "{}", error.message);
+    let error = f.runtime.check_program_deployment(&f.config).unwrap_err();
+    assert!(
+        error.message.contains(INFERRED_READ) && error.message.contains("first values"),
+        "{}",
+        error.message
+    );
+}
+
+/// Rust infers the type of `label` from the later `String` binding: a number in any integer
+/// range is no value that the compiled read decodes, so the first values are refused.
+#[test]
+fn dedicated_custom_first_write_refuses_integer_for_inferred_string() {
+    use allowit_core::policy::PolicyValue;
+
+    const LABEL_SOURCE: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let label = allowit::param(ctx, \"label\");
+    let checked: String = label;
+    let _ = checked;
+    Ok(())
+}
+";
+    CHECK.set("authored_policy.so");
+    SOURCE.set(LABEL_SOURCE);
+    assert!(!allowit_solana::custom_plan::has_plan(LABEL_SOURCE));
+    assert_eq!(
+        allowit_solana::custom_plan::unnamed_reads(LABEL_SOURCE).unwrap(),
+        ["label".to_owned()]
+    );
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    f.config.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(5_000_000)),
+    );
+    f.config
+        .params
+        .insert("label".into(), PolicyValue(AllowitValue::Int(3)));
+    let error = f.runtime.check_program_deployment(&f.config).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("\"label\" is read with a type that the policy does not name")
+            && error.message.contains("first values"),
+        "{}",
+        error.message
+    );
+}
+
+/// A canonical rule of a plan decodes its value first: `call_limit` takes a whole number of a
+/// `u64`, so values that hold `allowed_calls` at -1 would stop every payment at the rule. The
+/// first values and an update are refused before anything is signed. A source that no plan
+/// expresses gives the same rule on its key, which a wallet of its own program holds alike.
+#[test]
+fn shared_custom_update_rejects_negative_aliased_call_limit() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::runtime::ParamsUpdate;
+    use allowit_solana::vault_client::check_custom_update;
+
+    const CALLS_SOURCE: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::call_limit(ctx, &ctx.params[\"allowed_calls\"].ok())?;
+    Ok(())
+}
+";
+    const CALL_RULE: &str = "\"allowed_calls\" must be a value that its rule call_limit takes";
+    CHECK.set("allowit_rules.so");
+    VALUES.set(false);
+    SOURCE.set(CALLS_SOURCE);
+    assert!(allowit_solana::custom_plan::has_plan(CALLS_SOURCE));
+    let mut f = custom_fixture(3 * TOKEN);
+    let calls = |units: i128| {
+        BTreeMap::from([(
+            "allowed_calls".to_owned(),
+            PolicyValue(AllowitValue::Int(units)),
+        )])
+    };
+    f.config.params = calls(-1);
+    let error = f.runtime.check_program_deployment(&f.config).unwrap_err();
+    assert!(error.message.contains(CALL_RULE), "{}", error.message);
+    f.config.params = calls(3);
+    hold_values(&f.chain, &f.vault, &f.config);
+    let update = |units| ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: Some(u64::from(f.state().version)),
+        changes: calls(units),
+    };
+    let prepare = |update: &ParamsUpdate| {
+        f.runtime
+            .prepare_params_update(&f.installed(), update, 5_000, NOW)
+    };
+    let valid = update(4);
+    let packet = prepare(&valid).unwrap();
+    let message = STANDARD
+        .decode(packet.info().unwrap().signing_payload)
+        .unwrap();
+    let mut reviewed = f.config.clone();
+    reviewed.params = valid.apply(&f.config.params).unwrap();
+    check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap();
+    for units in [-1, i128::from(u64::MAX) + 1] {
+        let invalid = update(units);
+        reviewed.params = invalid.apply(&f.config.params).unwrap();
+        let err = check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap_err();
+        assert!(err.message.contains(CALL_RULE), "{}", err.message);
+        assert_eq!(prepare(&invalid).unwrap_err().message, err.message);
     }
+    let rules = allowit_solana::custom_plan::rule_reads(CALLS_SOURCE).unwrap();
+    assert_eq!(rules, [("call_limit", "allowed_calls".to_owned())]);
+    // The same rule in a source that no plan expresses.
+    let dedicated = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::call_limit(ctx, &ctx.params[\"allowed_calls\"].ok())?;
+    let retries: u32 = ctx.params[\"retries\"].ok();
+    assert!(retries + 1 > 1);
+    Ok(())
+}
+";
+    assert!(!allowit_solana::custom_plan::has_plan(dedicated));
+    assert_eq!(
+        allowit_solana::custom_plan::rule_reads(dedicated).unwrap(),
+        [("call_limit", "allowed_calls".to_owned())]
+    );
 }
 
 /// A read whose type the source names as an `i128` takes any integer: an update of its value

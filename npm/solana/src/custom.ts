@@ -459,20 +459,22 @@ export function planKeys(plan: Uint8Array): string[] | null {
   return planReads(plan)?.map(read => read.key) ?? null;
 }
 
-function planReads(plan: Uint8Array): {key: string; integer?: number}[] | null {
+/** A param that a plan reads: with the integer type of a typed read (0 an i128, 1 a u64, 2 a u32), or the canonical rule that takes it. */
+type PlanRead = {key: string; integer?: number; rule?: number};
+function planReads(plan: Uint8Array): PlanRead[] | null {
   let at = 2;
-  const reads: {key: string; integer?: number}[] = [];
+  const reads: PlanRead[] = [];
   const byte = (): number => {
     if (at >= plan.length) throw new Error('short');
     return plan[at++];
   };
   // A key is 1 to 32 ASCII letters, digits or underscores, as the rules program reads it.
-  const key = (integer?: number) => {
+  const key = (integer?: number, rule?: number) => {
     const length = byte();
     if (length < 1 || length > 32 || at + length > plan.length) throw new Error('key');
     const text = String.fromCharCode(...plan.subarray(at, at + length));
     if (!/^[A-Za-z0-9_]+$/.test(text)) throw new Error('key');
-    reads.push({key: text, integer});
+    reads.push({key: text, integer, rule});
     at += length;
   };
   const typedKey = () => {
@@ -496,7 +498,12 @@ function planReads(plan: Uint8Array): {key: string; integer?: number}[] | null {
     if (plan.length < 2 || plan[0] !== 1 || plan[1] > 32) return null;
     for (let step = 0; step < plan[1]; step++) {
       switch (byte()) {
-        case 0: if (byte() > 8) return null; key(); break;
+        case 0: {
+          const rule = byte();
+          if (rule > 8) return null;
+          key(undefined, rule);
+          break;
+        }
         case 1: typedKey(); break;
         case 2: cond(0); break;
         default: return null;
@@ -505,6 +512,43 @@ function planReads(plan: Uint8Array): {key: string; integer?: number}[] | null {
     return at === plan.length ? reads : null;
   } catch {
     return null;
+  }
+}
+/** Whether a whole number of the decimal text `value` lies from `low` below `high`. */
+function intWithin(value: unknown, low: bigint, high: bigint): boolean {
+  if (typeof value !== 'string' || !/^-?(0|[1-9][0-9]*)$/.test(value)) return false;
+  const units = BigInt(value);
+  return units >= low && units < high;
+}
+/** Whether an entry of an `operations` value names an operation, as Core's `op_name_ok` reads it. */
+function opNameOk(name: string): boolean {
+  const symbol = (text: string) => /^[A-Za-z0-9_]{1,32}$/.test(text);
+  if (name.startsWith('custom.')) return symbol(name.slice(7));
+  if (name.startsWith('custom:')) {
+    const call = name.slice(7), dot = call.lastIndexOf('.');
+    return dot >= 0 && /^[A-Za-z0-9]+$/.test(call.slice(0, dot)) && symbol(call.slice(dot + 1));
+  }
+  return ['transfer', 'swap', 'deposit', 'redeem', 'custom'].includes(name);
+}
+/**
+ * Whether the canonical rule of index `rule` (the order of `custom_plan::RULES` of the crate) decodes `value`, as Core's
+ * rule does before it checks the request: a limit a whole number from 0, a call limit or an expiry one of a u64, the
+ * destinations or tokens a list of addresses only, and the operations `*` or a list of operation names. A value that the
+ * rule cannot decode stops every payment at the rule.
+ */
+function ruleTakes(rule: number, value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const held = value as {Int?: unknown; Str?: unknown; List?: unknown};
+  const list = Array.isArray(held.List) ? Array.from(held.List as unknown[]) : null;
+  const item = (entry: unknown, tag: string) => !!entry && typeof entry === 'object' && Object.hasOwn(entry, tag);
+  switch (rule) {
+    case 0: case 1: case 2: case 3: return intWithin(held.Int, 0n, 1n << 127n);
+    case 4: case 7: return intWithin(held.Int, 0n, 1n << 64n);
+    case 5: case 6: return !!list && list.every(entry => item(entry, 'Addr'));
+    case 8: return held.Str === '*' || !!list && list.every(entry => item(entry, 'Str')
+      && typeof (entry as {Str: unknown}).Str === 'string' && utf8((entry as {Str: string}).Str).length <= MAX_TEXT
+      && opNameOk((entry as {Str: string}).Str));
+    default: return false;
   }
 }
 /** A read of a wallet's own check program: the type that the source names, or `unnamed` for an integer of another. */
@@ -532,20 +576,23 @@ function statedReads(expected?: CustomExpected | null): Read[] | null | undefine
  * Whether every read of `reads` takes its value of `params`: a named integer type its whole number, `unnamed` a value of
  * any type and a whole number only from 0 to 4294967295, and a read of another type a value of that type, `addresses` a
  * list of addresses only. Every read needs its value: the program stops a payment at a read of a param that it lacks.
- * The `first` values of a wallet hold a whole number for an `unnamed` read: nothing here tells its type, and a value of
- * another kind is one that an integer read cannot decode. An update keeps the kind of the installed value instead.
+ * The `first` values of a wallet hold no `unnamed` read: Rust infers its type from a later use, a `String` or a `u32`
+ * alike, which nothing here tells. An update keeps the kind of the installed value instead.
  */
 function readsHold(reads: Read[], params: unknown, first = false): boolean {
   if (!params || typeof params !== 'object') return false;
   const values = params as Record<string, {Int?: unknown} | undefined>;
   return reads.every(({key, type}) => {
     if (!Object.hasOwn(values, key)) return false;
+    // Rust infers the type of an `unnamed` read from a later use, which nothing here tells: no first value is one that the
+    // compiled read is known to decode.
+    if (type === 'unnamed' && first) return false;
     if (Object.hasOwn(SHAPES, type)) {
       const value = Object.hasOwn(values, key) ? values[key] : undefined;
       return !!value && typeof value === 'object' && SHAPES[type](value as Record<string, unknown>);
     }
     const value = Object.hasOwn(values, key) ? values[key]?.Int : undefined;
-    if (typeof value !== 'string' || !/^-?(0|[1-9][0-9]*)$/.test(value)) return type === 'unnamed' && !first;
+    if (typeof value !== 'string' || !/^-?(0|[1-9][0-9]*)$/.test(value)) return type === 'unnamed';
     const units = BigInt(value);
     return type === 'i128' ? units >= -(1n << 127n) && units < 1n << 127n
       : units >= 0n && units < 1n << (type === 'u64' ? 64n : 32n);
@@ -578,8 +625,10 @@ function reviewedValues(expected?: CustomExpected | null, first = false): Uint8A
     // The keys of the values are those that `storedValues` writes: the object's own enumerable ones.
     const params = expected.params as Record<string, {Int?: string}>;
     const keys = Object.keys(params);
-    if (!plan || !planReads(plan)!.every(({key, integer}) => {
+    if (!plan || !planReads(plan)!.every(({key, integer, rule}) => {
       if (!keys.includes(key)) return false;
+      // A canonical rule decodes its value first: one that it cannot decode stops every payment at the rule.
+      if (rule !== undefined) return ruleTakes(rule, params[key]);
       if (integer === undefined) return true;
       const value = params[key]?.Int;
       if (typeof value !== 'string') return false;

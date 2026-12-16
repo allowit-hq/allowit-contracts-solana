@@ -212,10 +212,13 @@ impl WalletConfig {
     /// are of the type that the read takes, a `Vec<Address>` a list of addresses only, and
     /// [`crate::custom_plan::unnamed_reads`], whose integer values fit every integer type that a
     /// read takes). A value that its read's type cannot hold would stop every payment that runs
-    /// the read. The `first` values of a wallet hold a whole number from 0 to 4294967295 for a
-    /// read whose type the source does not name: nothing here tells that type, and a value of
-    /// another kind is one that an integer read cannot decode. An update keeps the kind of the
-    /// installed value instead ([`Self::validate_inferred_update`]).
+    /// the read. Each canonical rule takes a value that Core's rule decodes
+    /// ([`crate::custom_plan::rule_reads`], [`crate::custom_plan::rule_takes`]): a call limit
+    /// below zero, say, stops every payment at the rule. The `first` values of a wallet are
+    /// refused for a read whose type the source does not name: Rust infers that type from a
+    /// later use, a `String` or a `u32` alike, which nothing here tells, so no value is one that
+    /// the compiled read is known to decode. An update keeps the kind of the installed value
+    /// instead ([`Self::validate_inferred_update`]).
     pub(crate) fn validate_custom_param_reads(&self, first: bool) -> Result<()> {
         use crate::custom_plan::{Step, Type};
         use allowit_core::AllowitValue;
@@ -223,17 +226,35 @@ impl WalletConfig {
         if self.kind() != WalletKind::Custom {
             return Ok(());
         }
-        let reads: Vec<(Type, String)> = if self.vault()?.and_then(|vault| vault.rules).is_some() {
-            self.rules_plan()?
-                .into_iter()
-                .filter_map(|step| match step {
-                    Step::Read { ty, key } => Some((ty, key)),
-                    _ => None,
-                })
-                .collect()
+        let shared = self.vault()?.and_then(|vault| vault.rules).is_some();
+        let mut reads: Vec<(Type, String)> = Vec::new();
+        let mut rules: Vec<(&'static str, String)> = Vec::new();
+        if shared {
+            for step in self.rules_plan()? {
+                match step {
+                    Step::Read { ty, key } => reads.push((ty, key)),
+                    Step::Rule { rule, key } => rules.push((rule, key)),
+                    Step::Assert(_) => {}
+                }
+            }
         } else {
-            crate::custom_plan::typed_reads(&self.policy_source)?
-        };
+            reads = crate::custom_plan::typed_reads(&self.policy_source)?;
+            rules = crate::custom_plan::rule_reads(&self.policy_source)?;
+        }
+        // Core's rule decodes its value first: one of another type or range refuses every
+        // payment that runs the rule. A plan's step on a param that the values lack is refused
+        // with the others that they lack ([`Self::check_values`]).
+        for (rule, key) in rules {
+            match self.params.get(&key) {
+                None if shared => {}
+                Some(PolicyValue(value)) if crate::custom_plan::rule_takes(rule, value) => {}
+                _ => {
+                    return Err(Error::usage(format!(
+                        "The policy param {key:?} must be a value that its rule {rule} takes: a limit a whole number from 0, a call limit or an expiry one from 0 to 18446744073709551615, destinations or tokens a list of addresses, and operations \"*\" or a list of operation names"
+                    )));
+                }
+            }
+        }
         for (ty, key) in reads {
             let fits = match self.params.get(&key) {
                 Some(PolicyValue(AllowitValue::Int(value))) => int_fits(ty, *value),
@@ -259,10 +280,12 @@ impl WalletConfig {
                     )));
                 }
             }
-            // A read whose type the source does not name may be compiled as any integer type
-            // that it reads: its integer value fits each of them. The read needs its value as
-            // any other read does: the program stops a payment at a read of a param that the
-            // values lack.
+            // A read whose type the source does not name may be compiled as any type that a
+            // later use gives it. On an update its integer value fits each integer type, and
+            // [`Self::validate_inferred_update`] keeps the installed kind. The first values
+            // have no installed kind to keep: the read must name its type. The read needs its
+            // value as any other read does: the program stops a payment at a read of a param
+            // that the values lack.
             for key in crate::custom_plan::unnamed_reads(&self.policy_source)? {
                 match self.params.get(&key) {
                     None => {
@@ -270,15 +293,14 @@ impl WalletConfig {
                             "The policy reads the param {key:?}: the values must hold it"
                         )));
                     }
+                    Some(_) if first => {
+                        return Err(Error::usage(format!(
+                            "The policy param {key:?} is read with a type that the policy does not name, which Rust infers from a later use that the check cannot tell: name the read's type, as `let NAME: T = allowit::param(ctx, KEY);`, before the wallet's first values"
+                        )));
+                    }
                     Some(PolicyValue(AllowitValue::Int(value))) if !int_fits(Type::U32, *value) => {
                         return Err(Error::usage(format!(
                             "The policy param {key:?} is read with a type that the policy does not name, which may be a u32: it must be a whole number from 0 to 4294967295, or the read must name its type"
-                        )));
-                    }
-                    Some(PolicyValue(AllowitValue::Int(_))) => {}
-                    Some(_) if first => {
-                        return Err(Error::usage(format!(
-                            "The policy param {key:?} is read with a type that the policy does not name, which may be a u32: the first values hold a whole number from 0 to 4294967295 for it, or the read must name its type"
                         )));
                     }
                     Some(_) => {}

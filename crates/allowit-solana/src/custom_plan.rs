@@ -904,6 +904,26 @@ pub fn unnamed_reads(source: &str) -> Result<Vec<String>> {
     reads_of(source).map(|reads| reads.unnamed)
 }
 
+/// The canonical rules of the on-chain part of `source`, each with the key of the param that
+/// it takes: `allowit::<rule>(ctx, &ctx.params[KEY])`, with or without `.ok()` after the read,
+/// with `KEY` as for [`typed_reads`]; for a source with a plan, the rules of its plan. Core's
+/// rule decodes its value before anything else: a value of another type or range than the
+/// rule takes ([`rule_takes`]) stops every payment that runs the rule.
+pub fn rule_reads(source: &str) -> Result<Vec<(&'static str, String)>> {
+    reads_of(source).map(|reads| reads.ruled)
+}
+
+/// Whether the canonical rule `rule` decodes `value`, as Core's rule does before it checks
+/// the request: a limit a whole number from 0, `call_limit` and `expires_at` one of a `u64`,
+/// `destinations` and `tokens` a list of addresses only, and `operations` `*` or a list of
+/// operation names.
+pub fn rule_takes(rule: &str, value: &allowit_core::AllowitValue) -> bool {
+    let mut canonical = allowit_core::AllowitMap::new();
+    canonical.insert(rule.into(), value.clone());
+    RULES.contains(&rule)
+        && allowit_core::check_params(&canonical, allowit_core::AllowitTier::Standard).is_ok()
+}
+
 /// The value that `ty` takes where it names a type other than an integer that
 /// `AllowitValue::ok` reads, or `None`.
 fn shape_of(ty: &SynType) -> Option<Shape> {
@@ -959,22 +979,21 @@ struct ReadLists {
     typed: Vec<(Type, String)>,
     shaped: Vec<(Shape, String)>,
     unnamed: Vec<String>,
+    ruled: Vec<(&'static str, String)>,
 }
 
 fn reads_of(source: &str) -> Result<ReadLists> {
     let part = onchain_part(source)?;
     if let Ok(steps) = plan_of_part(&part) {
-        let typed = steps
-            .into_iter()
-            .filter_map(|step| match step {
-                Step::Read { ty, key } => Some((ty, key)),
-                _ => None,
-            })
-            .collect();
-        return Ok(ReadLists {
-            typed,
-            ..Default::default()
-        });
+        let mut lists = ReadLists::default();
+        for step in steps {
+            match step {
+                Step::Read { ty, key } => lists.typed.push((ty, key)),
+                Step::Rule { rule, key } => lists.ruled.push((rule, key)),
+                Step::Assert(_) => {}
+            }
+        }
+        return Ok(lists);
     }
     // A part that does not parse may hold reads that no check sees: refuse it.
     let file = syn::parse_file(&part).map_err(|err| {
@@ -997,7 +1016,7 @@ fn reads_of(source: &str) -> Result<ReadLists> {
         Typed(Type),
         Shaped(Shape),
         Unnamed,
-        Rule,
+        Rule(&'static str),
     }
     /// A local binding: its name, the texts that it is given, the bindings whose texts it
     /// copies, and whether it may hold a value that the source does not name as a key (a
@@ -1533,14 +1552,14 @@ fn reads_of(source: &str) -> Result<ReadLists> {
                     .collect::<Vec<_>>()
                     .as_slice()
                 && namespace == "allowit"
-                && RULES.contains(&rule.as_str())
+                && let Some(rule) = RULES.iter().copied().find(|known| *known == rule.as_str())
                 && call.args.len() == 2
                 && let Expr::Reference(reference) = bare(&call.args[1])
                 && let Some(key) = self
                     .plain_read(&reference.expr)
                     .or_else(|| self.key(&reference.expr))
             {
-                self.pending.push((Kind::Rule, key));
+                self.pending.push((Kind::Rule(rule), key));
                 self.visit_expr(&call.args[0]);
                 return;
             }
@@ -1630,7 +1649,7 @@ fn reads_of(source: &str) -> Result<ReadLists> {
                 Kind::Typed(ty) => lists.typed.push((ty, key)),
                 Kind::Shaped(shape) => lists.shaped.push((shape, key)),
                 Kind::Unnamed => lists.unnamed.push(key),
-                Kind::Rule => {}
+                Kind::Rule(rule) => lists.ruled.push((rule, key)),
             }
         }
     }

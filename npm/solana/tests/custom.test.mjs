@@ -65,6 +65,35 @@ test('shared rules creation and updates require integers within their declared r
   }
 });
 
+// A plan's canonical rule decodes its value first: `allowit::call_limit(ctx, &ctx.params["allowed_calls"].ok())` takes a
+// whole number of a u64, so a write or an update to -1 would stop every payment at the rule.
+test('shared_custom_update_rejects_negative_aliased_call_limit', () => {
+  const ruled = (rule, key) => concat([1, 1, 0, rule, key.length], Buffer.from(key));
+  const ids = {program: vault.program, wallet: vault.wallet, owner: v.owner, mint: v.mint, checkProgram: v.rules.program};
+  const owner = {Addr: v.owner};
+  for (const [rule, key, value, accepted] of [
+    [4, 'allowed_calls', {Int: '3'}, true], [4, 'allowed_calls', {Int: '-1'}, false],
+    [4, 'allowed_calls', {Int: '18446744073709551615'}, true], [4, 'allowed_calls', {Int: '18446744073709551616'}, false],
+    [7, 'until', {Int: '-1'}, false], [0, 'cap', {Int: '0'}, true], [0, 'cap', {Int: '-1'}, false], [3, 'cap', {Str: '1'}, false],
+    [5, 'sellers', {List: [owner]}, true], [5, 'sellers', {List: []}, true], [5, 'sellers', {List: [owner, {Str: 'x'}]}, false],
+    [6, 'mints', {Addr: v.owner}, false], [8, 'ops', {Str: '*'}, true], [8, 'ops', {Str: 'transfer'}, false],
+    [8, 'ops', {List: [{Str: 'transfer'}, {Str: 'custom:Abc1.pay_now'}, {Str: 'custom.go'}]}, true],
+    [8, 'ops', {List: [{Str: 'send'}]}, false], [8, 'ops', {List: [{Str: 'custom:a-b.pay'}]}, false],
+  ]) {
+    const plan = ruled(rule, key);
+    const params = {[key]: value};
+    const values = concat([plan.length, 0], plan, storedValues(params));
+    const update = {kind: 'update_params', version: 3, created: 6n, funding: 0n,
+      agent: v.agent, server: v.server, sourceHash: vault.sourceHash, write: {values}};
+    const initial = {kind: 'write_values', first: {notOwned: true}, created: 6n, funding: 0n, values};
+    for (const [step, action] of [[initial, 'create_wallet'], [update, 'update_params']]) {
+      const facts = read(base64(messageBytes(customStepMessage(ids, step, vault.tag, v.blockhash))));
+      assert.ok(facts);
+      assert.equal(customStepHolds(facts, action, installation, {...reviewed, params, plan: hex(plan)}), accepted, `${rule} ${JSON.stringify(value)}`);
+    }
+  }
+});
+
 test('every step of a Custom wallet is read back and made again byte for byte', () => {
   custom.steps.forEach((made, at) => {
     const step = facts(at);
@@ -647,24 +676,31 @@ test('browser_dedicated_custom_update_preserves_inferred_operations_type', async
   assert.equal(await update(list, operations, {reads: [{key: 'operations', type: 'any'}]}), null);
 });
 
-// The first write supplies each value that the program reads, one whose type Rust infers included: the program stops a
-// payment at a read of a param that its values lack.
+// The first write supplies each value that the program reads: the program stops a payment at a read of a param that its
+// values lack.
 test('dedicated_custom_first_write_refuses_missing_inferred_param', () => {
   const [present] = Object.keys(custom.params);
   const holds = reads => customStepHolds(facts(2), 'create_wallet', installation, {...reviewed, reads});
-  assert.equal(holds([{key: present, type: 'unnamed'}]), true);
-  assert.equal(holds([{key: present, type: 'unnamed'}, {key: 'retries', type: 'unnamed'}]), false);
+  assert.equal(holds([{key: present, type: 'any'}]), true);
+  assert.equal(holds([{key: present, type: 'any'}, {key: 'retries', type: 'unnamed'}]), false);
   assert.equal(holds([{key: 'retries', type: 'u32'}]), false);
 });
 
-// The first write holds a whole number for a read whose type Rust infers: a `u32` read, as `let checked: u32 = retries;`
-// makes it, cannot decode a flag. An update keeps the kind of the installed value instead.
+// Rust infers the type of an `unnamed` read from a later use: a `u32` as `let checked: u32 = retries;` makes it, which
+// cannot decode a flag, or a `String` as `let checked: String = label;` makes it, which cannot decode a number. No first
+// value is one that the read is known to decode. An update keeps the kind of the installed value instead.
 test('dedicated_custom_first_write_refuses_bool_for_inferred_u32', () => {
   const holds = (at, action, reads) => customStepHolds(facts(at), action, installation, {...reviewed, reads});
   assert.equal(holds(2, 'create_wallet', [{key: 'flag', type: 'unnamed'}]), false);
-  assert.equal(holds(2, 'create_wallet', [{key: 'daily_spending_limit', type: 'unnamed'}]), true);
   assert.equal(holds(2, 'create_wallet', [{key: 'flag', type: 'bool'}]), true);
   assert.equal(holds(6, 'update_params', [{key: 'flag', type: 'unnamed'}]), true);
+});
+
+test('dedicated_custom_first_write_refuses_integer_for_inferred_string', () => {
+  const holds = (at, action, reads) => customStepHolds(facts(at), action, installation, {...reviewed, reads});
+  assert.equal(holds(2, 'create_wallet', [{key: 'daily_spending_limit', type: 'unnamed'}]), false);
+  assert.equal(holds(2, 'create_wallet', [{key: 'daily_spending_limit', type: 'i128'}]), true);
+  assert.equal(holds(6, 'update_params', [{key: 'daily_spending_limit', type: 'unnamed'}]), true);
 });
 
 // The program may read a number as a u32, a u64 or an i128 with a type that the browser cannot read: an update keeps
