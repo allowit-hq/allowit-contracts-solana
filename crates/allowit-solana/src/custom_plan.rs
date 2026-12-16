@@ -219,24 +219,6 @@ fn unreadable_text_key(part: &str) -> Option<String> {
         "as", "break", "const", "else", "if", "in", "let", "match", "move", "mut", "ref", "return",
         "static", "unsafe", "while", "yield",
     ];
-    /// `expr` without the parentheses around it, and without a block that holds it alone.
-    fn unparenthesized(expr: Expr) -> Expr {
-        match expr {
-            Expr::Paren(inner) => unparenthesized(*inner.expr),
-            Expr::Group(inner) => unparenthesized(*inner.expr),
-            Expr::Block(mut block)
-                if block.label.is_none()
-                    && block.attrs.is_empty()
-                    && matches!(block.block.stmts.as_slice(), [Stmt::Expr(_, None)]) =>
-            {
-                match block.block.stmts.pop() {
-                    Some(Stmt::Expr(inner, None)) => unparenthesized(inner),
-                    _ => unreachable!("one expression"),
-                }
-            }
-            other => other,
-        }
-    }
     // A first line `#!` that no `[` follows is a shebang, which Rust and `syn` ignore.
     let tokens = match part.strip_prefix("#!") {
         Some(rest) if !rest.trim_start().starts_with('[') => {
@@ -245,6 +227,44 @@ fn unreadable_text_key(part: &str) -> Option<String> {
         _ => part,
     };
     scan(tokens.parse().ok()?)
+}
+
+/// `expr` without the parentheses around it, and without a block that holds it alone.
+fn unparenthesized(expr: Expr) -> Expr {
+    match expr {
+        Expr::Paren(inner) => unparenthesized(*inner.expr),
+        Expr::Group(inner) => unparenthesized(*inner.expr),
+        Expr::Block(mut block)
+            if block.label.is_none()
+                && block.attrs.is_empty()
+                && matches!(block.block.stmts.as_slice(), [Stmt::Expr(_, None)]) =>
+        {
+            match block.block.stmts.pop() {
+                Some(Stmt::Expr(inner, None)) => unparenthesized(inner),
+                _ => unreachable!("one expression"),
+            }
+        }
+        other => other,
+    }
+}
+
+/// [`unparenthesized`] of a borrowed `expr`.
+fn bare(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Paren(inner) => bare(&inner.expr),
+        Expr::Group(inner) => bare(&inner.expr),
+        Expr::Block(block)
+            if block.label.is_none()
+                && block.attrs.is_empty()
+                && matches!(block.block.stmts.as_slice(), [Stmt::Expr(_, None)]) =>
+        {
+            match block.block.stmts.as_slice() {
+                [Stmt::Expr(inner, None)] => bare(inner),
+                _ => unreachable!("one expression"),
+            }
+        }
+        other => other,
+    }
 }
 
 /// Whether `source` has a plan: a custom-policy wallet of it calls the shared rules program.
@@ -782,10 +802,13 @@ fn transfer_arm(matched: &ExprMatch) -> std::result::Result<usize, PlanRefusal> 
 
 /// The integer type that a typed read names.
 fn integer_type(ty: &SynType) -> Option<Type> {
-    let SynType::Path(path) = ty else {
-        return None;
+    let path = match ty {
+        SynType::Paren(inner) => return integer_type(&inner.elem),
+        SynType::Group(inner) => return integer_type(&inner.elem),
+        SynType::Path(path) if path.qself.is_none() => &path.path,
+        _ => return None,
     };
-    match path.path.get_ident()?.to_string().as_str() {
+    match path.get_ident()?.to_string().as_str() {
         "i128" => Some(Type::I128),
         "u64" => Some(Type::U64),
         "u32" => Some(Type::U32),
@@ -856,19 +879,19 @@ pub fn typed_reads(source: &str) -> Result<Vec<(Type, String)>> {
         fn key(&self, expr: &Expr) -> Option<String> {
             let Expr::Index(ExprIndex {
                 expr: of, index, ..
-            }) = expr
+            }) = bare(expr)
             else {
                 return None;
             };
-            let Expr::Field(field) = &**of else {
+            let Expr::Field(field) = bare(of) else {
                 return None;
             };
-            if !is_name(&field.base, "ctx")
+            if !is_name(bare(&field.base), "ctx")
                 || !matches!(&field.member, syn::Member::Named(name) if name == "params")
             {
                 return None;
             }
-            match &**index {
+            match bare(index) {
                 Expr::Lit(syn::ExprLit {
                     lit: Lit::Str(text),
                     ..
@@ -897,7 +920,7 @@ pub fn typed_reads(source: &str) -> Result<Vec<(Type, String)>> {
         fn visit_local(&mut self, local: &'ast syn::Local) {
             if let (Pat::Type(typed), Some(init)) = (&local.pat, &local.init)
                 && let Some(ty) = integer_type(&typed.ty)
-                && let Expr::MethodCall(call) = &*init.expr
+                && let Expr::MethodCall(call) = bare(&init.expr)
                 && call.method == "ok"
                 && call.args.is_empty()
                 && let Some(key) = self.key(&call.receiver)
@@ -1493,6 +1516,35 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                 (Type::U64, "window".to_owned()),
             ]
         );
+        // Parentheses and a block around the parts of a read that the source gate takes are the
+        // same read, as Rust compiles it.
+        for (read, ty, key) in [
+            ("let a: u32 = ctx.params[(\"a\")].ok();", Type::U32, "a"),
+            ("let a: u32 = ctx.params[{ \"a\" }].ok();", Type::U32, "a"),
+            (
+                "let a: u64 = ctx.params[(RETRIES)].ok();",
+                Type::U64,
+                "retries",
+            ),
+            ("let a: (u64) = (ctx.params[\"a\"]).ok();", Type::U64, "a"),
+            ("let a: u32 = (ctx.params[\"a\"].ok());", Type::U32, "a"),
+        ] {
+            let source = format!(
+                "use allowit::prelude::*;
+const RETRIES: &str = \"retries\";
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {{
+    {read}
+    assert!(a + 1 > 2);
+    Ok(())
+}}
+"
+            );
+            assert_eq!(
+                typed_reads(&source).unwrap(),
+                [(ty, key.to_owned())],
+                "{read}"
+            );
+        }
         // A source with a plan gives the reads of its plan.
         assert_eq!(
             typed_reads(PAPER).unwrap(),

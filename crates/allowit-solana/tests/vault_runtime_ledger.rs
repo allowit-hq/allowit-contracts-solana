@@ -5794,18 +5794,37 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
 /// of the shared rules program.
 #[test]
 fn dedicated_custom_update_refuses_out_of_range_u32() {
+    dedicated_update_refuses_out_of_range_u32(DEDICATED_U32_SOURCE, 1, 2);
+}
+
+/// The same read with its key in parentheses, as Rust compiles it: the update keeps the
+/// value in the range of the read.
+#[test]
+fn dedicated_custom_update_refuses_out_of_range_u32_for_parenthesized_key() {
+    const SOURCE_TEXT: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let retries: u32 = ctx.params[(\"retries\")].ok();
+    assert!(retries + 1 > 2);
+    Ok(())
+}
+";
+    dedicated_update_refuses_out_of_range_u32(SOURCE_TEXT, 3, 4);
+}
+
+fn dedicated_update_refuses_out_of_range_u32(source: &'static str, initial: i128, valid: i128) {
     use allowit_core::policy::PolicyValue;
     use allowit_core::vendor::runtime::ParamsUpdate;
     use allowit_solana::vault_client::check_custom_update;
 
     CHECK.set("authored_policy.so");
-    SOURCE.set(DEDICATED_U32_SOURCE);
-    assert!(!allowit_solana::custom_plan::has_plan(DEDICATED_U32_SOURCE));
+    SOURCE.set(source);
+    assert!(!allowit_solana::custom_plan::has_plan(source));
     let mut f = custom_fixture(3 * TOKEN);
     assert!(f.vault.rules.is_none());
     f.config
         .params
-        .insert("retries".into(), PolicyValue(AllowitValue::Int(1)));
+        .insert("retries".into(), PolicyValue(AllowitValue::Int(initial)));
     hold_values(&f.chain, &f.vault, &f.config);
     let update = |units| ParamsUpdate {
         policy_id: "policy-1".into(),
@@ -5816,7 +5835,7 @@ fn dedicated_custom_update_refuses_out_of_range_u32() {
         f.runtime
             .prepare_params_update(&f.installed(), update, 5_000, NOW)
     };
-    let valid = update(2);
+    let valid = update(valid);
     let packet = prepare(&valid).unwrap();
     let message = STANDARD
         .decode(packet.info().unwrap().signing_payload)
