@@ -6066,6 +6066,60 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     }
 }
 
+/// A helper reads a `u32` param by a key that the source passes to it: the check cannot tell
+/// which key the read takes, so it refuses every update of the wallet's values, also one that
+/// the read would take, and an update to 4_294_967_296 is never written.
+#[test]
+fn dedicated_custom_update_refuses_out_of_range_key_passed_to_a_helper() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::runtime::ParamsUpdate;
+    use allowit_solana::vault_client::check_custom_update;
+
+    const HELPER: &str = "use allowit::prelude::*;
+fn limit(ctx: &AllowitContext, key: &str) -> u32 { allowit::param::<u32>(ctx, key) }
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    assert!(limit(ctx, allowit::PAYMENT_LIMIT) > 0);
+    Ok(())
+}
+";
+    CHECK.set("authored_policy.so");
+    SOURCE.set(HELPER);
+    assert!(!allowit_solana::custom_plan::has_plan(HELPER));
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    f.config.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(3_000_000)),
+    );
+    hold_values(&f.chain, &f.vault, &f.config);
+    // No update is prepared, so the check has no signed message: it refuses before reading it.
+    let message = Vec::<u8>::new();
+    for units in [4_000_000, 4_294_967_296] {
+        let update = ParamsUpdate {
+            policy_id: "policy-1".into(),
+            expected_revision: Some(u64::from(f.state().version)),
+            changes: BTreeMap::from([(
+                "payment_limit".into(),
+                PolicyValue(AllowitValue::Int(units)),
+            )]),
+        };
+        let err = f
+            .runtime
+            .prepare_params_update(&f.installed(), &update, 5_000, NOW)
+            .unwrap_err();
+        assert!(
+            err.message.contains("a key that the check cannot tell"),
+            "{}",
+            err.message
+        );
+        let mut reviewed = f.config.clone();
+        reviewed.params = update.apply(&f.config.params).unwrap();
+        let checked = check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap_err();
+        assert_eq!(checked.message, err.message);
+    }
+}
+
 /// Two blocks bind the same name to the keys of a `u32` read and a `bool` read: each read takes
 /// the key of the binding in scope, so an update of `retries` from 3 to 4 with `enabled` true is
 /// prepared and checked.

@@ -1097,15 +1097,13 @@ fn most_moved_by_counts(ranges: &[(u64, u64)], cap: u64, calls: u64) -> Option<(
         })
         .collect();
     let mut best = all_top * top;
-    let mut tried = 0;
-    for count in (all_top + 1..=most).rev() {
+    for (tried, count) in (all_top + 1..=most).rev().enumerate() {
         if best == cap {
             break;
         }
-        if tried == MAX_COUNTS {
+        if tried as u64 == MAX_COUNTS {
             return Some((best, false));
         }
-        tried += 1;
         let base = count * least;
         let more = moved(&added, cap - base, count, false);
         best = best.max(base + more);
