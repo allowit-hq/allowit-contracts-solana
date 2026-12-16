@@ -5994,6 +5994,78 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     dedicated_update_refuses_out_of_range_u32(SOURCE_TEXT, 3, 4, U32_READ);
 }
 
+/// A local binding of the canonical constant `allowit::PAYMENT_LIMIT`, or a constant that names
+/// it, gives a read the key `payment_limit`: an update keeps the payment limit in the range of
+/// the `u32` read that takes it, as the payment would refuse a larger one at that read.
+#[test]
+fn dedicated_custom_update_refuses_out_of_range_canonical_key_alias() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::runtime::ParamsUpdate;
+    use allowit_solana::vault_client::check_custom_update;
+
+    const BOUND: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let key = allowit::PAYMENT_LIMIT;
+    let limit = allowit::param::<u32>(ctx, key);
+    assert!(limit > 0);
+    Ok(())
+}
+";
+    const CONSTANT: &str = "use allowit::prelude::*;
+const KEY: &str = allowit::PAYMENT_LIMIT;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let limit = allowit::param::<u32>(ctx, KEY);
+    assert!(limit > 0);
+    Ok(())
+}
+";
+    for source in [BOUND, CONSTANT] {
+        CHECK.set("authored_policy.so");
+        SOURCE.set(source);
+        assert!(!allowit_solana::custom_plan::has_plan(source));
+        let mut f = custom_fixture(3 * TOKEN);
+        assert!(f.vault.rules.is_none());
+        f.config.params.insert(
+            "payment_limit".into(),
+            PolicyValue(AllowitValue::Int(3_000_000)),
+        );
+        hold_values(&f.chain, &f.vault, &f.config);
+        let update = |units| ParamsUpdate {
+            policy_id: "policy-1".into(),
+            expected_revision: Some(u64::from(f.state().version)),
+            changes: BTreeMap::from([(
+                "payment_limit".into(),
+                PolicyValue(AllowitValue::Int(units)),
+            )]),
+        };
+        let prepare = |update: &ParamsUpdate| {
+            f.runtime
+                .prepare_params_update(&f.installed(), update, 5_000, NOW)
+        };
+        let valid = update(4_000_000);
+        let packet = prepare(&valid).unwrap();
+        let message = STANDARD
+            .decode(packet.info().unwrap().signing_payload)
+            .unwrap();
+        let mut reviewed = f.config.clone();
+        reviewed.params = valid.apply(&f.config.params).unwrap();
+        check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap();
+        let invalid = update(4_294_967_296);
+        let err = prepare(&invalid).unwrap_err();
+        assert!(
+            err.message
+                .contains("\"payment_limit\" must fit its U32 read"),
+            "{}",
+            err.message
+        );
+        reviewed.params = invalid.apply(&f.config.params).unwrap();
+        let checked = check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap_err();
+        assert_eq!(checked.message, err.message);
+    }
+}
+
 /// Two blocks bind the same name to the keys of a `u32` read and a `bool` read: each read takes
 /// the key of the binding in scope, so an update of `retries` from 3 to 4 with `enabled` true is
 /// prepared and checked.

@@ -1079,20 +1079,11 @@ fn reads_of(source: &str) -> Result<ReadLists> {
             }
         }
 
-        /// Give the binding `id` what `expr` holds where it is a text or a name of one: the
-        /// text, or the texts of that name here.
+        /// Give the binding `id` what `expr` holds where it names a key as a read takes it
+        /// ([`Self::key_text`]): a text, a name of one here, or a constant of `allowit` that
+        /// names a canonical param.
         fn give(&mut self, id: usize, expr: &Expr) {
-            let given = match bare(expr) {
-                Expr::Lit(syn::ExprLit {
-                    lit: Lit::Str(text),
-                    ..
-                }) => Some(KeyRef::Texts(vec![text.value()])),
-                Expr::Path(path) if path.qself.is_none() => path
-                    .path
-                    .get_ident()
-                    .and_then(|name| self.name_ref(&name.unraw().to_string())),
-                _ => None,
-            };
+            let given = self.key_text(expr);
             let binding = &mut self.bindings[id];
             match given {
                 Some(KeyRef::Texts(texts)) => {
@@ -1433,21 +1424,40 @@ fn reads_of(source: &str) -> Result<ReadLists> {
     Ok(lists)
 }
 
-/// The constants of `file` that name a text, as `const KEY: &str = "retries";`, anywhere in the
-/// source, each with every text that it names: a name of more than one constant keeps each
-/// text, so a read by that name counts as a read of each.
+/// The constants of `file` that name a text, as `const KEY: &str = "retries";` or a constant
+/// of `allowit` that names a canonical param (`const KEY: &str = allowit::PAYMENT_LIMIT;`),
+/// anywhere in the source, each with every text that it names: a name of more than one
+/// constant keeps each text, so a read by that name counts as a read of each.
 fn constant_texts(file: &syn::File) -> BTreeMap<String, Vec<String>> {
     struct Texts(BTreeMap<String, Vec<String>>);
     impl<'ast> Visit<'ast> for Texts {
         fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
-            if let Expr::Lit(syn::ExprLit {
-                lit: Lit::Str(text),
-                ..
-            }) = bare(&item.expr)
-            {
+            let text = match bare(&item.expr) {
+                Expr::Lit(syn::ExprLit {
+                    lit: Lit::Str(text),
+                    ..
+                }) => Some(text.value()),
+                Expr::Path(path) if path.qself.is_none() => {
+                    let segments: Vec<String> = path
+                        .path
+                        .segments
+                        .iter()
+                        .map(|segment| segment.ident.unraw().to_string())
+                        .collect();
+                    match segments.as_slice() {
+                        [namespace, name] if namespace == "allowit" => CANONICAL_KEYS
+                            .iter()
+                            .find(|(constant, _)| constant == name)
+                            .map(|(_, key)| (*key).to_owned()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(text) = text {
                 let texts = self.0.entry(item.ident.unraw().to_string()).or_default();
-                if !texts.contains(&text.value()) {
-                    texts.push(text.value());
+                if !texts.contains(&text) {
+                    texts.push(text);
                 }
             }
             syn::visit::visit_item_const(self, item);
