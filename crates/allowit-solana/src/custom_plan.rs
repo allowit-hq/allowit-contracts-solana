@@ -465,8 +465,8 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
             }
             self.visit_pat(&local.pat);
             // A `ref` binding and a pattern of borrows bind the same text, read as the same key.
-            if let Some(name) = immutable_name(&local.pat) {
-                self.bind_local(name, text);
+            for name in immutable_names(&local.pat) {
+                self.bind_local(name, text.clone());
             }
         }
 
@@ -609,6 +609,25 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
     let mut imported_errors = BTreeSet::new();
     let mut imported_addresses = BTreeSet::new();
     let mut execute = None;
+    // Two items or imports that bind one name do not compile (E0252, E0255, E0428): a plan
+    // stands only for source that Rust takes, so such a part has none. A glob import binds no
+    // name of its own, and an import as `_` binds none.
+    let mut bound = BTreeSet::new();
+    let mut names = Vec::new();
+    for item in &file.items {
+        names.clear();
+        match item {
+            Item::Use(item) => use_names(&item.tree, None, &mut names),
+            Item::Const(item) => names.push(item.ident.unraw().to_string()),
+            Item::Fn(function) => names.push(function.sig.ident.unraw().to_string()),
+            _ => {}
+        }
+        if names.drain(..).any(|name| !bound.insert(name)) {
+            return Err(refuse(
+                "a name of the on-chain part is declared or imported more than once",
+            ));
+        }
+    }
     for item in &file.items {
         match item {
             Item::Use(item) => {
@@ -724,6 +743,28 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
 
 /// Resolve the binding's constants in `let` patterns and its error and address types in
 /// discarded arms.
+/// The names that the import `tree` binds, under the path whose last part is `parent`: a name,
+/// a rename other than `_`, and `self` in a group, which binds the parent's name.
+fn use_names(tree: &UseTree, parent: Option<&syn::Ident>, names: &mut Vec<String>) {
+    match tree {
+        UseTree::Path(path) => use_names(&path.tree, Some(&path.ident), names),
+        UseTree::Name(name) if name.ident == "self" => {
+            if let Some(parent) = parent {
+                names.push(parent.unraw().to_string());
+            }
+        }
+        UseTree::Name(name) => names.push(name.ident.unraw().to_string()),
+        UseTree::Rename(rename) if rename.rename == "_" => {}
+        UseTree::Rename(rename) => names.push(rename.rename.unraw().to_string()),
+        UseTree::Glob(_) => {}
+        UseTree::Group(group) => {
+            for item in &group.items {
+                use_names(item, parent, names);
+            }
+        }
+    }
+}
+
 fn collect_allowit_imports(
     tree: &UseTree,
     prelude: bool,
@@ -1454,19 +1495,25 @@ fn plain_name(pattern: &Pat) -> Option<String> {
     }
 }
 
-/// The name that `pattern` binds immutably to the whole value or to what it borrows: a plain
-/// name, a `ref` name, either with a type, in parentheses or under borrow patterns (`&key`). No
-/// `mut` and no subpattern.
-fn immutable_name(mut pattern: &Pat) -> Option<String> {
+/// The names that `pattern` binds immutably to the whole value or to what it borrows: a plain
+/// name, a `ref` name, either with a type, in parentheses or under borrow patterns (`&key`),
+/// and a name bound with `@` (`key @ _`), which names the whole value whatever its subpattern
+/// matches, as do the names of the subpattern of this form. No `mut` name.
+fn immutable_names(mut pattern: &Pat) -> Vec<String> {
+    let mut names = Vec::new();
     loop {
         pattern = match pattern {
             Pat::Type(typed) => &typed.pat,
             Pat::Paren(inner) => &inner.pat,
             Pat::Reference(borrow) if borrow.mutability.is_none() => &borrow.pat,
-            Pat::Ident(name) if name.mutability.is_none() && name.subpat.is_none() => {
-                return Some(name.ident.unraw().to_string());
+            Pat::Ident(name) if name.mutability.is_none() => {
+                names.push(name.ident.unraw().to_string());
+                match &name.subpat {
+                    Some((_, subpattern)) => subpattern,
+                    None => return names,
+                }
             }
-            _ => return None,
+            _ => return names,
         };
     }
 }
@@ -1984,6 +2031,62 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             );
         }
         assert!(matches!(plan(&source.replace("a-cap", "cap")), Ok(Err(_))));
+    }
+
+    #[test]
+    fn refuses_unreadable_key_bound_by_at_pattern() {
+        let source = "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    let key @ _ = \"a-cap\";\n    let cap: i128 = allowit::param(ctx, key);\n    assert!(ctx.request.amount <= cap);\n    Ok(())\n}\n";
+        assert!(plan(source).unwrap_err().message.contains("\"a-cap\""));
+        for variant in [
+            source.replace("let key @ _", "let key @ _: &str"),
+            source.replace("let key @ _", "let ref key @ _"),
+            source.replace("let key @ _", "let (key @ (_))"),
+            source.replace("let key @ _ = \"a-cap\";", "let other @ key = \"a-cap\";"),
+            source.replace("let key @ _ = \"a-cap\";", "let &key @ _ = &\"a-cap\";"),
+        ] {
+            assert!(
+                plan(&variant).unwrap_err().message.contains("\"a-cap\""),
+                "{variant}"
+            );
+        }
+        assert!(matches!(plan(&source.replace("a-cap", "cap")), Ok(Err(_))));
+    }
+
+    #[test]
+    fn rejects_duplicate_context_imports() {
+        let source = "use allowit::AllowitContext;\nuse allowit::AllowitContext;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    allowit::payment_limit(ctx, &ctx.params[\"cap\"])?;\n    Ok(())\n}\n";
+        assert!(plan_of_part(source).is_err());
+        assert!(plan(source).unwrap().is_err());
+        for duplicate in [
+            "use allowit::{AllowitContext, AllowitContext};",
+            "use allowit::{AllowitContext, prelude::AllowitContext};",
+            "use allowit::AllowitContext;\nuse allowit::prelude::Address as AllowitContext;",
+            "use allowit::AllowitContext;\nuse allowit::{self};\nuse allowit;",
+            "use allowit::AllowitContext;\nconst AllowitContext: &str = \"cap\";",
+            "use allowit::AllowitContext;\nuse allowit::payment_limit as execute;",
+        ] {
+            let source = source.replace(
+                "use allowit::AllowitContext;\nuse allowit::AllowitContext;",
+                duplicate,
+            );
+            assert!(plan_of_part(&source).is_err(), "{source}");
+        }
+        // One import of each name, a glob beside it and imports as `_` compile.
+        for single in [
+            "use allowit::AllowitContext;",
+            "use allowit::AllowitContext;\nuse allowit::prelude::*;",
+            "use allowit::{AllowitContext, Address as _, AllowitError as _};",
+        ] {
+            let source = source.replace(
+                "use allowit::AllowitContext;\nuse allowit::AllowitContext;",
+                single,
+            );
+            assert_eq!(
+                plan_of_part(&source).unwrap(),
+                [rule("payment_limit", "cap")],
+                "{source}"
+            );
+        }
     }
 
     #[test]
