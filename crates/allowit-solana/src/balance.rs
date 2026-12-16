@@ -531,6 +531,14 @@ fn least_deposit((price, share): (u64, u64)) -> u64 {
     u64::try_from((shares * price).div_ceil(share)).unwrap_or(u64::MAX)
 }
 
+/// The largest amount whose deposit into the tokenized vault `vault` the approved vault
+/// converts: it mints `floor(amount share / price)` shares and refuses a count that does not fit
+/// 64 bits, so the amount is below `2^64 price / share`.
+fn most_deposit((price, share): (u64, u64)) -> u64 {
+    let bound = (u128::from(u64::MAX) + 1) * u128::from(price);
+    u64::try_from((bound - 1) / u128::from(share)).unwrap_or(u64::MAX)
+}
+
 /// The least amount whose deposit into the tokenized vault `vault` loses nothing: every
 /// lossless deposit is a multiple of it (`price / gcd(price, share)`).
 fn lossless_unit((price, share): (u64, u64)) -> u64 {
@@ -571,18 +579,18 @@ fn deposit_within(vault: (u64, u64), most: u64, loss: u64) -> Option<u64> {
 const LOSSY_COUNTS: u64 = 256;
 
 /// The most of `cap` that at most `calls` deposits that lose nothing move, each into one of the
-/// tokenized vaults whose lossless units are `units`, each payment at most `top`, and the
-/// payments that the sum takes. A payment into a vault of unit `u` moves a multiple of `u` up to
-/// `j u`, with `j = top / u`: so `m` units of it take `ceil(m / j)` payments, and payments into
+/// tokenized vaults whose lossless units and largest payments are `units`, and the payments that
+/// the sum takes. A payment into a vault of unit `u` and largest payment `top` moves a multiple
+/// of `u` up to `j u`, with `j = top / u`: so `m` units of it take `ceil(m / j)` payments, and payments into
 /// several vaults add up. The search tries the counts of units of each vault, the vaults whose
 /// largest payment moves the most first, and stops at `cap`; past its budget of steps the figure
 /// is the most that it found, which the deposits do move.
-fn lossless_reach(units: &[u64], top: u64, cap: u64, calls: u64) -> (u64, u64) {
+fn lossless_reach(units: &[(u64, u64)], cap: u64, calls: u64) -> (u64, u64) {
     // Each vault's unit and the units of its largest payment, the largest payments first.
     let mut vaults: Vec<(u64, u64)> = units
         .iter()
-        .filter(|unit| (1..=top).contains(*unit))
-        .map(|&unit| (unit, top / unit))
+        .filter(|(unit, top)| (1..=*top).contains(unit))
+        .map(|&(unit, top)| (unit, top / unit))
         .collect();
     vaults.sort_by(|a, b| {
         (u128::from(b.0) * u128::from(b.1))
@@ -647,7 +655,8 @@ fn lossless_reach(units: &[u64], top: u64, cap: u64, calls: u64) -> (u64, u64) {
 /// each payment at most `largest`, at most `calls` payments, and `room` left of its spending
 /// limits (`u64::MAX` without one). ABI 3 charges a transfer's amount and a deposit's
 /// conversion loss to the spending limits, and a deposit mints shares that redeem for at least
-/// one unit ([`least_deposit`]).
+/// one unit ([`least_deposit`]) and of at most [`most_deposit`], which each vault's payments
+/// stay within.
 ///
 /// Without a spending limit a deposit moves any amount from its least one, so the payments
 /// take their amounts from those ranges ([`most_moved`]). With one, the deposits that lose
@@ -680,28 +689,29 @@ fn deposit_reach(
         } else {
             vaults
                 .iter()
-                .filter_map(|&(price, share)| {
-                    // The least amount that the vault program deposits.
-                    let least = least_deposit((price, share));
-                    (least <= top).then_some((least, top))
+                .filter_map(|&vault| {
+                    // The least and the most amount that the vault program deposits.
+                    let least = least_deposit(vault);
+                    let most = top.min(most_deposit(vault));
+                    (least <= most).then_some((least, most))
                 })
                 .collect()
         };
         return most_moved(&ranges, cap, call_count);
     }
     // The free deposits: what they move, and the payments that it takes.
-    let units: Vec<u64> = vaults
+    let units: Vec<(u64, u64)> = vaults
         .iter()
-        .map(|&vault| lossless_unit(vault))
-        .filter(|unit| *unit <= top)
+        .map(|&vault| (lossless_unit(vault), top.min(most_deposit(vault))))
+        .filter(|(unit, top)| unit <= top)
         .collect();
     let (free, used) = match calls {
         None if units.is_empty() => (0, 0),
         None => {
-            let points: Vec<(u64, u64)> = units.iter().map(|&unit| (unit, unit)).collect();
+            let points: Vec<(u64, u64)> = units.iter().map(|&(unit, _)| (unit, unit)).collect();
             (most_moved(&points, cap, u64::MAX), 0)
         }
-        Some(calls) => lossless_reach(&units, top, cap, calls),
+        Some(calls) => lossless_reach(&units, cap, calls),
     };
     let mut best = free;
     if transfers {
@@ -719,6 +729,7 @@ fn deposit_reach(
         // Deposits into one vault that lose some units, as many as the room pays.
         for &vault in vaults {
             let least = least_deposit(vault);
+            let top = top.min(most_deposit(vault));
             let most = calls_after.min(room).min(left / least);
             let counts = (1..=most.min(LOSSY_COUNTS)).chain([left.div_ceil(top), most]);
             for count in counts.filter(|count| (1..=most).contains(count)) {
@@ -734,13 +745,13 @@ fn deposit_reach(
         match calls {
             _ if units.is_empty() => 0,
             None => {
-                let points: Vec<(u64, u64)> = units.iter().map(|&unit| (unit, unit)).collect();
+                let points: Vec<(u64, u64)> = units.iter().map(|&(unit, _)| (unit, unit)).collect();
                 most_moved(&points, cap, u64::MAX)
             }
-            Some(_) => lossless_reach(&units, top, cap, calls_left).0,
+            Some(_) => lossless_reach(&units, cap, calls_left).0,
         }
     };
-    let counts = |most: u64| {
+    let counts = |most: u64, top: u64| {
         (1..=most.min(LOSSY_COUNTS))
             .chain([cap.div_ceil(top), most])
             .filter(move |count| (1..=most).contains(count))
@@ -748,14 +759,15 @@ fn deposit_reach(
     if transfers && room > 0 {
         // Transfers move any amount up to the payment limit: `count` of them move what the room
         // pays, after the lossless deposits that the other calls make.
-        for count in counts(call_count) {
+        for count in counts(call_count, top) {
             let moved = room.min(count.saturating_mul(top));
             best = best.max(cap.min(free_of(cap, call_count - count).saturating_add(moved)));
         }
     }
     for &vault in vaults {
         let least = least_deposit(vault);
-        for count in counts(call_count.min(cap / least)) {
+        let top = top.min(most_deposit(vault));
+        for count in counts(call_count.min(cap / least), top) {
             let lossy = lossy_deposits(vault, top, cap, room, count);
             if lossy > 0 {
                 best = best.max(lossy + free_of(cap - lossy, call_count - count));
@@ -765,24 +777,35 @@ fn deposit_reach(
     best
 }
 
+/// The most losses of each of the equal deposits that [`lossy_deposits`] tries in a row, from
+/// none on.
+const LOSS_LEVELS: u64 = 64;
+
 /// The most of `left` that `count` deposits into the tokenized vault `vault` move, each at most
 /// `top`, whose losses together fit `room`: ABI 3 charges each deposit's loss to the spending
 /// limits, so the deposits may differ. `count - 1` of them are equal, each of the largest amount
-/// whose loss its equal share of the room pays ([`deposit_within`]), up to an equal share of
-/// `left`, or of what leaves the least deposit to the last one; the last takes the largest
-/// amount of what is left that the rest of the room pays. Nothing where no deposit fits.
+/// that loses at most a given loss ([`deposit_within`]), up to an equal share of `left`, or of
+/// what leaves the least deposit to the last one; the last takes the largest amount of what is
+/// left that the rest of the room pays. The losses of the equal ones tried are the first
+/// [`LOSS_LEVELS`] from none, an equal share of the room for all `count` deposits, and the most
+/// that the room pays for each of them: a deposit that loses less leaves more of the room to the
+/// last one, which may then move what is left whole. Nothing where no deposit fits.
 fn lossy_deposits(vault: (u64, u64), top: u64, left: u64, room: u64, count: u64) -> u64 {
     if count == 0 {
         return 0;
     }
-    let per = room / count;
     let rest = count - 1;
+    let each = room / rest.max(1);
     let mut best = 0;
     let shares = [
         top.min(left / count),
         top.min(left.saturating_sub(least_deposit(vault)) / rest.max(1)),
     ];
-    for most in shares {
+    let levels = (0..=each.min(LOSS_LEVELS)).chain([room / count, each]);
+    for (most, per) in shares
+        .into_iter()
+        .flat_map(|most| levels.clone().map(move |per| (most, per)))
+    {
         let (moved, loss) = if rest == 0 {
             (0, 0)
         } else {
@@ -1083,7 +1106,8 @@ fn custom_payable(
 /// the figure is the most that the searches found, which payments do move. Where the calls do
 /// not bind, a range whose every amount two payments of the other ranges move together adds
 /// no sum, and the search leaves it out ([`without_sums`]): two ranges left take their exact
-/// figure.
+/// figure, and three where the counts of the one of the largest least amount are at most
+/// [`MAX_THREE_COUNTS`] ([`three_ranges_most`]).
 fn most_moved(ranges: &[(u64, u64)], cap: u64, calls: u64) -> u64 {
     moved(ranges, cap, calls, true)
 }
@@ -1161,6 +1185,13 @@ fn moved(ranges: &[(u64, u64)], cap: u64, calls: u64, by_counts: bool) -> u64 {
     let found = u64::try_from(search.best).unwrap_or(u64::MAX);
     if search.steps <= SEARCH_STEPS || search.best >= search.cap {
         return found;
+    }
+    // Three ranges take their exact figure where the counts of one of them stay few.
+    if by_counts
+        && items.len() == 3
+        && let Some(most) = three_ranges_most(&items, cap, u128::from(calls))
+    {
+        return u64::try_from(most.min(cap)).unwrap_or(u64::MAX).max(found);
     }
     let cap = u64::try_from(cap).unwrap_or(u64::MAX);
     let least = items.iter().map(|item| item.0).min().unwrap_or(0);
@@ -1262,6 +1293,41 @@ fn two_ranges_most(ranges: &[(u128, u128)], room: u128, calls: u128) -> Option<u
         best = best.max(most.checked_add(h2.checked_mul(high)?)?);
     }
     u128::try_from(best).ok()
+}
+
+/// The most counts of payments of one range that [`three_ranges_most`] tries.
+const MAX_THREE_COUNTS: u128 = 1 << 20;
+
+/// The largest `Σ n_k h_k` over the counts of payments of the three `ranges` `(l_k, h_k)` with
+/// `Σ n_k l_k <= room` and `Σ n_k <= calls`, at least `room` where some counts reach it, or
+/// `None` where the range of the largest least amount takes more than [`MAX_THREE_COUNTS`]
+/// counts or a figure exceeds what the arithmetic holds. For each count of that range, from
+/// none on, the other two take their exact figure in what is left ([`two_ranges_most`]).
+fn three_ranges_most(ranges: &[(u128, u128)], room: u128, calls: u128) -> Option<u128> {
+    let at = (0..ranges.len()).max_by_key(|&k| ranges[k].0)?;
+    let (low, high) = ranges[at];
+    let rest: Vec<(u128, u128)> = ranges
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| *k != at)
+        .map(|(_, range)| *range)
+        .collect();
+    if ranges.len() != 3 || low == 0 || rest.iter().any(|range| range.0 == 0) {
+        return None;
+    }
+    let most = (room / low).min(calls);
+    if most >= MAX_THREE_COUNTS {
+        return None;
+    }
+    let mut best = 0;
+    for count in 0..=most {
+        let other = two_ranges_most(&rest, room - count * low, calls - count)?;
+        best = best.max(count.checked_mul(high)?.checked_add(other)?);
+        if best >= room {
+            break;
+        }
+    }
+    Some(best)
 }
 
 /// The largest `a x + b floor((c x + d) / m)` over the whole `x` from 0 below `n`, for `n` and
@@ -2963,12 +3029,16 @@ mod tests {
             3_000_001
         );
         assert_eq!(
-            lossless_reach(&[2_000_001, 3_000_001], 3_000_001, 5_000_002, 2),
+            lossless_reach(
+                &[(2_000_001, 3_000_001), (3_000_001, 3_000_001)],
+                5_000_002,
+                2
+            ),
             (5_000_002, 2)
         );
         // A vault of unit 2 under payments of at most 6 takes 3 units a payment.
-        assert_eq!(lossless_reach(&[2, 5], 6, 17, 3), (17, 3));
-        assert_eq!(lossless_reach(&[2, 5], 6, 17, 2), (12, 2));
+        assert_eq!(lossless_reach(&[(2, 6), (5, 6)], 17, 3), (17, 3));
+        assert_eq!(lossless_reach(&[(2, 6), (5, 6)], 17, 2), (12, 2));
     }
 
     /// ABI 3 asks the redemption preview of a deposit's shares to succeed, and the approved vault
@@ -3010,6 +3080,41 @@ mod tests {
         assert_eq!(lossy_deposits(vault, 3, 5, 2, 2), 5);
         // One unit of room pays one of them only.
         assert_eq!(deposit_reach(&[vault], false, Some(3), Some(2), 5, 1), 3);
+        // At 2.7 units a share unit, deposits of 6 and 9 lose a unit each: with 15 held, two
+        // calls, payments of at most 10 and four units of room they move all 15, where two
+        // deposits of 7 and 8 would lose five.
+        let vault = (2_700_000, 1_000_000);
+        assert_eq!(deposit_loss(vault, 6).1, 1);
+        assert_eq!(deposit_loss(vault, 9).1, 1);
+        assert_eq!(deposit_loss(vault, 7).1, 2);
+        assert_eq!(deposit_loss(vault, 8).1, 3);
+        assert_eq!(lossy_deposits(vault, 10, 15, 4, 2), 15);
+        assert_eq!(deposit_reach(&[vault], false, Some(10), Some(2), 15, 4), 15);
+    }
+
+    /// The approved vault refuses a deposit whose shares do not fit 64 bits: at one unit a million
+    /// share units, a deposit-only wallet that holds 20000000000000 units with one call moves at
+    /// most 18446744073709 of them, with a spending limit or without.
+    #[test]
+    fn standard_balance_caps_deposit_at_share_mint_overflow() {
+        let vault = (1, 1_000_000);
+        assert_eq!(most_deposit(vault), 18_446_744_073_709);
+        assert!(deposit_loss(vault, 18_446_744_073_709).0 <= u128::from(u64::MAX));
+        assert!(deposit_loss(vault, 18_446_744_073_710).0 > u128::from(u64::MAX));
+        for room in [u64::MAX, 1, 0] {
+            assert_eq!(
+                deposit_reach(&[vault], false, None, Some(1), 20_000_000_000_000, room),
+                18_446_744_073_709,
+                "room {room}"
+            );
+        }
+        // Two calls move the whole holding.
+        assert_eq!(
+            deposit_reach(&[vault], false, None, Some(2), 20_000_000_000_000, 0),
+            20_000_000_000_000
+        );
+        // At par every amount of 64 bits converts.
+        assert_eq!(most_deposit((1, 1)), u64::MAX);
     }
 
     /// ABI 3 takes a mix of lossless and lossy deposits while their losses fit the room: with 11
@@ -3241,6 +3346,69 @@ mod tests {
             ),
             22_022_080
         );
+        // Payments of exactly 1310720, 270270464 or 270532609 units: none is a sum of two of the
+        // others, and the least amount takes too many residues. 220002 payments of 270270464
+        // move the whole holding, which three ranges take as their exact figure.
+        let wide = [Step::Assert(Cond::Or(
+            exactly(1_310_720),
+            Box::new(Cond::Or(exactly(270_270_464), exactly(270_532_609))),
+        ))];
+        assert_eq!(
+            custom_payable(&wide, &values, 59_460_042_620_928, u64::MAX),
+            59_460_042_620_928
+        );
+        let points: [(u64, u64); 3] = [
+            (1_310_720, 1_310_720),
+            (270_270_464, 270_270_464),
+            (270_532_609, 270_532_609),
+        ];
+        assert_eq!(
+            three_ranges_most(
+                &points.map(|(low, high)| (u128::from(low), u128::from(high))),
+                59_460_042_620_928,
+                u128::from(u64::MAX)
+            ),
+            Some(59_460_042_620_928)
+        );
+    }
+
+    /// The figure of three ranges agrees with a count of every triple of counts.
+    #[test]
+    fn three_ranges_match_every_count() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |most: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % most
+        };
+        for _ in 0..2_000 {
+            let mut ranges = [(0, 0); 3];
+            for range in &mut ranges {
+                let low = 1 + next(12);
+                *range = (low, low + next(4) * next(2));
+            }
+            let room = next(90);
+            let calls = next(12);
+            let mut brute = 0;
+            for n1 in 0..=calls {
+                for n2 in 0..=calls - n1 {
+                    for n3 in 0..=calls - n1 - n2 {
+                        let [a, b, c] = ranges;
+                        if n1 * a.0 + n2 * b.0 + n3 * c.0 <= room {
+                            brute = brute.max(n1 * a.1 + n2 * b.1 + n3 * c.1);
+                        }
+                    }
+                }
+            }
+            let wide = ranges.map(|(low, high)| (u128::from(low), u128::from(high)));
+            let exact = three_ranges_most(&wide, u128::from(room), u128::from(calls)).unwrap();
+            assert_eq!(
+                exact.min(u128::from(room)),
+                u128::from(brute.min(room)),
+                "{ranges:?} {room} {calls}"
+            );
+        }
     }
 
     /// The exact figure of one or two ranges agrees with a count of every pair of counts.
