@@ -259,7 +259,8 @@ export declare function vaultInitializationRefusal(network: string, wallet: stri
  * installation's, which the owner reads. A Simple vault takes no
  * rules, and the vault is of the reviewed `kind` when the host states one. An update on a Standard vault requires
  * the current rules and values of the installation, preserves the rule list in its stored order and changes a stored
- * value or, as the whole installation before and after states, an off-chain param. A deposit into or a resume of a
+ * value or, as the whole installation before and after states, an off-chain param. An update on a Simple vault changes
+ * an off-chain param, as the whole installation before and after states. A deposit into or a resume of a
  * rules wallet requires a rules program on the network that serves the wallet's vault program. A creation requires an
  * unused vault address. An unreadable node throws.
  */

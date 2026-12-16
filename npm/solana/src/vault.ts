@@ -701,7 +701,8 @@ export async function vaultInitializationRefusal(network: string, wallet: string
  * installation's, which the owner reads. A Simple vault takes no
  * rules, and the vault is of the reviewed `kind` when the host states one. An update on a Standard vault requires
  * the current rules and values of the installation, preserves the rule list in its stored order and changes a stored
- * value or, as the whole installation before and after states, an off-chain param. A deposit into or a resume of a
+ * value or, as the whole installation before and after states, an off-chain param. An update on a Simple vault changes
+ * an off-chain param, as the whole installation before and after states. A deposit into or a resume of a
  * rules wallet requires a rules program on the network that serves the wallet's vault program. A creation requires an
  * unused vault address. An unreadable node throws.
  */
@@ -767,6 +768,11 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
         && !installedParamsChange(expected.currentInstalledParams, expected.installedParams, live)) {
         return 'This update changes no installed param.';
       }
+    }
+    // Core takes no update that changes no installed param on a Simple wallet either. Such a vault stores no values,
+    // so only the whole installation before and after can state the change.
+    if (liveKind === 'simple' && !installedParamsChange(expected?.currentInstalledParams, expected?.installedParams, live)) {
+      return 'This update changes no installed param.';
     }
   }
   // A wallet that pins the shared rules program closes its check state in the same transaction: the shared program

@@ -174,7 +174,8 @@ on-chain rules and values: such an update is signed only when `data.expected.cur
 `data.expected.installedParams`, every installed param before and after (on-chain and off-chain, by name, in one
 form), have the same names and differ in the value of a param that the vault does not store. Each param that the
 vault stores keeps one value in both maps, the stored one for a number (`{Int: "1000000"}`): a map that differs only
-there states a change that the update does not make.
+there states a change that the update does not make. A Simple params update stores no values, so it is signed only
+when those two maps state such a change.
 
 The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
 each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple`,
@@ -215,8 +216,9 @@ and pays the program account's deposit as the network asks; every other step fin
 address, without an upgrade authority and with exactly the reviewed code. After creation, each step checks the
 live vault's owner, token, agent, server, check program, reviewed source hash and creation slot. The first write or
 commit names the current vault version. An update advances that version by one and writes the values at the new
-version. Creation writes and stages require an empty check state for that creation. An update or `stage_params`
-requires existing values that match `currentParams`. A staged part resumes at the end of a matching prefix, or
+version. Creation writes and stages require an empty check state for that creation. No write, part, commit or
+update is signed over a check state of the program in an earlier layout (layout 3, which records no write version)
+or one that names another vault. An update or `stage_params` requires existing values that match `currentParams`. A staged part resumes at the end of a matching prefix, or
 starts at zero when there is no matching prefix. A complete matching staging is ready to commit. A step that funds
 the check state or starts staging pays the exact rent shortfall of the account it writes. The read of a buffer or a
 program is the whole account, up to 390,000 bytes of code.

@@ -108,6 +108,28 @@ test('refuses_unchanged_standard_params_update', async () => {
     {...reviewed, params: {payment_limit: '2000000', call_limit: '10'}}), null);
 });
 
+test('refuses_unchanged_simple_params_update', async () => {
+  // A version-4 Simple wallet whose only installed param is the off-chain call_limit of 10, and a version-5 update with
+  // the same source and roles that keeps it.
+  const policy = {...standardUpdate.policy, rules: [], params: []};
+  const message = vaultStepMessage(ids, {...standardUpdate, policy}, vault.tag, v.blockhash);
+  const head = new Uint8Array(312);
+  head.set([3, vault.bump, 1, 0, 4, 0, 0, 0]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
+  head.set(hexBytes(vault.sourceHash), 176);
+  const data = concat(head, instructionsOf(message)[0].data.subarray(133));
+  const simpleState = node({getAccountInfo: {value: {owner: vault.program, data: [base64(data), 'base64'], lamports: 2_000_000}}});
+  const facts = read(base64(messageBytes(message)));
+  const installed = {call_limit: {Int: '10'}};
+  const reviewed = {sourceHash: vault.sourceHash, rules: [], params: {}, currentInstalledParams: installed, installedParams: {...installed}};
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, simpleState, 'simple', expected);
+  assert.match(await refusal(reviewed), /changes no installed param/);
+  assert.match(await refusal({...reviewed, currentInstalledParams: undefined, installedParams: undefined}), /changes no installed param/);
+  // The installation after the update states another call_limit: a change that the vault does not store.
+  assert.equal(await refusal({...reviewed, installedParams: {call_limit: {Int: '20'}}}), null);
+});
+
 test('refuses_unchanged_standard_update_with_conflicting_installation_projection', async () => {
   // A version-4 wallet whose only installed params are its on-chain 1 USDC payment_limit and call_limit of 10. The
   // version-5 update keeps both, while the whole installation after it states a 2 USDC cap: no off-chain param changes.

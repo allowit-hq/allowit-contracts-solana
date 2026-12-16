@@ -177,7 +177,8 @@ export declare function customStepHolds(facts: CustomStepFacts, action: string, 
  * creation, and is signed only for the vault that the network holds now: the check state and the staging account of
  * a vault that its owner closed are not its own. A staged part starts at the end of the matching staged prefix, and
  * a commit requires the complete reviewed blob. A creation is not
- * signed where a check program of an earlier build left a check state in another layout. The
+ * signed where a check program of an earlier build left a check state in another layout, nor is a write, a part, a
+ * commit or an update where the check state is in another layout or of another vault, as the crate refuses them. The
  * lamports that a step sends to the staging account or to the check state are exactly what its deposit lacks for
  * its size: the staged values, or the head, the values and the kept-state reserve. An update checks that reserve
  * against the live allocation.

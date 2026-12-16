@@ -527,10 +527,19 @@ test('a step is signed only for the code and the wallet that the network holds',
     assert.match(await refusal(at, whole()), /not complete/, `step ${at}`);
     assert.match(await refusal(at, whole(closed)), /not complete/, `step ${at}`);
   }
-  // So does an account in another layout, and one of another vault: each alone.
-  for (const other of [{layout: 2}, {layout: 3}, {wallet: v.recipient}]) {
-    assert.equal(await refusal(2, whole({[custom.checkState]: checkState({...other, lamports: 0})})), null);
-    assert.match(await refusal(8, whole({[custom.checkState]: checkState(other)})), /not complete/);
+  // A check state of the program in another layout, or of another vault, takes no write of this build: each alone.
+  await t.test('refuses_creation_write_over_layout3_check_state', async () => {
+    // Layout 3 of this creation is the wallet's values already, and the program takes no versioned write over it.
+    for (const slot of [CREATED, 9n]) {
+      for (const at of [2, 3, 4, 5, 6, 7, 8]) {
+        const staged = at === 5 || at === 7 ? full : at === 3 ? {} : half;
+        assert.match(await refusal(at, whole({[custom.checkState]: checkState({layout: 3, slot, lamports: 0}), ...staged})), /earlier layout/, `step ${at}`);
+      }
+    }
+  });
+  for (const other of [{layout: 2}, {wallet: v.recipient}]) {
+    assert.match(await refusal(2, whole({[custom.checkState]: checkState({...other, lamports: 0})})), /unreadable/);
+    assert.match(await refusal(8, whole({[custom.checkState]: checkState(other)})), /unreadable/);
   }
   // A step names the creation of the vault that it was prepared for. The vault on the network is of another
   // creation: no step after the creation is signed, with the values of this vault there or not.

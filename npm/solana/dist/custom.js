@@ -30,7 +30,7 @@ const MAX_CHECK_STATE = 2_048, DIRECT_VALUES = 600, STAGED_PART = 760;
  * The layout byte of a check state, and its bytes before the values: the layout, the vault, its creation slot, the
  * vault's version at the last write of the values (`u32`) and the length.
  */
-const CHECK_STATE_LAYOUT = 4, CHECK_STATE_HEAD = 47;
+const CHECK_STATE_LAYOUT = 4, CHECK_STATE_HEAD = 47, EARLIER_CHECK_STATE_LAYOUT = 3;
 /** The fewest bytes of a check state after the values: the kept state's length and its count of keys, both `u16`. */
 const KEPT_MIN = 4;
 /** The most state keys that a check program keeps, and the most bytes of the stored form of one kept value. */
@@ -604,7 +604,8 @@ const wholeAccount = (network, at, send) => account(network, at, send, 4 * (PROG
  * creation, and is signed only for the vault that the network holds now: the check state and the staging account of
  * a vault that its owner closed are not its own. A staged part starts at the end of the matching staged prefix, and
  * a commit requires the complete reviewed blob. A creation is not
- * signed where a check program of an earlier build left a check state in another layout. The
+ * signed where a check program of an earlier build left a check state in another layout, nor is a write, a part, a
+ * commit or an update where the check state is in another layout or of another vault, as the crate refuses them. The
  * lamports that a step sends to the staging account or to the check state are exactly what its deposit lacks for
  * its size: the staged values, or the head, the values and the kept-state reserve. An update checks that reserve
  * against the live allocation.
@@ -687,6 +688,16 @@ export async function customStepRefusal(network, facts, installation, expected, 
     // The check program takes the step only for the vault of the creation that the step names.
     if (step.created !== readU64(state.data, 168))
         return 'This step was prepared for another creation of this wallet than the network holds now.';
+    // A check state of the program in another layout, or of another vault, holds no values that a step of this build
+    // writes over: an earlier build wrote layout 3, which records no write version, and its values change only by a new
+    // wallet. Such a state for this creation is the wallet's values already; the program takes no versioned write.
+    if (values && values.owner === facts.checkProgram) {
+        if (values.data[0] === EARLIER_CHECK_STATE_LAYOUT)
+            return "This wallet's check program uses an earlier layout of the values, which change only by a new wallet: close this wallet and create one from a new policy instance.";
+        if (values.data.length < CHECK_STATE_HEAD || values.data[0] !== CHECK_STATE_LAYOUT || base58(values.data.subarray(1, 33)) !== facts.wallet) {
+            return "The wallet's check state is unreadable: close this wallet and create one from a new policy instance.";
+        }
+    }
     const shared = isRulesProgram(facts.checkProgram);
     const kept = keptBytes(expected, shared);
     {
