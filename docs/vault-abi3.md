@@ -303,8 +303,10 @@ operand's type. A plan can also express a `match` on the operation, whose
 arm for a transfer is the arm that Rust takes (the vault executes transfers only). The other arms add no step, but
 they must still compile: a name that they use for the binding's error or `Address` type must be one that the
 source's `use` of `allowit` brings into scope, or the path `allowit::...` itself. `Some(name)` takes a local address by
-value (`Address` is not `Copy`): a field of the borrowed request cannot move into it, and a moved name is not used
-again until a new `let` binds it. `execute` is declared as `fn execute(ctx: &AllowitContext) -> allowit::Result` (or `Result<()>`), with both types
+value (`Address` is not `Copy`): a field of the borrowed request cannot move into it, and a moved binding is not used
+again. A move is kept by binding: a new `let` of the name binds a new address, but a `let` of the name inside an inner
+arm ends with that arm, so the outer binding stays moved after it, and the inner binding's move does not reach the
+outer one. `execute` is declared as `fn execute(ctx: &AllowitContext) -> allowit::Result` (or `Result<()>`), with both types
 brought into scope by an import of the binding (a name, a rename, or a glob of `allowit` or `allowit::prelude` that
 no other import or glob may shadow) or named by their path in the binding; a type that no import resolves does not
 compile and has no plan. `execute` ends with `Ok(())`. Any

@@ -1999,6 +1999,7 @@ pub fn plan_of_part(part: &str) -> std::result::Result<Vec<Step>, PlanRefusal> {
         reads: BTreeMap::new(),
         rule_amounts: BTreeMap::new(),
         addresses: Default::default(),
+        bindings: Default::default(),
         moved: Default::default(),
         discarded: false,
         steps: Vec::new(),
@@ -2417,11 +2418,17 @@ struct Reader {
     reads: BTreeMap<String, (Type, String)>,
     /// Canonical rule results usable for type-checking an unprojected arm's comparisons.
     rule_amounts: BTreeMap<String, Type>,
-    /// Address reads used only while checking a discarded arm.
-    addresses: std::collections::BTreeSet<String>,
-    /// The address names that a discarded arm's `Some(name)` moved: `Address` is not `Copy`, so
-    /// a later use of the name does not compile.
-    moved: std::cell::RefCell<BTreeSet<String>>,
+    /// Address reads used only while checking a discarded arm: each name with the binding its
+    /// latest `let` made.
+    addresses: BTreeMap<String, u64>,
+    /// The count of address bindings made so far, shared by every clone of the reader, so each
+    /// `let` of an address is a binding of its own.
+    bindings: std::rc::Rc<std::cell::Cell<u64>>,
+    /// The address bindings that a discarded arm's `Some(name)` moved: `Address` is not `Copy`,
+    /// so a later use of the binding does not compile. A move is kept by binding, not by name:
+    /// an inner arm's `let` of the same name neither erases the move of an outer binding nor
+    /// lends its own move to it.
+    moved: std::cell::RefCell<BTreeSet<u64>>,
     discarded: bool,
     steps: Vec<Step>,
 }
@@ -2500,13 +2507,14 @@ impl Reader {
                         let key = self.typed_read(&init.expr)?;
                         self.rule_amounts.remove(&bound);
                         self.addresses.remove(&bound);
-                        self.moved.borrow_mut().remove(&bound);
                         self.reads.remove(&bound);
                         if self.operation.as_deref() == Some(bound.as_str()) {
                             self.operation = None;
                         }
                         if self.discarded && self.is_address_type(&typed.ty) {
-                            self.addresses.insert(bound);
+                            let binding = self.bindings.get() + 1;
+                            self.bindings.set(binding);
+                            self.addresses.insert(bound, binding);
                             continue;
                         }
                         let ty = integer_type(&typed.ty).ok_or_else(|| {
@@ -2524,7 +2532,6 @@ impl Reader {
                     // same name is read through it.
                     self.reads.remove(&bound);
                     self.addresses.remove(&bound);
-                    self.moved.borrow_mut().remove(&bound);
                     self.rule_amounts.remove(&bound);
                     if matches!(
                         step,
@@ -2691,7 +2698,8 @@ impl Reader {
                             // moved twice, or used after its move, does not compile.
                             for side in [left, right] {
                                 if let Some(name) = moved_address(side)
-                                    && !self.moved.borrow_mut().insert(name)
+                                    && let Some(&binding) = self.addresses.get(&name)
+                                    && !self.moved.borrow_mut().insert(binding)
                                 {
                                     return refuse("an address used after it was moved");
                                 }
@@ -2790,8 +2798,8 @@ impl Reader {
         match unparenthesized(expr) {
             Expr::Path(path) if path.qself.is_none() => {
                 let name = path.path.get_ident()?.unraw().to_string();
-                (self.addresses.contains(&name) && !self.moved.borrow().contains(&name))
-                    .then_some(false)
+                let binding = self.addresses.get(&name)?;
+                (!self.moved.borrow().contains(binding)).then_some(false)
             }
             Expr::Field(field) => {
                 let Expr::Field(request) = &*field.base else {
@@ -2977,7 +2985,7 @@ impl Reader {
                         return refuse("an arm of the operation's `match` has an unsupported body");
                     }
                 }
-                // An address that any arm moved may be moved after the `match`.
+                // A binding that any arm moved may be moved after the `match`.
                 moved.extend(discarded.moved.into_inner());
             }
         }
@@ -2995,7 +3003,12 @@ impl Reader {
         arm.block(&block.block, false)?;
         self.steps.extend(arm.steps);
         moved.extend(arm.moved.into_inner());
-        self.moved.get_mut().extend(moved);
+        // Only the bindings this reader holds outlive the `match`: an arm's own bindings end
+        // with the arm.
+        let held: BTreeSet<u64> = self.addresses.values().copied().collect();
+        self.moved
+            .get_mut()
+            .extend(moved.into_iter().filter(|binding| held.contains(binding)));
         Ok(())
     }
 }
@@ -4872,6 +4885,50 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             "assert!(ctx.request.token_out == Some(output)); let output: Address = ctx.params[\"out\"].ok(); assert!(output == ctx.request.asset);",
         );
         assert!(plan(&rebound).unwrap().is_ok());
+    }
+
+    #[test]
+    fn rejects_outer_address_moved_in_nested_arm_before_shadowing() {
+        let source = r#"
+use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let op = allowit::operations(ctx, &ctx.params[allowit::OPERATIONS])?;
+    match op {
+        "transfer" => {},
+        _ => {
+            let output: Address = ctx.params["out"].ok();
+            match op {
+                "transfer" => {},
+                _ => {
+                    assert!(ctx.request.token_out == Some(output));
+                    let output: Address = ctx.params["other"].ok();
+                    assert!(output == ctx.request.asset);
+                }
+            }
+            assert!(output == ctx.request.asset);
+        }
+    }
+    Ok(())
+}
+"#;
+        assert!(plan(source).unwrap().is_err());
+        // An inner arm's own binding moved there leaves the outer binding of the name unmoved.
+        let inner = source.replace(
+            "assert!(ctx.request.token_out == Some(output));\n                    let output: Address = ctx.params[\"other\"].ok();\n                    assert!(output == ctx.request.asset);",
+            "let output: Address = ctx.params[\"other\"].ok();\n                    assert!(ctx.request.token_out == Some(output));",
+        );
+        assert_ne!(inner, source);
+        assert_eq!(
+            plan(&inner).unwrap().unwrap(),
+            [rule("operations", "operations")]
+        );
+        // The outer binding moved in a nested arm is moved after it, without a shadowing too.
+        let unshadowed = source.replace(
+            "\n                    let output: Address = ctx.params[\"other\"].ok();\n                    assert!(output == ctx.request.asset);",
+            "",
+        );
+        assert_ne!(unshadowed, source);
+        assert!(plan(&unshadowed).unwrap().is_err());
     }
 
     #[test]
