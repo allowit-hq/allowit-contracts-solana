@@ -737,6 +737,15 @@ pub(crate) fn account_data_guard(account: Address, start: usize, bytes: &[u8]) -
     Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(account)])
 }
 
+/// Lighthouse AssertAccountInfo, silent logging, Owner with EquatableOperator::NotEqual: the
+/// account is not an account of `owner`, as an account that no program has taken is not.
+pub(crate) fn account_not_owned_guard(account: Address, owner: &Address) -> Instruction {
+    let mut data = vec![5, 0, 2];
+    data.extend_from_slice(owner.as_ref());
+    data.push(1);
+    Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(account)])
+}
+
 /// AssertTokenAccount with silent logging, Amount and IntegerOperator::Equal.
 pub(crate) fn token_balance_guard(account: Address, amount: u64) -> Instruction {
     let mut data = vec![9, 0, 2];

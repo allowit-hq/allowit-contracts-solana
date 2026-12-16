@@ -1345,7 +1345,7 @@ impl Runtime {
             .ok_or_else(|| Error::usage("The wallet is not on the ledger yet"))?
             .state
             .created_slot;
-        self.check_values_write_of(config, vault, created)
+        self.check_values_write_of(config, vault, created, true)
     }
 
     /// The owner's instructions of the creation's next transaction that writes the values of
@@ -1366,18 +1366,28 @@ impl Runtime {
         if self.check_state_of(config, created)?.is_some() {
             return Ok(None);
         }
-        self.check_values_write_of(config, vault, created).map(Some)
+        self.check_values_write_of(config, vault, created, true)
+            .map(Some)
     }
 
     /// [`Self::check_values_write`] for the vault that was created in the slot `created`.
     /// Every instruction names that creation: one that the owner signs for this wallet writes
     /// nothing to a wallet that is created again at its address, and a staging of a closed
     /// wallet is not continued.
+    ///
+    /// The check program takes a write of a creation's values at any time, and the vault's
+    /// version does not move with it. So the creation's own write (`first`) is bound to the
+    /// check state as it is read now, which holds no values of this creation: a data assertion
+    /// first, before the write or the commit, that the check state is no account of the check
+    /// program, or that it still names the earlier creation that it names now. Values that
+    /// were written for this creation after this read make the transaction fail: they change
+    /// only by an update, which moves the version.
     fn check_values_write_of(
         &self,
         config: &WalletConfig,
         vault: &vault::Vault,
         created: u64,
+        first: bool,
     ) -> Result<Vec<Instruction>> {
         config.validate_custom_param_reads()?;
         let values = config.check_values()?;
@@ -1437,6 +1447,9 @@ impl Runtime {
             .account(&check_state)?
             .map_or(0, |account| account.lamports);
         let mut ixs = Vec::new();
+        if first {
+            ixs.push(self.first_values_guard(vault, created)?);
+        }
         if deposit > lamports {
             ixs.push(loader::transfer(
                 &roles.owner,
@@ -1450,6 +1463,34 @@ impl Runtime {
             vault.set_check_values(created, &values)
         });
         Ok(ixs)
+    }
+
+    /// The data assertion of the creation's own write of its values to the check state of
+    /// `vault`, created in the slot `created` ([`Self::check_values_write_of`]): the check state
+    /// is no account of the check program, as the ledger holds none now; or it names the
+    /// earlier creation that a check state of a closed vault at this address names now. A check
+    /// state that names this creation has its values already, and no write is prepared.
+    fn first_values_guard(&self, vault: &vault::Vault, created: u64) -> Result<Instruction> {
+        let program = vault.check_program();
+        let Some(account) = self
+            .chain
+            .account(&vault.check_state())?
+            .filter(|account| account.owner == program)
+        else {
+            return Ok(vault.first_values_guard(None));
+        };
+        let slot = account
+            .data
+            .get(33..41)
+            .and_then(|slot| slot.try_into().ok())
+            .map(u64::from_le_bytes)
+            .ok_or_else(Self::check_state_unread)?;
+        if slot == created {
+            return Err(Error::usage(
+                "The wallet has its values already: they change only by an update",
+            ));
+        }
+        Ok(vault.first_values_guard(Some(slot)))
     }
 
     /// The owner's step that writes `update` into the vault at its next version. The roles,
@@ -1516,7 +1557,11 @@ impl Runtime {
         let roles = updated.roles()?;
         let ix = vault.update_policy(next, &roles.agent, &roles.server, &updated.stored_policy()?);
         if config.kind() != WalletKind::Custom {
-            return Ok(vec![ix]);
+            // The update replaces every rule and value, the ones that the owner did not edit
+            // too: a data assertion binds it to the creation that was read, so it never
+            // writes the earlier values to a vault that was created again at the address at
+            // the same version.
+            return Ok(vec![vault.creation_guard(held.created_slot), ix]);
         }
         self.check_program_ready(config)?;
         // The one read of the vault gives the version that this update follows and the
@@ -1533,7 +1578,7 @@ impl Runtime {
                 "The wallet's installed values changed. Read the current installation and prepare the update again.",
             ));
         }
-        let mut ixs = self.check_values_write_of(updated, &vault, created)?;
+        let mut ixs = self.check_values_write_of(updated, &vault, created, false)?;
         // Values that do not fit one transaction are staged first. A staged part changes
         // nothing that a payment reads, so its transaction leaves the vault's version. The
         // last transaction moves the version and commits the staged values together.

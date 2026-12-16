@@ -813,6 +813,108 @@ fn pattern_texts(pattern: &Pat) -> Option<Vec<String>> {
 }
 
 /// Whether `expr` is the plain name `name`, raw or not.
+/// The integer reads of the owner's params in the on-chain part of `source`, each with the
+/// type that it names: the reads of its plan where it has one, and otherwise every
+/// `let NAME: T = ctx.params[KEY].ok();` with `T` one of `i128`, `u64` and
+/// `u32` anywhere in the part, whose `KEY` is a text, a constant of `allowit` that names a
+/// canonical param or a text constant of the source. A program of the wallet's own compiles
+/// these reads: a value that its type cannot hold stops every payment that runs the read.
+pub fn typed_reads(source: &str) -> Result<Vec<(Type, String)>> {
+    let part = onchain_part(source)?;
+    if let Ok(steps) = plan_of_part(&part) {
+        return Ok(steps
+            .into_iter()
+            .filter_map(|step| match step {
+                Step::Read { ty, key } => Some((ty, key)),
+                _ => None,
+            })
+            .collect());
+    }
+    let Ok(file) = syn::parse_file(&part) else {
+        return Ok(Vec::new());
+    };
+    let constants: BTreeMap<String, String> = file
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Const(item) => match &*item.expr {
+                Expr::Lit(syn::ExprLit {
+                    lit: Lit::Str(text),
+                    ..
+                }) => Some((item.ident.unraw().to_string(), text.value())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    struct Reads<'c> {
+        constants: &'c BTreeMap<String, String>,
+        found: Vec<(Type, String)>,
+    }
+    impl Reads<'_> {
+        /// The key of `ctx.params[KEY]`, or `None` for another value.
+        fn key(&self, expr: &Expr) -> Option<String> {
+            let Expr::Index(ExprIndex {
+                expr: of, index, ..
+            }) = expr
+            else {
+                return None;
+            };
+            let Expr::Field(field) = &**of else {
+                return None;
+            };
+            if !is_name(&field.base, "ctx")
+                || !matches!(&field.member, syn::Member::Named(name) if name == "params")
+            {
+                return None;
+            }
+            match &**index {
+                Expr::Lit(syn::ExprLit {
+                    lit: Lit::Str(text),
+                    ..
+                }) => Some(text.value()),
+                Expr::Path(path) => {
+                    let segments: Vec<String> = path
+                        .path
+                        .segments
+                        .iter()
+                        .map(|segment| segment.ident.unraw().to_string())
+                        .collect();
+                    match segments.as_slice() {
+                        [name] => self.constants.get(name).cloned(),
+                        [namespace, name] if namespace == "allowit" => CANONICAL_KEYS
+                            .iter()
+                            .find(|(constant, _)| constant == name)
+                            .map(|(_, key)| (*key).to_owned()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+    impl<'ast> Visit<'ast> for Reads<'_> {
+        fn visit_local(&mut self, local: &'ast syn::Local) {
+            if let (Pat::Type(typed), Some(init)) = (&local.pat, &local.init)
+                && let Some(ty) = integer_type(&typed.ty)
+                && let Expr::MethodCall(call) = &*init.expr
+                && call.method == "ok"
+                && call.args.is_empty()
+                && let Some(key) = self.key(&call.receiver)
+            {
+                self.found.push((ty, key));
+            }
+            syn::visit::visit_local(self, local);
+        }
+    }
+    let mut reads = Reads {
+        constants: &constants,
+        found: Vec::new(),
+    };
+    reads.visit_file(&file);
+    Ok(reads.found)
+}
+
 fn is_name(expr: &Expr, name: &str) -> bool {
     matches!(expr, Expr::Path(path) if path.qself.is_none()
         && path.path.get_ident().is_some_and(|ident| ident.unraw() == name))
@@ -1359,6 +1461,44 @@ mod tests {
                 "evidence_sellers",
                 "report_limit",
                 "deny_below"
+            ]
+        );
+    }
+
+    /// A source without a plan gives the integer reads that its program compiles: by a text, a
+    /// constant of the source and a constant of `allowit`, in any block; reads of other types
+    /// are no typed reads.
+    #[test]
+    fn a_source_without_a_plan_gives_its_typed_reads() {
+        let source = "use allowit::prelude::*;
+const RETRIES: &str = \"retries\";
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let retries: u32 = ctx.params[RETRIES].ok();
+    let limit: i128 = ctx.params[allowit::PAYMENT_LIMIT].ok();
+    if retries + 1 > 2 {
+        let window: u64 = ctx.params[\"window\"].ok();
+        assert!(window > 0);
+    }
+    let note: bool = ctx.params[\"note\"].ok();
+    assert!(limit > 0 && note);
+    Ok(())
+}
+";
+        assert!(!has_plan(source));
+        assert_eq!(
+            typed_reads(source).unwrap(),
+            [
+                (Type::U32, "retries".to_owned()),
+                (Type::I128, "payment_limit".to_owned()),
+                (Type::U64, "window".to_owned()),
+            ]
+        );
+        // A source with a plan gives the reads of its plan.
+        assert_eq!(
+            typed_reads(PAPER).unwrap(),
+            [
+                (Type::U32, "deny_below".to_owned()),
+                (Type::U32, "allow_above".to_owned()),
             ]
         );
     }

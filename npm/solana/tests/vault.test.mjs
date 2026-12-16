@@ -73,7 +73,7 @@ test('every owner step of the crate is read back and made again byte for byte', 
     {kind: 'close', version: 4, creation: creationGuard(vault.wallet)},
     {kind: 'update_params', version: 5, agent: v.agent, server: v.server,
       policy: {sourceHash: vault.sourceHash, checkProgram: '11111111111111111111111111111111', rules: [2, 8], params: [
-        {type: 'amount', value: 8_000_000n}, {type: 'operations', value: '*'}]}},
+        {type: 'amount', value: 8_000_000n}, {type: 'operations', value: '*'}]}, creation: creationGuard(vault.wallet)},
   ];
   assert.equal(vault.steps.length, expected.length);
   vault.steps.forEach((made, i) => {
@@ -195,7 +195,7 @@ test('a step on an existing vault is signed only for the vault that the network 
     const data = asked === 'resume' && kind === 2 ? installedVault(create.data.subarray(162), {version, paused}) : new Uint8Array(200);
     data.set([abi, vault.bump, kind, paused ? 1 : 0, version, 0, 0, 0]);
     [owner, agent, server, mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
-    if (asked === 'close') data.set(u64(BigInt(v.rules.created)), 168);
+    if (asked === 'close' || asked === 'update_params') data.set(u64(BigInt(v.rules.created)), 168);
     // The withdrawal's destination is a token account of the owner.
     return node({getAccountInfo: ([at]) => at === v.recipient ? tokenAccountOf(v.owner)
       : {value: {lamports: 2_000_000, owner: program, data: [base64(data), 'base64']}}});
@@ -414,6 +414,27 @@ test('browser_vault_close_requires_the_reviewed_creation', async () => {
   assert.equal(await vaultStepRefusal(v.network, facts, installation, rpc(), 'standard'), null);
   state.set(u64(created + 100n), 168);
   assert.match(await vaultStepRefusal(v.network, facts, installation, rpc(), 'standard'), /another creation/);
+});
+
+test('standard_update_refuses_recreated_vault', async () => {
+  // An update writes every rule and value: without the assertion of the creation it is no step of the rail.
+  const update = step('update_params');
+  assert.equal(read(forged(update.message, ixs => {ixs.shift();})), null);
+  const facts = read(update.message);
+  assert.deepEqual(facts.step.creation, creationGuard(vault.wallet));
+  const state = new Uint8Array(240);
+  state.set([3, vault.bump, 2, 0, 4]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
+  const rpc = () => node({getAccountInfo: {value: {lamports: 2_000_000, owner: vault.program, data: [base64(state), 'base64']}}});
+  const created = BigInt(v.rules.created);
+  state.set(u64(created), 168);
+  assert.equal(await vaultStepRefusal(v.network, facts, installation, rpc(), 'standard'), null);
+  // The vault was created again at the address, at the same version: the update is not signed.
+  state.set(u64(created + 100n), 168);
+  assert.match(await vaultStepRefusal(v.network, facts, installation, rpc(), 'standard'), /another creation/);
+  // An assertion of another account or another part of the state is no update of the rail.
+  assert.throws(() => vaultStepMessage(ids, {...facts.step, creation: {...facts.step.creation, start: 160}}, vault.tag, v.blockhash));
+  assert.throws(() => vaultStepMessage(ids, {...facts.step, creation: {...facts.step.creation, account: v.recipient}}, vault.tag, v.blockhash));
 });
 
 test('a wallet of the earlier program keeps its steps, and its close recovers no shares', () => {

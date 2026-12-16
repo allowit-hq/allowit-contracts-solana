@@ -10,7 +10,7 @@ use crate::{
 };
 use allowit_core::{
     AllowitValue, CALL_LIMIT, DAILY_SPENDING_LIMIT, DAILY_VOLUME_LIMIT, DAY, EXPIRES_AT,
-    LIFETIME_SPENDING_LIMIT, PAYMENT_LIMIT,
+    LIFETIME_SPENDING_LIMIT, OPERATIONS, PAYMENT_LIMIT,
     policy::PolicyValue,
     vendor::{kinds::STANDARD_PARAMS, plugin::RailPlugin as _},
 };
@@ -229,6 +229,15 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
                 }
                 (Some(EXPIRES_AT), vault::Param::Expiry(end))
                     if i128::from(*end) <= i128::from(observed_at) =>
+                {
+                    0
+                }
+                // The vault spends its token by a transfer or a deposit into a tokenized vault:
+                // an allowlist of neither refuses every operation that moves the holdings out.
+                (Some(OPERATIONS), vault::Param::Operations(vault::Operations::Names(names)))
+                    if !names
+                        .iter()
+                        .any(|name| name == "transfer" || name == "deposit") =>
                 {
                     0
                 }
@@ -571,6 +580,19 @@ mod tests {
         policy: &[(&str, i128)],
         figures: vault::Figures,
     ) -> Value {
+        let policy: Vec<(&str, AllowitValue)> = policy
+            .iter()
+            .map(|(name, value)| (*name, AllowitValue::Int(*value)))
+            .collect();
+        vault_holding_with(paused, status, &policy, figures)
+    }
+
+    fn vault_holding_with(
+        paused: bool,
+        status: u8,
+        policy: &[(&str, AllowitValue)],
+        figures: vault::Figures,
+    ) -> Value {
         let vault = Vault {
             program: vault::DEVNET_EARLIER_PROGRAM,
             owner: key(1).identity().parse().unwrap(),
@@ -586,7 +608,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             &policy
                 .iter()
-                .map(|(name, value)| ((*name).into(), PolicyValue(AllowitValue::Int(*value))))
+                .map(|(name, value)| ((*name).into(), PolicyValue(value.clone())))
                 .collect(),
         )
         .unwrap();
@@ -727,6 +749,35 @@ mod tests {
                 observed["balance"], available,
                 "{rule}, calls {calls}, day {day}, volume {day_total}"
             );
+        }
+    }
+
+    #[test]
+    fn standard_balance_is_zero_when_no_operations_are_allowed() {
+        let names = |names: &[&str]| {
+            AllowitValue::List(
+                names
+                    .iter()
+                    .map(|name| AllowitValue::Str((*name).into()))
+                    .collect::<Vec<_>>()
+                    .into(),
+            )
+        };
+        for (operations, available) in [
+            (names(&[]), "0"),
+            (names(&["redeem"]), "0"),
+            (names(&["transfer"]), "5000000"),
+            (names(&["deposit"]), "5000000"),
+            (AllowitValue::Str("*".into()), "5000000"),
+        ] {
+            let observed = vault_holding_with(
+                false,
+                1,
+                &[(OPERATIONS, operations.clone())],
+                Default::default(),
+            );
+            assert_eq!(observed["balance"], available, "{operations:?}");
+            assert_eq!(observed["total"], "5000000");
         }
     }
 }

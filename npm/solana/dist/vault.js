@@ -218,10 +218,10 @@ function depositInstruction(ids, amount) {
         accounts: [w(associatedTokenAccount(ids.owner, ids.mint)), r(ids.mint), w(associatedTokenAccount(ids.wallet, ids.mint)), rs(ids.owner)] };
 }
 const DATA_GUARD = [5, 0, 8]; // Lighthouse AssertAccountInfo, silent logging, VerifyDatahash.
-function dataGuardInstruction({ account, start, length, digest }) {
+export function dataGuardInstruction({ account, start, length, digest }) {
     return { program: LIGHTHOUSE_PROGRAM, accounts: [r(account)], data: concat(DATA_GUARD, hash32(digest), compact(start), compact(length)) };
 }
-function readDataGuard(ix) {
+export function readDataGuard(ix) {
     if (ix.program !== LIGHTHOUSE_PROGRAM || ix.accounts.length !== 1 || !equal(ix.data.subarray(0, 3), Uint8Array.from(DATA_GUARD))) {
         throw new Error('Expected a wallet settings assertion.');
     }
@@ -231,7 +231,7 @@ function readDataGuard(ix) {
         throw new Error('Invalid wallet settings assertion.');
     return guard;
 }
-function dataGuardHolds(guard, account, start, bytes) {
+export function dataGuardHolds(guard, account, start, bytes) {
     return guard.account === account && guard.start === start && guard.length === bytes.length && guard.digest === hex(keccak_256(bytes));
 }
 /** The instructions of `step` on the vault of `ids`, as the crate's `Vault` and its runtime make them. */
@@ -290,7 +290,11 @@ function stepInstructions(ids, step) {
                 return [guard, ...recovery, open, close];
             return [guard, ...recovery, open, ...closeCheckInstructions(ids, step.check, step.version), close];
         }
-        case 'update_params': return [vault(concat([5], version(step.version), key(step.agent), key(step.server), writePolicy(step.policy)), [w(ids.wallet), ws(ids.owner), r(SYSTEM_PROGRAM)])];
+        case 'update_params':
+            if (step.creation.account !== ids.wallet || step.creation.start !== 168 || step.creation.length !== 8) {
+                throw new Error('An update must bind the wallet creation slot.');
+            }
+            return [dataGuardInstruction(step.creation), vault(concat([5], version(step.version), key(step.agent), key(step.server), writePolicy(step.policy)), [w(ids.wallet), ws(ids.owner), r(SYSTEM_PROGRAM)])];
         case 'recover_shares': {
             if (!runsVaultOps(ids.program))
                 throw new Error('A wallet of this program holds no shares.');
@@ -359,6 +363,16 @@ function readStep(body, program) {
     // bytes of data, the first one 4), after its pause when it is not paused; before them the owner's token account
     // is opened, after the recovery of the shares that the vault's program names, if any. The caller rebuilds the
     // whole step, recovery and pause included, and compares.
+    // An update: the assertion of the creation, then the vault's update.
+    if (body.length === 2 && first.program === LIGHTHOUSE_PROGRAM && second.program === program && second.data[0] === 5) {
+        const reader = new Reader(second.data);
+        reader.byte();
+        const at = Number(BigInt.asUintN(32, readSigned(reader.take(4)))), agent = base58(reader.take(32)), server = base58(reader.take(32));
+        const policy = readPolicy(reader);
+        if (!reader.done || !policyFits(null, policy))
+            return null;
+        return { step: { kind: 'update_params', version: at, agent, server, policy, creation: readDataGuard(first) }, mint: null };
+    }
     if (body.length >= 3 && first.program === LIGHTHOUSE_PROGRAM && last.program === program && last.data[0] === 6) {
         const reader = new Reader(last.data);
         reader.byte();
@@ -398,13 +412,6 @@ function readStep(body, program) {
             if (reader.byte() !== 1)
                 return null;
             read = { step: { kind: 'pause', version: u32At() }, mint: null };
-            break;
-        }
-        case 5: {
-            const at = u32At(), agent = base58(reader.take(32)), server = base58(reader.take(32)), policy = readPolicy(reader);
-            if (!policyFits(null, policy))
-                return null;
-            read = { step: { kind: 'update_params', version: at, agent, server, policy }, mint: null };
             break;
         }
         default: return null;
@@ -575,6 +582,9 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
                 : 'The withdrawal goes to a token account that is not yours, or not of this token: the wallet refuses it.';
         }
     }
+    if (step.kind === 'update_params' && (state.data.length < 176 || !dataGuardHolds(step.creation, facts.wallet, 168, state.data.subarray(168, 176)))) {
+        return 'This update was prepared for another creation of the wallet.';
+    }
     if (step.kind === 'close') {
         if (state.data.length < 176 || !dataGuardHolds(step.creation, facts.wallet, 168, state.data.subarray(168, 176))) {
             return 'This close was prepared for another creation of the wallet.';
@@ -732,6 +742,7 @@ export function describeVaultStep(facts, network) {
         case 'update_params': return [
             `Replace the rules of the wallet ${facts.wallet}. After this step its agent is ${step.agent} and its server is ${step.server}; what it recorded of earlier payments stays.`,
             'A payment that was prepared before this step is refused by the wallet.',
+            'The step fails if the wallet was created again at its address after it was prepared.',
             ...stored(step.policy),
         ];
     }

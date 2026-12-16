@@ -13,12 +13,12 @@
  */
 import { Reader, base58, concat, equal, hex, readU32, readU64, sha256, statedUnits, u32, u64, utf8 } from './bytes.js';
 import { address, compile, instructionsOf, messageBytes, withSeed } from './message.js';
-import { MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM } from './native-wallet.js';
+import { LIGHTHOUSE_PROGRAM, MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM } from './native-wallet.js';
 import { assets } from './networks.js';
 import { deposit as rentOf } from './rpc.js';
 import { BUFFER_HEAD, MAX_CODE, PROGRAM_LEN, UPGRADEABLE_LOADER, checkProgramDigest, checkProgramOf, wholeAccount } from './check-program.js';
 export { UPGRADEABLE_LOADER, checkProgramOf } from './check-program.js';
-import { ASSOCIATED_TOKEN_PROGRAM, VAULT_DECIMALS, associatedTokenAccount, isRulesProgram, programAddress, rulesServe, vaultProgram, vaultPrograms, vaultState } from './vault.js';
+import { ASSOCIATED_TOKEN_PROGRAM, VAULT_DECIMALS, associatedTokenAccount, dataGuardHolds, dataGuardInstruction, isRulesProgram, programAddress, readDataGuard, rulesServe, vaultProgram, vaultPrograms, vaultState } from './vault.js';
 export { RULES_PROGRAMS, isRulesProgram, rulesServe } from './vault.js';
 const RENT_SYSVAR = 'SysvarRent111111111111111111111111111111111';
 const CLOCK_SYSVAR = 'SysvarC1ock11111111111111111111111111111111';
@@ -214,6 +214,9 @@ function stepInstructions(ids, step) {
     const checkState = checkStateOf(ids.wallet, ids.checkProgram), staging = checkStagingOf(ids.wallet, ids.checkProgram);
     const check = (data, accounts) => ({ program: ids.checkProgram, accounts, data });
     const funded = (to, lamports, ixs) => lamports === 0n ? ixs : [transfer(ids.owner, to, lamports), ...ixs];
+    const firstGuard = (first) => 'notOwned' in first
+        ? { program: LIGHTHOUSE_PROGRAM, accounts: [r(checkState)], data: concat([5, 0, 2], key(ids.checkProgram), [1]) }
+        : dataGuardInstruction({ account: checkState, start: 33, length: 8, digest: first.slot });
     const write = (created, how) => 'values' in how
         ? check(concat([0], u64(created), how.values), [r(ids.wallet), ws(ids.owner), w(checkState), r(SYSTEM_PROGRAM)])
         : check(concat([2], u64(created), hash32(how.commit)), [r(ids.wallet), ws(ids.owner), w(checkState), r(SYSTEM_PROGRAM), w(staging)]);
@@ -251,11 +254,11 @@ function stepInstructions(ids, step) {
             }
             return ixs;
         }
-        case 'write_values': return funded(checkState, step.funding, [write(step.created, { values: step.values })]);
+        case 'write_values': return [firstGuard(step.first), ...funded(checkState, step.funding, [write(step.created, { values: step.values })])];
         case 'stage_values': return funded(staging, step.funding, [
             check(concat([1], u64(step.created), hash32(step.id), u16(step.total), u16(step.offset), step.part), [r(ids.wallet), ws(ids.owner), w(staging), r(SYSTEM_PROGRAM)])
         ]);
-        case 'commit_values': return funded(checkState, step.funding, [write(step.created, { commit: step.id })]);
+        case 'commit_values': return [firstGuard(step.first), ...funded(checkState, step.funding, [write(step.created, { commit: step.id })])];
         case 'update_params': {
             if (!Number.isInteger(step.version) || step.version < 0 || step.version > 0xffff_ffff)
                 throw new Error('The version is out of range.');
@@ -290,6 +293,7 @@ function readCustomPolicy(reader) {
 }
 /** The step that the instructions before the memo state, with the check program that they name, or null. The caller rebuilds and compares. */
 function readStep(body, program) {
+    // The creation reads its body whole; the other steps take the assertion of a first write off the front.
     const vaultAt = body.findIndex(ix => ix.program === program);
     const first = body[vaultAt];
     if (vaultAt >= 0 && first.data[0] === 0) {
@@ -315,10 +319,26 @@ function readStep(body, program) {
         return { step: { kind: 'create_wallet', instance, agent, server, sourceHash: policy.sourceHash, deposit: paid ? readU64(paid.data, 1) : 0n, deployment },
             checkProgram: policy.checkProgram, mint: first.accounts[2].address };
     }
+    // The creation's own write of the values: the assertion of the check state first.
+    let firstWrite = null;
+    if (body[0]?.program === LIGHTHOUSE_PROGRAM) {
+        const guard = body[0];
+        if (guard.accounts.length !== 1)
+            return null;
+        if (guard.data.length === 36 && guard.data[0] === 5 && guard.data[1] === 0 && guard.data[2] === 2 && guard.data[35] === 1)
+            firstWrite = { notOwned: true };
+        else {
+            const read = readDataGuard(guard);
+            if (read.start !== 33 || read.length !== 8)
+                return null;
+            firstWrite = { slot: read.digest };
+        }
+        body = body.slice(1);
+    }
     // Every other step: the owner's lamports for the account that the step writes, or none; then the step.
     const funding = isTransfer(body[0]) ? readU64(body[0].data, 4) : 0n;
     const rest = isTransfer(body[0]) ? body.slice(1) : body;
-    if (rest.length === 2 && rest[0].program === program && rest[0].data[0] === 5) {
+    if (firstWrite === null && rest.length === 2 && rest[0].program === program && rest[0].data[0] === 5) {
         const reader = new Reader(rest[0].data.subarray(1));
         const version = readU32(reader.take(4), 0), agent = base58(reader.take(32)), server = base58(reader.take(32)), policy = readCustomPolicy(reader);
         const named = writeOf(rest[1]);
@@ -328,15 +348,15 @@ function readStep(body, program) {
     if (rest.length !== 1 || rest[0].program === program)
         return null;
     const [ix] = rest;
-    if (ix.data[0] === 1 && ix.data.length > 1 + STAGING_HEAD) {
+    if (firstWrite === null && ix.data[0] === 1 && ix.data.length > 1 + STAGING_HEAD) {
         const total = ix.data[41] | ix.data[42] << 8, offset = ix.data[43] | ix.data[44] << 8;
         return { step: { kind: 'stage_values', funding, created: readU64(ix.data, 1), id: hex(ix.data.subarray(9, 41)), total, offset, part: ix.data.subarray(45) }, checkProgram: ix.program, mint: null };
     }
     const named = writeOf(ix);
-    if (!named)
+    if (!named || firstWrite === null)
         return null;
     const { created, write } = named;
-    return { step: 'values' in write ? { kind: 'write_values', funding, created, values: write.values } : { kind: 'commit_values', funding, created, id: write.commit }, checkProgram: ix.program, mint: null };
+    return { step: 'values' in write ? { kind: 'write_values', first: firstWrite, funding, created, values: write.values } : { kind: 'commit_values', first: firstWrite, funding, created, id: write.commit }, checkProgram: ix.program, mint: null };
 }
 /**
  * Reads the step of the Custom wallet `wallet` on `network`. The fee payer is the owner. A step that names no mint
@@ -701,6 +721,19 @@ export async function customStepRefusal(network, facts, installation, expected, 
             return 'This wallet has its values already: they change only by an update.';
         if ((step.kind === 'update_params' || action !== 'create_wallet') && !written)
             return 'The creation of this wallet is not complete: it has no values to update yet.';
+        // The creation's own write is bound to the check state as the network holds it now, which has no values of this
+        // creation: its assertion holds now, and values written for this creation before the step runs make it fail.
+        if (step.kind === 'write_values' || step.kind === 'commit_values') {
+            if (action !== 'create_wallet')
+                return 'The values of a wallet change only by an update.';
+            const at = checkStateOf(facts.wallet, facts.checkProgram);
+            const held = !!values && values.owner === facts.checkProgram;
+            const holds = 'notOwned' in step.first ? !held
+                : held && values.data.length >= 41 && readU64(values.data, 33) !== step.created
+                    && dataGuardHolds({ account: at, start: 33, length: 8, digest: step.first.slot }, at, 33, values.data.subarray(33, 41));
+            if (!holds)
+                return 'This write was prepared for another state of the check state of the wallet than the network holds now.';
+        }
         if (written) {
             const end = CHECK_STATE_HEAD + (values.data[41] | values.data[42] << 8);
             if (end > values.data.length)

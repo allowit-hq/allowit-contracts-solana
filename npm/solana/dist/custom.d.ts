@@ -21,6 +21,17 @@ export interface Deployment {
     bufferDeposit: bigint;
     codeLength: bigint;
 }
+/**
+ * The data assertion before the creation's own write of the values, which the check program takes at any time without
+ * a move of the vault's version: the check state is no account of the check program (`notOwned`), or the slot that it
+ * names is still the earlier creation's that it named when the step was prepared (`slot`, the digest of its eight
+ * bytes). Values that were written for this creation after that make the write fail: they change only by an update.
+ */
+export type FirstWrite = {
+    notOwned: true;
+} | {
+    slot: string;
+};
 /** How a step writes the owner's values: with the one instruction, or by the commit of the staging of `id`. */
 export type ValuesWrite = {
     values: Uint8Array;
@@ -44,9 +55,10 @@ export type CustomStep =
     deposit: bigint;
     deployment: Deployment | null;
 }
-/** Write the owner's values to the check state with one instruction. */
+/** Write the owner's values to the check state with one instruction, the creation's own write (`first`). */
  | {
     kind: 'write_values';
+    first: FirstWrite;
     funding: bigint;
     created: bigint;
     values: Uint8Array;
@@ -61,9 +73,10 @@ export type CustomStep =
     offset: number;
     part: Uint8Array;
 }
-/** Commit the staged values of `id` to the check state. */
+/** Commit the staged values of `id` to the check state, the creation's own write (`first`). */
  | {
     kind: 'commit_values';
+    first: FirstWrite;
     funding: bigint;
     created: bigint;
     id: string;

@@ -55,7 +55,7 @@ test('shared rules creation and updates require integers within their declared r
     const update = {kind: 'update_params', version: 3, created: 6n, funding: 0n,
       agent: v.agent, server: v.server, sourceHash: vault.sourceHash,
       write: {values}};
-    const initial = {kind: 'write_values', created: 6n, funding: 0n, values};
+    const initial = {kind: 'write_values', first: {notOwned: true}, created: 6n, funding: 0n, values};
     for (const [step, action] of [[initial, 'create_wallet'], [update, 'update_params']]) {
       const facts = read(base64(messageBytes(customStepMessage(ids, step, vault.tag, v.blockhash))));
       assert.ok(facts);
@@ -128,7 +128,7 @@ test('values that do not fit one instruction are held part by part and by the id
   assert.equal(made(part(0, 760), 'create_wallet'), true);
   assert.equal(made(part(760, long.length), 'create_wallet'), true);
   assert.equal(made(part(760, long.length), 'stage_params'), true);
-  assert.equal(made({kind: 'commit_values', funding: 1n, created: 77n, id}, 'create_wallet'), true);
+  assert.equal(made({kind: 'commit_values', first: {notOwned: true}, funding: 1n, created: 77n, id}, 'create_wallet'), true);
   assert.equal(made({kind: 'update_params', version: 5, agent: v.agent, server: v.server, sourceHash: vault.sourceHash, funding: 0n, created: 77n, write: {commit: id}}, 'update_params'), true);
   // A part under another id, a part of other bytes, a part at another place, a part that is too long.
   assert.equal(made(part(0, 760, 'cd'.repeat(32)), 'create_wallet'), false);
@@ -136,8 +136,8 @@ test('values that do not fit one instruction are held part by part and by the id
   assert.equal(made({...part(760, long.length), offset: 759}, 'create_wallet'), false);
   assert.equal(made(part(0, 761), 'create_wallet'), false);
   // The commit of another id, and the one write of values that must be staged.
-  assert.equal(made({kind: 'commit_values', funding: 0n, created: 77n, id: 'cd'.repeat(32)}, 'create_wallet'), false);
-  assert.equal(made({kind: 'write_values', funding: 0n, created: 77n, values: long.subarray(0, 100)}, 'create_wallet'), false);
+  assert.equal(made({kind: 'commit_values', first: {notOwned: true}, funding: 0n, created: 77n, id: 'cd'.repeat(32)}, 'create_wallet'), false);
+  assert.equal(made({kind: 'write_values', first: {notOwned: true}, funding: 0n, created: 77n, values: long.subarray(0, 100)}, 'create_wallet'), false);
   // Values that no check state holds: the creation is not signed.
   const huge = {...custom.params, ...notes(8, 256)};
   assert.equal(made(facts(0).step, 'create_wallet', {...expected, params: huge}), false);
@@ -155,7 +155,7 @@ test('values that do not fit one instruction are held part by part and by the id
   assert.equal(made(facts(0).step, 'create_wallet', expected), true);
   // The reviewed values are others.
   assert.equal(made(part(0, 760), 'create_wallet', reviewed), false);
-  assert.equal(made({kind: 'commit_values', funding: 0n, created: 77n, id}, 'create_wallet', reviewed), false);
+  assert.equal(made({kind: 'commit_values', first: {notOwned: true}, funding: 0n, created: 77n, id}, 'create_wallet', reviewed), false);
 });
 
 test('a step is signed only for the code and the wallet that the network holds', async () => {
@@ -217,6 +217,9 @@ test('a step is signed only for the code and the wallet that the network holds',
     return account(custom.checkProgram, data);
   };
   const values = {[custom.checkState]: checkState()};
+  // The check state of a closed vault at this address, of the creation one slot before: the vectors' commit is
+  // prepared on it, and asserts it.
+  const earlier = {[custom.checkState]: checkState({slot: CREATED - 1n})};
   // The staging account as the check program writes it: the slot, the id, the whole length, the written length.
   const staging = ({slot = CREATED, id = custom.stagingId, total = stored.length, written = custom.half, bytes = stored} = {}) => {
     const data = new Uint8Array(44 + total);
@@ -229,7 +232,7 @@ test('a step is signed only for the code and the wallet that the network holds',
   const half = staging(), full = staging({written: stored.length});
   for (const at of [1, 2, 3]) assert.equal(await refusal(at, whole()), null, `step ${at}`);
   assert.equal(await refusal(4, whole(half)), null);
-  assert.equal(await refusal(5, whole(full)), null);
+  assert.equal(await refusal(5, whole({...earlier, ...full})), null);
   assert.equal(await refusal(6, whole(values)), null);
   assert.equal(await refusal(7, whole({...values, ...full})), null);
   assert.equal(await refusal(8, whole({...values, ...half})), null);
@@ -248,7 +251,7 @@ test('a step is signed only for the code and the wallet that the network holds',
   }
   for (const other of [{}, staging({slot: 9n, written: stored.length}), staging({id: 'cd'.repeat(32), written: stored.length}), half,
     staging({written: stored.length, bytes: otherBytes})]) {
-    assert.match(await refusal(5, whole(other)), notStaged);
+    assert.match(await refusal(5, whole({...earlier, ...other})), notStaged);
     assert.match(await refusal(7, whole({...values, ...other})), notStaged);
   }
   // A creation where a check program of an earlier build left its check state is not signed.
@@ -262,7 +265,16 @@ test('a step is signed only for the code and the wallet that the network holds',
   // values of this wallet. The creation writes them, and an update finds none.
   const closed = {[custom.checkState]: checkState({slot: 9n})};
   // A first part goes to a staging address without lamports: on one that holds its deposit, it would send none.
-  for (const at of [2, 3, 4, 5]) assert.equal(await refusal(at, whole({...closed, ...(at === 5 ? full : at === 3 ? {} : half)})), null, `step ${at}`);
+  for (const at of [3, 4]) assert.equal(await refusal(at, whole({...closed, ...(at === 3 ? {} : half)})), null, `step ${at}`);
+  // The creation's own write is signed only for the check state that it was prepared on: none of the check program
+  // (step 2), or the one that names the earlier creation that the commit asserts (step 5). Any other, values that
+  // were written for this creation since among them, would make it fail after the owner paid its fee.
+  const otherState = /another state of the check state/;
+  assert.match(await refusal(2, whole(closed)), otherState);
+  assert.match(await refusal(2, whole(earlier)), otherState);
+  assert.match(await refusal(5, whole({...closed, ...full})), otherState);
+  assert.match(await refusal(5, whole(full)), otherState);
+  assert.match(await refusal(5, whole({[custom.checkState]: account('11111111111111111111111111111111', new Uint8Array(0)), ...full})), otherState);
   assert.match(await refusal(8, whole({...closed, ...half})), /not complete/);
   // An update writes values too: it is not signed before the creation wrote them, whatever a closed vault left.
   for (const at of [6, 7]) {
@@ -271,7 +283,7 @@ test('a step is signed only for the code and the wallet that the network holds',
   }
   // So does an account in another layout, and one of another vault: each alone.
   for (const other of [{layout: 2}, {wallet: v.recipient}]) {
-    assert.equal(await refusal(2, whole({[custom.checkState]: checkState(other)})), null);
+    assert.match(await refusal(2, whole({[custom.checkState]: checkState(other)})), otherState);
     assert.match(await refusal(8, whole({[custom.checkState]: checkState(other)})), /not complete/);
   }
   // A step names the creation of the vault that it was prepared for. The vault on the network is of another
@@ -556,23 +568,33 @@ test('browser_custom_update_refuses_removal_of_required_param', async () => {
   state.set(hexBytes(vault.sourceHash), 176);
   state.set(address(custom.checkProgram), 208);
   const dataAt = programAddress([address(custom.checkProgram)], UPGRADEABLE_LOADER).address;
-  const installed = storedValues({cap: {Int: '1000000'}});
   const account = (owner, data) => ({value: {lamports: 2_000_000, owner, data: [base64(data), 'base64']}});
-  const accounts = {
-    [vault.wallet]: account(vault.program, state),
-    [custom.checkProgram]: account(UPGRADEABLE_LOADER, concat(u32(2), address(dataAt))),
-    [dataAt]: account(UPGRADEABLE_LOADER, concat(u32(3), new Uint8Array(41), code)),
-    [custom.checkState]: account(custom.checkProgram, concat([3], address(vault.wallet), u64(created),
-      [installed.length, 0], installed, [2, 0, 0, 0])),
+  const ledger = params => {
+    const installed = storedValues(params);
+    const accounts = {
+      [vault.wallet]: account(vault.program, state),
+      [custom.checkProgram]: account(UPGRADEABLE_LOADER, concat(u32(2), address(dataAt))),
+      [dataAt]: account(UPGRADEABLE_LOADER, concat(u32(3), new Uint8Array(41), code)),
+      [custom.checkState]: account(custom.checkProgram, concat([3], address(vault.wallet), u64(created),
+        [installed.length, 0], installed, [2, 0, 0, 0])),
+    };
+    return node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}, getMinimumBalanceForRentExemption: 1_500_000});
   };
-  const rpc = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}, getMinimumBalanceForRentExemption: 1_500_000});
-  for (const params of [{}, {renamed: {Int: '1000000'}}, {cap: {Int: '2000000'}}, {cap: {Bool: true}}, {cap: {Str: '1000000'}}]) {
+  const rpc = ledger({cap: {Int: '1000000'}});
+  const update = async (params, on = rpc) => {
     const ids = facts(6);
     const step = {...ids.step, created, version: 2, funding: 0n, write: {values: storedValues(params)}};
     const update = read(base64(messageBytes(customStepMessage(ids, step, vault.tag, v.blockhash))));
     const review = {...reviewed, params};
     assert.equal(customStepHolds(update, 'update_params', installation, review), true);
-    const refusal = await customStepRefusal(v.network, update, installation, review, 'update_params', rpc);
+    return customStepRefusal(v.network, update, installation, review, 'update_params', on);
+  };
+  // Core declares `operations` as a text (`*`) or a list: an update keeps either of the two, and no other type.
+  const operations = ledger({cap: {Int: '1'}, operations: {Str: '*'}});
+  assert.equal(await update({cap: {Int: '1'}, operations: {List: [{Str: 'transfer'}]}}, operations), null);
+  assert.match(await update({cap: {Int: '1'}, operations: {Int: '1'}}, operations), /type of each installed parameter/);
+  for (const params of [{}, {renamed: {Int: '1000000'}}, {cap: {Int: '2000000'}}, {cap: {Bool: true}}, {cap: {Str: '1000000'}}]) {
+    const refusal = await update(params);
     if (params.cap?.Int) assert.equal(refusal, null);
     else if ('cap' in params) assert.match(refusal, /type of each installed parameter/);
     else assert.match(refusal, /installed parameter keys/);

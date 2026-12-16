@@ -205,29 +205,42 @@ impl WalletConfig {
         })
     }
 
-    /// Validate values against the typed reads before creating a vault or writing its values.
+    /// Validate values against the typed reads before creating a vault or writing its values:
+    /// the reads of the rules plan for a wallet of the shared rules program, and the integer
+    /// reads that the policy compiles for a program of the wallet's own
+    /// ([`crate::custom_plan::typed_reads`]). A value that its read's type cannot hold would
+    /// stop every payment that runs the read.
     pub(crate) fn validate_custom_param_reads(&self) -> Result<()> {
         use crate::custom_plan::{Step, Type};
         use allowit_core::AllowitValue;
 
-        if self.vault()?.and_then(|vault| vault.rules).is_some() {
-            for step in self.rules_plan()? {
-                let Step::Read { ty, key } = step else {
-                    continue;
-                };
-                let fits = match self.params.get(&key) {
-                    Some(PolicyValue(AllowitValue::Int(value))) => match ty {
-                        Type::I128 => true,
-                        Type::U64 => u64::try_from(*value).is_ok(),
-                        Type::U32 => u32::try_from(*value).is_ok(),
-                    },
-                    _ => false,
-                };
-                if !fits {
-                    return Err(Error::usage(format!(
-                        "The policy param {key:?} must fit its {ty:?} read"
-                    )));
-                }
+        if self.kind() != WalletKind::Custom {
+            return Ok(());
+        }
+        let reads: Vec<(Type, String)> = if self.vault()?.and_then(|vault| vault.rules).is_some() {
+            self.rules_plan()?
+                .into_iter()
+                .filter_map(|step| match step {
+                    Step::Read { ty, key } => Some((ty, key)),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            crate::custom_plan::typed_reads(&self.policy_source)?
+        };
+        for (ty, key) in reads {
+            let fits = match self.params.get(&key) {
+                Some(PolicyValue(AllowitValue::Int(value))) => match ty {
+                    Type::I128 => true,
+                    Type::U64 => u64::try_from(*value).is_ok(),
+                    Type::U32 => u32::try_from(*value).is_ok(),
+                },
+                _ => false,
+            };
+            if !fits {
+                return Err(Error::usage(format!(
+                    "The policy param {key:?} must fit its {ty:?} read"
+                )));
             }
         }
         Ok(())

@@ -979,7 +979,7 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
   const params = {daily_spending_limit: {Int: '5000000'}, note: {Str: 'a note'}};
   const code = Uint8Array.from({length: 300}, (_, i) => i % 251);
   const payload = base64(messageBytes(customStepMessage({program, wallet: held, owner, mint: v.mint, checkProgram},
-    {kind: 'write_values', funding: 1_000_000n, created: 7n, values: storedValues(params)}, v.vault.tag, v.blockhash)));
+    {kind: 'write_values', first: {notOwned: true}, funding: 1_000_000n, created: 7n, values: storedValues(params)}, v.vault.tag, v.blockhash)));
   const stated = {wallet: held, agent: v.agent, server: v.server, kind: 'custom', sourceHash: v.vault.sourceHash, codeHash: hex(sha256(code)), params};
   const later = Math.floor(Date.now() / 1000) + 60;
   const shown = (expected = stated, action = 'create_wallet') =>
@@ -1156,7 +1156,7 @@ test('every step of a Custom wallet is signed through the element, only for the 
   await refused(part(half, stored.length), 'create_wallet', {...created, ...staged(half - 1)}, /not the ones that this step goes on with/);
   await refused(part(half, stored.length), 'create_wallet', {...created, ...staged(half, 'cd'.repeat(32))}, /not the ones that this step goes on with/);
   await refused(part(0, half, BigInt(RENT + 1)), 'create_wallet', created, /deposit lacks/);
-  const commit = {kind: 'commit_values', funding: 1_000_000n, created: 7n, id};
+  const commit = {kind: 'commit_values', first: {notOwned: true}, funding: 1_000_000n, created: 7n, id};
   await signs(commit, 'create_wallet', {...created, ...staged(stored.length)});
   await refused(commit, 'create_wallet', {...created, ...staged(half)}, /not the ones that this step goes on with/);
   // Values there already: the creation's own write is over.

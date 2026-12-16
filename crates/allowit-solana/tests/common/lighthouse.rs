@@ -42,6 +42,10 @@ declare_process_instruction!(Assertion, 2_000, |invoke_context| {
                     .get(start..start + length)
                     .is_some_and(|bytes| &Keccak256::digest(bytes)[..] == hash)
         }
+        [5, 0, 2, owner @ .., operator @ (0 | 1)] if owner.len() == 32 => {
+            let account = instruction.try_borrow_instruction_account(0)?;
+            (account.get_owner().as_ref() == owner) == (*operator == 0)
+        }
         [9, 0, 1, owner @ .., 0] if owner.len() == 32 => {
             let account = instruction.try_borrow_instruction_account(0)?;
             account.get_owner() == &TOKEN_PROGRAM && account.get_data().get(32..64) == Some(owner)

@@ -265,9 +265,13 @@ fn vectors() -> Value {
         // The close of a wallet of the current program recovers the shares of the vaults that
         // the rail knows first.
         step("close", held.close_step(4, CREATED, false, &known).unwrap()),
+        // A Standard update is bound to the vault's creation.
         step(
             "update_params",
-            vec![held.update_policy(5, &address(&agent), &address(&server), &updated)],
+            vec![
+                held.creation_guard(CREATED),
+                held.update_policy(5, &address(&agent), &address(&server), &updated),
+            ],
         ),
     ];
     // The owner's steps of a Custom vault: the creation with the deployment of its check program
@@ -372,6 +376,7 @@ fn vectors() -> Value {
         step(
             "create_wallet",
             vec![
+                held.first_values_guard(None),
                 lamports(&held.owner, &held.check_state(), 1_500_000),
                 held.set_check_values(CREATED, &stored),
             ],
@@ -390,6 +395,7 @@ fn vectors() -> Value {
         step(
             "create_wallet",
             vec![
+                held.first_values_guard(Some(CREATED - 1)),
                 lamports(&held.owner, &held.check_state(), 1_500_000),
                 held.commit_check_values(CREATED, &id),
             ],
@@ -473,6 +479,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         step(
             "create_wallet",
             vec![
+                shared.first_values_guard(None),
                 lamports(&shared.owner, &shared.check_state(), 1_500_000),
                 shared.set_check_values(CREATED, &blob),
             ],
@@ -496,6 +503,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         earlier_step(
             "create_wallet",
             vec![
+                shared_earlier.first_values_guard(None),
                 lamports(
                     &shared_earlier.owner,
                     &shared_earlier.check_state(),

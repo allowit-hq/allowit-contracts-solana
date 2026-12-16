@@ -147,12 +147,13 @@ fn fixture(tier: Tier, source: &str, params: BTreeMap<String, PolicyValue>, bala
     fixture_of(None, tier, source, params, balance)
 }
 
-/// The earlier vault program's file: the build of commit `a58bf18`, whose bytes are the Devnet
-/// program `4DndpzM9…` (`solana program dump` gives them too). A folder that lacks it runs no
-/// test of the earlier program.
-fn earlier_program() -> Option<PathBuf> {
+/// The earlier vault program's file, whose bytes are the earlier Devnet vault program
+/// ([`vault::DEVNET_EARLIER_PROGRAM`], the build of commit `a58bf18`; `solana program dump`
+/// gives them): from `EARLIER_VAULT_SO`, `SBF_OUT_DIR` or `target/deploy`. A test of the earlier program fails without it, and with a
+/// file of other bytes: it never passes without running that program.
+fn earlier_program() -> PathBuf {
     let name = "allowit_vault_earlier.so";
-    [
+    let file = [
         std::env::var_os("EARLIER_VAULT_SO").map(PathBuf::from),
         std::env::var_os("SBF_OUT_DIR").map(|dir| PathBuf::from(dir).join(name)),
         Some(
@@ -164,6 +165,17 @@ fn earlier_program() -> Option<PathBuf> {
     .into_iter()
     .flatten()
     .find(|file| file.exists())
+    .unwrap_or_else(|| {
+        panic!("{name}: set EARLIER_VAULT_SO, or put it in SBF_OUT_DIR or target/deploy")
+    });
+    let digest: [u8; 32] = sha2::Sha256::digest(std::fs::read(&file).unwrap()).into();
+    assert_eq!(
+        digest,
+        vault::DEVNET_EARLIER_PROGRAM_SHA256,
+        "{} is not the earlier Devnet vault program",
+        file.display()
+    );
+    file
 }
 
 /// [`fixture`] for a wallet of the vault program `earlier` when it names the earlier program's
@@ -1201,12 +1213,7 @@ fn a_close_recovers_the_shares_of_every_listed_vault_in_one_packet() {
 /// recovery before anything is signed.
 #[test]
 fn a_wallet_of_the_earlier_program_pays_withdraws_and_closes() {
-    let Some(file) = earlier_program() else {
-        eprintln!(
-            "allowit_vault_earlier.so is not in SBF_OUT_DIR or target/deploy (or EARLIER_VAULT_SO): the earlier program is not tested"
-        );
-        return;
-    };
+    let file = earlier_program();
     let f = fixture_of(
         Some(file),
         Tier::Standard,

@@ -582,6 +582,28 @@ impl Vault {
             ],
         )
     }
+    /// The data assertion that binds an owner step to the vault's creation in the slot
+    /// `created`: a vault that was created again at the address, even at the same version,
+    /// fails it.
+    pub fn creation_guard(&self, created: u64) -> Instruction {
+        crate::native::account_data_guard(self.state(), 168, &created.to_le_bytes())
+    }
+
+    /// The data assertion of the creation's own write of the values to the check state: the
+    /// check state is no account of the check program (`earlier` is `None`), or it names the
+    /// earlier creation `earlier`, as the check state of a closed vault at the address does.
+    /// A write of values of the vault's creation after the assertion was prepared fails it.
+    pub fn first_values_guard(&self, earlier: Option<u64>) -> Instruction {
+        match earlier {
+            None => {
+                crate::native::account_not_owned_guard(self.check_state(), &self.check_program())
+            }
+            Some(slot) => {
+                crate::native::account_data_guard(self.check_state(), 33, &slot.to_le_bytes())
+            }
+        }
+    }
+
     pub fn commit_check_values(&self, created: u64, id: &[u8; 32]) -> Instruction {
         let mut data = vec![COMMIT_CHECK_VALUES];
         data.extend_from_slice(&created.to_le_bytes());
@@ -993,11 +1015,7 @@ impl Vault {
         known: &[Address],
         close_check: bool,
     ) -> Result<Vec<Instruction>> {
-        let mut ixs = vec![crate::native::account_data_guard(
-            self.state(),
-            168,
-            &created.to_le_bytes(),
-        )];
+        let mut ixs = vec![self.creation_guard(created)];
         if runs_vault_ops(&self.program) {
             for state in known {
                 let share_mint = Tokenized::of(state, &self.mint).share_mint;

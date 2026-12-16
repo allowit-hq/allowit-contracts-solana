@@ -9,7 +9,7 @@
  * holds what the crate makes, and the tests compare every byte.
  */
 import { type CanonicalFunctionName } from '@allowit/core';
-import { programAddress, type Message } from './message.js';
+import { programAddress, type Instruction, type Message } from './message.js';
 import { type Send } from './rpc.js';
 import type { CustomExpected } from './custom.js';
 import { ASSOCIATED_TOKEN_PROGRAM, associatedTokenAccount } from './native-wallet.js';
@@ -87,7 +87,7 @@ interface CheckCleanup {
     pause?: true;
 }
 /** What one owner step does to the vault. */
-interface DataGuard {
+export interface DataGuard {
     account: string;
     start: number;
     length: number;
@@ -141,13 +141,17 @@ export type VaultStep =
     creation: DataGuard;
     check?: CheckCleanup;
 }
-/** Replace the roles and the stored policy at `version`. */
+/**
+ * Replace the roles and the stored policy at `version`. A data assertion binds the creation slot first: the update
+ * writes every rule and value, so it never runs on a vault that was created again at the address.
+ */
  | {
     kind: 'update_params';
     version: number;
     agent: string;
     server: string;
     policy: StoredPolicy;
+    creation: DataGuard;
 }
 /**
  * Move every share of the wallet's share account of `shareMint` to the owner's share account of that mint, and close
@@ -166,6 +170,9 @@ export interface VaultIds {
     owner: string;
     mint: string;
 }
+export declare function dataGuardInstruction({ account, start, length, digest }: DataGuard): Instruction;
+export declare function readDataGuard(ix: Instruction): DataGuard;
+export declare function dataGuardHolds(guard: DataGuard, account: string, start: number, bytes: Uint8Array): boolean;
 /** The message of one owner step: its instructions, then the memo `tag`. Only the owner signs, and the owner pays the fee. */
 export declare function vaultStepMessage(ids: VaultIds, step: VaultStep, tag: string, blockhash: string): Message;
 /** What an owner step of a vault does, read from its bytes. */
