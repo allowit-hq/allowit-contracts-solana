@@ -307,6 +307,27 @@ test('vault_return_refuses_a_missing_owner_ata_without_creation', async () => {
   assert.equal(await vaultStepRefusal(v.network, vaultStepOf(messageBytes(opening), opening, v.network, ids.wallet), installation, send), null);
 });
 
+test('vault_return_with_ata_creation_refuses_foreign_authority', async () => {
+  const msg = vaultStepMessage(ids, {kind: 'withdraw', to: vault.ownerTokenAccount, amount: 7n, opens: true}, vault.tag, v.blockhash);
+  const facts = vaultStepOf(messageBytes(msg), msg, v.network, ids.wallet);
+  assert.equal(facts.step.opens, true);
+  assert.ok(vaultStepHolds(facts, 'return', installation, {amount: '7'}));
+  const send = destination => node({getAccountInfo: ([at]) => at === ids.wallet
+    ? {value: {lamports: 2_000_000, owner: vault.program, data: [base64(installedVault()), 'base64']}}
+    : at === vault.ownerTokenAccount ? destination : {value: null}});
+  // The owner's open account and none at all, which the step opens, are signed.
+  assert.equal(await vaultStepRefusal(v.network, facts, installation, send(tokenAccountOf(v.owner))), null);
+  assert.equal(await vaultStepRefusal(v.network, facts, installation, send({value: null})), null);
+  // The derived account whose token authority is the agent, one of another mint, and one that is frozen.
+  assert.match(await vaultStepRefusal(v.network, facts, installation, send(tokenAccountOf(v.agent))), /another key controls it/);
+  assert.match(await vaultStepRefusal(v.network, facts, installation, send(tokenAccountOf(v.owner, v.recipient))), /another key controls it/);
+  const frozen = tokenAccountOf(v.owner);
+  const bytes = Uint8Array.from(Buffer.from(frozen.value.data[0], 'base64'));
+  bytes[108] = 2;
+  frozen.value.data = [base64(bytes), 'base64'];
+  assert.match(await vaultStepRefusal(v.network, facts, installation, send(frozen)), /frozen/);
+});
+
 test('a step holds only for the token and the standard rules that the host states', () => {
   const create = read(step('create_wallet').message), fund = read(step('fund').message);
   assert.ok(vaultStepHolds(fund, 'fund', installation, {amount: '1500000', mint: v.mint}));

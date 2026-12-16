@@ -574,10 +574,15 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
     const paused = state.data[3] === 1;
     // The vault moves tokens only to an open token account of its token whose owner is the vault's owner: a withdrawal
     // to any other account fails, after the owner paid its fee. A return that opens the owner's associated token
-    // account makes that account in the same transaction.
-    if (step.kind === 'withdraw' && !step.opens) {
+    // account makes that account in the same transaction when it is not there; when it is, it must be the owner's, as
+    // for any withdrawal: the opening refuses an account that another key controls.
+    if (step.kind === 'withdraw') {
         const destination = await account(network, step.to, send);
-        if (!destination || destination.owner !== TOKEN_PROGRAM || !ownerTokenAccount(destination.data, facts.mint, facts.owner)) {
+        if (destination && (destination.owner !== TOKEN_PROGRAM || !ownerTokenAccount(destination.data, facts.mint, facts.owner))) {
+            return step.to === facts.ownerTokenAccount ? 'Your associated token account is not open for you in this token: another key controls it, or it is frozen.'
+                : 'The withdrawal goes to a token account that is not yours, or not of this token: the wallet refuses it.';
+        }
+        if (!destination && !step.opens) {
             return step.to === facts.ownerTokenAccount ? 'The withdrawal needs your associated token account to be open.'
                 : 'The withdrawal goes to a token account that is not yours, or not of this token: the wallet refuses it.';
         }
