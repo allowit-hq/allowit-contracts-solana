@@ -85,7 +85,8 @@ request marks the purchase (`purchase`), and its payment then credits the associ
 and not the address itself. The rail refuses, before anyone signs, a seller without that account or with an account
 that another owner holds. Native purchases use a Lighthouse assertion to check the token account's owner on
 the ledger. The reference x402 facilitator accepts this assertion with `maxRequiredSignatures: 3`. The fee payer
-is isolated from the instructions.
+is isolated from the instruction accounts. The seller may pay the fee because the assertion places its wallet
+address in instruction data and reads its token account.
 
 A seller's offer may end (`expiresAt`). The agent checks that the offer is open and that the transaction enforces
 its deadline. A Native purchase adds a Lighthouse assertion on the Clock sysvar. A contract wallet enforces
@@ -98,26 +99,51 @@ The agent requires the same minimum even when the server reports fewer blocks le
 with the authorization. The server then reads the wallet's history for the transaction that carried
 the authorization: its receipt settles the operation, and the facilitator paid its fee. Past the blockhash's last
 valid height, by the bank that its history read is of, with no such transaction, the authorization failed and moved
-nothing. A receipt of an authorization holds the facilitator's signature of its message and, in the other places,
-the agent's and the server's signatures. A client reads a named carrier by signature. A status read may also
-search the wallet's finalized address index for a carrier. Status and receipt reads can also find a carrier
-in finalized blocks. To prove lapse, the rail follows finalized parent slots and hashes through the signed
-blockhash's validity window, even if the address index is unavailable. The first eligible block follows the
+nothing. The runtime's status of an authorization says `failed` for that lapse only. A carrier that the ledger
+failed ends the authorization by its receipt, which names the facilitator's signature and its fee: until the
+receipt read gives it, the status stays `submitted`, and it never becomes a lapse.
+A receipt of an authorization holds the facilitator's signature of its message and, in the other places,
+the agent's and the server's signatures. A client reads a named carrier by signature. If the backend is unavailable
+or its reply omits the signed payment, a verified carrier from the journal restores the authorization for the same
+proof. While the blockhash is valid, or when no bank says whether it is, a status read searches the wallet's
+finalized address index for a carrier, page by page, and stops at the page that holds it. A row without a slot
+or a valid signature is passed over: the other rows of its page are still read, and the search proves no absence.
+Once a finalized bank
+no longer takes the blockhash, status and receipt reads read the finalized blocks of its validity window first:
+they hold every transaction that could carry the authorization, so the wallet's older activity delays neither the
+carrier nor the lapse, and the address index is searched only when those blocks do not answer. To prove lapse,
+the rail follows finalized parent slots and hashes through the signed blockhash's validity window, even if the
+address index is unavailable. The first eligible block follows the
 block that issued the hash. For an older authorization, the reported height is a search hint for the archived
 window. If the hint misses it, the rail follows finalized headers to find the signed hash and then reads the
 transaction blocks of its window. Missing coverage or an unreadable transaction in that window leaves lapse
-unresolved. A receipt can establish settlement when the blockhash validity RPC is unavailable. A fresh
-authorization goes to the seller after a blockhash read, without searching history.
+unresolved. A block row that lists no account key, no signature, or more signatures than account keys is missing
+coverage. A transaction of the window whose account keys are exactly those of the authorization's message, and whose
+first listed signature is the fee payer's signature of that message, is read first, so newer activity in a busy
+window, even with the same account keys, does not delay its carrier. A transaction is unreadable when its lookup fails, when the fee payer did not sign its message, and
+when a reply that starts as a version 1 transaction is not one that its fee payer signed with the listed
+signature. A receipt can establish settlement when the
+blockhash validity RPC is unavailable. A fresh authorization goes to the seller after a blockhash read, without
+searching history.
+
+The server counts a payment in the UTC day in which it is signed, so the rail signs none in the last two minutes
+of a UTC day. The seller's facilitator can settle an authorization for as long as its blockhash lives, which a
+ledger that runs late makes longer. So an authorization is prepared and signed in the last twelve minutes of a UTC
+day only when its deadline assertion ends it by the end of that day: its transaction then fails on the next day
+and moves nothing. A ledger that needs more than ten minutes for the 150 blocks of a blockhash is outside this
+bound.
 
 The client independently checks that a finalized bank no longer accepts the hash and is later than a bank that
 accepted it. Without a validity observation, it uses a bank whose block time is at least ten minutes after the
 agent signed or, for older journals, after the first status read. It saves the first read's time before contacting
-either endpoint. The client records the carrier, including a failed transaction, and retains the validity
-observation for future reads.
+either endpoint. The client records the carrier, including a failed transaction and the carrier that a verified receipt of the
+backend names, and retains a successful validity
+observation for future reads even when history is unavailable.
 
 Both offer forms use a digest of the accepted terms, including the deadline, as the local challenge ID. The
 hook caches the last 64 contexts with their offers. A new request needs the offer it names in the cache.
-A retained request keeps its original terms and deadline in the journal. Server accounting uses the seller's
+A retained request keeps its original terms and deadline in the journal, and a caller that names another
+deadline for it is refused before anything is signed. Server accounting uses the seller's
 original ID when present. The settled-transfer proof also uses that ID, and an `exact` proof carries the
 original requirement.
 

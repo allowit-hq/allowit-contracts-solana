@@ -198,7 +198,7 @@ pub fn sign(
 ) -> Result<Signature> {
     let (doc, message) = check_prepared(profile, request, prepared, now)?;
     // The agent keeps the rule on its own clock too: a server that ignored it gets no signature.
-    crate::runtime::day_end(now)?;
+    crate::runtime::payment_day_end(&doc.request, now)?;
     if agent.identity() != doc.config.agent {
         return Err(Error::usage("Only the wallet's agent signs its payments"));
     }

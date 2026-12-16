@@ -43,6 +43,7 @@ use allowit_core::{
         typed_request::operation_nonce,
     },
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use std::time::{Duration, Instant};
@@ -521,13 +522,7 @@ impl Client<'_> {
             }
             signature = transaction.map(|signature| bs58::encode(signature).into_string());
             if transaction.is_none() {
-                // The record of the authorization, as the proof for the seller reads it: the
-                // signed bytes and the block heights that the server read for their blockhash.
-                authorization = Some(json!({
-                    "transaction": signed.wire,
-                    "lastValidBlockHeight": prepared.last_valid_block_height,
-                    "blockHeight": prepared.observed_height,
-                }));
+                authorization = Some(signed.wire.as_str());
             }
             let packet = packets::signed(signed)?;
             if let Some(chain) = self.chain {
@@ -545,6 +540,12 @@ impl Client<'_> {
                 }
             } else if let Some(claimed) = &reply.receipt {
                 PACKETS.verify_receipt(&packets::receipt(claimed)?.0, &packet.0)?;
+                // The journal keeps the carrier that the verified receipt names: a later read
+                // with the agent's own RPC recovers the payment from it while the backend is
+                // unavailable.
+                if seller_settles {
+                    self.keep(record, Some(claimed.signature.clone()), None)?;
+                }
                 receipt = Some(claimed.clone());
             }
         } else if reply.receipt.is_some() {
@@ -571,7 +572,7 @@ impl Client<'_> {
         prepared: &PreparedDoc,
         backend_status: Status,
         mut signature: Option<String>,
-        authorization: Option<Value>,
+        authorization: Option<&str>,
         receipt: Option<ReceiptDoc>,
         lapsed: bool,
     ) -> Result<Outcome> {
@@ -614,8 +615,12 @@ impl Client<'_> {
             document[PAID_SERVICE_KEY] = serde_json::to_value(context)
                 .map_err(|_| Error::config("Cannot encode the purchase"))?;
         }
-        if let Some(authorization) = authorization {
-            document[crate::x402::AUTHORIZATION_KEY] = authorization;
+        if let Some(transaction) = authorization {
+            document[crate::x402::AUTHORIZATION_KEY] = json!({
+                "transaction": transaction,
+                "lastValidBlockHeight": prepared.last_valid_block_height,
+                "blockHeight": prepared.observed_height,
+            });
         }
         if let Some(receipt) = &receipt {
             let asset = wallet_asset(&prepared.config);
@@ -662,13 +667,20 @@ impl Client<'_> {
         let Some(receipt) = chain.observe_prepared_carrier(prepared, &carrier, &agent)? else {
             return Ok(None);
         };
+        let receipt: ReceiptDoc = packets::decode(&receipt.0)?;
+        let mut wire = STANDARD
+            .decode(&receipt.wire)
+            .map_err(|_| Error::config("Invalid transaction of the ledger"))?;
+        // The verified carrier adds the fee payer's signature to the seller's authorization.
+        wire[1..65].fill(0);
+        let authorization = STANDARD.encode(wire);
         Self::payment_outcome(
             record,
             prepared,
             Status::SubmissionUnknown,
             None,
-            None,
-            Some(packets::decode(&receipt.0)?),
+            Some(&authorization),
+            Some(receipt),
             false,
         )
         .map(Some)
@@ -681,9 +693,8 @@ impl Client<'_> {
     /// activity of the wallet's account does not hide it. Else, with `search`, the wallet's
     /// history is searched for it ([`Runtime::read_authorization`]). The journal keeps what the
     /// read showed: the transaction that carried it, a failed one too, and the bank at which
-    /// its blockhash was valid, which a later proof of its lapse needs. A read that decides
-    /// nothing gives neither, and neither does a read that fails, whatever the agent's RPC
-    /// answered: a node behind the bank, a refusal, no answer. The read is the agent's own
+    /// its blockhash was valid, which a later proof of its lapse needs. The bank observation
+    /// can be retained even when neither history read answers. The read is the agent's own
     /// check of the server's word, and no failure of it keeps the authorization from the
     /// caller, since only the seller can settle it. A read without `search` hands over a fresh
     /// authorization after checking its blockhash.
@@ -719,6 +730,13 @@ impl Client<'_> {
         let carrier = read
             .carrier
             .map(|carrier| bs58::encode(carrier).into_string());
+        self.keep(record, carrier, read.valid_at)?;
+        Ok((receipt, read.lapsed))
+    }
+
+    /// Add to the journal of `record` the carrier and the bank observation that a read showed.
+    /// A carrier replaces the one kept; a bank observation already kept stays.
+    fn keep(&self, record: &Record, carrier: Option<String>, valid_at: Option<u64>) -> Result<()> {
         // The journal as it stands: a read of an earlier round may have added to it.
         let kept = self
             .load(&record_name(&record.request))?
@@ -726,13 +744,13 @@ impl Client<'_> {
             .unwrap_or_else(|| record.clone());
         let next = Record {
             settlement: carrier.or_else(|| kept.settlement.clone()),
-            valid_at: kept.valid_at.or(read.valid_at),
+            valid_at: kept.valid_at.or(valid_at),
             ..kept.clone()
         };
         if next != kept {
             self.save(&next)?;
         }
-        Ok((receipt, read.lapsed))
+        Ok(())
     }
 
     fn read(&self, record: &Record, search: bool) -> Result<Outcome> {
@@ -757,6 +775,14 @@ impl Client<'_> {
             STATUS_PATH,
             json!({"policyId": self.profile.policy_id, "requestId": record.request_id}),
         ) {
+            // A reply without the signed payment says nothing of a carrier that the journal
+            // names: the agent's own read of that carrier decides.
+            Ok(reply) if reply.signed_operation.is_none() => {
+                match self.read_retained_carrier(record).ok().flatten() {
+                    Some(outcome) => Ok(outcome),
+                    None => self.outcome(record, &reply, search),
+                }
+            }
             Ok(reply) => self.outcome(record, &reply, search),
             Err(error) => self
                 .read_retained_carrier(record)
@@ -825,7 +851,8 @@ impl Client<'_> {
     /// authorization, and this call does not wait for the settlement. A contract wallet is
     /// refused such an offer before anything is signed. A new payment needs the cached offer.
     /// If supplied, `offer_expires_at` must agree with the offer's Unix deadline. A retained
-    /// payment uses the offer terms and deadline in its journal.
+    /// payment uses the offer terms, the facilitator and the deadline in its journal; a
+    /// facilitator or a deadline that the caller names must be the journaled one.
     pub fn pay_seller(
         &self,
         request_id: &str,
@@ -858,7 +885,15 @@ impl Client<'_> {
             }
             offer.expires_at
         } else {
-            retained.as_ref().and_then(|record| record.offer_expires_at)
+            // A retained payment keeps the deadline that its journal holds: a caller that
+            // names another one asks for another payment than the retained one.
+            let kept = retained.as_ref().and_then(|record| record.offer_expires_at);
+            if retained.is_some() && offer_expires_at.is_some() && offer_expires_at != kept {
+                return Err(Error::usage(
+                    "The payment names another deadline than its retained request. Nothing was signed.",
+                ));
+            }
+            kept
         };
         let guard = match &retained {
             Some(record) => record
@@ -870,8 +905,14 @@ impl Client<'_> {
                 expires_at: offer_expires_at,
             }),
         };
-        let request =
-            agent::purchase_with_guard(self.profile, request_id, context, facilitator, guard)?;
+        // A retained purchase continues with its journaled request: its facilitator too, when
+        // the caller names none. A facilitator that the caller names must be that one.
+        let request = match (&retained, facilitator) {
+            (Some(record), None) => record.request.clone(),
+            (_, facilitator) => {
+                agent::purchase_with_guard(self.profile, request_id, context, facilitator, guard)?
+            }
+        };
         let server_context = match retained {
             Some(record) => record.server_paid_service,
             None => offer
@@ -879,7 +920,7 @@ impl Client<'_> {
                 .map(|offer| {
                     if context.settled_by == SettledBy::Seller {
                         let (fee_payer, memo, settle_within) =
-                            crate::x402::facilitated(offer, request_id)?;
+                            crate::x402::facilitated_at(offer, request_id, (self.clock)()?)?;
                         if request.facilitator().is_none_or(|named| {
                             named.fee_payer != fee_payer.to_string()
                                 || named.memo != memo

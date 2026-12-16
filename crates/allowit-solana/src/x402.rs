@@ -386,12 +386,19 @@ fn requirement(resource: &str, document: &Value, accepted: &Value) -> Result<Opt
         crate::native::LIGHTHOUSE_PROGRAM,
         crate::native::CLOCK_SYSVAR,
         associated_token_account(&recipient, &mint),
-        recipient,
     ]
     .contains(&named_fee_payer)
     {
         return Err(unsupported(
             "The seller's payment challenge names an account of the payment as the fee payer.",
+        ));
+    }
+    // The seller's facilitator takes a payment only when its one memo is the memo that the
+    // requirement names. A payment carries its own purchase memo, so it never pays such a
+    // requirement: the next one is read instead.
+    if extra.get("memo").is_some_and(truthy) {
+        return Err(unsupported(
+            "The seller's payment challenge requires its own memo, which a payment of this rail does not carry.",
         ));
     }
     named_id(extra)?;
@@ -420,6 +427,18 @@ fn requirement(resource: &str, document: &Value, accepted: &Value) -> Result<Opt
         settle_within: Some(settle_within),
         terms,
     }))
+}
+
+/// Whether `value` is true in a JavaScript condition, as the x402 reference facilitator reads
+/// a requirement's `extra.memo`.
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64().is_none_or(|number| number != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
 }
 
 /// The challenge id that `extra` names: its `challengeId`, else its `nonce`. A null id is an
@@ -905,11 +924,6 @@ pub(crate) fn transfer_with_guard(
             "The payment names no facilitator that can sign and pay its fee.",
         ));
     }
-    if pay_to == &fee_payer {
-        return Err(Error::usage(
-            "The payment challenge names the recipient as the facilitator.",
-        ));
-    }
     if [wallet.owner, wallet.agent, wallet.server].contains(&fee_payer) {
         return Err(Error::usage(
             "The payment challenge names one of the wallet's keys as the facilitator.",
@@ -983,8 +997,17 @@ pub fn is_purchase_memo(memo: &str) -> bool {
 /// operation of `request_id`: the facilitator's key, the purchase memo and the seller's
 /// settlement time in seconds. An offer that the seller no longer accepts gives none.
 pub fn facilitated(challenge: &Challenge, request_id: &str) -> Result<(Address, String, u64)> {
+    facilitated_at(challenge, request_id, unix_now()?)
+}
+
+/// [`facilitated`] at the caller's Unix time `now`.
+pub fn facilitated_at(
+    challenge: &Challenge,
+    request_id: &str,
+    now: u64,
+) -> Result<(Address, String, u64)> {
     let t = terms(challenge)?;
-    live(challenge, unix_now()?)?;
+    live(challenge, now)?;
     Ok((
         t.fee_payer,
         purchase_memo(challenge, request_id)?,
@@ -1050,7 +1073,7 @@ pub fn remembered(
 }
 
 /// [`remembered`] at the Unix time `now`.
-pub(crate) fn remembered_at(
+pub fn remembered_at(
     context: &allowit_core::vendor::paid_service::PaidService,
     now: u64,
 ) -> Result<Option<Challenge>> {
@@ -2020,6 +2043,58 @@ mod tests {
     }
 
     #[test]
+    fn exact_selection_skips_an_offer_with_an_unsupported_seller_memo() {
+        // Two live offers of 20,000 units within 75 seconds: the first requires the seller's
+        // memo, which the reference facilitator compares with the payment's one memo.
+        let offer = |pay_to: u8| {
+            let mut offer = accepted();
+            offer["amount"] = json!("20000");
+            offer["payTo"] = json!(key(pay_to));
+            offer
+        };
+        let mut invoiced = offer(22);
+        invoiced["extra"]["memo"] = json!("invoice-42");
+        let selected = parse_challenge(&document(vec![invoiced.clone(), offer(23)])).unwrap();
+        assert_eq!(selected.pay_to, key(23));
+        assert!(selected.terms["accepted"]["extra"].get("memo").is_none());
+        assert!(parse_challenge(&document(vec![invoiced])).is_err());
+        // A memo that the reference facilitator reads as absent asks for nothing.
+        for absent in [json!(null), json!(""), json!(false), json!(0)] {
+            let mut offer = offer(22);
+            offer["extra"]["memo"] = absent;
+            assert_eq!(
+                parse_challenge(&document(vec![offer])).unwrap().pay_to,
+                key(22)
+            );
+        }
+        for required in [json!(true), json!(1), json!({}), json!([])] {
+            let mut offer = offer(22);
+            offer["extra"]["memo"] = required;
+            assert!(parse_challenge(&document(vec![offer])).is_err());
+        }
+    }
+
+    #[test]
+    fn the_facilitator_of_an_offer_is_read_at_the_callers_time() {
+        let mut dated = accepted();
+        dated["extra"]["expiresAt"] = json!(1_000);
+        let (headers, body) = reply_of(&document(vec![dated]));
+        let reply = SellerReply {
+            status: 402,
+            headers: &headers,
+            body: &body,
+        };
+        let c = select_challenge(DEVNET, RESOURCE, &reply, 999).unwrap();
+        // The host clock is long past the offer's deadline; the caller's time is not.
+        assert!(facilitated(&c, REQUEST).is_err());
+        let (fee_payer, memo, within) = facilitated_at(&c, REQUEST, 999).unwrap();
+        assert_eq!(fee_payer.to_string(), key(21));
+        assert_eq!(memo, purchase_memo(&c, REQUEST).unwrap());
+        assert_eq!(within, MIN_SETTLE_WITHIN);
+        assert!(facilitated_at(&c, REQUEST, 1_000).is_err());
+    }
+
+    #[test]
     fn the_reserved_accounts_are_agaves() {
         use agave_reserved_account_keys::ReservedAccountKeys;
         let mut ours: Vec<[u8; 32]> = RESERVED.iter().map(|k| k.to_bytes()).collect();
@@ -2104,13 +2179,11 @@ mod tests {
         if signer_identity(&parse_address(USDC_DEVNET).unwrap().to_bytes()).is_ok() {
             assert!(parse_challenge(&document(vec![mint_payer.clone()])).is_err());
         }
-        // The seller's own address too: the check of its account names it.
         let seller: Address = key(22).parse().unwrap();
         for fee_payer in [
             TOKEN_PROGRAM,
             MEMO_PROGRAM,
             associated_token_account(&seller, &USDC_DEVNET.parse().unwrap()),
-            seller,
         ] {
             let mut a = mint_payer.clone();
             a["extra"]["feePayer"] = json!(fee_payer.to_string());
