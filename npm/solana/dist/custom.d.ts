@@ -137,7 +137,8 @@ export interface CustomExpected {
      * For a wallet of its own check program: the reads of the reviewed source, as a list of `{key, type}`
      * (`custom_plan::typed_reads`, `custom_plan::shaped_reads` and `custom_plan::unnamed_reads` of the crate). `type` is
      * `i128`, `u64` or `u32` for a read whose type the source names, whose value must be a whole number of that range,
-     * `unnamed` for a read whose type Rust infers, whose whole number must fit each of the three (0 to 4294967295), and
+     * `unnamed` for a read whose type Rust infers, whose whole number must fit each of the three (0 to 4294967295) and
+     * whose installed list of addresses only stays one on an update (Rust may infer a `Vec<Address>`), and
      * `bool`, `text`, `address`, `list`, `addresses` or `any` for a read of a `bool`, a `String`, an `Address`, a
      * `Vec<AllowitValue>`, a `Vec<Address>` (a list of addresses only) or an `AllowitValue`. Without it, an update keeps each
      * whole number in the narrowest of the three ranges that holds the installed one, and a list that holds addresses only

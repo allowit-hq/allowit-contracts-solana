@@ -847,11 +847,12 @@ export async function customStepRefusal(network, facts, installation, expected, 
                 if (!isRulesProgram(facts.checkProgram) && statedReads(expected) === undefined && next.some(outOfRange)) {
                     return 'An update keeps each number of a wallet with its own check program in the range that holds its installed value: the program may read it only in that range.';
                 }
-                // Without the reviewed reads, a list that holds addresses only may be read as a `Vec<Address>`, which takes no other
-                // item: an update keeps such a list a list of addresses only.
-                const addressesOnly = SHAPES.addresses;
-                if (!isRulesProgram(facts.checkProgram) && statedReads(expected) === undefined
-                    && next.some(([key, value]) => addressLists.has(key) && !addressesOnly(value))) {
+                // Without the reviewed reads, and for a reviewed read whose type Rust infers (`unnamed`), a list that holds addresses
+                // only may be read as a `Vec<Address>`, which takes no other item: an update keeps such a list a list of addresses only.
+                const addressesOnly = SHAPES.addresses, stated = statedReads(expected);
+                const inferred = (key) => stated === undefined || !!stated?.some(read => read.key === key && read.type === 'unnamed');
+                if (!isRulesProgram(facts.checkProgram)
+                    && next.some(([key, value]) => inferred(key) && addressLists.has(key) && !addressesOnly(value))) {
                     return 'An update keeps each list of addresses of a wallet with its own check program a list of addresses only: the program may read it as a list of addresses.';
                 }
             }

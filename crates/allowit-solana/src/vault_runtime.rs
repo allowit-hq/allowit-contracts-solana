@@ -1589,6 +1589,7 @@ impl Runtime {
             return Ok(vec![vault.creation_guard(held.created_slot), ix]);
         }
         self.check_program_ready(config)?;
+        updated.validate_inferred_update(&config.params)?;
         // The one read of the vault gives the version that this update follows and the
         // creation that its write names: an update never pairs the version of a vault that its
         // owner closed with the creation of the vault that is there now.

@@ -437,7 +437,8 @@ export interface CustomExpected {
    * For a wallet of its own check program: the reads of the reviewed source, as a list of `{key, type}`
    * (`custom_plan::typed_reads`, `custom_plan::shaped_reads` and `custom_plan::unnamed_reads` of the crate). `type` is
    * `i128`, `u64` or `u32` for a read whose type the source names, whose value must be a whole number of that range,
-   * `unnamed` for a read whose type Rust infers, whose whole number must fit each of the three (0 to 4294967295), and
+   * `unnamed` for a read whose type Rust infers, whose whole number must fit each of the three (0 to 4294967295) and
+   * whose installed list of addresses only stays one on an update (Rust may infer a `Vec<Address>`), and
    * `bool`, `text`, `address`, `list`, `addresses` or `any` for a read of a `bool`, a `String`, an `Address`, a
    * `Vec<AllowitValue>`, a `Vec<Address>` (a list of addresses only) or an `AllowitValue`. Without it, an update keeps each
    * whole number in the narrowest of the three ranges that holds the installed one, and a list that holds addresses only
@@ -815,11 +816,12 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
         if (!isRulesProgram(facts.checkProgram) && statedReads(expected) === undefined && next.some(outOfRange)) {
           return 'An update keeps each number of a wallet with its own check program in the range that holds its installed value: the program may read it only in that range.';
         }
-        // Without the reviewed reads, a list that holds addresses only may be read as a `Vec<Address>`, which takes no other
-        // item: an update keeps such a list a list of addresses only.
-        const addressesOnly = SHAPES.addresses;
-        if (!isRulesProgram(facts.checkProgram) && statedReads(expected) === undefined
-          && next.some(([key, value]) => addressLists.has(key) && !addressesOnly(value as Record<string, unknown>))) {
+        // Without the reviewed reads, and for a reviewed read whose type Rust infers (`unnamed`), a list that holds addresses
+        // only may be read as a `Vec<Address>`, which takes no other item: an update keeps such a list a list of addresses only.
+        const addressesOnly = SHAPES.addresses, stated = statedReads(expected);
+        const inferred = (key: string) => stated === undefined || !!stated?.some(read => read.key === key && read.type === 'unnamed');
+        if (!isRulesProgram(facts.checkProgram)
+          && next.some(([key, value]) => inferred(key) && addressLists.has(key) && !addressesOnly(value as Record<string, unknown>))) {
           return 'An update keeps each list of addresses of a wallet with its own check program a list of addresses only: the program may read it as a list of addresses.';
         }
       } catch {

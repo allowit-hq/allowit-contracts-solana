@@ -6072,6 +6072,74 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     dedicated_update_refuses_out_of_range_u32(SOURCE_TEXT, 3, 4, U32_READ);
 }
 
+/// A read whose type Rust infers from a later `Vec<Address>` binding takes a list of addresses
+/// only: an update that keeps the list but puts a flag in it is refused before anything is
+/// signed, by the preparation and by the owner's check alike.
+#[test]
+fn dedicated_custom_update_refuses_non_address_items_for_inferred_read() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::runtime::ParamsUpdate;
+    use allowit_solana::vault_client::check_custom_update;
+
+    const SOURCE_TEXT: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let suppliers = allowit::param(ctx, \"suppliers\");
+    let approved: Vec<Address> = suppliers;
+    let _ = approved;
+    Ok(())
+}
+";
+    CHECK.set("authored_policy.so");
+    SOURCE.set(SOURCE_TEXT);
+    assert!(!allowit_solana::custom_plan::has_plan(SOURCE_TEXT));
+    assert_eq!(
+        allowit_solana::custom_plan::unnamed_reads(SOURCE_TEXT).unwrap(),
+        ["suppliers".to_owned()]
+    );
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    let owner = AllowitValue::Addr(allowit_core::Address::new(f.config.owner.clone()));
+    let list = |items: Vec<AllowitValue>| PolicyValue(AllowitValue::List(items.into()));
+    f.config
+        .params
+        .insert("suppliers".into(), list(vec![owner.clone()]));
+    hold_values(&f.chain, &f.vault, &f.config);
+    let update = |value: PolicyValue| ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: Some(u64::from(f.state().version)),
+        changes: BTreeMap::from([("suppliers".into(), value)]),
+    };
+    let prepare = |update: &ParamsUpdate| {
+        f.runtime
+            .prepare_params_update(&f.installed(), update, 5_000, NOW)
+    };
+    let valid = update(list(vec![owner.clone(), owner.clone()]));
+    let packet = prepare(&valid).unwrap();
+    let message = STANDARD
+        .decode(packet.info().unwrap().signing_payload)
+        .unwrap();
+    let mut reviewed = f.config.clone();
+    reviewed.params = valid.apply(&f.config.params).unwrap();
+    check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap();
+    for items in [
+        vec![AllowitValue::Bool(true)],
+        vec![owner.clone(), AllowitValue::Str("x".into())],
+    ] {
+        let invalid = update(list(items));
+        let err = prepare(&invalid).unwrap_err();
+        assert!(
+            err.message
+                .contains("\"suppliers\" is read with a type that the policy does not name"),
+            "{}",
+            err.message
+        );
+        reviewed.params = invalid.apply(&f.config.params).unwrap();
+        let checked = check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap_err();
+        assert_eq!(checked.message, err.message);
+    }
+}
+
 fn dedicated_update_refuses_out_of_range_u32(
     source: &'static str,
     initial: i128,

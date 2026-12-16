@@ -687,6 +687,11 @@ test('dedicated_custom_update_refuses_non_address_list_items', async () => {
   assert.equal(await update({suppliers: {List: [{Bool: true}]}}, suppliers, {reads: [{key: 'suppliers', type: 'list'}]}), null);
   const mixed = ledger({suppliers: {List: [owner, {Bool: false}]}});
   assert.equal(await update({suppliers: {List: [{Bool: true}]}}, mixed), null);
+  // A reviewed read whose type Rust infers may be a `Vec<Address>`: an update keeps a list of addresses only one.
+  const inferred = {reads: [{key: 'suppliers', type: 'unnamed'}]};
+  assert.equal(await update({suppliers: {List: [owner, owner]}}, suppliers, inferred), null);
+  assert.match(await update({suppliers: {List: [{Bool: true}]}}, suppliers, inferred), /list of addresses only/);
+  assert.equal(await update({suppliers: {List: [{Bool: true}]}}, mixed, inferred), null);
   // The other reads take a value of their type only.
   const flag = ledger({flag: {Bool: true}});
   assert.equal(await update({flag: {Bool: false}}, flag, {reads: [{key: 'flag', type: 'bool'}]}), null);

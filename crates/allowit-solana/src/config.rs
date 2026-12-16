@@ -271,6 +271,53 @@ impl WalletConfig {
         Ok(())
     }
 
+    /// Validate an update of a Custom wallet with a check program of its own from the installed
+    /// values `installed` to the values of this document, for the reads whose type the source
+    /// does not name ([`crate::custom_plan::unnamed_reads`]): Rust infers that type, which the
+    /// installed value fits, so the new value keeps the kind of the installed one, and a list of
+    /// addresses only stays a list of addresses only, as a `Vec<Address>` takes it. A value that
+    /// the compiled read cannot take would stop every payment that runs the read.
+    pub(crate) fn validate_inferred_update(
+        &self,
+        installed: &std::collections::BTreeMap<String, PolicyValue>,
+    ) -> Result<()> {
+        use crate::custom_plan::Shape;
+        use allowit_core::AllowitValue;
+
+        if self.kind() != WalletKind::Custom
+            || self.vault()?.and_then(|vault| vault.rules).is_some()
+        {
+            return Ok(());
+        }
+        let shapes = [
+            Shape::Bool,
+            Shape::Text,
+            Shape::Address,
+            Shape::List,
+            Shape::Addresses,
+        ];
+        for key in crate::custom_plan::unnamed_reads(&self.policy_source)? {
+            let (Some(PolicyValue(held)), Some(PolicyValue(next))) =
+                (installed.get(&key), self.params.get(&key))
+            else {
+                continue;
+            };
+            let keeps = match held {
+                AllowitValue::Int(_) => matches!(next, AllowitValue::Int(_)),
+                _ => shapes
+                    .iter()
+                    .filter(|shape| shape.takes(held))
+                    .all(|shape| shape.takes(next)),
+            };
+            if !keeps {
+                return Err(Error::usage(format!(
+                    "The policy param {key:?} is read with a type that the policy does not name: an update keeps the type of its installed value, and a list of addresses only a list of addresses only"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The token account that the wallet's payments debit.
     pub fn token_account(&self) -> Result<Address> {
         Ok(match self.vault()? {
