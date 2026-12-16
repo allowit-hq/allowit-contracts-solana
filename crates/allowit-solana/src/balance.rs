@@ -303,10 +303,13 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
         }
     }
     if let Some((rules, figures)) = custom_rules {
-        let remaining = rules.map_or(0, |(steps, values)| {
-            custom_remaining(&steps, &values, &figures, observed_at, &mint)
-        });
-        balance = balance.min(remaining);
+        balance = match rules {
+            Some((steps, values)) => {
+                let remaining = custom_remaining(&steps, &values, &figures, observed_at, &mint);
+                custom_payable(&steps, &values, balance.min(remaining))
+            }
+            None => 0,
+        };
     }
     Ok(Observation {
         holder,
@@ -345,8 +348,9 @@ fn custom_plan_of(
 
 /// The most that a Custom vault whose shared rules plan is `steps` pays out of its holding on
 /// the owner's `values`, its `figures` and the clock `observed_at`, as far as its rules and reads
-/// say: a rule or a read that refuses every transfer leaves nothing. An assertion depends on
-/// the payment and caps nothing here. The vault executes transfers of its own mint only.
+/// say: a rule or a read that refuses every transfer leaves nothing. The assertions depend on
+/// the amount of the payment: [`custom_payable`] reads them. The vault executes transfers of its
+/// own mint only.
 fn custom_remaining(
     steps: &[custom_plan::Step],
     values: &std::collections::BTreeMap<String, PolicyValue>,
@@ -416,6 +420,157 @@ fn custom_remaining(
         left = left.min(u64::try_from(remaining.max(0)).unwrap_or(u64::MAX));
     }
     left
+}
+
+/// The most of `cap` that payments under the assertions of the shared rules plan `steps` move,
+/// on the owner's `values`. The check program runs a transfer of `a` units with the request's
+/// `amount`, `amount_in` and `spent_units` of `a` and `min_out` of 0, and an assertion compares
+/// only integers, params and these fields: whether it passes changes only at the integers that
+/// it compares with. So the amounts from 1 to `cap` that every assertion passes are ranges, and
+/// payments of amounts of a range from `low` to `high` move `high` for each `low` that `cap`
+/// holds, and at most `cap`. The figure is the most that payments of one range move: nothing
+/// when no amount up to `cap` passes, as when an assertion asks more than the vault holds, or
+/// when an assertion reads a value that its type cannot hold.
+fn custom_payable(
+    steps: &[custom_plan::Step],
+    values: &std::collections::BTreeMap<String, PolicyValue>,
+    cap: u64,
+) -> u64 {
+    use custom_plan::{Cond, Step, Type};
+
+    enum Seen {
+        Int(i128),
+        Truth(bool),
+    }
+    // The value of `cond` for a transfer of `amount`, as the check program evaluates it; `None`
+    // where the run stops.
+    fn eval(
+        cond: &Cond,
+        values: &std::collections::BTreeMap<String, PolicyValue>,
+        amount: i128,
+    ) -> Option<Seen> {
+        Some(match cond {
+            Cond::Int(value) => Seen::Int(*value),
+            Cond::Param(ty, key) => match values.get(key) {
+                Some(PolicyValue(AllowitValue::Int(value)))
+                    if match ty {
+                        Type::I128 => true,
+                        Type::U64 => u64::try_from(*value).is_ok(),
+                        Type::U32 => u32::try_from(*value).is_ok(),
+                    } =>
+                {
+                    Seen::Int(*value)
+                }
+                _ => return None,
+            },
+            Cond::Field(field) => Seen::Int(if *field == "min_out" { 0 } else { amount }),
+            Cond::Compare(op, left, right) => {
+                let (Seen::Int(left), Seen::Int(right)) =
+                    (eval(left, values, amount)?, eval(right, values, amount)?)
+                else {
+                    return None;
+                };
+                Seen::Truth(match *op {
+                    "<" => left < right,
+                    "<=" => left <= right,
+                    ">" => left > right,
+                    ">=" => left >= right,
+                    "==" => left == right,
+                    _ => left != right,
+                })
+            }
+            Cond::And(left, right) | Cond::Or(left, right) => {
+                let and = matches!(cond, Cond::And(..));
+                let Seen::Truth(first) = eval(left, values, amount)? else {
+                    return None;
+                };
+                if first != and {
+                    return Some(Seen::Truth(first));
+                }
+                let Seen::Truth(second) = eval(right, values, amount)? else {
+                    return None;
+                };
+                Seen::Truth(second)
+            }
+        })
+    }
+    // The integers that a condition compares the amount with.
+    fn integers(
+        cond: &Cond,
+        values: &std::collections::BTreeMap<String, PolicyValue>,
+        out: &mut Vec<i128>,
+    ) {
+        match cond {
+            Cond::Int(value) => out.push(*value),
+            Cond::Param(_, key) => {
+                if let Some(PolicyValue(AllowitValue::Int(value))) = values.get(key) {
+                    out.push(*value);
+                }
+            }
+            Cond::Field(_) => {}
+            Cond::Compare(_, left, right) | Cond::And(left, right) | Cond::Or(left, right) => {
+                integers(left, values, out);
+                integers(right, values, out);
+            }
+        }
+    }
+
+    let asserts: Vec<&Cond> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Assert(cond) => Some(cond),
+            _ => None,
+        })
+        .collect();
+    if asserts.is_empty() || cap == 0 {
+        return cap;
+    }
+    let passes = |amount: u64| {
+        asserts.iter().all(|cond| {
+            matches!(
+                eval(cond, values, i128::from(amount)),
+                Some(Seen::Truth(true))
+            )
+        })
+    };
+    // The amounts where a comparison may change: each integer and the one after it, within
+    // 1 to `cap`. Between two of them every assertion passes or fails alike.
+    let mut found = Vec::new();
+    for cond in &asserts {
+        integers(cond, values, &mut found);
+    }
+    let mut points = vec![1, cap];
+    for value in found {
+        for point in [value, value.saturating_add(1)] {
+            if let Ok(point) = u64::try_from(point)
+                && (1..=cap).contains(&point)
+            {
+                points.push(point);
+            }
+        }
+    }
+    points.sort_unstable();
+    points.dedup();
+    // The ranges of amounts that pass: each from its first amount to its last.
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for (at, &low) in points.iter().enumerate() {
+        let high = points.get(at + 1).map_or(cap, |next| next - 1);
+        if !passes(low) {
+            continue;
+        }
+        match ranges.last_mut() {
+            Some((_, last)) if last.checked_add(1) == Some(low) => *last = high,
+            _ => ranges.push((low, high)),
+        }
+    }
+    ranges
+        .into_iter()
+        .map(|(low, high)| {
+            let moved = u128::from(cap / low) * u128::from(high);
+            u64::try_from(moved.min(u128::from(cap))).unwrap_or(cap)
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 fn token_data<'a>(
@@ -1008,6 +1163,72 @@ mod tests {
             (checked(1_000_000, 1), "5000000"),
             // Values that the program cannot read pay nothing.
             (Some((rules, check_state_bytes(&holder, 1))), "0"),
+        ] {
+            let observed = vault_holding_checked_by(
+                vault::DEVNET_PROGRAM,
+                vault::CUSTOM,
+                false,
+                1,
+                &[],
+                Default::default(),
+                rules,
+                check.clone(),
+            );
+            assert_eq!(observed["balance"], available, "{check:?}");
+            assert_eq!(observed["total"], "5000000");
+        }
+    }
+
+    /// A Custom vault of the shared rules program pays only amounts that its plan's assertions
+    /// pass: one that asks more than the vault holds leaves nothing available, and amounts of
+    /// one size move only whole counts of that size.
+    #[test]
+    fn custom_balance_is_zero_when_assertion_blocks_every_transfer() {
+        use crate::custom_plan::{self, Cond, Step, Type};
+        let rules = vault::rules_program(networks::DEVNET).unwrap();
+        let holder = Vault {
+            program: vault::DEVNET_PROGRAM,
+            owner: key(1).identity().parse().unwrap(),
+            instance: [4; 32],
+            mint: USDC_DEVNET.parse().unwrap(),
+            rules: None,
+        }
+        .state();
+        let amount = || Box::new(Cond::Field("amount"));
+        let checked = |op: &'static str, right: Cond, floor: i128| {
+            let steps = [
+                Step::Read {
+                    ty: Type::I128,
+                    key: "floor".into(),
+                },
+                Step::Assert(Cond::Compare(op, amount(), Box::new(right))),
+            ];
+            let values = vault::check_values(
+                &[("floor".to_owned(), PolicyValue(AllowitValue::Int(floor)))].into(),
+            )
+            .unwrap();
+            let blob = custom_plan::values_blob(&steps, &values).unwrap();
+            let mut data = vec![vault::CHECK_STATE_LAYOUT];
+            data.extend_from_slice(holder.as_ref());
+            data.extend_from_slice(&1_u64.to_le_bytes());
+            data.extend_from_slice(&u16::try_from(blob.len()).unwrap().to_le_bytes());
+            data.extend_from_slice(&blob);
+            data.extend_from_slice(&0_u16.to_le_bytes());
+            Some((rules, data))
+        };
+        let param = || Cond::Param(Type::I128, "floor".into());
+        for (check, available) in [
+            // Every transfer must move at least 6 USDC: the vault holds 5.
+            (checked(">=", Cond::Int(6_000_000), 0), "0"),
+            (checked(">=", param(), 6_000_000), "0"),
+            (checked(">", Cond::Int(5_000_000), 0), "0"),
+            (checked(">=", Cond::Int(5_000_000), 0), "5000000"),
+            (checked(">=", param(), 1), "5000000"),
+            // Payments of at most 2 USDC move the whole holding, one by one.
+            (checked("<=", Cond::Int(2_000_000), 0), "5000000"),
+            // Payments of exactly 2 USDC move 4 of the 5.
+            (checked("==", Cond::Int(2_000_000), 0), "4000000"),
+            (checked("<", Cond::Int(1), 0), "0"),
         ] {
             let observed = vault_holding_checked_by(
                 vault::DEVNET_PROGRAM,
