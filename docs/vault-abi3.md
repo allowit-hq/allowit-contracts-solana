@@ -306,7 +306,8 @@ source's `use` of `allowit` brings into scope, or the path `allowit::...` itself
 value (`Address` is not `Copy`): a field of the borrowed request cannot move into it, and a moved binding is not used
 again. A move is kept by binding: a new `let` of the name binds a new address, but a `let` of the name inside an inner
 arm ends with that arm, so the outer binding stays moved after it, and the inner binding's move does not reach the
-outer one. `execute` is declared as `fn execute(ctx: &AllowitContext) -> allowit::Result` (or `Result<()>`), with both types
+outer one. A move in an arm that returns from `execute` on every path (a `return`, or a `match` whose every arm
+returns) does not reach the code after the `match`, as Rust takes it. `execute` is declared as `fn execute(ctx: &AllowitContext) -> allowit::Result` (or `Result<()>`), with both types
 brought into scope by an import of the binding (a name, a rename, or a glob of `allowit` or `allowit::prelude` that
 no other import or glob may shadow) or named by their path in the binding; a type that no import resolves does not
 compile and has no plan. `execute` ends with `Ok(())`. Any
@@ -314,7 +315,8 @@ other statement, a guard, an attribute, an item inside `execute`, a suffixed tex
 (`"cap"u32`, which Rust refuses; also in a macro's tokens), more than 64 conditions in all or
 a plan over 768 bytes has no plan: the wallet then takes a program of its own. Duplicate constant declarations,
 two imports or items that bind one name in one namespace (which Rust refuses) and `let` patterns that name a source
-or imported constant, or a value that an import of something outside the binding brings, also have no plan; so has a
+or imported constant, or a value that an import of something outside the binding brings, also have no plan, as has a `let` of a variant of the prelude (`None`, `Some`, `Ok`, `Err`), which Rust resolves as
+a pattern; so has a
 part where a constant or an imported value is named `ctx`, which Rust would resolve as the pattern of `execute`'s
 parameter. A type and a value of one name compile, so an imported type of the binding
 (`use allowit::AllowitContext;`) beside a constant of that name keeps the plan; an import of something outside the
@@ -324,7 +326,8 @@ when a constant alias or an immutable local binding names the key, directly or t
 their dereference, a binding with `@` (`let key @ _ = "key";`), a part of a tuple, an array (a repeat
 `["key"; N]` too, whatever constant fixes `N`), a tuple struct or a struct that a pattern destructures (`let (key,) = ("key",);`, also in `if let`, `let ... else` and `match`, and
 in any alternative of a `|` pattern), a
-field of such a value (`("key",).0`), a constant of such a value, the value that ends a block (with the block's own
+field of such a value (`("key",).0`), an item of such an array at an index that literals and their arithmetic fix
+(`["key"; 1][0 + 0]`) or, at any other index, each item, a constant of such a value, the value that ends a block (with the block's own
 bindings and constants, `{ let inner = "key"; inner }`, also a `const` block), either branch of an `if ... else`
 (with the bindings of its `if let`, whose initializers see the names outside the `then` block, not its constants;
 branches of different shapes, such as `Ok("key")` and `Err("key")`, are each followed), any arm of a `match` (with the arm's pattern bound to the matched value), the
