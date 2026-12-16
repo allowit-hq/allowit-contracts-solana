@@ -872,7 +872,8 @@ fn pattern_texts(pattern: &Pat) -> Option<Vec<String>> {
 /// `let NAME: T = ctx.params[KEY].ok();` and every `ctx.params[KEY].ok::<T>()` with `T` one of
 /// `i128`, `u64` and `u32` anywhere in the part, and the same reads by `allowit::param(ctx, KEY)`
 /// and `allowit::param::<T>(ctx, KEY)`, whose `KEY` is a text, a constant of `allowit`
-/// that names a canonical param or a name that the source binds to a text (each text it binds). A program of the wallet's
+/// that names a canonical param, a constant of a text, or a local name in scope that holds a text
+/// or the texts of another such name (each text it may hold). A program of the wallet's
 /// own compiles these reads: a value that its type cannot hold stops every payment that runs
 /// the read.
 pub fn typed_reads(source: &str) -> Result<Vec<(Type, String)>> {
@@ -975,16 +976,38 @@ fn reads_of(source: &str) -> Result<ReadLists> {
     let Ok(file) = syn::parse_file(&part) else {
         return Ok(ReadLists::default());
     };
-    let constants = text_names(&file);
+    let constants = constant_texts(&file);
+    /// The key of a read: its texts, or a local binding, whose texts the whole source gives.
+    #[derive(Clone)]
+    enum KeyRef {
+        Texts(Vec<String>),
+        Binding(usize),
+    }
+    /// The kind of a read: an integer of a type, a value of another shape, or a type that the
+    /// source does not name.
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Typed(Type),
+        Shaped(Shape),
+        Unnamed,
+    }
+    /// A local binding: the texts that it is given and the bindings whose texts it copies.
+    #[derive(Default)]
+    struct Binding {
+        texts: Vec<String>,
+        from: Vec<usize>,
+    }
     struct Reads<'c> {
         constants: &'c BTreeMap<String, Vec<String>>,
-        found: Vec<(Type, String)>,
-        shaped: Vec<(Shape, String)>,
-        unnamed: Vec<String>,
+        /// The local names in scope, innermost last, each with its binding.
+        scopes: Vec<Vec<(String, usize)>>,
+        bindings: Vec<Binding>,
+        /// The reads in the order of the source, each with its key.
+        pending: Vec<(Kind, KeyRef)>,
     }
     impl Reads<'_> {
-        /// The keys of `ctx.params[KEY]`, or `None` for another value.
-        fn key(&self, expr: &Expr) -> Option<Vec<String>> {
+        /// The key of `ctx.params[KEY]`, or `None` for another value.
+        fn key(&self, expr: &Expr) -> Option<KeyRef> {
             let Expr::Index(ExprIndex {
                 expr: of, index, ..
             }) = bare(expr)
@@ -1002,16 +1025,16 @@ fn reads_of(source: &str) -> Result<ReadLists> {
             self.key_text(index)
         }
 
-        /// The keys that `index` may name: a text, a name that the source binds to a text (a
-        /// constant or a `let` binding, anywhere in the source, each text it binds),
-        /// or a constant of `allowit` that names a canonical param.
-        fn key_text(&self, index: &Expr) -> Option<Vec<String>> {
+        /// The key that `index` names: a text, a local name in scope (each text that it may
+        /// hold, as [`Self::name_ref`] reads it), a constant that names a text, or a constant
+        /// of `allowit` that names a canonical param.
+        fn key_text(&self, index: &Expr) -> Option<KeyRef> {
             match bare(index) {
                 Expr::Lit(syn::ExprLit {
                     lit: Lit::Str(text),
                     ..
-                }) => Some(vec![text.value()]),
-                Expr::Path(path) => {
+                }) => Some(KeyRef::Texts(vec![text.value()])),
+                Expr::Path(path) if path.qself.is_none() => {
                     let segments: Vec<String> = path
                         .path
                         .segments
@@ -1019,11 +1042,11 @@ fn reads_of(source: &str) -> Result<ReadLists> {
                         .map(|segment| segment.ident.unraw().to_string())
                         .collect();
                     match segments.as_slice() {
-                        [name] => self.constants.get(name).cloned(),
+                        [name] => self.name_ref(name),
                         [namespace, name] if namespace == "allowit" => CANONICAL_KEYS
                             .iter()
                             .find(|(constant, _)| constant == name)
-                            .map(|(_, key)| vec![(*key).to_owned()]),
+                            .map(|(_, key)| KeyRef::Texts(vec![(*key).to_owned()])),
                         _ => None,
                     }
                 }
@@ -1031,9 +1054,108 @@ fn reads_of(source: &str) -> Result<ReadLists> {
             }
         }
 
-        /// The call `allowit::param(ctx, KEY)` or `allowit::param::<T>(ctx, KEY)`: its keys,
+        /// What the plain name `name` refers to here: the innermost local binding of it in
+        /// scope, or else a constant that names a text.
+        fn name_ref(&self, name: &str) -> Option<KeyRef> {
+            for scope in self.scopes.iter().rev() {
+                if let Some((_, id)) = scope.iter().rev().find(|(bound, _)| bound == name) {
+                    return Some(KeyRef::Binding(*id));
+                }
+            }
+            self.constants.get(name).cloned().map(KeyRef::Texts)
+        }
+
+        /// A new local binding of no text, not yet in scope.
+        fn new_binding(&mut self) -> usize {
+            self.bindings.push(Binding::default());
+            self.bindings.len() - 1
+        }
+
+        /// Put the binding `id` of `name` in scope, after the bindings in scope.
+        fn enter(&mut self, name: String, id: usize) {
+            match self.scopes.last_mut() {
+                Some(scope) => scope.push((name, id)),
+                None => self.scopes.push(vec![(name, id)]),
+            }
+        }
+
+        /// Give the binding `id` what `expr` holds where it is a text or a name of one: the
+        /// text, or the texts of that name here.
+        fn give(&mut self, id: usize, expr: &Expr) {
+            let given = match bare(expr) {
+                Expr::Lit(syn::ExprLit {
+                    lit: Lit::Str(text),
+                    ..
+                }) => Some(KeyRef::Texts(vec![text.value()])),
+                Expr::Path(path) if path.qself.is_none() => path
+                    .path
+                    .get_ident()
+                    .and_then(|name| self.name_ref(&name.unraw().to_string())),
+                _ => None,
+            };
+            let binding = &mut self.bindings[id];
+            match given {
+                Some(KeyRef::Texts(texts)) => {
+                    for text in texts {
+                        if !binding.texts.contains(&text) {
+                            binding.texts.push(text);
+                        }
+                    }
+                }
+                Some(KeyRef::Binding(from)) if from != id && !binding.from.contains(&from) => {
+                    binding.from.push(from);
+                }
+                _ => {}
+            }
+        }
+
+        /// Put in scope each name that `pattern` binds, as a binding of no text.
+        fn bind_names(&mut self, pattern: &Pat) {
+            struct Names(Vec<String>);
+            impl<'ast> Visit<'ast> for Names {
+                fn visit_pat_ident(&mut self, ident: &'ast syn::PatIdent) {
+                    self.0.push(ident.ident.unraw().to_string());
+                    syn::visit::visit_pat_ident(self, ident);
+                }
+            }
+            let mut names = Names(Vec::new());
+            names.visit_pat(pattern);
+            for name in names.0 {
+                let id = self.new_binding();
+                self.enter(name, id);
+            }
+        }
+
+        /// Run `run` in a scope of its own.
+        fn scoped(&mut self, run: impl FnOnce(&mut Self)) {
+            self.scopes.push(Vec::new());
+            run(self);
+            self.scopes.pop();
+        }
+
+        /// The texts that the binding `id` may hold: its own and those of each binding whose
+        /// texts it copies.
+        fn texts_of(&self, id: usize) -> Vec<String> {
+            let (mut seen, mut walk, mut texts) = (vec![id], vec![id], Vec::<String>::new());
+            while let Some(at) = walk.pop() {
+                for text in &self.bindings[at].texts {
+                    if !texts.contains(text) {
+                        texts.push(text.clone());
+                    }
+                }
+                for &from in &self.bindings[at].from {
+                    if !seen.contains(&from) {
+                        seen.push(from);
+                        walk.push(from);
+                    }
+                }
+            }
+            texts
+        }
+
+        /// The call `allowit::param(ctx, KEY)` or `allowit::param::<T>(ctx, KEY)`: its key,
         /// and the type argument when it has one. `None` for another expression.
-        fn param_call<'e>(&self, expr: &'e Expr) -> Option<(Vec<String>, Option<&'e SynType>)> {
+        fn param_call<'e>(&self, expr: &'e Expr) -> Option<(KeyRef, Option<&'e SynType>)> {
             match bare(expr) {
                 Expr::Call(call) => self.param_of(call),
                 _ => None,
@@ -1041,7 +1163,7 @@ fn reads_of(source: &str) -> Result<ReadLists> {
         }
 
         /// [`Self::param_call`] of the call `call`.
-        fn param_of<'e>(&self, call: &'e ExprCall) -> Option<(Vec<String>, Option<&'e SynType>)> {
+        fn param_of<'e>(&self, call: &'e ExprCall) -> Option<(KeyRef, Option<&'e SynType>)> {
             let Expr::Path(path) = bare(&call.func) else {
                 return None;
             };
@@ -1070,9 +1192,9 @@ fn reads_of(source: &str) -> Result<ReadLists> {
             Some((self.key_text(&call.args[1])?, named))
         }
 
-        /// The keys of `ctx.params[KEY].ok()`, or of `allowit::param(ctx, KEY)`, without a type
+        /// The key of `ctx.params[KEY].ok()`, or of `allowit::param(ctx, KEY)`, without a type
         /// argument, or `None`.
-        fn plain_read(&self, expr: &Expr) -> Option<Vec<String>> {
+        fn plain_read(&self, expr: &Expr) -> Option<KeyRef> {
             if let Some((key, None)) = self.param_call(expr) {
                 return Some(key);
             }
@@ -1091,7 +1213,7 @@ fn reads_of(source: &str) -> Result<ReadLists> {
             if call.method != "ok" || !call.args.is_empty() {
                 return;
             }
-            let Some(keys) = self.key(&call.receiver) else {
+            let Some(key) = self.key(&call.receiver) else {
                 return;
             };
             let named = call.turbofish.as_ref().and_then(|turbofish| {
@@ -1100,43 +1222,148 @@ fn reads_of(source: &str) -> Result<ReadLists> {
                     _ => None,
                 }
             });
-            self.record(keys, named);
+            self.record(key, named);
         }
 
-        /// Record a read of each of `keys` whose type argument is `named`: an integer read of
-        /// that type, no integer read, or an unnamed read when no type is named or it is `_`.
-        fn record(&mut self, keys: Vec<String>, named: Option<&SynType>) {
-            for key in keys {
-                match named.map(|ty| (integer_type(ty), shape_of(ty))) {
-                    Some((Some(ty), _)) => self.found.push((ty, key)),
-                    Some((None, Some(shape))) => self.shaped.push((shape, key)),
-                    _ => self.unnamed.push(key),
-                }
-            }
+        /// Record a read of `key` whose type argument is `named`: an integer read of that type,
+        /// no integer read, or an unnamed read when no type is named or it is `_`.
+        fn record(&mut self, key: KeyRef, named: Option<&SynType>) {
+            let kind = match named.map(|ty| (integer_type(ty), shape_of(ty))) {
+                Some((Some(ty), _)) => Kind::Typed(ty),
+                Some((None, Some(shape))) => Kind::Shaped(shape),
+                _ => Kind::Unnamed,
+            };
+            self.pending.push((kind, key));
         }
     }
+    // Rust resolves a name to the innermost binding of it in scope: a block, a function's
+    // parameters, a closure's, a match arm, a `for` pattern and an `if let` or `while let`
+    // open their own scope, and a `let` binding is in scope from the next statement on.
     impl<'ast> Visit<'ast> for Reads<'_> {
-        fn visit_local(&mut self, local: &'ast syn::Local) {
-            if let (Pat::Type(typed), Some(init)) = (&local.pat, &local.init)
-                && let Some(keys) = self.plain_read(&init.expr)
-            {
-                // The binding names the type of the read.
-                for key in keys {
-                    if let Some(ty) = integer_type(&typed.ty) {
-                        self.found.push((ty, key));
-                    } else if let Some(shape) = shape_of(&typed.ty) {
-                        self.shaped.push((shape, key));
-                    } else {
-                        self.unnamed.push(key);
+        fn visit_block(&mut self, block: &'ast syn::Block) {
+            self.scoped(|reads| syn::visit::visit_block(reads, block));
+        }
+
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            // A function sees no local binding of the code around it.
+            let outer = std::mem::take(&mut self.scopes);
+            self.scoped(|reads| {
+                for input in &item.sig.inputs {
+                    if let syn::FnArg::Typed(arg) = input {
+                        reads.bind_names(&arg.pat);
                     }
                 }
-                self.visit_pat(&local.pat);
+                reads.visit_block(&item.block);
+            });
+            self.scopes = outer;
+        }
+
+        fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+            let outer = std::mem::take(&mut self.scopes);
+            self.scoped(|reads| {
+                for input in &item.sig.inputs {
+                    if let syn::FnArg::Typed(arg) = input {
+                        reads.bind_names(&arg.pat);
+                    }
+                }
+                reads.visit_block(&item.block);
+            });
+            self.scopes = outer;
+        }
+
+        fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
+            self.scoped(|reads| {
+                for input in &closure.inputs {
+                    reads.bind_names(input);
+                }
+                reads.visit_expr(&closure.body);
+            });
+        }
+
+        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+            self.scoped(|reads| {
+                reads.bind_names(&arm.pat);
+                if let Some((_, guard)) = &arm.guard {
+                    reads.visit_expr(guard);
+                }
+                reads.visit_expr(&arm.body);
+            });
+        }
+
+        fn visit_expr_for_loop(&mut self, the_loop: &'ast syn::ExprForLoop) {
+            self.visit_expr(&the_loop.expr);
+            self.scoped(|reads| {
+                reads.bind_names(&the_loop.pat);
+                reads.visit_block(&the_loop.body);
+            });
+        }
+
+        fn visit_expr_if(&mut self, branch: &'ast syn::ExprIf) {
+            // The names of an `if let` are in scope in its first branch only.
+            self.scoped(|reads| {
+                reads.visit_expr(&branch.cond);
+                reads.visit_block(&branch.then_branch);
+            });
+            if let Some((_, other)) = &branch.else_branch {
+                self.visit_expr(other);
+            }
+        }
+
+        fn visit_expr_while(&mut self, the_loop: &'ast syn::ExprWhile) {
+            self.scoped(|reads| {
+                reads.visit_expr(&the_loop.cond);
+                reads.visit_block(&the_loop.body);
+            });
+        }
+
+        fn visit_expr_let(&mut self, test: &'ast syn::ExprLet) {
+            self.visit_expr(&test.expr);
+            self.bind_names(&test.pat);
+        }
+
+        // `key = "other";` gives the binding of `key` in scope another text, and `key = other;`
+        // the texts of `other`: a read by `key` may take each of them.
+        fn visit_expr_assign(&mut self, assign: &'ast syn::ExprAssign) {
+            syn::visit::visit_expr_assign(self, assign);
+            if let Expr::Path(path) = bare(&assign.left)
+                && path.qself.is_none()
+                && let Some(name) = path.path.get_ident()
+                && let Some(KeyRef::Binding(id)) = self.name_ref(&name.unraw().to_string())
+            {
+                self.give(id, &assign.right);
+            }
+        }
+
+        fn visit_local(&mut self, local: &'ast syn::Local) {
+            // The value comes first: the binding is in scope from the next statement on.
+            if let Some(init) = &local.init {
+                if let Pat::Type(typed) = &local.pat
+                    && let Some(key) = self.plain_read(&init.expr)
+                {
+                    // The binding names the type of the read.
+                    self.record(key, Some(&typed.ty));
+                } else {
+                    self.visit_expr(&init.expr);
+                }
                 if let Some((_, diverge)) = &init.diverge {
                     self.visit_expr(diverge);
                 }
-                return;
             }
-            syn::visit::visit_local(self, local);
+            // `let key = "retries";` and `let alias = key;` bind a name to texts.
+            let pattern = match &local.pat {
+                Pat::Type(typed) => &*typed.pat,
+                pattern => pattern,
+            };
+            match (pattern, &local.init) {
+                (Pat::Ident(name), Some(init))
+                    if name.by_ref.is_none() && name.subpat.is_none() =>
+                {
+                    let id = self.new_binding();
+                    self.give(id, &init.expr);
+                    self.enter(name.ident.unraw().to_string(), id);
+                }
+                _ => self.bind_names(&local.pat),
+            }
         }
 
         fn visit_expr_call(&mut self, call: &'ast ExprCall) {
@@ -1162,8 +1389,8 @@ fn reads_of(source: &str) -> Result<ReadLists> {
             // `allowit::param(ctx, KEY)` reads the param as the type of its binding or of its
             // type argument, as `ctx.params[KEY].ok()` does: a value out of that type's range
             // stops the run. Without either, Rust infers the type.
-            if let Some((keys, named)) = self.param_of(call) {
-                self.record(keys, named);
+            if let Some((key, named)) = self.param_of(call) {
+                self.record(key, named);
             }
             syn::visit::visit_expr_call(self, call);
         }
@@ -1184,68 +1411,46 @@ fn reads_of(source: &str) -> Result<ReadLists> {
     }
     let mut reads = Reads {
         constants: &constants,
-        found: Vec::new(),
-        shaped: Vec::new(),
-        unnamed: Vec::new(),
+        scopes: Vec::new(),
+        bindings: Vec::new(),
+        pending: Vec::new(),
     };
     reads.visit_file(&file);
-    Ok(ReadLists {
-        typed: reads.found,
-        shaped: reads.shaped,
-        unnamed: reads.unnamed,
-    })
+    let mut lists = ReadLists::default();
+    for (kind, key) in &reads.pending {
+        let keys = match key {
+            KeyRef::Texts(texts) => texts.clone(),
+            KeyRef::Binding(id) => reads.texts_of(*id),
+        };
+        for key in keys {
+            match *kind {
+                Kind::Typed(ty) => lists.typed.push((ty, key)),
+                Kind::Shaped(shape) => lists.shaped.push((shape, key)),
+                Kind::Unnamed => lists.unnamed.push(key),
+            }
+        }
+    }
+    Ok(lists)
 }
 
-/// The names that `file` binds to a text, each with every text it binds: a constant anywhere in
-/// the source, as `const KEY: &str = "retries";`, and a `let` binding of a plain
-/// name, as `let key = "retries";` or `let key: &str = "retries";`, with each text that an
-/// assignment `key = "other";` gives it later. A name that the source
-/// binds more than once keeps each text, so a read by that name counts as a read of each: the
-/// update is held to every read the name may give.
-fn text_names(file: &syn::File) -> BTreeMap<String, Vec<String>> {
+/// The constants of `file` that name a text, as `const KEY: &str = "retries";`, anywhere in the
+/// source, each with every text that it names: a name of more than one constant keeps each
+/// text, so a read by that name counts as a read of each.
+fn constant_texts(file: &syn::File) -> BTreeMap<String, Vec<String>> {
     struct Texts(BTreeMap<String, Vec<String>>);
-    impl Texts {
-        fn bind(&mut self, name: String, expr: &Expr) {
+    impl<'ast> Visit<'ast> for Texts {
+        fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
             if let Expr::Lit(syn::ExprLit {
                 lit: Lit::Str(text),
                 ..
-            }) = bare(expr)
+            }) = bare(&item.expr)
             {
-                let texts = self.0.entry(name).or_default();
+                let texts = self.0.entry(item.ident.unraw().to_string()).or_default();
                 if !texts.contains(&text.value()) {
                     texts.push(text.value());
                 }
             }
-        }
-    }
-    impl<'ast> Visit<'ast> for Texts {
-        fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
-            self.bind(item.ident.unraw().to_string(), &item.expr);
             syn::visit::visit_item_const(self, item);
-        }
-
-        fn visit_local(&mut self, local: &'ast syn::Local) {
-            let pattern = match &local.pat {
-                Pat::Type(typed) => &*typed.pat,
-                pattern => pattern,
-            };
-            if let (Pat::Ident(name), Some(init)) = (pattern, &local.init)
-                && name.by_ref.is_none()
-                && name.subpat.is_none()
-            {
-                self.bind(name.ident.unraw().to_string(), &init.expr);
-            }
-            syn::visit::visit_local(self, local);
-        }
-
-        fn visit_expr_assign(&mut self, assign: &'ast syn::ExprAssign) {
-            if let Expr::Path(path) = bare(&assign.left)
-                && path.qself.is_none()
-                && let Some(name) = path.path.get_ident()
-            {
-                self.bind(name.unraw().to_string(), &assign.right);
-            }
-            syn::visit::visit_expr_assign(self, assign);
         }
     }
     let mut texts = Texts(BTreeMap::new());
@@ -2066,6 +2271,58 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             ]
         );
         assert_eq!(unnamed_reads(source).unwrap(), ["floor".to_owned()]);
+    }
+
+    /// A key copied from another name reads the param of each text of that name, and a read by a
+    /// name reads the text of the binding of it in scope only: a binding of the same name in
+    /// another block, a shadowed one or one in another function names another param.
+    #[test]
+    fn reads_by_a_bound_key_follow_copies_and_scopes() {
+        let source = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let key = \"retries\";
+    let alias = key;
+    let retries: u32 = allowit::param(ctx, alias);
+    {
+        let key = \"count\";
+        let count: u64 = ctx.params[key].ok();
+        assert!(count > 0);
+    }
+    {
+        let key = \"enabled\";
+        let enabled: bool = allowit::param(ctx, key);
+        assert!(enabled);
+    }
+    let key = \"floor\";
+    let mut copy = \"cap\";
+    if retries > 1 {
+        copy = key;
+    }
+    let cap: i128 = ctx.params[copy].ok();
+    let floor: u32 = ctx.params[key].ok();
+    assert!(retries + 1 > 3 && cap > 0 && floor > 0 && other(retries));
+    Ok(())
+}
+fn other(key: u32) -> bool {
+    key > 1
+}
+";
+        assert!(!has_plan(source));
+        assert_eq!(
+            typed_reads(source).unwrap(),
+            [
+                (Type::U32, "retries".to_owned()),
+                (Type::U64, "count".to_owned()),
+                (Type::I128, "cap".to_owned()),
+                (Type::I128, "floor".to_owned()),
+                (Type::U32, "floor".to_owned()),
+            ]
+        );
+        assert_eq!(
+            shaped_reads(source).unwrap(),
+            [(Shape::Bool, "enabled".to_owned())]
+        );
+        assert!(unnamed_reads(source).unwrap().is_empty());
     }
 
     /// A read of another type than an integer takes a value of that type, and a read of a

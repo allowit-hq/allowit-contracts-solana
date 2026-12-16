@@ -5977,6 +5977,84 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     dedicated_update_refuses_out_of_range_u32(SOURCE_TEXT, 3, 4, U32_READ);
 }
 
+/// `allowit::param` with its key copied from another local binding reads the param that the
+/// first binding names: an update keeps the value of `retries` in the range of a `u32`.
+#[test]
+fn dedicated_custom_update_refuses_out_of_range_aliased_key() {
+    const SOURCE_TEXT: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let key = \"retries\";
+    let alias = key;
+    let retries: u32 = allowit::param(ctx, alias);
+    assert!(retries + 1 > 3);
+    Ok(())
+}
+";
+    dedicated_update_refuses_out_of_range_u32(SOURCE_TEXT, 3, 4, U32_READ);
+}
+
+/// Two blocks bind the same name to the keys of a `u32` read and a `bool` read: each read takes
+/// the key of the binding in scope, so an update of `retries` from 3 to 4 with `enabled` true is
+/// prepared and checked.
+#[test]
+fn dedicated_custom_update_resolves_keys_in_scope() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::runtime::ParamsUpdate;
+    use allowit_solana::vault_client::check_custom_update;
+
+    const SOURCE_TEXT: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    {
+        let key = \"retries\";
+        let retries: u32 = allowit::param(ctx, key);
+        assert!(retries + 1 > 3);
+    }
+    {
+        let key = \"enabled\";
+        let enabled: bool = allowit::param(ctx, key);
+        assert!(enabled);
+    }
+    Ok(())
+}
+";
+    CHECK.set("authored_policy.so");
+    SOURCE.set(SOURCE_TEXT);
+    assert!(!allowit_solana::custom_plan::has_plan(SOURCE_TEXT));
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    f.config
+        .params
+        .insert("retries".into(), PolicyValue(AllowitValue::Int(3)));
+    f.config
+        .params
+        .insert("enabled".into(), PolicyValue(AllowitValue::Bool(true)));
+    hold_values(&f.chain, &f.vault, &f.config);
+    let update = |units| ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: Some(u64::from(f.state().version)),
+        changes: BTreeMap::from([("retries".into(), PolicyValue(AllowitValue::Int(units)))]),
+    };
+    let valid = update(4);
+    let packet = f
+        .runtime
+        .prepare_params_update(&f.installed(), &valid, 5_000, NOW)
+        .unwrap();
+    let message = STANDARD
+        .decode(packet.info().unwrap().signing_payload)
+        .unwrap();
+    let mut reviewed = f.config.clone();
+    reviewed.params = valid.apply(&f.config.params).unwrap();
+    check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap();
+    let invalid = update(-1);
+    let err = f
+        .runtime
+        .prepare_params_update(&f.installed(), &invalid, 5_000, NOW)
+        .unwrap_err();
+    assert!(err.message.contains(U32_READ), "{}", err.message);
+}
+
 /// A read whose type Rust infers from a later use may be compiled as any integer type that
 /// `ok` reads: an update keeps its value in the range of all of them.
 #[test]
