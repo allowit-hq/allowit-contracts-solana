@@ -5961,6 +5961,22 @@ fn dedicated_custom_update_refuses_out_of_range_param_helper() {
     dedicated_update_refuses_out_of_range_u32(PARAM_HELPER_SOURCE, 3, 4, U32_READ);
 }
 
+/// `allowit::param` with its key in a local binding reads the param that the binding names:
+/// an update keeps the value of `retries` in the range of a `u32`.
+#[test]
+fn dedicated_custom_update_refuses_out_of_range_locally_bound_key() {
+    const SOURCE_TEXT: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let retry_key = \"retries\";
+    let retries: u32 = allowit::param(ctx, retry_key);
+    assert!(retries + 1 > 3);
+    Ok(())
+}
+";
+    dedicated_update_refuses_out_of_range_u32(SOURCE_TEXT, 3, 4, U32_READ);
+}
+
 /// A read whose type Rust infers from a later use may be compiled as any integer type that
 /// `ok` reads: an update keeps its value in the range of all of them.
 #[test]

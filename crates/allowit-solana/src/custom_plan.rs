@@ -872,7 +872,7 @@ fn pattern_texts(pattern: &Pat) -> Option<Vec<String>> {
 /// `let NAME: T = ctx.params[KEY].ok();` and every `ctx.params[KEY].ok::<T>()` with `T` one of
 /// `i128`, `u64` and `u32` anywhere in the part, and the same reads by `allowit::param(ctx, KEY)`
 /// and `allowit::param::<T>(ctx, KEY)`, whose `KEY` is a text, a constant of `allowit`
-/// that names a canonical param or a text constant of the source. A program of the wallet's
+/// that names a canonical param or a name that the source binds to a text (each text it binds). A program of the wallet's
 /// own compiles these reads: a value that its type cannot hold stops every payment that runs
 /// the read.
 pub fn typed_reads(source: &str) -> Result<Vec<(Type, String)>> {
@@ -975,29 +975,16 @@ fn reads_of(source: &str) -> Result<ReadLists> {
     let Ok(file) = syn::parse_file(&part) else {
         return Ok(ReadLists::default());
     };
-    let constants: BTreeMap<String, String> = file
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Const(item) => match &*item.expr {
-                Expr::Lit(syn::ExprLit {
-                    lit: Lit::Str(text),
-                    ..
-                }) => Some((item.ident.unraw().to_string(), text.value())),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
+    let constants = text_names(&file);
     struct Reads<'c> {
-        constants: &'c BTreeMap<String, String>,
+        constants: &'c BTreeMap<String, Vec<String>>,
         found: Vec<(Type, String)>,
         shaped: Vec<(Shape, String)>,
         unnamed: Vec<String>,
     }
     impl Reads<'_> {
-        /// The key of `ctx.params[KEY]`, or `None` for another value.
-        fn key(&self, expr: &Expr) -> Option<String> {
+        /// The keys of `ctx.params[KEY]`, or `None` for another value.
+        fn key(&self, expr: &Expr) -> Option<Vec<String>> {
             let Expr::Index(ExprIndex {
                 expr: of, index, ..
             }) = bare(expr)
@@ -1015,14 +1002,15 @@ fn reads_of(source: &str) -> Result<ReadLists> {
             self.key_text(index)
         }
 
-        /// The key that `index` names: a text, a text constant of the source, or a constant of
-        /// `allowit` that names a canonical param.
-        fn key_text(&self, index: &Expr) -> Option<String> {
+        /// The keys that `index` may name: a text, a name that the source binds to a text (a
+        /// constant or a `let` binding, anywhere in the source, each text it binds),
+        /// or a constant of `allowit` that names a canonical param.
+        fn key_text(&self, index: &Expr) -> Option<Vec<String>> {
             match bare(index) {
                 Expr::Lit(syn::ExprLit {
                     lit: Lit::Str(text),
                     ..
-                }) => Some(text.value()),
+                }) => Some(vec![text.value()]),
                 Expr::Path(path) => {
                     let segments: Vec<String> = path
                         .path
@@ -1035,7 +1023,7 @@ fn reads_of(source: &str) -> Result<ReadLists> {
                         [namespace, name] if namespace == "allowit" => CANONICAL_KEYS
                             .iter()
                             .find(|(constant, _)| constant == name)
-                            .map(|(_, key)| (*key).to_owned()),
+                            .map(|(_, key)| vec![(*key).to_owned()]),
                         _ => None,
                     }
                 }
@@ -1043,9 +1031,9 @@ fn reads_of(source: &str) -> Result<ReadLists> {
             }
         }
 
-        /// The call `allowit::param(ctx, KEY)` or `allowit::param::<T>(ctx, KEY)`: its key, and
-        /// the type argument when it has one. `None` for another expression.
-        fn param_call<'e>(&self, expr: &'e Expr) -> Option<(String, Option<&'e SynType>)> {
+        /// The call `allowit::param(ctx, KEY)` or `allowit::param::<T>(ctx, KEY)`: its keys,
+        /// and the type argument when it has one. `None` for another expression.
+        fn param_call<'e>(&self, expr: &'e Expr) -> Option<(Vec<String>, Option<&'e SynType>)> {
             match bare(expr) {
                 Expr::Call(call) => self.param_of(call),
                 _ => None,
@@ -1053,7 +1041,7 @@ fn reads_of(source: &str) -> Result<ReadLists> {
         }
 
         /// [`Self::param_call`] of the call `call`.
-        fn param_of<'e>(&self, call: &'e ExprCall) -> Option<(String, Option<&'e SynType>)> {
+        fn param_of<'e>(&self, call: &'e ExprCall) -> Option<(Vec<String>, Option<&'e SynType>)> {
             let Expr::Path(path) = bare(&call.func) else {
                 return None;
             };
@@ -1082,9 +1070,9 @@ fn reads_of(source: &str) -> Result<ReadLists> {
             Some((self.key_text(&call.args[1])?, named))
         }
 
-        /// The key of `ctx.params[KEY].ok()`, or of `allowit::param(ctx, KEY)`, without a type
+        /// The keys of `ctx.params[KEY].ok()`, or of `allowit::param(ctx, KEY)`, without a type
         /// argument, or `None`.
-        fn plain_read(&self, expr: &Expr) -> Option<String> {
+        fn plain_read(&self, expr: &Expr) -> Option<Vec<String>> {
             if let Some((key, None)) = self.param_call(expr) {
                 return Some(key);
             }
@@ -1103,7 +1091,7 @@ fn reads_of(source: &str) -> Result<ReadLists> {
             if call.method != "ok" || !call.args.is_empty() {
                 return;
             }
-            let Some(key) = self.key(&call.receiver) else {
+            let Some(keys) = self.key(&call.receiver) else {
                 return;
             };
             let named = call.turbofish.as_ref().and_then(|turbofish| {
@@ -1112,31 +1100,35 @@ fn reads_of(source: &str) -> Result<ReadLists> {
                     _ => None,
                 }
             });
-            self.record(key, named);
+            self.record(keys, named);
         }
 
-        /// Record a read of `key` whose type argument is `named`: an integer read of that type,
-        /// no integer read, or an unnamed read when no type is named or it is `_`.
-        fn record(&mut self, key: String, named: Option<&SynType>) {
-            match named.map(|ty| (integer_type(ty), shape_of(ty))) {
-                Some((Some(ty), _)) => self.found.push((ty, key)),
-                Some((None, Some(shape))) => self.shaped.push((shape, key)),
-                _ => self.unnamed.push(key),
+        /// Record a read of each of `keys` whose type argument is `named`: an integer read of
+        /// that type, no integer read, or an unnamed read when no type is named or it is `_`.
+        fn record(&mut self, keys: Vec<String>, named: Option<&SynType>) {
+            for key in keys {
+                match named.map(|ty| (integer_type(ty), shape_of(ty))) {
+                    Some((Some(ty), _)) => self.found.push((ty, key)),
+                    Some((None, Some(shape))) => self.shaped.push((shape, key)),
+                    _ => self.unnamed.push(key),
+                }
             }
         }
     }
     impl<'ast> Visit<'ast> for Reads<'_> {
         fn visit_local(&mut self, local: &'ast syn::Local) {
             if let (Pat::Type(typed), Some(init)) = (&local.pat, &local.init)
-                && let Some(key) = self.plain_read(&init.expr)
+                && let Some(keys) = self.plain_read(&init.expr)
             {
                 // The binding names the type of the read.
-                if let Some(ty) = integer_type(&typed.ty) {
-                    self.found.push((ty, key));
-                } else if let Some(shape) = shape_of(&typed.ty) {
-                    self.shaped.push((shape, key));
-                } else {
-                    self.unnamed.push(key);
+                for key in keys {
+                    if let Some(ty) = integer_type(&typed.ty) {
+                        self.found.push((ty, key));
+                    } else if let Some(shape) = shape_of(&typed.ty) {
+                        self.shaped.push((shape, key));
+                    } else {
+                        self.unnamed.push(key);
+                    }
                 }
                 self.visit_pat(&local.pat);
                 if let Some((_, diverge)) = &init.diverge {
@@ -1170,8 +1162,8 @@ fn reads_of(source: &str) -> Result<ReadLists> {
             // `allowit::param(ctx, KEY)` reads the param as the type of its binding or of its
             // type argument, as `ctx.params[KEY].ok()` does: a value out of that type's range
             // stops the run. Without either, Rust infers the type.
-            if let Some((key, named)) = self.param_of(call) {
-                self.record(key, named);
+            if let Some((keys, named)) = self.param_of(call) {
+                self.record(keys, named);
             }
             syn::visit::visit_expr_call(self, call);
         }
@@ -1202,6 +1194,63 @@ fn reads_of(source: &str) -> Result<ReadLists> {
         shaped: reads.shaped,
         unnamed: reads.unnamed,
     })
+}
+
+/// The names that `file` binds to a text, each with every text it binds: a constant anywhere in
+/// the source, as `const KEY: &str = "retries";`, and a `let` binding of a plain
+/// name, as `let key = "retries";` or `let key: &str = "retries";`, with each text that an
+/// assignment `key = "other";` gives it later. A name that the source
+/// binds more than once keeps each text, so a read by that name counts as a read of each: the
+/// update is held to every read the name may give.
+fn text_names(file: &syn::File) -> BTreeMap<String, Vec<String>> {
+    struct Texts(BTreeMap<String, Vec<String>>);
+    impl Texts {
+        fn bind(&mut self, name: String, expr: &Expr) {
+            if let Expr::Lit(syn::ExprLit {
+                lit: Lit::Str(text),
+                ..
+            }) = bare(expr)
+            {
+                let texts = self.0.entry(name).or_default();
+                if !texts.contains(&text.value()) {
+                    texts.push(text.value());
+                }
+            }
+        }
+    }
+    impl<'ast> Visit<'ast> for Texts {
+        fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+            self.bind(item.ident.unraw().to_string(), &item.expr);
+            syn::visit::visit_item_const(self, item);
+        }
+
+        fn visit_local(&mut self, local: &'ast syn::Local) {
+            let pattern = match &local.pat {
+                Pat::Type(typed) => &*typed.pat,
+                pattern => pattern,
+            };
+            if let (Pat::Ident(name), Some(init)) = (pattern, &local.init)
+                && name.by_ref.is_none()
+                && name.subpat.is_none()
+            {
+                self.bind(name.ident.unraw().to_string(), &init.expr);
+            }
+            syn::visit::visit_local(self, local);
+        }
+
+        fn visit_expr_assign(&mut self, assign: &'ast syn::ExprAssign) {
+            if let Expr::Path(path) = bare(&assign.left)
+                && path.qself.is_none()
+                && let Some(name) = path.path.get_ident()
+            {
+                self.bind(name.unraw().to_string(), &assign.right);
+            }
+            syn::visit::visit_expr_assign(self, assign);
+        }
+    }
+    let mut texts = Texts(BTreeMap::new());
+    texts.visit_file(file);
+    texts.0
 }
 
 /// Whether `expr` is the plain name `name`, raw or not.
@@ -1982,6 +2031,41 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                 (Shape::Text, "text".to_owned()),
             ]
         );
+    }
+
+    /// A key in a name that the source binds to a text, by a `let`, an assignment, or a
+    /// constant at the top or inside a function, reads the param of each text that the name takes.
+    #[test]
+    fn reads_by_a_bound_key_read_each_text_of_the_name() {
+        let source = "use allowit::prelude::*;
+const FLOOR: &str = \"floor\";
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    const WINDOW: &str = \"window\";
+    let retry_key = \"retries\";
+    let retries: u32 = allowit::param(ctx, retry_key);
+    let window: u64 = ctx.params[WINDOW].ok();
+    let mut cap_key: &str = \"cap\";
+    if retries > 1 {
+        cap_key = \"other_cap\";
+    }
+    let cap: i128 = ctx.params[cap_key].ok();
+    let floor = allowit::param(ctx, FLOOR);
+    let checked: u32 = floor;
+    assert!(retries + 1 > 3 && window > 0 && cap > 0 && checked > 0);
+    Ok(())
+}
+";
+        assert!(!has_plan(source));
+        assert_eq!(
+            typed_reads(source).unwrap(),
+            [
+                (Type::U32, "retries".to_owned()),
+                (Type::U64, "window".to_owned()),
+                (Type::I128, "cap".to_owned()),
+                (Type::I128, "other_cap".to_owned()),
+            ]
+        );
+        assert_eq!(unnamed_reads(source).unwrap(), ["floor".to_owned()]);
     }
 
     /// A read of another type than an integer takes a value of that type, and a read of a
