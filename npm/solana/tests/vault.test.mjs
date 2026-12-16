@@ -48,12 +48,12 @@ const standardPolicy = (cap, calls) => ({
   params: [{type: 'amount', value: cap}, {type: 'count', value: calls}],
 });
 const standardUpdateMessage = policy => vaultStepMessage(ids, {...standardUpdate, policy}, vault.tag, v.blockhash);
-const standardState = (cap, calls = 10n) => {
+const standardState = (cap, calls = 10n) => policyState(calls === null ? paymentLimitPolicy(cap) : standardPolicy(cap, calls));
+const policyState = policy => {
   const head = new Uint8Array(312);
   head.set([3, vault.bump, 2, 0, 4, 0, 0, 0]);
   [v.owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
   head.set(hexBytes(vault.sourceHash), 176);
-  const policy = calls === null ? paymentLimitPolicy(cap) : standardPolicy(cap, calls);
   const rulesAndParams = instructionsOf(standardUpdateMessage(policy))[0].data.subarray(133);
   const data = concat(head, rulesAndParams);
   return node({getAccountInfo: {value: {owner: vault.program, data: [base64(data), 'base64'], lamports: 2_000_000}}});
@@ -186,15 +186,79 @@ test('refuses_unchanged_standard_update_with_conflicting_installation_projection
   const facts = read(base64(messageBytes(standardUpdateMessage(standardPolicy(1_000_000n, 10n)))));
   assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
   const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n), expected.kind, expected);
-  assert.match(await refusal(reviewed), /changes no installed param/);
+  assert.match(await refusal(reviewed), /installation after this update differs from the values that the wallet stores/);
   // Both maps stating another value of a stored param than the vault holds, beside an off-chain change, are no review.
   const off = {payment_limit: {Int: '2000000'}, call_limit: {Int: '10'}};
   assert.match(await refusal({...reviewed, currentInstalledParams: {...off, report_limit: {Int: '1'}},
-    installedParams: {...off, report_limit: {Int: '2'}}}), /changes no installed param/);
+    installedParams: {...off, report_limit: {Int: '2'}}}), /installation before this update differs/);
   // An off-chain param that changes beside the stored ones, as the vault holds them, is a change.
   const held = {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}};
   assert.equal(await refusal({...reviewed, currentInstalledParams: {...held, report_limit: {Int: '1'}},
     installedParams: {...held, report_limit: {Int: '2'}}}), null);
+});
+
+test('refuses_standard_update_whose_message_disagrees_with_installed_cap', async () => {
+  // A live 1 USDC cap; the whole installation after the update states 2 USDC, while the transaction and the on-chain
+  // review state 3 USDC. The crate builds the update from the installation's new values: no such update is signed.
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit'], params: {payment_limit: '3000000'},
+    currentRules: ['payment_limit'], currentParams: {payment_limit: '1000000'},
+    currentInstalledParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}},
+    installedParams: {payment_limit: {Int: '2000000'}, call_limit: {Int: '10'}},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(paymentLimitPolicy(3_000_000n)))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n, null), expected.kind, expected);
+  assert.match(await refusal(reviewed), /installation after this update differs from the values that the wallet stores after it/);
+  // The installation before the update holds the live cap too.
+  assert.match(await refusal({...reviewed, currentInstalledParams: {payment_limit: {Int: '5000000'}, call_limit: {Int: '10'}},
+    installedParams: {payment_limit: {Int: '3000000'}, call_limit: {Int: '10'}}}), /installation before this update differs/);
+  // An installation that states the 3 USDC cap, or none at all, holds the transaction.
+  assert.equal(await refusal({...reviewed, installedParams: {payment_limit: {Int: '3000000'}, call_limit: {Int: '10'}}}), null);
+  assert.equal(await refusal({...reviewed, currentInstalledParams: undefined, installedParams: undefined}), null);
+  // A stored list and operations are compared in the form that the crate reads (`{List: [{Addr}]}`, `{Str: "*"}`).
+  const listPolicy = {...standardUpdate.policy, rules: [0, 5, 8],
+    params: [{type: 'amount', value: 3_000_000n}, {type: 'addresses', value: [v.recipient]}, {type: 'operations', value: '*'}]};
+  const listFacts = read(base64(messageBytes(standardUpdateMessage(listPolicy))));
+  const listReviewed = {kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit', 'destinations', 'operations'],
+    params: {payment_limit: '3000000', destinations: [v.recipient], operations: '*'}};
+  assert.ok(vaultStepHolds(listFacts, 'update_params', installation, listReviewed));
+  // The live wallet stores the same list and operations with a 1 USDC cap.
+  const listState = policyState({...listPolicy, params: [{type: 'amount', value: 1_000_000n}, ...listPolicy.params.slice(1)]});
+  const listed = installed => vaultStepRefusal(v.network, listFacts, installation, listState, 'standard', {...listReviewed,
+    currentRules: listReviewed.rules, currentParams: {...listReviewed.params, payment_limit: '1000000'}, installedParams: installed});
+  assert.equal(await listed({payment_limit: {Int: '3000000'}, destinations: {List: [{Addr: v.recipient}]}, operations: {Str: '*'}}), null);
+  assert.match(await listed({payment_limit: {Int: '3000000'}, destinations: {List: [{Addr: v.agent}]}, operations: {Str: '*'}}),
+    /installation after this update differs/);
+  assert.match(await listed({payment_limit: {Int: '3000000'}, destinations: {List: [{Addr: v.recipient}]}, operations: {List: []}}),
+    /installation after this update differs/);
+});
+
+test('refuses_noncanonical_offchain_integer_in_unchanged_standard_update', async () => {
+  // An unchanged 1 USDC on-chain cap, while the off-chain report_limit goes from {Int: "0"} to {Int: "-0"}: Core takes
+  // no such text, and both are the same value. The update changes no installed param.
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit'], params: {payment_limit: '1000000'},
+    currentRules: ['payment_limit'], currentParams: {payment_limit: '1000000'},
+    currentInstalledParams: {payment_limit: {Int: '1000000'}, report_limit: {Int: '0'}},
+    installedParams: {payment_limit: {Int: '1000000'}, report_limit: {Int: '-0'}},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(paymentLimitPolicy(1_000_000n)))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n, null), expected.kind, expected);
+  assert.match(await refusal(reviewed), /form that Core does not take/);
+  for (const text of ['00', '+1', '01', '1.0', ' 1', '170141183460469231731687303715884105728']) {
+    assert.match(await refusal({...reviewed, installedParams: {payment_limit: {Int: '1000000'}, report_limit: {Int: text}}}),
+      /form that Core does not take/, text);
+  }
+  for (const value of [{Int: 1}, {Bool: 'true'}, {Str: 1}, {List: [1]}, {Int: '1', Bool: true}]) {
+    assert.match(await refusal({...reviewed, currentInstalledParams: {payment_limit: {Int: '1000000'}, report_limit: value},
+      installedParams: {payment_limit: {Int: '1000000'}, report_limit: value}}), /another type|form that Core does not take/, JSON.stringify(value));
+  }
+  // A canonical change of the off-chain value is a change, down to the i128 bounds.
+  assert.equal(await refusal({...reviewed, installedParams: {payment_limit: {Int: '1000000'}, report_limit: {Int: '-1'}}}), null);
+  assert.equal(await refusal({...reviewed, installedParams: {payment_limit: {Int: '1000000'},
+    report_limit: {Int: '-170141183460469231731687303715884105728'}}}), null);
 });
 
 test('refuses_standard_update_from_stale_values', async () => {

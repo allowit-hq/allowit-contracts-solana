@@ -177,7 +177,12 @@ vault stores keeps one value in both maps, the stored one for a number (`{Int: "
 there states a change that the update does not make. A Simple params update stores no values, so it is signed only
 when those two maps state such a change. Core also keeps each param's type: where both maps are stated, no update is
 signed whose map after gives a param another type than before (`{Int: "10"}` to `{Bool: true}`), except a text and
-a list for `operations`, which Core declares with both types.
+a list for `operations`, which Core declares with both types. A stated map holds each value in a form that Core
+takes (`Int` as canonical decimal text in the `i128` range: no `-0`, `+1` or `01`), and values are compared as Core
+decodes them. On a Standard wallet a stated map before holds the values that the vault stores now, and a stated map
+after holds the step's stored values (lists as `{List: [{Addr: "..."}]}`, `operations` as `{Str: "*"}` or a list of
+`{Str: name}`): the crate builds the update from the installation's new values, so a step that stores other values
+than the installation after it is not signed.
 
 The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
 each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple`,

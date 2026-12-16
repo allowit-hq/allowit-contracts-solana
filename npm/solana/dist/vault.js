@@ -562,6 +562,75 @@ function canonicalJson(value) {
     }
     return `{${entries.join(',')}}`;
 }
+const I128_MAX = (1n << 127n) - 1n, I128_MIN = -(1n << 127n);
+/**
+ * The canonical JSON text of an installed param value in its stated form, as Core takes it, or null for another form:
+ * `{Int: "10"}` with canonical decimal text in the `i128` range (no sign on zero, no leading zero, no `+`), `{Bool:
+ * true}`, `{Str: "text"}`, `{Addr: "text"}` and `{List: [...]}` of such values. Two values are one value exactly when
+ * their texts are equal.
+ */
+function installedValue(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)
+        || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null))
+        return null;
+    const names = Object.keys(value);
+    if (names.length !== 1)
+        return null;
+    const [name] = names, item = value[name];
+    switch (name) {
+        case 'Int': {
+            if (typeof item !== 'string' || !/^(0|-?[1-9][0-9]{0,38})$/.test(item))
+                return null;
+            const int = BigInt(item);
+            return int >= I128_MIN && int <= I128_MAX ? canonicalJson({ Int: item }) : null;
+        }
+        case 'Bool': return typeof item === 'boolean' ? canonicalJson({ Bool: item }) : null;
+        case 'Str':
+        case 'Addr': return typeof item === 'string' ? canonicalJson({ [name]: item }) : null;
+        case 'List': {
+            if (!Array.isArray(item))
+                return null;
+            const items = [];
+            for (let i = 0; i < item.length; i++) {
+                const entry = Object.hasOwn(item, i) ? installedValue(item[i]) : null;
+                if (entry === null)
+                    return null;
+                items.push(entry);
+            }
+            return `{"List":[${items.join(',')}]}`;
+        }
+        default: return null;
+    }
+}
+/** The installed form of a value that the vault stores, as the crate reads it (`vault::param`), in canonical JSON. */
+function storedAsInstalled(param) {
+    switch (param.type) {
+        case 'amount':
+        case 'count':
+        case 'expiry': return canonicalJson({ Int: param.value.toString() });
+        case 'addresses': return canonicalJson({ List: param.value.map(address => ({ Addr: address })) });
+        case 'operations': return canonicalJson(param.value === '*' ? { Str: '*' } : { List: param.value.map(name => ({ Str: name })) });
+    }
+}
+/** Whether `value` is a map of installed params whose every value is in a form that Core takes. */
+function installedMap(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value)
+        && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
+        && Object.values(value).every(item => installedValue(item) !== null);
+}
+/**
+ * Whether the installed params `installed` hold, for each rule that `policy` stores, the value that it stores, under
+ * the rule's canonical name. The crate builds an update's stored values from the installation's own.
+ */
+function installedHoldsStored(installed, policy) {
+    if (!installedMap(installed))
+        return false;
+    return policy.rules.every((rule, i) => {
+        const name = STANDARD_PARAMS[rule], param = policy.params[i];
+        return name !== undefined && param !== undefined && Object.hasOwn(installed, name)
+            && installedValue(installed[name]) === storedAsInstalled(param);
+    });
+}
 /**
  * Whether the installed params `after` change an off-chain param of `before` while the wallet stores `policy` before
  * and after: both are maps of the same names, as Core's update keeps the installation's names; each stored rule's
@@ -569,14 +638,12 @@ function canonicalJson(value) {
  * that differs only in a stored rule's param states a change that the update does not make.
  */
 function installedParamsChange(before, after, policy) {
-    const map = (value) => !!value && typeof value === 'object' && !Array.isArray(value)
-        && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
-    if (!map(before) || !map(after))
+    // Values are compared as Core decodes them: `{Int: "-0"}` is no value that Core takes, and no change of `{Int: "0"}`.
+    if (!installedMap(before) || !installedMap(after))
         return false;
     const was = before, now = after;
     const names = Object.keys(was).sort(), next = Object.keys(now).sort();
-    if (names.length !== next.length || names.some((name, i) => name !== next[i])
-        || canonicalJson(was) === null || canonicalJson(now) === null)
+    if (names.length !== next.length || names.some((name, i) => name !== next[i]))
         return false;
     const stored = new Set();
     for (const [i, rule] of policy.rules.entries()) {
@@ -584,14 +651,14 @@ function installedParamsChange(before, after, policy) {
         if (name === undefined || param === undefined || !Object.hasOwn(was, name))
             return false;
         stored.add(name);
-        const value = canonicalJson(was[name]);
-        if (value === null || value !== canonicalJson(now[name]))
+        const value = installedValue(was[name]);
+        if (value !== installedValue(now[name]))
             return false;
         if ((param.type === 'amount' || param.type === 'count' || param.type === 'expiry')
-            && value !== canonicalJson({ Int: param.value.toString() }))
+            && value !== storedAsInstalled(param))
             return false;
     }
-    return names.some(name => !stored.has(name) && canonicalJson(was[name]) !== canonicalJson(now[name]));
+    return names.some(name => !stored.has(name) && installedValue(was[name]) !== installedValue(now[name]));
 }
 /** The storage types that Core declares for a canonical param of more than one type. Every other param keeps its type. */
 const DECLARED_TYPES = { operations: ['Str', 'List'] };
@@ -751,6 +818,17 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
         // states an update that Core refuses, whatever the vault stores.
         if (installedParamRetyped(expected?.currentInstalledParams, expected?.installedParams)) {
             return 'This update gives an installed param another type than the installed value.';
+        }
+        // A stated installation holds each value in the form that Core takes, and the values that the vault stores before
+        // and after the update: the crate builds the update's stored values from the installation's new ones.
+        for (const [installed, policy, when] of [[expected?.currentInstalledParams, live, 'before'], [expected?.installedParams, step.policy, 'after']]) {
+            if (installed === undefined || installed === null || Array.isArray(installed) || typeof installed !== 'object')
+                continue;
+            if (!installedMap(installed))
+                return 'This update states an installed param in a form that Core does not take.';
+            if (liveKind === 'standard' && !installedHoldsStored(installed, policy)) {
+                return `The installation ${when} this update differs from the values that the wallet stores ${when} it.`;
+            }
         }
         if (liveKind === 'standard') {
             if (expected?.currentRules == null || expected.currentParams == null) {
