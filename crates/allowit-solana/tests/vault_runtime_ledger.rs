@@ -5828,6 +5828,24 @@ fn dedicated_custom_update_refuses_out_of_range_u32() {
 /// The refusal of a value that the typed read of `retries` cannot hold.
 const U32_READ: &str = "\"retries\" must fit its U32 read";
 
+/// A source that reads the owner's `retries` as a `u32` by `allowit::param`, whose binding names
+/// the type of the read.
+const PARAM_HELPER_SOURCE: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let retries: u32 = allowit::param(ctx, \"retries\");
+    assert!(retries + 1 > 3);
+    Ok(())
+}
+";
+
+/// `allowit::param` reads the param as the type of its binding, as `ok` does: an update keeps
+/// the value of `retries` in the range of a `u32`.
+#[test]
+fn dedicated_custom_update_refuses_out_of_range_param_helper() {
+    dedicated_update_refuses_out_of_range_u32(PARAM_HELPER_SOURCE, 3, 4, U32_READ);
+}
+
 /// A read whose type Rust infers from a later use may be compiled as any integer type that
 /// `ok` reads: an update keeps its value in the range of all of them.
 #[test]

@@ -838,7 +838,8 @@ fn pattern_texts(pattern: &Pat) -> Option<Vec<String>> {
 /// The integer reads of the owner's params in the on-chain part of `source`, each with the
 /// type that it names: the reads of its plan where it has one, and otherwise every
 /// `let NAME: T = ctx.params[KEY].ok();` and every `ctx.params[KEY].ok::<T>()` with `T` one of
-/// `i128`, `u64` and `u32` anywhere in the part, whose `KEY` is a text, a constant of `allowit`
+/// `i128`, `u64` and `u32` anywhere in the part, and the same reads by `allowit::param(ctx, KEY)`
+/// and `allowit::param::<T>(ctx, KEY)`, whose `KEY` is a text, a constant of `allowit`
 /// that names a canonical param or a text constant of the source. A program of the wallet's
 /// own compiles these reads: a value that its type cannot hold stops every payment that runs
 /// the read.
@@ -846,8 +847,8 @@ pub fn typed_reads(source: &str) -> Result<Vec<(Type, String)>> {
     reads_of(source).map(|(typed, _)| typed)
 }
 
-/// The keys of the reads `ctx.params[KEY].ok()` in the on-chain part of `source` whose type
-/// the source does not name, with `KEY` as for [`typed_reads`]: Rust infers it, from a later
+/// The keys of the reads `ctx.params[KEY].ok()` and `allowit::param(ctx, KEY)` in the on-chain
+/// part of `source` whose type the source does not name, with `KEY` as for [`typed_reads`]: Rust infers it, from a later
 /// use or a function that takes the result. The one read whose type the source names without
 /// a binding is the argument `&ctx.params[KEY].ok()` of a canonical rule `allowit::<rule>`,
 /// which takes the value itself. Rust may infer any of `i128`, `u64` and `u32` for the others,
@@ -940,6 +941,12 @@ fn reads_of(source: &str) -> Result<ReadLists> {
             {
                 return None;
             }
+            self.key_text(index)
+        }
+
+        /// The key that `index` names: a text, a text constant of the source, or a constant of
+        /// `allowit` that names a canonical param.
+        fn key_text(&self, index: &Expr) -> Option<String> {
             match bare(index) {
                 Expr::Lit(syn::ExprLit {
                     lit: Lit::Str(text),
@@ -965,8 +972,51 @@ fn reads_of(source: &str) -> Result<ReadLists> {
             }
         }
 
-        /// The key of `ctx.params[KEY].ok()` without a type argument, or `None`.
+        /// The call `allowit::param(ctx, KEY)` or `allowit::param::<T>(ctx, KEY)`: its key, and
+        /// the type argument when it has one. `None` for another expression.
+        fn param_call<'e>(&self, expr: &'e Expr) -> Option<(String, Option<&'e SynType>)> {
+            match bare(expr) {
+                Expr::Call(call) => self.param_of(call),
+                _ => None,
+            }
+        }
+
+        /// [`Self::param_call`] of the call `call`.
+        fn param_of<'e>(&self, call: &'e ExprCall) -> Option<(String, Option<&'e SynType>)> {
+            let Expr::Path(path) = bare(&call.func) else {
+                return None;
+            };
+            let segments: Vec<&syn::PathSegment> = path.path.segments.iter().collect();
+            let [namespace, name] = segments.as_slice() else {
+                return None;
+            };
+            if path.qself.is_some()
+                || namespace.ident.unraw() != "allowit"
+                || !namespace.arguments.is_none()
+                || name.ident.unraw() != "param"
+                || call.args.len() != 2
+            {
+                return None;
+            }
+            let named = match &name.arguments {
+                syn::PathArguments::None => None,
+                syn::PathArguments::AngleBracketed(arguments) => {
+                    match arguments.args.iter().collect::<Vec<_>>().as_slice() {
+                        [syn::GenericArgument::Type(ty)] => Some(ty),
+                        _ => return None,
+                    }
+                }
+                syn::PathArguments::Parenthesized(_) => return None,
+            };
+            Some((self.key_text(&call.args[1])?, named))
+        }
+
+        /// The key of `ctx.params[KEY].ok()`, or of `allowit::param(ctx, KEY)`, without a type
+        /// argument, or `None`.
         fn plain_read(&self, expr: &Expr) -> Option<String> {
+            if let Some((key, None)) = self.param_call(expr) {
+                return Some(key);
+            }
             match bare(expr) {
                 Expr::MethodCall(call)
                     if call.method == "ok" && call.args.is_empty() && call.turbofish.is_none() =>
@@ -991,6 +1041,12 @@ fn reads_of(source: &str) -> Result<ReadLists> {
                     _ => None,
                 }
             });
+            self.record(key, named);
+        }
+
+        /// Record a read of `key` whose type argument is `named`: an integer read of that type,
+        /// no integer read, or an unnamed read when no type is named or it is `_`.
+        fn record(&mut self, key: String, named: Option<&SynType>) {
             match named.map(|ty| (integer_type(ty), other_than_integer(ty))) {
                 Some((Some(ty), _)) => self.found.push((ty, key)),
                 Some((None, true)) => {}
@@ -1037,6 +1093,12 @@ fn reads_of(source: &str) -> Result<ReadLists> {
             {
                 self.visit_expr(&call.args[0]);
                 return;
+            }
+            // `allowit::param(ctx, KEY)` reads the param as the type of its binding or of its
+            // type argument, as `ctx.params[KEY].ok()` does: a value out of that type's range
+            // stops the run. Without either, Rust infers the type.
+            if let Some((key, named)) = self.param_of(call) {
+                self.record(key, named);
             }
             syn::visit::visit_expr_call(self, call);
         }
@@ -1804,5 +1866,36 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             ["retries", "alias", "floor"].map(str::to_owned)
         );
         assert!(unnamed_reads(PAPER).unwrap().is_empty());
+    }
+
+    /// `allowit::param` reads a param as the type of its binding or of its type argument, as
+    /// `ok` does; without either, Rust infers the type.
+    #[test]
+    fn param_helper_reads_are_typed_or_unnamed_reads() {
+        let source = "use allowit::prelude::*;
+const WINDOW: &str = \"window\";
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    let retries: u32 = allowit::param(ctx, \"retries\");
+    let window = allowit::param::<u64>(ctx, WINDOW);
+    let limit: i128 = allowit::param(ctx, allowit::PAYMENT_LIMIT);
+    let note: bool = allowit::param(ctx, \"note\");
+    let text = allowit::param::<String>(ctx, \"text\");
+    let floor = allowit::param(ctx, \"floor\");
+    let checked: u32 = floor;
+    assert!(retries + 1 > 3 && window > 0 && limit > 0 && note && checked > 0);
+    let _ = text;
+    Ok(())
+}
+";
+        assert!(!has_plan(source));
+        assert_eq!(
+            typed_reads(source).unwrap(),
+            [
+                (Type::U32, "retries".to_owned()),
+                (Type::U64, "window".to_owned()),
+                (Type::I128, "payment_limit".to_owned()),
+            ]
+        );
+        assert_eq!(unnamed_reads(source).unwrap(), ["floor".to_owned()]);
     }
 }
