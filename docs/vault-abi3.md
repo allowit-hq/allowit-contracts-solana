@@ -316,8 +316,10 @@ binding counts in both namespaces. A read of a param by a text key
 that no values can hold (not 1 to 32 ASCII letters, digits or underscores) makes no wallet at all, including
 when a constant alias or an immutable local binding names the key, directly or through borrows (`&"key"`) and
 their dereference, a binding with `@` (`let key @ _ = "key";`), a part of a tuple, an array (a repeat
-`["key"; N]` too), a tuple struct or a struct that a pattern destructures (`let (key,) = ("key",);`, also in `if let`, `let ... else` and `match`), a
-field of such a value (`("key",).0`), a constant of such a value, and the items of an array that a `for` loop binds. A call is a tuple struct or a variant, whose
+`["key"; N]` too, whatever constant fixes `N`), a tuple struct or a struct that a pattern destructures (`let (key,) = ("key",);`, also in `if let`, `let ... else` and `match`), a
+field of such a value (`("key",).0`), a constant of such a value, and the items of an array that a `for` loop binds, however many (past 32 kinds of
+items the loop body is checked once with the items merged part by part). Brackets after a block that ends its
+statement (`if c { ... } ["key"];`) are an array of a statement of their own, as Rust parses them, and no read. A call is a tuple struct or a variant, whose
 arguments are its parts, when the source declares that name as one, or when it starts with an upper-case letter and
 the source declares no function of that name; any other call is a function, whose result fixes no part, so a key
 that a helper only takes as an argument is not read as that key.

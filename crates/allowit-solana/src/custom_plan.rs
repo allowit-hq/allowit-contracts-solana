@@ -190,7 +190,40 @@ fn unreadable_text_key(part: &str) -> Option<String> {
             args.iter().find_map(text)
         }
     }
-    fn scan(stream: TokenStream) -> Option<String> {
+    /// Whether the statements `tokens` index a value by the text `key` where brackets follow
+    /// a block: a block-like expression (`if`, `match`, a block) that starts a statement ends
+    /// it, so the brackets after it are a list of a statement of their own; anywhere else they
+    /// index it. `None` when `tokens` are no statements.
+    fn indexes_after_block(tokens: &[TokenTree], key: &str) -> Option<bool> {
+        struct Indexes<'a> {
+            key: &'a str,
+            found: bool,
+        }
+        impl<'ast> Visit<'ast> for Indexes<'_> {
+            fn visit_expr_index(&mut self, index: &'ast ExprIndex) {
+                if let Expr::Lit(syn::ExprLit {
+                    lit: Lit::Str(text),
+                    ..
+                }) = unparenthesized(&index.index)
+                    && text.value() == self.key
+                {
+                    self.found = true;
+                }
+                syn::visit::visit_expr_index(self, index);
+            }
+        }
+        let stream: TokenStream = tokens.iter().cloned().collect();
+        let statements = syn::parse::Parser::parse2(Block::parse_within, stream).ok()?;
+        let mut indexes = Indexes { key, found: false };
+        for statement in &statements {
+            indexes.visit_stmt(statement);
+        }
+        Some(indexes.found)
+    }
+    /// The first unreadable key of a read in `stream`. `statements` tells that `stream` is
+    /// the inside of a block, not of a macro: brackets after a block there are read as Rust
+    /// parses statements ([`indexes_after_block`]).
+    fn scan(stream: TokenStream, statements: bool) -> Option<String> {
         let tokens: Vec<TokenTree> = stream.into_iter().collect();
         for (at, token) in tokens.iter().enumerate() {
             // A call of `allowit::param` or `index`, with or without a turbofish.
@@ -233,7 +266,8 @@ fn unreadable_text_key(part: &str) -> Option<String> {
             let TokenTree::Group(group) = token else {
                 continue;
             };
-            if let Some(key) = scan(group.stream()) {
+            let block = group.delimiter() == Delimiter::Brace && !(at >= 1 && punct(at - 1, '!'));
+            if let Some(key) = scan(group.stream(), block) {
                 return Some(key);
             }
             // An index: brackets after the end of an expression, which is a name, a group in
@@ -271,6 +305,13 @@ fn unreadable_text_key(part: &str) -> Option<String> {
             }) = index
                 && !readable_key(&text.value())
             {
+                let after_block = matches!(&tokens[at - 1], TokenTree::Group(before) if before.delimiter() == Delimiter::Brace);
+                if after_block
+                    && statements
+                    && indexes_after_block(&tokens, &text.value()) == Some(false)
+                {
+                    continue;
+                }
                 return Some(text.value());
             }
         }
@@ -288,7 +329,7 @@ fn unreadable_text_key(part: &str) -> Option<String> {
         }
         _ => part,
     };
-    scan(tokens.parse().ok()?)
+    scan(tokens.parse().ok()?, false)
 }
 
 /// Check named keys in param calls and indexes. Items are visible throughout their block.
@@ -300,14 +341,17 @@ fn unreadable_text_key(part: &str) -> Option<String> {
 fn unreadable_named_param_key(part: &str) -> Option<String> {
     /// What an expression or a name is known to hold: a text, a tuple or an array of parts, a
     /// call of a tuple struct or variant, a struct with named fields, or nothing known.
-    #[derive(Clone)]
+    #[derive(Clone, PartialEq)]
     enum Value {
         Text(String),
         List(Vec<Value>),
         Variant(String, Vec<Value>),
         Record(String, BTreeMap<String, Value>),
-        /// An array of one value repeated, `[VALUE; N]`, with its length.
-        Repeat(Box<Value>, usize),
+        /// An array of one value repeated, `[VALUE; N]`, with its length where the source
+        /// fixes it by integer literals and arithmetic, and `None` for any other constant
+        /// length (a constant, a call of a `const fn`), which Rust still fixes at compile
+        /// time: a pattern or an index that compiles fits it.
+        Repeat(Box<Value>, Option<usize>),
         Unknown,
     }
     /// An expression as far as a key can pass through it, without its scope: the parts that
@@ -317,7 +361,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
         List(Vec<Shape>),
         Variant(String, Vec<Shape>),
         Record(String, Vec<(String, Shape)>),
-        Repeat(Box<Shape>, usize),
+        Repeat(Box<Shape>, Option<usize>),
         Name(String),
         Field(Box<Shape>, Member),
         Index(Box<Shape>, usize),
@@ -402,15 +446,10 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                 },
                 _ => Shape::Unknown,
             },
-            Expr::Repeat(repeat) => match unparenthesized(&repeat.len) {
-                Expr::Lit(syn::ExprLit {
-                    lit: Lit::Int(len), ..
-                }) => match len.base10_parse::<usize>() {
-                    Ok(len) => Shape::Repeat(Box::new(shape(&repeat.expr, calls)), len),
-                    Err(_) => Shape::Unknown,
-                },
-                _ => Shape::Unknown,
-            },
+            Expr::Repeat(repeat) => Shape::Repeat(
+                Box::new(shape(&repeat.expr, calls)),
+                literal_length(&repeat.len),
+            ),
             Expr::Struct(record) if record.qself.is_none() && record.rest.is_none() => {
                 let Some(name) = last_name(&record.path) else {
                     return Shape::Unknown;
@@ -444,6 +483,30 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                 _ => Shape::Unknown,
             },
             _ => Shape::Unknown,
+        }
+    }
+    /// The length of a repeat array that integer literals fix, with `+`, `-`, `*`, `/` and
+    /// `%` in parentheses as needed; `None` for any other length.
+    fn literal_length(len: &Expr) -> Option<usize> {
+        match unparenthesized(len) {
+            Expr::Lit(syn::ExprLit {
+                lit: Lit::Int(len), ..
+            }) => len.base10_parse::<usize>().ok(),
+            Expr::Binary(binary) => {
+                let (left, right) = (
+                    literal_length(&binary.left)?,
+                    literal_length(&binary.right)?,
+                );
+                match binary.op {
+                    syn::BinOp::Add(_) => left.checked_add(right),
+                    syn::BinOp::Sub(_) => left.checked_sub(right),
+                    syn::BinOp::Mul(_) => left.checked_mul(right),
+                    syn::BinOp::Div(_) => left.checked_div(right),
+                    syn::BinOp::Rem(_) => left.checked_rem(right),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
     type Constants = BTreeMap<String, Shape>;
@@ -504,7 +567,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
             }
             Shape::Index(base, at) => match value_in(scopes, first_local, base, budget) {
                 Value::List(items) => items.get(*at).cloned().unwrap_or(Value::Unknown),
-                Value::Repeat(item, len) if *at < len => *item,
+                Value::Repeat(item, len) if len.is_none_or(|len| *at < len) => *item,
                 _ => Value::Unknown,
             },
             Shape::Unknown => Value::Unknown,
@@ -606,11 +669,20 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
 
         /// Bind the items of `[item; len]` to the patterns of an array, around one `..`: each
         /// pattern takes `item`, and a name of the rest the repeat of what it holds.
-        fn bind_repeat(&mut self, patterns: &Punctuated<Pat, Token![,]>, item: Value, len: usize) {
+        /// A length that the source does not fix is the one that the patterns take, as Rust
+        /// compiles them.
+        fn bind_repeat(
+            &mut self,
+            patterns: &Punctuated<Pat, Token![,]>,
+            item: Value,
+            len: Option<usize>,
+        ) {
             let patterns: Vec<&Pat> = patterns.iter().collect();
             let at = patterns.iter().position(|pattern| rest(pattern));
             let fixed = patterns.len() - usize::from(at.is_some());
-            if (at.is_none() && fixed != len) || fixed > len {
+            if let Some(len) = len
+                && ((at.is_none() && fixed != len) || fixed > len)
+            {
                 return;
             }
             for (index, pattern) in patterns.into_iter().enumerate() {
@@ -619,7 +691,7 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                 } else if let Pat::Ident(name) = pattern
                     && name.mutability.is_none()
                 {
-                    let middle = Value::Repeat(Box::new(item.clone()), len - fixed);
+                    let middle = Value::Repeat(Box::new(item.clone()), len.map(|len| len - fixed));
                     self.bind_local(name.ident.unraw().to_string(), middle);
                 }
             }
@@ -660,6 +732,84 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
                 && !readable_key(&text)
             {
                 self.unreadable = Some(text);
+            }
+        }
+    }
+    /// `value` with each text replaced by one text that tells only whether it is a readable
+    /// key: what a check of a read can tell apart.
+    fn kind(value: &Value) -> Value {
+        match value {
+            Value::Text(text) if readable_key(text) => Value::Text("_".into()),
+            Value::Text(_) => Value::Text(String::new()),
+            Value::List(items) => Value::List(items.iter().map(kind).collect()),
+            Value::Variant(name, items) => {
+                Value::Variant(name.clone(), items.iter().map(kind).collect())
+            }
+            Value::Record(name, fields) => Value::Record(
+                name.clone(),
+                fields
+                    .iter()
+                    .map(|(field, part)| (field.clone(), kind(part)))
+                    .collect(),
+            ),
+            Value::Repeat(item, len) => Value::Repeat(Box::new(kind(item)), *len),
+            Value::Unknown => Value::Unknown,
+        }
+    }
+    /// Whether `value` holds a text that is no readable key.
+    fn holds_unreadable(value: &Value) -> bool {
+        match value {
+            Value::Text(text) => !readable_key(text),
+            Value::List(items) | Value::Variant(_, items) => items.iter().any(holds_unreadable),
+            Value::Record(_, fields) => fields.values().any(holds_unreadable),
+            Value::Repeat(item, _) => holds_unreadable(item),
+            Value::Unknown => false,
+        }
+    }
+    /// Two items of one array as one value that holds, at each part, an unreadable text of
+    /// either where one has it, and a known part over an unknown one. Parts of two different
+    /// shapes (two variants) keep the one that holds an unreadable text.
+    fn merged(first: Value, second: Value) -> Value {
+        let parts = |first: Vec<Value>, second: Vec<Value>| -> Vec<Value> {
+            first
+                .into_iter()
+                .zip(second)
+                .map(|(a, b)| merged(a, b))
+                .collect()
+        };
+        match (first, second) {
+            (Value::Text(first), Value::Text(second)) => {
+                Value::Text(if readable_key(&first) { second } else { first })
+            }
+            (Value::List(first), Value::List(second)) if first.len() == second.len() => {
+                Value::List(parts(first, second))
+            }
+            (Value::Variant(name, first), Value::Variant(other, second))
+                if name == other && first.len() == second.len() =>
+            {
+                Value::Variant(name, parts(first, second))
+            }
+            (Value::Record(name, mut first), Value::Record(other, second)) if name == other => {
+                for (field, part) in second {
+                    let part = match first.remove(&field) {
+                        Some(earlier) => merged(earlier, part),
+                        None => part,
+                    };
+                    first.insert(field, part);
+                }
+                Value::Record(name, first)
+            }
+            (Value::Repeat(first, len), Value::Repeat(second, other)) => Value::Repeat(
+                Box::new(merged(*first, *second)),
+                if len == other { len } else { None },
+            ),
+            (Value::Unknown, known) | (known, Value::Unknown) => known,
+            (first, second) => {
+                if holds_unreadable(&first) {
+                    first
+                } else {
+                    second
+                }
             }
         }
     }
@@ -788,19 +938,34 @@ fn unreadable_named_param_key(part: &str) -> Option<String> {
 
         fn visit_expr_for_loop(&mut self, expr: &'ast syn::ExprForLoop) {
             self.visit_expr(&expr.expr);
-            // The body runs with each item of an array that the source fixes.
+            // The body runs with each item of an array that the source fixes. A check asks
+            // only whether a text is a readable key, so items alike in that ([`kind`]) are
+            // checked once. Past `LOOP_ITEMS` kinds, or past the budget of bodies, the body is
+            // checked once with all the items merged part by part ([`merged`]), which holds an
+            // unreadable text wherever any item holds one.
             let items = match self.value(&expr.expr) {
-                Value::List(items)
-                    if !items.is_empty()
-                        && items.len() <= LOOP_ITEMS
-                        && self.loop_bodies + items.len() <= LOOP_BODIES =>
-                {
-                    items
+                Value::List(items) if !items.is_empty() => {
+                    let mut kinds = Vec::new();
+                    let mut distinct = Vec::new();
+                    for item in &items {
+                        let kind = kind(item);
+                        if !kinds.contains(&kind) {
+                            if kinds.len() == LOOP_ITEMS {
+                                distinct.clear();
+                                break;
+                            }
+                            kinds.push(kind);
+                            distinct.push(item.clone());
+                        }
+                    }
+                    if distinct.is_empty() || self.loop_bodies + distinct.len() > LOOP_BODIES {
+                        items.into_iter().reduce(merged).into_iter().collect()
+                    } else {
+                        distinct
+                    }
                 }
                 // Every item of `[item; len]` is the same: one check of the body holds for all.
-                Value::Repeat(item, len) if len > 0 && self.loop_bodies < LOOP_BODIES => {
-                    vec![*item]
-                }
+                Value::Repeat(item, len) if len != Some(0) => vec![*item],
                 _ => vec![Value::Unknown],
             };
             self.loop_bodies += items.len();
@@ -2884,8 +3049,9 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             "ctx.params[{ (\"a-cap\") }].ok()",
             "list[0][\"a-cap\"]",
             "held()?[\"a-cap\"]",
-            // A block is an expression, and a read by `param` or `index` takes the key as well.
-            "{ &ctx.params }[\"a-cap\"].ok()",
+            // A block is an expression where it is a value (at the start of a statement it ends
+            // the statement), and a read by `param` or `index` takes the key as well.
+            "_ = { &ctx.params }[\"a-cap\"].ok()",
             "let cap: i128 = { &ctx.params }[\"a-cap\"].ok()",
             "let cap: i128 = allowit::param(ctx, \"a-cap\")",
             "let cap = allowit::param::<i128>(ctx, (\"a-cap\"))",
@@ -3309,6 +3475,144 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         assert_eq!(indexed("2").as_deref(), Some("a-cap"));
         assert_eq!(indexed("3"), None);
         assert!(plan(&source.replace(bound, "let [key] = [\"cap\"; 1];")).is_ok());
+    }
+
+    #[test]
+    fn allows_array_statement_after_if_block() {
+        let source = "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    if ctx.request.amount == 0 { return Ok(()); } [\"a-cap\"];\n    Ok(())\n}\n";
+        // The `if` ends its statement: the brackets are an array of a statement of their own.
+        let planned = plan(source);
+        assert!(matches!(planned, Ok(Err(_))), "{planned:?}");
+        for block in [
+            "match ctx.request.amount { _ => {} } [\"a-cap\"];",
+            "{ } [\"a-cap\"];",
+            "unsafe { } [\"a-cap\"];",
+            "if ctx.request.amount == 0 { } else { } [\"a-cap\"];",
+        ] {
+            let variant = source.replace(
+                "if ctx.request.amount == 0 { return Ok(()); } [\"a-cap\"];",
+                block,
+            );
+            assert_eq!(unreadable_text_key(&variant), None, "{variant}");
+        }
+        // Where the block is a value, the brackets index it, as do brackets after a block
+        // inside a macro, whose syntax is its own.
+        for read in [
+            "let cap: i128 = { &ctx.params }[\"a-cap\"].ok();",
+            "let cap: i128 = if true { &ctx.params } else { &ctx.params }[\"a-cap\"].ok();",
+            "let cap = (if true { &ctx.params } else { &ctx.params }[\"a-cap\"]);",
+            "other! { { &ctx.params } [\"a-cap\"] };",
+        ] {
+            let variant = source.replace(
+                "if ctx.request.amount == 0 { return Ok(()); } [\"a-cap\"];",
+                read,
+            );
+            assert_eq!(
+                unreadable_text_key(&variant).as_deref(),
+                Some("a-cap"),
+                "{variant}"
+            );
+            assert!(plan(&variant).is_err(), "{variant}");
+        }
+    }
+
+    #[test]
+    fn refuses_unreadable_key_from_constant_repeat_length() {
+        let source = "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    let [key] = [\"a-cap\"; 1 + 0];\n    let cap: i128 = ctx.params[key].ok();\n    assert!(ctx.request.amount <= cap);\n    Ok(())\n}\n";
+        let refusal = plan(source).unwrap_err().message;
+        assert!(refusal.contains("\"a-cap\""), "{refusal}");
+        // A length that a constant or a call fixes is the one that the pattern takes.
+        for bound in [
+            "const N: usize = 1;\n    let [key] = [\"a-cap\"; N];",
+            "let [key] = [\"a-cap\"; len()];",
+            "let [key, ..] = [\"a-cap\"; 2 * 3];",
+            "let [_, rest @ ..] = [\"a-cap\"; N]; let [key, ..] = rest;",
+            "let key = [\"a-cap\"; N][4];",
+            "let key = [\"a-cap\"; (4 - 1) % 2][0];",
+        ] {
+            let variant = source.replace("let [key] = [\"a-cap\"; 1 + 0];", bound);
+            assert_eq!(
+                unreadable_named_param_key(&variant).as_deref(),
+                Some("a-cap"),
+                "{variant}"
+            );
+        }
+        // A length that literals fix still binds nothing in a pattern of another length.
+        for unbound in [
+            "let [key] = [\"a-cap\"; 1 + 1];",
+            "let key = [\"a-cap\"; 2 - 1][1];",
+        ] {
+            let variant = source.replace("let [key] = [\"a-cap\"; 1 + 0];", unbound);
+            assert_eq!(unreadable_named_param_key(&variant), None, "{variant}");
+        }
+    }
+
+    #[test]
+    fn refuses_unreadable_key_in_loop_over_33_items() {
+        let items = vec!["\"a-cap\""; 33].join(", ");
+        let source = format!(
+            "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {{\n    for key in [{items}] {{ let cap: i128 = ctx.params[key].ok(); assert!(ctx.request.amount <= cap); }}\n    Ok(())\n}}\n"
+        );
+        let refusal = plan(&source).unwrap_err().message;
+        assert!(refusal.contains("\"a-cap\""), "{refusal}");
+        // Readable keys and one unreadable key among many items of distinct kinds.
+        let many: Vec<String> = (0..40)
+            .map(|at| {
+                let key = if at == 37 {
+                    "a-cap".to_string()
+                } else {
+                    format!("cap{at}")
+                };
+                let variant = if at % 2 == 0 { "Left" } else { "Right" };
+                format!("(\"{key}\", {variant}(\"x{at}\"), \"y{at}\")")
+            })
+            .collect();
+        let tuples = source.replace(
+            &format!("for key in [{items}] {{"),
+            &format!("for (key, _, _) in [{}] {{", many.join(", ")),
+        );
+        assert_eq!(
+            unreadable_named_param_key(&tuples).as_deref(),
+            Some("a-cap"),
+            "{tuples}"
+        );
+        // More than 32 kinds of items: merged part by part, the unreadable key still shows.
+        let kinds: Vec<String> = (0..40)
+            .map(|at| {
+                let parts: Vec<String> = (0..6)
+                    .map(|bit| {
+                        if (at >> bit) & 1 == 1 {
+                            "\"no-key\"".into()
+                        } else {
+                            format!("\"k{bit}\"")
+                        }
+                    })
+                    .collect();
+                let key = if at == 39 { "a-cap" } else { "cap" };
+                format!("(\"{key}\", {})", parts.join(", "))
+            })
+            .collect();
+        let merged = source.replace(
+            &format!("for key in [{items}] {{"),
+            &format!("for (key, ..) in [{}] {{", kinds.join(", ")),
+        );
+        assert_eq!(
+            unreadable_named_param_key(&merged).as_deref(),
+            Some("a-cap"),
+            "{merged}"
+        );
+        // Readable keys only, however many, hold no refusal.
+        let readable = source.replace(
+            &format!("for key in [{items}] {{"),
+            &format!(
+                "for key in [{}] {{",
+                (0..40)
+                    .map(|at| format!("\"cap{at}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+        assert_eq!(unreadable_named_param_key(&readable), None);
     }
 
     #[test]
