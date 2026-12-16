@@ -5,7 +5,7 @@ import {creationGuard, node, v} from './helpers.mjs';
 
 const {base64, concat, hex, u64, unbase64, utf8} = await import('../dist/bytes.js');
 const {address, compile, instructionsOf, messageBytes, readMessage} =await import('../dist/message.js');
-const {MEMO_PROGRAM, TOKEN_PROGRAM} = await import('../dist/native-wallet.js');
+const {MEMO_PROGRAM, SYSTEM_PROGRAM: SYSTEM, TOKEN_PROGRAM} = await import('../dist/native-wallet.js');
 const {associatedTokenAccount, closeRecovers, describeVaultStep, policyLines, programAddress, shareMint, vaultStepRefusal, vaultProgram, vaultPrograms,
   vaultState, vaultStepHolds, vaultStepMessage, vaultStepOf} = await import('../dist/vault.js');
 
@@ -326,6 +326,24 @@ test('vault_return_with_ata_creation_refuses_foreign_authority', async () => {
   bytes[108] = 2;
   frozen.value.data = [base64(bytes), 'base64'];
   assert.match(await vaultStepRefusal(v.network, facts, installation, send(frozen)), /frozen/);
+});
+
+test('vault_return_opens_prefunded_owner_ata', async () => {
+  const msg = vaultStepMessage(ids, {kind: 'withdraw', to: vault.ownerTokenAccount, amount: 7n, opens: true}, vault.tag, v.blockhash);
+  const facts = vaultStepOf(messageBytes(msg), msg, v.network, ids.wallet);
+  const send = destination => node({getAccountInfo: ([at]) => at === ids.wallet
+    ? {value: {lamports: 2_000_000, owner: vault.program, data: [base64(installedVault()), 'base64']}}
+    : at === vault.ownerTokenAccount ? destination : {value: null}});
+  // One lamport that someone sent to the owner's associated address: the opening makes the account there.
+  const prefunded = {value: {lamports: 1, owner: SYSTEM, data: ['', 'base64']}};
+  assert.equal(await vaultStepRefusal(v.network, facts, installation, send(prefunded)), null);
+  // An account of the System Program that holds data is no account that the opening makes.
+  const filled = {value: {lamports: 1, owner: SYSTEM, data: [base64(new Uint8Array(1)), 'base64']}};
+  assert.match(await vaultStepRefusal(v.network, facts, installation, send(filled)), /another key controls it/);
+  // A Return that does not open the account needs it open.
+  const plain = vaultStepMessage(ids, {kind: 'withdraw', to: vault.ownerTokenAccount, amount: 7n}, vault.tag, v.blockhash);
+  const plainFacts = vaultStepOf(messageBytes(plain), plain, v.network, ids.wallet);
+  assert.ok(await vaultStepRefusal(v.network, plainFacts, installation, send(prefunded)));
 });
 
 test('a step holds only for the token and the standard rules that the host states', () => {
