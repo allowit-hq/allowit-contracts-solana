@@ -5401,9 +5401,9 @@ fn legacy_layout3_custom_vault_closes() {
     );
 }
 
-#[test]
-#[ignore = "requires archived earlier vault and rules executables"]
-fn legacy_shared_rules_vault_closes() {
+/// A Custom wallet of the earlier vault program that the earlier shared rules deployment
+/// serves, with its values installed (`EARLIER_RULES_SO` names that deployment's executable).
+fn legacy_shared_rules_fixture() -> VaultFixture {
     let earlier = earlier_program();
     let archived = PathBuf::from(
         std::env::var_os("EARLIER_RULES_SO")
@@ -5451,8 +5451,15 @@ fn legacy_shared_rules_vault_closes() {
     f.config.module_digest = digest;
     f.config.params = plan_params(AllowitValue::Int(1), &f.payee_owner);
     f.vault.rules = Some(program);
-    // Both check accounts are funded, in addition to the vault and its token account.
     hold_values(&f.chain, &f.vault, &f.config);
+    f
+}
+
+#[test]
+#[ignore = "requires archived earlier vault and rules executables"]
+fn legacy_shared_rules_vault_closes() {
+    let f = legacy_shared_rules_fixture();
+    // Both check accounts are funded, in addition to the vault and its token account.
     hold_partial_check_write(&f);
     let accounts = [
         f.vault.state(),
@@ -5479,6 +5486,27 @@ fn legacy_shared_rules_vault_closes() {
     assert_eq!(
         bank.svm.get_balance(&f.vault.owner).unwrap() + opened + 5_000,
         before + returned
+    );
+}
+
+/// Verify reads the values of a wallet of the earlier shared rules deployment past the plan
+/// that its check state holds before them, as it reads those of the current deployment.
+#[test]
+#[ignore = "requires archived earlier vault and rules executables"]
+fn verify_reads_earlier_shared_rules_values() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_solana::owner_client::params::verify_on;
+
+    let f = legacy_shared_rules_fixture();
+    let result = verify_on(&f.runtime, &f.config, &serde_json::Value::Null).unwrap();
+    assert_eq!(result.state.params, f.config.params);
+    assert_eq!(
+        result.state.params["payment_limit"],
+        PolicyValue(AllowitValue::Int(5_000_000))
+    );
+    assert_eq!(
+        result.state.params["deny_below"],
+        PolicyValue(AllowitValue::Int(1))
     );
 }
 
@@ -5800,11 +5828,18 @@ fn dedicated_custom_update_refuses_out_of_range_u32() {
 /// The refusal of a value that the typed read of `retries` cannot hold.
 const U32_READ: &str = "\"retries\" must fit its U32 read";
 
-/// A read whose type Rust infers from a later use is compiled as that type: an update keeps
-/// the value in the range that holds the installed one.
+/// A read whose type Rust infers from a later use may be compiled as any integer type that
+/// `ok` reads: an update keeps its value in the range of all of them.
 #[test]
 fn dedicated_custom_update_refuses_out_of_range_inferred_u32() {
-    const SOURCE_TEXT: &str = "use allowit::prelude::*;
+    dedicated_update_refuses_out_of_range_u32(INFERRED_U32_SOURCE, 3, 4, INFERRED_READ);
+}
+
+/// The refusal of an integer value of `retries` that a read of an inferred type may not hold.
+const INFERRED_READ: &str = "\"retries\" is read with a type that the policy does not name";
+
+/// A source that reads `retries` with a type that Rust infers from a later `u32` binding.
+const INFERRED_U32_SOURCE: &str = "use allowit::prelude::*;
 pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
     let retries = ctx.params[\"retries\"].ok();
@@ -5813,12 +5848,80 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     Ok(())
 }
 ";
-    dedicated_update_refuses_out_of_range_u32(
-        SOURCE_TEXT,
-        3,
-        4,
-        "\"retries\" must stay in the U32 range of its installed value",
+
+/// The first values of a wallet with a check program of its own hold no integer that a read of
+/// an inferred type may not take: the creation is refused before its first transaction.
+#[test]
+fn dedicated_custom_first_write_refuses_out_of_range_inferred_u32() {
+    use allowit_core::policy::PolicyValue;
+
+    CHECK.set("authored_policy.so");
+    SOURCE.set(INFERRED_U32_SOURCE);
+    assert!(!allowit_solana::custom_plan::has_plan(INFERRED_U32_SOURCE));
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    for units in [-1, i128::from(u32::MAX) + 1] {
+        f.config
+            .params
+            .insert("retries".into(), PolicyValue(AllowitValue::Int(units)));
+        let error = f.runtime.check_program_deployment(&f.config).unwrap_err();
+        assert!(error.message.contains(INFERRED_READ), "{}", error.message);
+    }
+    for units in [0, 3, i128::from(u32::MAX)] {
+        f.config
+            .params
+            .insert("retries".into(), PolicyValue(AllowitValue::Int(units)));
+        if let Err(error) = f.runtime.check_program_deployment(&f.config) {
+            assert!(!error.message.contains(INFERRED_READ), "{}", error.message);
+        }
+    }
+}
+
+/// A read whose type the source names as an `i128` takes any integer: an update of its value
+/// from 3 to -1 is prepared and checked, and the payment limit that a canonical rule reads as
+/// the value itself keeps its amount.
+#[test]
+fn dedicated_custom_update_accepts_signed_offset() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::runtime::ParamsUpdate;
+    use allowit_solana::vault_client::check_custom_update;
+
+    const SOURCE_TEXT: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let offset: i128 = ctx.params[\"offset\"].ok();
+    assert!(offset + 1 > -5);
+    Ok(())
+}
+";
+    CHECK.set("authored_policy.so");
+    SOURCE.set(SOURCE_TEXT);
+    assert!(!allowit_solana::custom_plan::has_plan(SOURCE_TEXT));
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    f.config
+        .params
+        .insert("offset".into(), PolicyValue(AllowitValue::Int(3)));
+    f.config.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(i128::from(u32::MAX) + 1)),
     );
+    hold_values(&f.chain, &f.vault, &f.config);
+    let update = ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: Some(u64::from(f.state().version)),
+        changes: BTreeMap::from([("offset".into(), PolicyValue(AllowitValue::Int(-1)))]),
+    };
+    let packet = f
+        .runtime
+        .prepare_params_update(&f.installed(), &update, 5_000, NOW)
+        .unwrap();
+    let message = STANDARD
+        .decode(packet.info().unwrap().signing_payload)
+        .unwrap();
+    let mut reviewed = f.config.clone();
+    reviewed.params = update.apply(&f.config.params).unwrap();
+    check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap();
 }
 
 /// The same read with its key in parentheses, as Rust compiles it: the update keeps the

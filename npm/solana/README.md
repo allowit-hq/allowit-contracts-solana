@@ -201,6 +201,12 @@ action `stage_params` where the values are staged first.
 - a step that writes values writes exactly `params`, the policy's params as Core states them (`{Int}`, `{Bool}`,
   `{Str}`, `{Addr}`, `{List}`), in the rail's stored form (`storedValues`): the one write holds those bytes, a staged
   part is those bytes at its offset under the id of the whole values, and a commit names that id.
+- for a wallet of its own check program, `reads` lists the integer reads of the reviewed source as `{key, type}`
+  (`custom_plan::typed_reads` and `custom_plan::unnamed_reads` of the crate): `type` is `i128`, `u64` or `u32` where the
+  source names the type, and the value must be a whole number of that range; `unnamed` where Rust infers it, and a whole
+  number must fit all three (0 to 4,294,967,295). Every step that writes, stages or commits values is held to them, and
+  `customStepRefusal` refuses a part of a staging before the owner pays for it. Without `reads`, an update and each of
+  its staged parts keep each whole number in the narrowest of the three ranges that holds the installed one.
 
 The code of a check program and the lamports of a step are not in what the bytes prove. Right before the wallet
 signs, `customStepRefusal` reads the finalized bank and refuses with `wallet_mismatch` unless: a creation that

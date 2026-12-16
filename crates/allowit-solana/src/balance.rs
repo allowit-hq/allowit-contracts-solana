@@ -1,5 +1,6 @@
 //! Finalized SPL token holdings for a Native wallet or a vault.
 use crate::{
+    custom_plan,
     native::{MULTISIG_LEN, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, Wallet},
     networks,
     owner::{Account, endpoint_network},
@@ -134,7 +135,7 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
     let account = accounts[0]
         .as_ref()
         .ok_or("The balance holder has no finalized account")?;
-    let (mut balance, total, standard_state) = if account.owner == TOKEN_PROGRAM {
+    let (mut balance, total, standard_state, custom_rules) = if account.owner == TOKEN_PROGRAM {
         let data = token_data(Some(account), &mint, None)?;
         let total = units_at(data, 64);
         let active_delegate = if data[108] == 1 {
@@ -165,7 +166,7 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
             }
             _ => (total, 0),
         };
-        (total.min(allowance), total, None)
+        (total.min(allowance), total, None, None)
     } else {
         let programs = vault::programs(network).map_err(|e| e.to_string())?;
         if !programs
@@ -205,6 +206,7 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
         // A Custom vault pays only once its check state holds the owner's values for this
         // creation of the vault: read the check state with the vault, in one bank.
         let mut values_held = true;
+        let mut custom_rules = None;
         if state.kind == vault::CUSTOM {
             let check_program = Address::new_from_array(state.check_program);
             let check = vault::check_state_address(&holder, &check_program);
@@ -221,11 +223,20 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
             }
             slot = bank;
             (state, total, frozen) = (latest, latest_total, latest_frozen);
-            values_held = again[2]
+            let held = again[2]
                 .as_ref()
                 .filter(|account| account.owner == check_program)
                 .and_then(|account| vault::check_state_parts(&account.data, &holder))
-                .is_some_and(|held| held.created_slot == state.created_slot);
+                .filter(|held| held.created_slot == state.created_slot);
+            values_held = held.is_some();
+            // A wallet of a shared rules deployment runs the plan that its check state holds
+            // before the values: its rules cap what the vault pays out, as a Standard vault's
+            // rules do. A plan or values that the program cannot read pay nothing.
+            if let Some(held) = held
+                && vault::is_rules_program(network, &check_program)
+            {
+                custom_rules = Some((custom_plan_of(held.values), state.figures.clone()));
+            }
         }
         let available = if state.paused || frozen || !values_held {
             0
@@ -236,6 +247,7 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
             available,
             total,
             (state.kind == vault::STANDARD).then_some(state),
+            custom_rules,
         )
     };
     let observed_at = rpc
@@ -243,13 +255,8 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
         .map_err(|e| e.to_string())?
         .ok_or("The RPC did not date the finalized balance observation")?;
     if let Some(state) = standard_state {
-        let day = observed_at / DAY;
-        let daily_remaining = |limit: i128, used| match state.figures.day.cmp(&day) {
-            Ordering::Less => limit,
-            Ordering::Equal => limit.saturating_sub(used),
-            // Core refuses transfers when the stored day is ahead of the clock.
-            Ordering::Greater => 0,
-        };
+        let daily_remaining =
+            |limit: i128, used| daily_left(limit, used, state.figures.day, observed_at);
         for (&rule, param) in state.rules.iter().zip(&state.params) {
             let remaining = match (STANDARD_PARAMS.get(usize::from(rule)).copied(), param) {
                 (Some(PAYMENT_LIMIT), vault::Param::Amount(limit)) if *limit <= 0 => 0,
@@ -295,6 +302,12 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
             balance = balance.min(u64::try_from(remaining.max(0)).unwrap_or(u64::MAX));
         }
     }
+    if let Some((rules, figures)) = custom_rules {
+        let remaining = rules.map_or(0, |(steps, values)| {
+            custom_remaining(&steps, &values, &figures, observed_at, &mint)
+        });
+        balance = balance.min(remaining);
+    }
     Ok(Observation {
         holder,
         mint: mint_text,
@@ -304,6 +317,105 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
         observed_at,
         slot,
     })
+}
+
+/// What a daily limit `limit` leaves of the day of `observed_at` after `used` on the stored
+/// day `stored`.
+fn daily_left(limit: i128, used: i128, stored: u64, observed_at: u64) -> i128 {
+    match stored.cmp(&(observed_at / DAY)) {
+        Ordering::Less => limit,
+        Ordering::Equal => limit.saturating_sub(used),
+        // Core refuses transfers when the stored day is ahead of the clock.
+        Ordering::Greater => 0,
+    }
+}
+
+/// The rules plan and the owner's values of the values blob `blob` of a wallet of a shared
+/// rules deployment, or `None` where the program reads neither.
+fn custom_plan_of(
+    blob: &[u8],
+) -> Option<(
+    Vec<custom_plan::Step>,
+    std::collections::BTreeMap<String, PolicyValue>,
+)> {
+    let steps = custom_plan::decode(custom_plan::stored_plan(blob)?)?;
+    let values = vault::read_check_values(custom_plan::stored_values(blob)?).ok()?;
+    Some((steps, values))
+}
+
+/// The most that a Custom vault whose shared rules plan is `steps` pays out of its holding on
+/// the owner's `values`, its `figures` and the clock `observed_at`, as far as its rules and reads
+/// say: a rule or a read that refuses every transfer leaves nothing. An assertion depends on
+/// the payment and caps nothing here. The vault executes transfers of its own mint only.
+fn custom_remaining(
+    steps: &[custom_plan::Step],
+    values: &std::collections::BTreeMap<String, PolicyValue>,
+    figures: &vault::Figures,
+    observed_at: u64,
+    mint: &Address,
+) -> u64 {
+    use custom_plan::{Step, Type};
+    let mut left = u64::MAX;
+    for step in steps {
+        let remaining = match step {
+            Step::Rule { rule, key } => {
+                let Some(PolicyValue(value)) = values.get(key) else {
+                    return 0;
+                };
+                match (*rule, value) {
+                    (PAYMENT_LIMIT, AllowitValue::Int(limit)) if *limit <= 0 => 0,
+                    (LIFETIME_SPENDING_LIMIT, AllowitValue::Int(limit)) => {
+                        limit.saturating_sub(figures.spent)
+                    }
+                    (DAILY_SPENDING_LIMIT, AllowitValue::Int(limit)) => {
+                        daily_left(*limit, figures.day_spent, figures.day, observed_at)
+                    }
+                    (DAILY_VOLUME_LIMIT, AllowitValue::Int(limit)) => {
+                        daily_left(*limit, figures.day_total, figures.day, observed_at)
+                    }
+                    (CALL_LIMIT, AllowitValue::Int(limit))
+                        if i128::from(figures.calls) >= *limit =>
+                    {
+                        0
+                    }
+                    (EXPIRES_AT, AllowitValue::Int(end)) if *end <= i128::from(observed_at) => 0,
+                    (DESTINATIONS, AllowitValue::List(items)) if items.as_slice().is_empty() => 0,
+                    (TOKENS, AllowitValue::List(items))
+                        if !items.as_slice().iter().any(|item| {
+                            matches!(item, AllowitValue::Addr(token)
+                                if token.as_str() == mint.to_string())
+                        }) =>
+                    {
+                        0
+                    }
+                    (OPERATIONS, AllowitValue::List(items))
+                        if !items.as_slice().iter().any(|item| {
+                            matches!(item, AllowitValue::Str(name) if name.as_str() == "transfer")
+                        }) =>
+                    {
+                        0
+                    }
+                    _ => continue,
+                }
+            }
+            // A read stops every payment that runs it where its type cannot hold the value.
+            Step::Read { ty, key } => match values.get(key) {
+                Some(PolicyValue(AllowitValue::Int(value)))
+                    if match ty {
+                        Type::I128 => true,
+                        Type::U64 => u64::try_from(*value).is_ok(),
+                        Type::U32 => u32::try_from(*value).is_ok(),
+                    } =>
+                {
+                    continue;
+                }
+                _ => 0,
+            },
+            Step::Assert(_) => continue,
+        };
+        left = left.min(u64::try_from(remaining.max(0)).unwrap_or(u64::MAX));
+    }
+    left
 }
 
 fn token_data<'a>(
@@ -695,6 +807,30 @@ mod tests {
         figures: vault::Figures,
         check: Option<(Address, Vec<u8>)>,
     ) -> Value {
+        vault_holding_checked_by(
+            program,
+            kind,
+            paused,
+            status,
+            policy,
+            figures,
+            check_program(),
+            check,
+        )
+    }
+
+    /// `vault_holding_in` of a Custom vault that pins the check program `checker`.
+    #[allow(clippy::too_many_arguments)]
+    fn vault_holding_checked_by(
+        program: Address,
+        kind: u8,
+        paused: bool,
+        status: u8,
+        policy: &[(&str, AllowitValue)],
+        figures: vault::Figures,
+        checker: Address,
+        check: Option<(Address, Vec<u8>)>,
+    ) -> Value {
         let vault = Vault {
             program,
             owner: key(1).identity().parse().unwrap(),
@@ -728,7 +864,7 @@ mod tests {
             created_slot: 1,
             source_hash: [0; 32],
             check_program: if kind == vault::CUSTOM {
-                check_program().to_bytes()
+                checker.to_bytes()
             } else {
                 [0; 32]
             },
@@ -750,7 +886,7 @@ mod tests {
                 10,
             );
         }
-        let check_state = vault::check_state_address(&holder, &check_program());
+        let check_state = vault::check_state_address(&holder, &checker);
         let check = check.map_or(Value::Null, |(owner, data)| account(owner, &data));
         let again = (
             "getMultipleAccounts",
@@ -809,6 +945,78 @@ mod tests {
                 1,
                 &[],
                 Default::default(),
+                check.clone(),
+            );
+            assert_eq!(observed["balance"], available, "{check:?}");
+            assert_eq!(observed["total"], "5000000");
+        }
+    }
+
+    /// A Custom vault of the shared rules program pays nothing that its plan's rules refuse:
+    /// a payment limit of zero refuses every transfer, and a read that cannot hold its value
+    /// stops every payment.
+    #[test]
+    fn custom_balance_is_zero_when_payment_limit_is_zero() {
+        use crate::custom_plan::{self, Step, Type};
+        let rules = vault::rules_program(networks::DEVNET).unwrap();
+        let holder = Vault {
+            program: vault::DEVNET_PROGRAM,
+            owner: key(1).identity().parse().unwrap(),
+            instance: [4; 32],
+            mint: USDC_DEVNET.parse().unwrap(),
+            rules: None,
+        }
+        .state();
+        let steps = [
+            Step::Rule {
+                rule: PAYMENT_LIMIT,
+                key: PAYMENT_LIMIT.into(),
+            },
+            Step::Read {
+                ty: Type::U32,
+                key: "retries".into(),
+            },
+        ];
+        let checked = |limit: i128, retries: i128| {
+            let values = vault::check_values(
+                &[
+                    (
+                        PAYMENT_LIMIT.to_owned(),
+                        PolicyValue(AllowitValue::Int(limit)),
+                    ),
+                    (
+                        "retries".to_owned(),
+                        PolicyValue(AllowitValue::Int(retries)),
+                    ),
+                ]
+                .into(),
+            )
+            .unwrap();
+            let blob = custom_plan::values_blob(&steps, &values).unwrap();
+            let mut data = vec![vault::CHECK_STATE_LAYOUT];
+            data.extend_from_slice(holder.as_ref());
+            data.extend_from_slice(&1_u64.to_le_bytes());
+            data.extend_from_slice(&u16::try_from(blob.len()).unwrap().to_le_bytes());
+            data.extend_from_slice(&blob);
+            data.extend_from_slice(&0_u16.to_le_bytes());
+            Some((rules, data))
+        };
+        for (check, available) in [
+            (checked(0, 1), "0"),
+            (checked(-1, 1), "0"),
+            (checked(1_000_000, -1), "0"),
+            (checked(1_000_000, 1), "5000000"),
+            // Values that the program cannot read pay nothing.
+            (Some((rules, check_state_bytes(&holder, 1))), "0"),
+        ] {
+            let observed = vault_holding_checked_by(
+                vault::DEVNET_PROGRAM,
+                vault::CUSTOM,
+                false,
+                1,
+                &[],
+                Default::default(),
+                rules,
                 check.clone(),
             );
             assert_eq!(observed["balance"], available, "{check:?}");

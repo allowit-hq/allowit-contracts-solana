@@ -159,6 +159,15 @@ pub fn rules_program(network: &str) -> Result<Address> {
     }
 }
 
+/// Whether `program` is a shared rules deployment of `network`: the current one, or the
+/// earlier one that installed wallets of the earlier vault program still use. Both keep the
+/// wallet's rules plan before its values in the check state.
+pub fn is_rules_program(network: &str, program: &Address) -> bool {
+    rules_program(network).is_ok_and(|current| current == *program)
+        || (*program == EARLIER_RULES_DEVNET
+            && crate::networks::network(network).is_ok_and(|n| n.id == crate::networks::DEVNET))
+}
+
 /// The vault programs whose Custom states the shared rules program of `network` takes.
 pub fn rules_vault_programs(network: &str) -> Result<&'static [Address]> {
     rules_program(network).map(|_| RULES_DEVNET_VAULTS.as_slice())

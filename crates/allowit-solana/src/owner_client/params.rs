@@ -405,7 +405,7 @@ pub fn verify_on(
                 )?
                 .map(|(values, _)| values);
                 if let Some(bytes) = check_values.as_deref() {
-                    let shared = vault::rules_program(&config.network).ok() == Some(check_program);
+                    let shared = vault::is_rules_program(&config.network, &check_program);
                     readback.params = custom_values(bytes, shared)?;
                 }
                 if config.kind() == observed_kind {

@@ -835,26 +835,74 @@ fn pattern_texts(pattern: &Pat) -> Option<Vec<String>> {
     }
 }
 
-/// Whether `expr` is the plain name `name`, raw or not.
 /// The integer reads of the owner's params in the on-chain part of `source`, each with the
 /// type that it names: the reads of its plan where it has one, and otherwise every
-/// `let NAME: T = ctx.params[KEY].ok();` with `T` one of `i128`, `u64` and
-/// `u32` anywhere in the part, whose `KEY` is a text, a constant of `allowit` that names a
-/// canonical param or a text constant of the source. A program of the wallet's own compiles
-/// these reads: a value that its type cannot hold stops every payment that runs the read.
+/// `let NAME: T = ctx.params[KEY].ok();` and every `ctx.params[KEY].ok::<T>()` with `T` one of
+/// `i128`, `u64` and `u32` anywhere in the part, whose `KEY` is a text, a constant of `allowit`
+/// that names a canonical param or a text constant of the source. A program of the wallet's
+/// own compiles these reads: a value that its type cannot hold stops every payment that runs
+/// the read.
 pub fn typed_reads(source: &str) -> Result<Vec<(Type, String)>> {
+    reads_of(source).map(|(typed, _)| typed)
+}
+
+/// The keys of the reads `ctx.params[KEY].ok()` in the on-chain part of `source` whose type
+/// the source does not name, with `KEY` as for [`typed_reads`]: Rust infers it, from a later
+/// use or a function that takes the result. The one read whose type the source names without
+/// a binding is the argument `&ctx.params[KEY].ok()` of a canonical rule `allowit::<rule>`,
+/// which takes the value itself. Rust may infer any of `i128`, `u64` and `u32` for the others,
+/// so an integer value of such a read must fit all three: from 0 to `u32::MAX`. A source with a
+/// plan has none: its plan names the type of each read.
+pub fn unnamed_reads(source: &str) -> Result<Vec<String>> {
+    reads_of(source).map(|(_, unnamed)| unnamed)
+}
+
+/// Whether `ty` names a type other than an integer that `AllowitValue::ok` reads.
+fn other_than_integer(ty: &SynType) -> bool {
+    match ty {
+        SynType::Paren(inner) => other_than_integer(&inner.elem),
+        SynType::Group(inner) => other_than_integer(&inner.elem),
+        SynType::Path(path) if path.qself.is_none() => {
+            let segments: Vec<String> = path
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.unraw().to_string())
+                .collect();
+            matches!(
+                segments
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                ["bool"]
+                    | ["String"]
+                    | ["Address"]
+                    | ["AllowitValue"]
+                    | ["allowit", "String" | "Address" | "AllowitValue"]
+            )
+        }
+        _ => false,
+    }
+}
+
+/// The typed reads and the unnamed reads of a source ([`typed_reads`], [`unnamed_reads`]).
+type ReadLists = (Vec<(Type, String)>, Vec<String>);
+
+fn reads_of(source: &str) -> Result<ReadLists> {
     let part = onchain_part(source)?;
     if let Ok(steps) = plan_of_part(&part) {
-        return Ok(steps
+        let typed = steps
             .into_iter()
             .filter_map(|step| match step {
                 Step::Read { ty, key } => Some((ty, key)),
                 _ => None,
             })
-            .collect());
+            .collect();
+        return Ok((typed, Vec::new()));
     }
     let Ok(file) = syn::parse_file(&part) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     let constants: BTreeMap<String, String> = file
         .items
@@ -873,6 +921,7 @@ pub fn typed_reads(source: &str) -> Result<Vec<(Type, String)>> {
     struct Reads<'c> {
         constants: &'c BTreeMap<String, String>,
         found: Vec<(Type, String)>,
+        unnamed: Vec<String>,
     }
     impl Reads<'_> {
         /// The key of `ctx.params[KEY]`, or `None` for another value.
@@ -915,29 +964,107 @@ pub fn typed_reads(source: &str) -> Result<Vec<(Type, String)>> {
                 _ => None,
             }
         }
+
+        /// The key of `ctx.params[KEY].ok()` without a type argument, or `None`.
+        fn plain_read(&self, expr: &Expr) -> Option<String> {
+            match bare(expr) {
+                Expr::MethodCall(call)
+                    if call.method == "ok" && call.args.is_empty() && call.turbofish.is_none() =>
+                {
+                    self.key(&call.receiver)
+                }
+                _ => None,
+            }
+        }
+
+        /// Record the read of the method call `call` on a param, if it is one.
+        fn method_read(&mut self, call: &syn::ExprMethodCall) {
+            if call.method != "ok" || !call.args.is_empty() {
+                return;
+            }
+            let Some(key) = self.key(&call.receiver) else {
+                return;
+            };
+            let named = call.turbofish.as_ref().and_then(|turbofish| {
+                match turbofish.args.iter().collect::<Vec<_>>().as_slice() {
+                    [syn::GenericArgument::Type(ty)] => Some(ty),
+                    _ => None,
+                }
+            });
+            match named.map(|ty| (integer_type(ty), other_than_integer(ty))) {
+                Some((Some(ty), _)) => self.found.push((ty, key)),
+                Some((None, true)) => {}
+                _ => self.unnamed.push(key),
+            }
+        }
     }
     impl<'ast> Visit<'ast> for Reads<'_> {
         fn visit_local(&mut self, local: &'ast syn::Local) {
             if let (Pat::Type(typed), Some(init)) = (&local.pat, &local.init)
-                && let Some(ty) = integer_type(&typed.ty)
-                && let Expr::MethodCall(call) = bare(&init.expr)
-                && call.method == "ok"
-                && call.args.is_empty()
-                && let Some(key) = self.key(&call.receiver)
+                && let Some(key) = self.plain_read(&init.expr)
             {
-                self.found.push((ty, key));
+                // The binding names the type of the read.
+                if let Some(ty) = integer_type(&typed.ty) {
+                    self.found.push((ty, key));
+                } else if !other_than_integer(&typed.ty) {
+                    self.unnamed.push(key);
+                }
+                self.visit_pat(&local.pat);
+                if let Some((_, diverge)) = &init.diverge {
+                    self.visit_expr(diverge);
+                }
+                return;
             }
             syn::visit::visit_local(self, local);
+        }
+
+        fn visit_expr_call(&mut self, call: &'ast ExprCall) {
+            // `allowit::<rule>(ctx, &ctx.params[KEY].ok())` reads the value itself.
+            if let Expr::Path(path) = bare(&call.func)
+                && path.qself.is_none()
+                && let [namespace, rule] = path
+                    .path
+                    .segments
+                    .iter()
+                    .map(|segment| segment.ident.unraw().to_string())
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                && namespace == "allowit"
+                && RULES.contains(&rule.as_str())
+                && call.args.len() == 2
+                && let Expr::Reference(reference) = bare(&call.args[1])
+                && self.plain_read(&reference.expr).is_some()
+            {
+                self.visit_expr(&call.args[0]);
+                return;
+            }
+            syn::visit::visit_expr_call(self, call);
+        }
+
+        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+            self.method_read(call);
+            syn::visit::visit_expr_method_call(self, call);
+        }
+
+        // A macro of expressions, as `assert!`, compiles the reads among them.
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if let Ok(args) = mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated) {
+                for arg in &args {
+                    self.visit_expr(arg);
+                }
+            }
         }
     }
     let mut reads = Reads {
         constants: &constants,
         found: Vec::new(),
+        unnamed: Vec::new(),
     };
     reads.visit_file(&file);
-    Ok(reads.found)
+    Ok((reads.found, reads.unnamed))
 }
 
+/// Whether `expr` is the plain name `name`, raw or not.
 fn is_name(expr: &Expr, name: &str) -> bool {
     matches!(expr, Expr::Path(path) if path.qself.is_none()
         && path.path.get_ident().is_some_and(|ident| ident.unraw() == name))
@@ -1070,6 +1197,92 @@ pub(crate) fn stored_values(blob: &[u8]) -> Option<&[u8]> {
     let len = usize::from(u16::from_le_bytes(blob.get(..2)?.try_into().ok()?));
     (1..=MAX_PLAN_BYTES).contains(&len).then_some(())?;
     blob.get(2 + len..)
+}
+
+/// The plan's stored form at the head of a values blob of a wallet of the shared rules program.
+pub(crate) fn stored_plan(blob: &[u8]) -> Option<&[u8]> {
+    let len = usize::from(u16::from_le_bytes(blob.get(..2)?.try_into().ok()?));
+    (1..=MAX_PLAN_BYTES).contains(&len).then_some(())?;
+    blob.get(2..2 + len)
+}
+
+/// The steps of the stored form `bytes` ([`encode`]), or `None` for bytes of another form, as
+/// the rules program refuses them.
+pub(crate) fn decode(bytes: &[u8]) -> Option<Vec<Step>> {
+    fn take<'a>(rest: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+        let (head, tail) = rest.split_at_checked(len)?;
+        *rest = tail;
+        Some(head)
+    }
+    fn byte(rest: &mut &[u8]) -> Option<u8> {
+        take(rest, 1).map(|head| head[0])
+    }
+    fn ty(rest: &mut &[u8]) -> Option<Type> {
+        match byte(rest)? {
+            0 => Some(Type::I128),
+            1 => Some(Type::U64),
+            2 => Some(Type::U32),
+            _ => None,
+        }
+    }
+    fn key(rest: &mut &[u8]) -> Option<String> {
+        let len = usize::from(byte(rest)?);
+        let key = std::str::from_utf8(take(rest, len)?).ok()?;
+        readable_key(key).then(|| key.to_owned())
+    }
+    fn cond(rest: &mut &[u8], depth: u8, conds: &mut usize) -> Option<Cond> {
+        if depth >= MAX_DEPTH || *conds == 0 {
+            return None;
+        }
+        *conds -= 1;
+        Some(match byte(rest)? {
+            0 => Cond::Int(i128::from_le_bytes(take(rest, 16)?.try_into().ok()?)),
+            1 => Cond::Param(ty(rest)?, key(rest)?),
+            2 => Cond::Field(FIELDS.get(usize::from(byte(rest)?))?),
+            3 => Cond::Compare(
+                COMPARISONS.get(usize::from(byte(rest)?))?,
+                Box::new(cond(rest, depth + 1, conds)?),
+                Box::new(cond(rest, depth + 1, conds)?),
+            ),
+            4 => Cond::And(
+                Box::new(cond(rest, depth + 1, conds)?),
+                Box::new(cond(rest, depth + 1, conds)?),
+            ),
+            5 => Cond::Or(
+                Box::new(cond(rest, depth + 1, conds)?),
+                Box::new(cond(rest, depth + 1, conds)?),
+            ),
+            _ => return None,
+        })
+    }
+    let mut rest = bytes;
+    if byte(&mut rest)? != VERSION {
+        return None;
+    }
+    let count = usize::from(byte(&mut rest)?);
+    if count > MAX_STEPS {
+        return None;
+    }
+    let mut conds = MAX_CONDS;
+    let mut steps = Vec::with_capacity(count);
+    for _ in 0..count {
+        steps.push(match byte(&mut rest)? {
+            0 => {
+                let rule = *RULES.get(usize::from(byte(&mut rest)?))?;
+                Step::Rule {
+                    rule,
+                    key: key(&mut rest)?,
+                }
+            }
+            1 => Step::Read {
+                ty: ty(&mut rest)?,
+                key: key(&mut rest)?,
+            },
+            2 => Step::Assert(cond(&mut rest, 0, &mut conds)?),
+            _ => return None,
+        });
+    }
+    rest.is_empty().then_some(steps)
 }
 
 /// The keys of the owner's params that `steps` read, which the values must hold: a step whose
@@ -1474,6 +1687,11 @@ mod tests {
         assert_eq!(COMPARISONS, allowit_onchain::plan::COMPARISONS);
         let blob = values_blob(&steps, &[0, 0]).unwrap();
         assert_eq!(&blob[2..2 + ours.len()], &ours[..]);
+        // The rail reads the stored form back as the program does.
+        assert_eq!(stored_plan(&blob), Some(&ours[..]));
+        assert_eq!(decode(&ours), Some(steps.clone()));
+        assert_eq!(decode(&[&ours[..], &[0]].concat()), None);
+        assert_eq!(decode(&ours[..ours.len() - 1]), None);
         assert_eq!(
             missing_keys(&steps, &["operations", "tokens", "allow_above"]),
             [
@@ -1553,5 +1771,38 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {{
                 (Type::U32, "allow_above".to_owned()),
             ]
         );
+    }
+
+    /// A read whose type the source does not name is an unnamed read, wherever it stands; a
+    /// binding of an integer type names it, one of another type that `ok` reads is no integer
+    /// read, and a canonical rule takes the value itself.
+    #[test]
+    fn a_source_without_a_plan_gives_its_unnamed_reads() {
+        let source = "use allowit::prelude::*;
+fn helper(floor: u64) -> bool {
+    floor > 0
+}
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let retries = ctx.params[\"retries\"].ok();
+    let checked: u32 = retries;
+    let window: u64 = ctx.params[\"window\"].ok();
+    let note: bool = ctx.params[\"note\"].ok();
+    let text: String = ctx.params[\"text\"].ok();
+    let alias: _ = ctx.params[\"alias\"].ok();
+    assert!(checked + 1 > 3 && window > 0 && note && helper(ctx.params[\"floor\"].ok()));
+    Ok(())
+}
+";
+        assert!(!has_plan(source));
+        assert_eq!(
+            typed_reads(source).unwrap(),
+            [(Type::U64, "window".to_owned())]
+        );
+        assert_eq!(
+            unnamed_reads(source).unwrap(),
+            ["retries", "alias", "floor"].map(str::to_owned)
+        );
+        assert!(unnamed_reads(PAPER).unwrap().is_empty());
     }
 }

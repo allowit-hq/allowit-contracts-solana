@@ -577,20 +577,31 @@ function dedicatedUpdate() {
       [custom.checkProgram]: account(UPGRADEABLE_LOADER, concat(u32(2), address(dataAt))),
       [dataAt]: account(UPGRADEABLE_LOADER, concat(u32(3), new Uint8Array(41), code)),
       [custom.checkState]: account(custom.checkProgram, concat([3], address(vault.wallet), u64(created),
-        [installed.length, 0], installed, [2, 0, 0, 0])),
+        [installed.length & 255, installed.length >> 8], installed, [2, 0, 0, 0])),
     };
     return node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}, getMinimumBalanceForRentExemption: 1_500_000});
   };
   const rpc = ledger({cap: {Int: '1000000'}});
-  const update = async (params, on = rpc) => {
+  const update = async (params, on = rpc, stated = {}) => {
     const ids = facts(6);
     const step = {...ids.step, created, version: 2, funding: 0n, write: {values: storedValues(params)}};
     const update = read(base64(messageBytes(customStepMessage(ids, step, vault.tag, v.blockhash))));
-    const review = {...reviewed, params};
-    assert.equal(customStepHolds(update, 'update_params', installation, review), true);
+    const review = {...reviewed, params, ...stated};
+    if (customStepHolds(update, 'update_params', installation, review) !== true) return 'not held';
     return customStepRefusal(v.network, update, installation, review, 'update_params', on);
   };
-  return {ledger, update};
+  // The first staged part of an update whose values do not fit one instruction, and whether the step holds.
+  const stage = async (params, on = rpc, stated = {}) => {
+    const values = storedValues(params);
+    assert.ok(values.length > 760);
+    const step = {kind: 'stage_values', funding: 1_500_000n, created, id: hex(sha256(values)), total: values.length, offset: 0, part: values.subarray(0, 760)};
+    const part = read(base64(messageBytes(customStepMessage(facts(8), step, vault.tag, v.blockhash))));
+    assert.equal(part.step.kind, 'stage_values');
+    const review = {...reviewed, params, ...stated};
+    return {holds: customStepHolds(part, 'stage_params', installation, review),
+      refusal: await customStepRefusal(v.network, part, installation, review, 'stage_params', on)};
+  };
+  return {ledger, update, stage};
 }
 
 test('browser_custom_update_refuses_removal_of_required_param', async () => {
@@ -623,6 +634,46 @@ test('browser_dedicated_custom_update_refuses_out_of_range_u32', async () => {
   // A negative installed number is read as an i128: any number fits.
   const signed = ledger({retries: {Int: '-5'}});
   assert.equal(await update({retries: {Int: '170141183460469231731687303715884105727'}}, signed), null);
+});
+
+// With the reviewed reads of the program, a read whose type the source names as an i128 takes any whole number: the update
+// from 3 to -1 holds, which the range of the installed number alone would refuse.
+test('browser_dedicated_custom_update_accepts_signed_offset', async () => {
+  const {ledger, update} = dedicatedUpdate();
+  const offset = ledger({offset: {Int: '3'}, payment_limit: {Int: '5000000000'}});
+  const reads = {reads: [{key: 'offset', type: 'i128'}, {key: 'payment_limit', type: 'i128'}]};
+  assert.equal(await update({offset: {Int: '-1'}, payment_limit: {Int: '5000000000'}}, offset, reads), null);
+  assert.match(await update({offset: {Int: '-1'}, payment_limit: {Int: '5000000000'}}, offset), /range that holds its installed value/);
+  // A read whose type Rust infers takes a whole number that each integer type holds; a read of a u64 none below zero.
+  const unnamed = {reads: [{key: 'offset', type: 'unnamed'}]};
+  assert.equal(await update({offset: {Int: '4294967295'}, payment_limit: {Int: '5000000000'}}, offset, unnamed), null);
+  for (const value of ['-1', '4294967296']) {
+    assert.equal(await update({offset: {Int: value}, payment_limit: {Int: '5000000000'}}, offset, unnamed), 'not held');
+  }
+  assert.equal(await update({offset: {Int: '-1'}, payment_limit: {Int: '5000000000'}}, offset, {reads: [{key: 'offset', type: 'u64'}]}), 'not held');
+  // Reads that the module cannot read hold no step.
+  for (const reads of [{}, [{key: 'offset', type: 'i64'}], [{key: 1, type: 'u32'}]]) {
+    assert.equal(await update({offset: {Int: '3'}, payment_limit: {Int: '5000000000'}}, offset, {reads}), 'not held');
+  }
+});
+
+// Values that need staging are held to the program's reads before the first part: the owner never pays the fee and the
+// deposit of a staging that the update would refuse to finish.
+test('browser_dedicated_custom_staging_refuses_out_of_range_u32', async () => {
+  const {ledger, stage} = dedicatedUpdate();
+  const installed = {retries: {Int: '3'}, ...notes(3, 240)};
+  const on = ledger(installed);
+  const reads = {reads: [{key: 'retries', type: 'u32'}]};
+  const valid = await stage({...installed, retries: {Int: '4'}}, on, reads);
+  assert.deepEqual(valid, {holds: true, refusal: null});
+  const invalid = await stage({...installed, retries: {Int: '-1'}}, on, reads);
+  assert.equal(invalid.holds, false);
+  assert.match(invalid.refusal, /does not fit a read of the check program/);
+  // Without the reviewed reads, the part keeps the number in the range that holds the installed one, as the update does.
+  const unstated = await stage({...installed, retries: {Int: '-1'}}, on);
+  assert.equal(unstated.holds, true);
+  assert.match(unstated.refusal, /range that holds its installed value/);
+  assert.deepEqual(await stage({...installed, retries: {Int: '4'}}, on), {holds: true, refusal: null});
 });
 
 test('a wallet of the shared rules program under the earlier vault program is written and closed with that program', async () => {

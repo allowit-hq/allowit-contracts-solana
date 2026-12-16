@@ -426,6 +426,14 @@ export interface CustomExpected {
    * reads; a wallet of its own program has none.
    */
   plan?: unknown;
+  /**
+   * For a wallet of its own check program: the integer reads of the reviewed source, as a list of `{key, type}`
+   * (`custom_plan::typed_reads` and `custom_plan::unnamed_reads` of the crate). `type` is `i128`, `u64` or `u32` for a read
+   * whose type the source names, whose value must be a whole number of that range, and `unnamed` for a read whose type Rust
+   * infers, whose whole number must fit each of the three (0 to 4294967295). Without it, an update keeps each whole number
+   * in the narrowest of the three ranges that holds the installed one.
+   */
+  reads?: unknown;
   /** A creation's first deposit in base units (0 for none). */
   amount?: unknown;
   mint?: unknown;
@@ -488,6 +496,29 @@ function planReads(plan: Uint8Array): {key: string; integer?: number}[] | null {
     return null;
   }
 }
+/** An integer read of a wallet's own check program: the type that the source names, or `unnamed`. */
+type Read = {key: string; type: 'i128' | 'u64' | 'u32' | 'unnamed'};
+/** The reviewed reads of a wallet of its own check program: undefined when the host states none, null when unreadable. */
+function statedReads(expected?: CustomExpected | null): Read[] | null | undefined {
+  const reads = expected?.reads;
+  if (reads === undefined || reads === null) return undefined;
+  if (!Array.isArray(reads)) return null;
+  const known = ['i128', 'u64', 'u32', 'unnamed'];
+  return reads.every(read => read && typeof read === 'object' && typeof read.key === 'string' && known.includes(read.type))
+    ? reads as Read[] : null;
+}
+/** Whether every read of `reads` takes its value of `params`: a named type its whole number, `unnamed` any whole number from 0 to 4294967295. */
+function readsHold(reads: Read[], params: unknown): boolean {
+  if (!params || typeof params !== 'object') return false;
+  const values = params as Record<string, {Int?: unknown} | undefined>;
+  return reads.every(({key, type}) => {
+    const value = Object.hasOwn(values, key) ? values[key]?.Int : undefined;
+    if (typeof value !== 'string' || !/^-?(0|[1-9][0-9]*)$/.test(value)) return type === 'unnamed';
+    const units = BigInt(value);
+    return type === 'i128' ? units >= -(1n << 127n) && units < 1n << 127n
+      : units >= 0n && units < 1n << (type === 'u64' ? 64n : 32n);
+  });
+}
 /** The reviewed rules plan, or null when the host states none or its bytes are no plan. */
 function reviewedPlan(expected?: CustomExpected | null): Uint8Array | null {
   const plan = expected?.plan;
@@ -503,7 +534,12 @@ function reviewedValues(expected?: CustomExpected | null): Uint8Array | null {
   try {
     if (expected?.params === undefined || expected.params === null) return null;
     const values = storedValues(expected.params);
-    if (expected.plan === undefined || expected.plan === null) return values;
+    if (expected.plan === undefined || expected.plan === null) {
+      // A wallet of its own check program: values that a stated read of the program cannot take stop every payment that
+      // runs the read.
+      const reads = statedReads(expected);
+      return reads === null || (reads && !readsHold(reads, expected.params)) ? null : values;
+    }
     const plan = reviewedPlan(expected);
     // Values that lack a param that the plan reads stop every payment at that step: the crate refuses to prepare them.
     // The keys of the values are those that `storedValues` writes: the object's own enumerable ones.
@@ -639,6 +675,13 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
 export async function customStepRefusal(network: string, facts: CustomStepFacts, installation: {agent: string; server: string}, expected: CustomExpected, action: string, send?: Send): Promise<string | null> {
   const step = facts.step, code = typeof expected.codeHash === 'string' ? expected.codeHash : '';
   const otherCode = 'The check program on the network is not the code that was reviewed.';
+  // Before any step that writes or stages the values of a wallet of its own program, a staged part included: values that
+  // a read of the program cannot take would stop every payment, and the owner would pay for the steps before the last.
+  if (step.kind !== 'create_wallet' && !isRulesProgram(facts.checkProgram)) {
+    const reads = statedReads(expected);
+    if (reads === null) return 'The reviewed reads of the check program are unreadable.';
+    if (reads && !readsHold(reads, expected.params)) return 'A reviewed value does not fit a read of the check program of this wallet: every payment that runs the read would stop.';
+  }
   if (step.kind === 'create_wallet' && step.deployment) {
     const instance = hash32(step.instance);
     const buffer = await wholeAccount(network, checkBufferOf(facts.owner, step.server, instance), send);
@@ -728,9 +771,9 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
           const installedType = keys.get(key), type = typeOf(value);
           return type !== installedType && !(declared(key, installedType) && declared(key, type));
         })) return 'An update must preserve the type of each installed parameter.';
-        // A wallet's own check program may read a whole number as an i128, a u64 or a u32, each range inside the next,
-        // with a type that nothing here reads. The installed number fits that type, so an update keeps each number in the
-        // narrowest of these ranges that holds the installed one, as the crate prepares it.
+        // Without the reviewed reads, a wallet's own check program may read a whole number as an i128, a u64 or a u32, each
+        // range inside the next, with a type that nothing here reads. The installed number fits that type, so an update and
+        // each of its staged parts keep each number in the narrowest of these ranges that holds the installed one.
         const outOfRange = ([key, value]: [string, unknown]) => {
           const held = ints.get(key), body = (value as {Int?: unknown}).Int;
           if (held === undefined || typeof body !== 'string') return false;
@@ -738,7 +781,7 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
           const units = BigInt(body);
           return bits !== null && (units < 0n || units >= 1n << bits);
         };
-        if (step.kind === 'update_params' && !isRulesProgram(facts.checkProgram) && next.some(outOfRange)) {
+        if (!isRulesProgram(facts.checkProgram) && statedReads(expected) === undefined && next.some(outOfRange)) {
           return 'An update keeps each number of a wallet with its own check program in the range that holds its installed value: the program may read it only in that range.';
         }
       } catch {

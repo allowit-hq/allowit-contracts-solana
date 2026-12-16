@@ -208,8 +208,9 @@ impl WalletConfig {
     /// Validate values against the typed reads before creating a vault or writing its values:
     /// the reads of the rules plan for a wallet of the shared rules program, and the integer
     /// reads that the policy compiles for a program of the wallet's own
-    /// ([`crate::custom_plan::typed_reads`]). A value that its read's type cannot hold would
-    /// stop every payment that runs the read.
+    /// ([`crate::custom_plan::typed_reads`], and [`crate::custom_plan::unnamed_reads`], whose
+    /// integer values fit every integer type that a read takes). A value that its read's type
+    /// cannot hold would stop every payment that runs the read.
     pub(crate) fn validate_custom_param_reads(&self) -> Result<()> {
         use crate::custom_plan::{Step, Type};
         use allowit_core::AllowitValue;
@@ -239,38 +240,17 @@ impl WalletConfig {
                 )));
             }
         }
-        Ok(())
-    }
-
-    /// Validate an update of a Custom wallet with a check program of its own from the values of
-    /// `installed`. Its program may read an integer as `i128`, `u64` or `u32`, each range
-    /// inside the next, with a type that Rust infers and that no reading of the source names.
-    /// The installed value fits the compiled type, so each new integer stays in the narrowest
-    /// of these ranges that holds the installed one: the update never leaves the policy unable
-    /// to read its value. The browser's signing element holds the update to the same rule.
-    pub(crate) fn validate_custom_update_reads(&self, installed: &WalletConfig) -> Result<()> {
-        use crate::custom_plan::Type;
-        use allowit_core::AllowitValue;
-
-        if self.kind() != WalletKind::Custom
-            || self.vault()?.and_then(|vault| vault.rules).is_some()
-        {
-            return Ok(());
-        }
-        for (key, value) in &self.params {
-            let (Some(PolicyValue(AllowitValue::Int(held))), PolicyValue(AllowitValue::Int(value))) =
-                (installed.params.get(key), value)
-            else {
-                continue;
-            };
-            let ty = [Type::U32, Type::U64, Type::I128]
-                .into_iter()
-                .find(|ty| int_fits(*ty, *held))
-                .expect("an i128 holds every integer");
-            if !int_fits(ty, *value) {
-                return Err(Error::usage(format!(
-                    "The policy param {key:?} must stay in the {ty:?} range of its installed value: the wallet's own check program may read it only in that range"
-                )));
+        if self.vault()?.and_then(|vault| vault.rules).is_none() {
+            // A read whose type the source does not name may be compiled as any integer type
+            // that it reads: its integer value fits each of them.
+            for key in crate::custom_plan::unnamed_reads(&self.policy_source)? {
+                if let Some(PolicyValue(AllowitValue::Int(value))) = self.params.get(&key)
+                    && !int_fits(Type::U32, *value)
+                {
+                    return Err(Error::usage(format!(
+                        "The policy param {key:?} is read with a type that the policy does not name, which may be a u32: it must be a whole number from 0 to 4294967295, or the read must name its type"
+                    )));
+                }
             }
         }
         Ok(())
