@@ -609,10 +609,14 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
     if (step.version !== stored + moves) return 'This step was prepared for another state of the wallet than the network holds now.';
   }
   const paused = state.data[3] === 1;
-  if (step.kind === 'withdraw' && step.to === facts.ownerTokenAccount && !step.opens) {
-    const destination = await account(network, facts.ownerTokenAccount, send);
+  // The vault moves tokens only to an open token account of its token whose owner is the vault's owner: a withdrawal
+  // to any other account fails, after the owner paid its fee. A return that opens the owner's associated token
+  // account makes that account in the same transaction.
+  if (step.kind === 'withdraw' && !step.opens) {
+    const destination = await account(network, step.to, send);
     if (!destination || destination.owner !== TOKEN_PROGRAM || !ownerTokenAccount(destination.data, facts.mint, facts.owner)) {
-      return "The withdrawal needs your associated token account to be open.";
+      return step.to === facts.ownerTokenAccount ? 'The withdrawal needs your associated token account to be open.'
+        : 'The withdrawal goes to a token account that is not yours, or not of this token: the wallet refuses it.';
     }
   }
   if (step.kind === 'close') {

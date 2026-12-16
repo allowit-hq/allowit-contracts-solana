@@ -566,14 +566,15 @@ test('browser_custom_update_refuses_removal_of_required_param', async () => {
       [installed.length, 0], installed, [2, 0, 0, 0])),
   };
   const rpc = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}, getMinimumBalanceForRentExemption: 1_500_000});
-  for (const params of [{}, {renamed: {Int: '1000000'}}, {cap: {Int: '2000000'}}]) {
+  for (const params of [{}, {renamed: {Int: '1000000'}}, {cap: {Int: '2000000'}}, {cap: {Bool: true}}, {cap: {Str: '1000000'}}]) {
     const ids = facts(6);
     const step = {...ids.step, created, version: 2, funding: 0n, write: {values: storedValues(params)}};
     const update = read(base64(messageBytes(customStepMessage(ids, step, vault.tag, v.blockhash))));
     const review = {...reviewed, params};
     assert.equal(customStepHolds(update, 'update_params', installation, review), true);
     const refusal = await customStepRefusal(v.network, update, installation, review, 'update_params', rpc);
-    if ('cap' in params) assert.equal(refusal, null);
+    if (params.cap?.Int) assert.equal(refusal, null);
+    else if ('cap' in params) assert.match(refusal, /type of each installed parameter/);
     else assert.match(refusal, /installed parameter keys/);
   }
 });

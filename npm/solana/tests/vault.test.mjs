@@ -196,7 +196,9 @@ test('a step on an existing vault is signed only for the vault that the network 
     data.set([abi, vault.bump, kind, paused ? 1 : 0, version, 0, 0, 0]);
     [owner, agent, server, mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
     if (asked === 'close') data.set(u64(BigInt(v.rules.created)), 168);
-    return node({getAccountInfo: {value: {lamports: 2_000_000, owner: program, data: [base64(data), 'base64']}}});
+    // The withdrawal's destination is a token account of the owner.
+    return node({getAccountInfo: ([at]) => at === v.recipient ? tokenAccountOf(v.owner)
+      : {value: {lamports: 2_000_000, owner: program, data: [base64(data), 'base64']}}});
   };
   const facts = action => read(step(action).message);
   const refusal = (action, make) => {
@@ -269,6 +271,29 @@ test('browser_fund_refuses_stale_vault_settings', async () => {
   assert.equal(await vaultStepRefusal(v.network, facts, installation, send, review.kind, undefined, review), null);
   funding.guards[1].digest = '00'.repeat(32);
   assert.match(await vaultStepRefusal(v.network, factsFor(funding), installation, send, review.kind, undefined, review), /different wallet settings/);
+});
+
+/** An open token account of the vectors' mint whose owner is `owner`, as the node gives it. */
+function tokenAccountOf(owner, mint = v.mint) {
+  const data = new Uint8Array(165);
+  data.set(address(mint), 0);
+  data.set(address(owner), 32);
+  data[108] = 1;
+  return {value: {lamports: 2_039_280, owner: TOKEN_PROGRAM, data: [base64(data), 'base64']}};
+}
+
+test('vault_withdraw_refuses_a_foreign_token_account', async () => {
+  const msg = vaultStepMessage(ids, {kind: 'withdraw', to: v.recipient, amount: 7n}, vault.tag, v.blockhash);
+  const facts = vaultStepOf(messageBytes(msg), msg, v.network, ids.wallet);
+  assert.ok(vaultStepHolds(facts, 'withdraw', installation, {recipient: v.recipient, amount: '7'}));
+  const send = destination => node({getAccountInfo: ([at]) => at === ids.wallet
+    ? {value: {lamports: 2_000_000, owner: vault.program, data: [base64(installedVault()), 'base64']}}
+    : at === v.recipient ? destination : {value: null}});
+  assert.equal(await vaultStepRefusal(v.network, facts, installation, send(tokenAccountOf(v.owner))), null);
+  // A token account of the same mint that another key controls, one of another mint, and no account at all.
+  assert.match(await vaultStepRefusal(v.network, facts, installation, send(tokenAccountOf(v.agent))), /not yours/);
+  assert.match(await vaultStepRefusal(v.network, facts, installation, send(tokenAccountOf(v.owner, v.recipient))), /not yours/);
+  assert.match(await vaultStepRefusal(v.network, facts, installation, send({value: null})), /not yours/);
 });
 
 test('vault_return_refuses_a_missing_owner_ata_without_creation', async () => {

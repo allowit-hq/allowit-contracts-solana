@@ -79,12 +79,16 @@ const MAX_PARAM_BYTES = 16 * 1024, KEY_BYTES = 40, VALUE_BYTES = 80;
 /** A key of the values: 1 to 32 ASCII letters, digits or underscores, as Core and the check program read it. */
 const KEY = /^[A-Za-z0-9_]{1,32}$/;
 
-/** Read the key set of installed values without interpreting the values as policy inputs. */
-function storedKeys(bytes: Uint8Array): Set<string> {
+/** The type byte of each type of a value in its stored form. */
+const TYPE_BYTES: Readonly<Record<string, number>> = {Int: 0, Bool: 1, Str: 2, Addr: 3, List: 4};
+/** Read the keys of installed values and the type byte of each, without interpreting the values as policy inputs. */
+function storedKeys(bytes: Uint8Array): Map<string, number> {
   const reader = new Reader(bytes);
   const word = () => reader.byte() | reader.byte() << 8;
-  const skipValue = (depth: number) => {
-    switch (reader.byte()) {
+  // Skip one value and give its type byte.
+  const skipValue = (depth: number): number => {
+    const type = reader.byte();
+    switch (type) {
       case 0: reader.take(16); break;
       case 1: reader.take(1); break;
       case 2: reader.take(word()); break;
@@ -97,14 +101,14 @@ function storedKeys(bytes: Uint8Array): Set<string> {
       }
       default: throw new Error('Invalid installed value.');
     }
+    return type;
   };
-  const count = word(), keys = new Set<string>();
+  const count = word(), keys = new Map<string, number>();
   if (count > MAX_PARAMS) throw new Error('Too many installed parameters.');
   for (let i = 0; i < count; i++) {
     const key = String.fromCharCode(...reader.take(reader.byte()));
     if (!KEY.test(key) || keys.has(key)) throw new Error('Invalid installed parameter key.');
-    keys.add(key);
-    skipValue(0);
+    keys.set(key, skipValue(0));
   }
   if (!reader.done) throw new Error('Unexpected bytes after installed values.');
   return keys;
@@ -668,8 +672,17 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
       }
       try {
         const keys = storedKeys(values.data.subarray(at, end));
-        const next = Object.keys(expected.params as object);
-        if (next.length !== keys.size || next.some(key => !keys.has(key))) return 'An update must preserve the installed parameter keys.';
+        const next = Object.entries(expected.params as Record<string, unknown>);
+        if (next.length !== keys.size || next.some(([key]) => !keys.has(key))) return 'An update must preserve the installed parameter keys.';
+        // Each value keeps its type, as Core's update keeps it: `operations`, which Core declares as a text (`*`) or
+        // a list, keeps either of the two.
+        const typeOf = (value: unknown) => value && typeof value === 'object' && !Array.isArray(value)
+          && Object.keys(value).length === 1 && Object.hasOwn(TYPE_BYTES, Object.keys(value)[0]) ? TYPE_BYTES[Object.keys(value)[0]] : undefined;
+        const declared = (key: string, type: number | undefined) => key === 'operations' ? type === 2 || type === 4 : false;
+        if (next.some(([key, value]) => {
+          const installedType = keys.get(key), type = typeOf(value);
+          return type !== installedType && !(declared(key, installedType) && declared(key, type));
+        })) return 'An update must preserve the type of each installed parameter.';
       } catch {
         return 'The installed parameter keys are unreadable.';
       }
