@@ -231,8 +231,17 @@ fn vectors() -> Value {
             "close",
             earlier.close_step(4, CREATED, false, &known).unwrap(),
         ),
-        earlier_step("pause", vec![earlier.set_pause(true, 2)]),
-        earlier_step("withdraw", vec![earlier.recover(2_500_000, &recipient)]),
+        earlier_step(
+            "pause",
+            vec![earlier.creation_guard(CREATED), earlier.set_pause(true, 2)],
+        ),
+        earlier_step(
+            "withdraw",
+            vec![
+                earlier.creation_guard(CREATED),
+                earlier.recover(2_500_000, &recipient),
+            ],
+        ),
     ];
     let vault_steps = vec![
         step(
@@ -247,7 +256,11 @@ fn vectors() -> Value {
             "fund",
             held.fund_step(&standard_state, None, 1_500_000).unwrap(),
         ),
-        step("pause", vec![held.set_pause(true, 2)]),
+        // Pause and a withdrawal are bound to the vault's creation.
+        step(
+            "pause",
+            vec![held.creation_guard(CREATED), held.set_pause(true, 2)],
+        ),
         step(
             "resume",
             held.resume_step(
@@ -261,7 +274,13 @@ fn vectors() -> Value {
             )
             .unwrap(),
         ),
-        step("withdraw", vec![held.recover(2_500_000, &recipient)]),
+        step(
+            "withdraw",
+            vec![
+                held.creation_guard(CREATED),
+                held.recover(2_500_000, &recipient),
+            ],
+        ),
         // The close of a wallet of the current program recovers the shares of the vaults that
         // the rail knows first.
         step("close", held.close_step(4, CREATED, false, &known).unwrap()),
@@ -383,7 +402,10 @@ fn vectors() -> Value {
         ),
         step(
             "create_wallet",
+            // The creation's first part is bound as its own write is: to a check state that
+            // holds no values of this creation.
             vec![
+                held.first_values_guard(None),
                 lamports(&held.owner, &held.check_staging(), 2_000_000),
                 held.stage_check_values(CREATED, &id, total, 0, &stored[..half]),
             ],

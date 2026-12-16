@@ -1097,6 +1097,10 @@ pub const CHECK_STAGING_HEAD: usize = 44;
 pub const DIRECT_VALUES: usize = 600;
 /// The most bytes of one staged part: a part, its deposit and the owner's tag fit one packet.
 pub const STAGED_PART: usize = 760;
+/// The most bytes of the first staged part of a creation: the part, its deposit, the
+/// assertion that the check state holds no values of the creation and the owner's tag fit one
+/// packet.
+pub const FIRST_STAGED_PART: usize = STAGED_PART - 128;
 
 /// The id of the staging of the stored values `values`: their SHA-256. Every part and the
 /// commit name it, and the check program commits only a staging of the id that the commit

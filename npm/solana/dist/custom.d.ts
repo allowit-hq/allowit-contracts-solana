@@ -63,9 +63,14 @@ export type CustomStep =
     created: bigint;
     values: Uint8Array;
 }
-/** Stage a part of the values in the staging account. */
+/**
+ * Stage a part of the values in the staging account. The creation's first part, which locks the staging account's
+ * deposit, carries the assertion of the creation's own write (`first`): values written for this creation after it
+ * was prepared make it fail.
+ */
  | {
     kind: 'stage_values';
+    first?: FirstWrite;
     funding: bigint;
     created: bigint;
     id: string;

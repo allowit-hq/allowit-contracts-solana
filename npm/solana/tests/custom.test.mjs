@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {keccak_256} from '@noble/hashes/sha3';
 import {creationGuard, node, v} from './helpers.mjs';
 
 const {base64, concat, hex, sha256, u32, u64, unbase64} = await import('../dist/bytes.js');
@@ -124,10 +125,18 @@ test('values that do not fit one instruction are held part by part and by the id
     assert.ok(facts, step.kind);
     return customStepHolds(facts, action, installation, review);
   };
-  const part = (offset, end, of = id) => ({kind: 'stage_values', funding: offset === 0 ? 7_000_000n : 0n, created: 77n, id: of, total: long.length, offset, part: long.subarray(offset, end)});
+  // The creation's first part carries the assertion of the creation's own write; no other part does.
+  const part = (offset, end, of = id) => ({kind: 'stage_values', ...(offset === 0 ? {first: {notOwned: true}} : {}),
+    funding: offset === 0 ? 7_000_000n : 0n, created: 77n, id: of, total: long.length, offset, part: long.subarray(offset, end)});
   assert.equal(made(part(0, 760), 'create_wallet'), true);
   assert.equal(made(part(760, long.length), 'create_wallet'), true);
   assert.equal(made(part(760, long.length), 'stage_params'), true);
+  // A first part of a creation without the assertion, a later part with it, and a part of an update with it.
+  const {first, ...unbound} = part(0, 760);
+  assert.equal(made(unbound, 'create_wallet'), false);
+  assert.equal(made({...part(760, long.length), first}, 'create_wallet'), false);
+  assert.equal(made({...part(760, long.length), first}, 'stage_params'), false);
+  assert.equal(made({...part(0, 760), first: {slot: hex(keccak_256(u64(76n)))}}, 'create_wallet'), true);
   assert.equal(made({kind: 'commit_values', first: {notOwned: true}, funding: 1n, created: 77n, id}, 'create_wallet'), true);
   assert.equal(made({kind: 'update_params', version: 5, agent: v.agent, server: v.server, sourceHash: vault.sourceHash, funding: 0n, created: 77n, write: {commit: id}}, 'update_params'), true);
   // A part under another id, a part of other bytes, a part at another place, a part that is too long.
@@ -265,7 +274,10 @@ test('a step is signed only for the code and the wallet that the network holds',
   // values of this wallet. The creation writes them, and an update finds none.
   const closed = {[custom.checkState]: checkState({slot: 9n})};
   // A first part goes to a staging address without lamports: on one that holds its deposit, it would send none.
-  for (const at of [3, 4]) assert.equal(await refusal(at, whole({...closed, ...(at === 3 ? {} : half)})), null, `step ${at}`);
+  assert.equal(await refusal(4, whole({...closed, ...half})), null);
+  // The creation's first part is bound to the check state as it was prepared, as the creation's own write is: it
+  // asserts that the check program holds none (step 3), so the check state of a closed vault refuses it.
+  assert.match(await refusal(3, whole(closed)), /another state of the check state/);
   // The creation's own write is signed only for the check state that it was prepared on: none of the check program
   // (step 2), or the one that names the earlier creation that the commit asserts (step 5). Any other, values that
   // were written for this creation since among them, would make it fail after the owner paid its fee.

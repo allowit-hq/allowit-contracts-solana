@@ -28,7 +28,7 @@ const read = (message, wallet = vault.wallet) => {
 const step = (action, at = 0) => vault.steps.filter(s => s.action === action)[at];
 
 test('return can open the owner ATA and leaves the vault open', () => {
-  const step = {kind: 'withdraw', to: vault.ownerTokenAccount, amount: 7n, opens: true};
+  const step = {kind: 'withdraw', to: vault.ownerTokenAccount, amount: 7n, opens: true, creation: creationGuard(vault.wallet)};
   const msg = vaultStepMessage(ids, step, stepTag(), v.blockhash);
   const facts = vaultStepOf(messageBytes(msg), msg, v.network, ids.wallet, ids.mint);
   assert.deepEqual(facts.step, step);
@@ -67,9 +67,9 @@ test('every owner step of the crate is read back and made again byte for byte', 
     {kind: 'create_wallet', walletKind: 'simple', instance: vault.instance, agent: v.agent, server: v.server, deposit: 0n,
       policy: {sourceHash: vault.sourceHash, checkProgram: '11111111111111111111111111111111', rules: [], params: []}},
     {kind: 'fund', amount: 1_500_000n, guards: fundGuards(installedVault(create.data.subarray(162)))},
-    {kind: 'pause', version: 2},
+    {kind: 'pause', version: 2, creation: creationGuard(vault.wallet)},
     {kind: 'resume', version: 3, guards: fundGuards(installedVault(create.data.subarray(162), {version: 2, paused: true}))},
-    {kind: 'withdraw', amount: 2_500_000n, to: v.recipient},
+    {kind: 'withdraw', amount: 2_500_000n, to: v.recipient, creation: creationGuard(vault.wallet)},
     {kind: 'close', version: 4, creation: creationGuard(vault.wallet)},
     {kind: 'update_params', version: 5, agent: v.agent, server: v.server,
       policy: {sourceHash: vault.sourceHash, checkProgram: '11111111111111111111111111111111', rules: [2, 8], params: [
@@ -132,22 +132,27 @@ test('bytes that are not exactly a step of the wallet of the request are no step
   assert.equal(read(forge(step('fund').message, ixs => {ixs.splice(1, 2);})), null);
   assert.equal(read(forge(step('fund').message, ixs => {ixs.reverse(); ixs.push(ixs.shift());})), null);
   // A withdrawal from another state account, and one to the vault's own token account.
-  assert.equal(read(forge(step('withdraw').message, ixs => {ixs[0].accounts[0] = meta(v.tokenAccount, true);})), null);
-  assert.equal(read(forge(step('withdraw').message, ixs => {ixs[0].accounts[4] = meta(vault.tokenAccount, true);})), null);
+  assert.equal(read(forge(step('withdraw').message, ixs => {ixs[1].accounts[0] = meta(v.tokenAccount, true);})), null);
+  assert.equal(read(forge(step('withdraw').message, ixs => {ixs[1].accounts[4] = meta(vault.tokenAccount, true);})), null);
+  // A pause and a withdrawal without the assertion of the creation, and with the assertion of another account.
+  assert.equal(read(forge(step('pause').message, ixs => {ixs.shift();})), null);
+  assert.equal(read(forge(step('withdraw').message, ixs => {ixs.shift();})), null);
+  assert.equal(read(forge(step('pause').message, ixs => {ixs[0].accounts[0] = meta(v.tokenAccount);})), null);
+  assert.equal(read(forge(step('withdraw').message, ixs => {ixs[0].accounts[0] = meta(v.tokenAccount);})), null);
   // An extra instruction, a missing memo, another memo, and an account more on a vault instruction.
-  assert.equal(read(forge(step('pause').message, ixs => {ixs.splice(1, 0, ixs[0]);})), null);
+  assert.equal(read(forge(step('pause').message, ixs => {ixs.splice(2, 0, ixs[1]);})), null);
   assert.equal(read(forge(step('pause').message, ixs => {ixs.pop();})), null);
-  assert.equal(read(forge(step('pause').message, ixs => {ixs[1] = {program: MEMO_PROGRAM, accounts: [], data: utf8('allowit:steps:x')};})), null);
-  assert.equal(read(forge(step('pause').message, ixs => {ixs[0].accounts.push(meta(v.recipient, true));})), null);
+  assert.equal(read(forge(step('pause').message, ixs => {ixs[2] = {program: MEMO_PROGRAM, accounts: [], data: utf8('allowit:steps:x')};})), null);
+  assert.equal(read(forge(step('pause').message, ixs => {ixs[1].accounts.push(meta(v.recipient, true));})), null);
   // Trailing bytes after an instruction's fields, an unknown instruction, and the agent's own `Execute`.
-  assert.equal(read(forge(step('pause').message, ixs => {ixs[0].data = Uint8Array.of(...ixs[0].data, 0);})), null);
-  assert.equal(read(forge(step('pause').message, ixs => {ixs[0].data = Uint8Array.of(3, 2, 0, 0, 0);})), null);
-  assert.equal(read(forge(step('pause').message, ixs => {ixs[0].data = Uint8Array.of(1, ...new Uint8Array(36));})), null);
+  assert.equal(read(forge(step('pause').message, ixs => {ixs[1].data = Uint8Array.of(...ixs[1].data, 0);})), null);
+  assert.equal(read(forge(step('pause').message, ixs => {ixs[1].data = Uint8Array.of(3, 2, 0, 0, 0);})), null);
+  assert.equal(read(forge(step('pause').message, ixs => {ixs[1].data = Uint8Array.of(1, ...new Uint8Array(36));})), null);
   // A creation for another instance than the wallet's, and a deposit of a token with other decimals.
   assert.equal(read(forge(step('create_wallet').message, ixs => {ixs[0].data = Uint8Array.of(...ixs[0].data.slice(0, 1), 8, ...ixs[0].data.slice(2));})), null);
   assert.equal(read(forge(step('fund').message, ixs => {ixs.at(-2).data = Uint8Array.of(...ixs.at(-2).data.slice(0, 9), 9);})), null);
   // A step that a second signer would sign with the owner.
-  assert.equal(read(forge(step('pause').message, ixs => {ixs[0].accounts[0] = meta(vault.wallet, true, true);})), null);
+  assert.equal(read(forge(step('pause').message, ixs => {ixs[1].accounts[0] = meta(vault.wallet, true, true);})), null);
 });
 
 test('a policy that the vault would refuse, or that names a check program, is no step', () => {
@@ -190,12 +195,12 @@ test('a step on an existing vault is signed only for the vault that the network 
   const versions = {pause: 1, resume: 2, close: 3, update_params: 4};
   let asked = 'fund';
   const state = ({abi = 3, kind = 2, owner = v.owner, agent = v.agent, server = v.server, mint = v.mint, program = vault.program,
-    version = versions[asked] ?? 1, paused = asked === 'resume'} = {}) => {
+    version = versions[asked] ?? 1, paused = asked === 'resume', created = BigInt(v.rules.created)} = {}) => {
     const create = instructionsOf(readMessage(unbase64(step('create_wallet').message)))[0];
     const data = asked === 'resume' && kind === 2 ? installedVault(create.data.subarray(162), {version, paused}) : new Uint8Array(200);
     data.set([abi, vault.bump, kind, paused ? 1 : 0, version, 0, 0, 0]);
     [owner, agent, server, mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
-    if (asked === 'close' || asked === 'update_params') data.set(u64(BigInt(v.rules.created)), 168);
+    if (['close', 'update_params', 'pause', 'withdraw'].includes(asked)) data.set(u64(created), 168);
     // The withdrawal's destination is a token account of the owner.
     return node({getAccountInfo: ([at]) => at === v.recipient ? tokenAccountOf(v.owner)
       : {value: {lamports: 2_000_000, owner: program, data: [base64(data), 'base64']}}});
@@ -213,6 +218,11 @@ test('a step on an existing vault is signed only for the vault that the network 
     assert.match(await refusal(action, () => state({version: versions[action] - 1})), /another state of the wallet/, action);
   }
   assert.match(await refusal('pause', () => state({paused: true})), /paused already/);
+  // A pause, a withdrawal, a close and an update are bound to the creation that was read: a vault created again at
+  // the address, at the same version, takes none of them.
+  for (const action of ['pause', 'withdraw', 'close', 'update_params']) {
+    assert.match(await refusal(action, () => state({created: BigInt(v.rules.created) + 100n})), /another creation/, action);
+  }
   assert.match(await refusal('resume', () => state({paused: false})), /not paused/);
   // A Custom vault takes the steps that write no policy. An update of it names its check program and its values:
   // the update of this module, which names none, is not signed for it. An unknown kind takes no step.
@@ -283,7 +293,7 @@ function tokenAccountOf(owner, mint = v.mint) {
 }
 
 test('vault_withdraw_refuses_a_foreign_token_account', async () => {
-  const msg = vaultStepMessage(ids, {kind: 'withdraw', to: v.recipient, amount: 7n}, vault.tag, v.blockhash);
+  const msg = vaultStepMessage(ids, {kind: 'withdraw', to: v.recipient, amount: 7n, creation: creationGuard(ids.wallet, 0n)}, vault.tag, v.blockhash);
   const facts = vaultStepOf(messageBytes(msg), msg, v.network, ids.wallet);
   assert.ok(vaultStepHolds(facts, 'withdraw', installation, {recipient: v.recipient, amount: '7'}));
   const send = destination => node({getAccountInfo: ([at]) => at === ids.wallet
@@ -297,7 +307,7 @@ test('vault_withdraw_refuses_a_foreign_token_account', async () => {
 });
 
 test('vault_return_refuses_a_missing_owner_ata_without_creation', async () => {
-  const msg = vaultStepMessage(ids, {kind: 'withdraw', to: vault.ownerTokenAccount, amount: 7n, all: true}, vault.tag, v.blockhash);
+  const msg = vaultStepMessage(ids, {kind: 'withdraw', to: vault.ownerTokenAccount, amount: 7n, all: true, creation: creationGuard(ids.wallet, 0n)}, vault.tag, v.blockhash);
   const facts = vaultStepOf(messageBytes(msg), msg, v.network, ids.wallet);
   const send = node({getAccountInfo: ([at]) => ({
     value: at === ids.wallet ? {lamports: 2_000_000, owner: vault.program, data: [base64(installedVault()), 'base64']} : null,
@@ -308,7 +318,7 @@ test('vault_return_refuses_a_missing_owner_ata_without_creation', async () => {
 });
 
 test('vault_return_with_ata_creation_refuses_foreign_authority', async () => {
-  const msg = vaultStepMessage(ids, {kind: 'withdraw', to: vault.ownerTokenAccount, amount: 7n, opens: true}, vault.tag, v.blockhash);
+  const msg = vaultStepMessage(ids, {kind: 'withdraw', to: vault.ownerTokenAccount, amount: 7n, opens: true, creation: creationGuard(ids.wallet, 0n)}, vault.tag, v.blockhash);
   const facts = vaultStepOf(messageBytes(msg), msg, v.network, ids.wallet);
   assert.equal(facts.step.opens, true);
   assert.ok(vaultStepHolds(facts, 'return', installation, {amount: '7'}));
@@ -329,7 +339,7 @@ test('vault_return_with_ata_creation_refuses_foreign_authority', async () => {
 });
 
 test('vault_return_opens_prefunded_owner_ata', async () => {
-  const msg = vaultStepMessage(ids, {kind: 'withdraw', to: vault.ownerTokenAccount, amount: 7n, opens: true}, vault.tag, v.blockhash);
+  const msg = vaultStepMessage(ids, {kind: 'withdraw', to: vault.ownerTokenAccount, amount: 7n, opens: true, creation: creationGuard(ids.wallet, 0n)}, vault.tag, v.blockhash);
   const facts = vaultStepOf(messageBytes(msg), msg, v.network, ids.wallet);
   const send = destination => node({getAccountInfo: ([at]) => at === ids.wallet
     ? {value: {lamports: 2_000_000, owner: vault.program, data: [base64(installedVault()), 'base64']}}
@@ -341,7 +351,7 @@ test('vault_return_opens_prefunded_owner_ata', async () => {
   const filled = {value: {lamports: 1, owner: SYSTEM, data: [base64(new Uint8Array(1)), 'base64']}};
   assert.match(await vaultStepRefusal(v.network, facts, installation, send(filled)), /another key controls it/);
   // A Return that does not open the account needs it open.
-  const plain = vaultStepMessage(ids, {kind: 'withdraw', to: vault.ownerTokenAccount, amount: 7n}, vault.tag, v.blockhash);
+  const plain = vaultStepMessage(ids, {kind: 'withdraw', to: vault.ownerTokenAccount, amount: 7n, creation: creationGuard(ids.wallet, 0n)}, vault.tag, v.blockhash);
   const plainFacts = vaultStepOf(messageBytes(plain), plain, v.network, ids.wallet);
   assert.ok(await vaultStepRefusal(v.network, plainFacts, installation, send(prefunded)));
 });
@@ -487,7 +497,8 @@ test('a wallet of the earlier program keeps its steps, and its close recovers no
     return vaultStepOf(bytes, readMessage(bytes), v.network, earlier.wallet);
   };
   const expected = {close: {kind: 'close', version: 4, creation: creationGuard(earlier.wallet)},
-    pause: {kind: 'pause', version: 2}, withdraw: {kind: 'withdraw', amount: 2_500_000n, to: v.recipient}};
+    pause: {kind: 'pause', version: 2, creation: creationGuard(earlier.wallet)},
+    withdraw: {kind: 'withdraw', amount: 2_500_000n, to: v.recipient, creation: creationGuard(earlier.wallet)}};
   for (const made of earlier.steps) {
     const facts = readEarlier(made.message);
     assert.ok(facts, made.action);

@@ -215,8 +215,12 @@ export type CustomStep =
   | {kind: 'create_wallet'; instance: string; agent: string; server: string; sourceHash: string; deposit: bigint; deployment: Deployment | null}
   /** Write the owner's values to the check state with one instruction, the creation's own write (`first`). */
   | {kind: 'write_values'; first: FirstWrite; funding: bigint; created: bigint; values: Uint8Array}
-  /** Stage a part of the values in the staging account. */
-  | {kind: 'stage_values'; funding: bigint; created: bigint; id: string; total: number; offset: number; part: Uint8Array}
+  /**
+   * Stage a part of the values in the staging account. The creation's first part, which locks the staging account's
+   * deposit, carries the assertion of the creation's own write (`first`): values written for this creation after it
+   * was prepared make it fail.
+   */
+  | {kind: 'stage_values'; first?: FirstWrite; funding: bigint; created: bigint; id: string; total: number; offset: number; part: Uint8Array}
   /** Commit the staged values of `id` to the check state, the creation's own write (`first`). */
   | {kind: 'commit_values'; first: FirstWrite; funding: bigint; created: bigint; id: string}
   /** Move the vault to `version` and write the values in the same transaction. */
@@ -280,8 +284,8 @@ function stepInstructions(ids: CustomIds, step: CustomStep): Instruction[] {
       return ixs;
     }
     case 'write_values': return [firstGuard(step.first), ...funded(checkState, step.funding, [write(step.created, {values: step.values})])];
-    case 'stage_values': return funded(staging, step.funding, [
-      check(concat([1], u64(step.created), hash32(step.id), u16(step.total), u16(step.offset), step.part), [r(ids.wallet), ws(ids.owner), w(staging), r(SYSTEM_PROGRAM)])]);
+    case 'stage_values': return [...(step.first ? [firstGuard(step.first)] : []), ...funded(staging, step.funding, [
+      check(concat([1], u64(step.created), hash32(step.id), u16(step.total), u16(step.offset), step.part), [r(ids.wallet), ws(ids.owner), w(staging), r(SYSTEM_PROGRAM)])])];
     case 'commit_values': return [firstGuard(step.first), ...funded(checkState, step.funding, [write(step.created, {commit: step.id})])];
     case 'update_params': {
       if (!Number.isInteger(step.version) || step.version < 0 || step.version > 0xffff_ffff) throw new Error('The version is out of range.');
@@ -362,9 +366,9 @@ function readStep(body: Instruction[], program: string): {step: CustomStep; chec
   }
   if (rest.length !== 1 || rest[0].program === program) return null;
   const [ix] = rest;
-  if (firstWrite === null && ix.data[0] === 1 && ix.data.length > 1 + STAGING_HEAD) {
+  if (ix.data[0] === 1 && ix.data.length > 1 + STAGING_HEAD) {
     const total = ix.data[41] | ix.data[42] << 8, offset = ix.data[43] | ix.data[44] << 8;
-    return {step: {kind: 'stage_values', funding, created: readU64(ix.data, 1), id: hex(ix.data.subarray(9, 41)), total, offset, part: ix.data.subarray(45)}, checkProgram: ix.program, mint: null};
+    return {step: {kind: 'stage_values', ...(firstWrite ? {first: firstWrite} : {}), funding, created: readU64(ix.data, 1), id: hex(ix.data.subarray(9, 41)), total, offset, part: ix.data.subarray(45)}, checkProgram: ix.program, mint: null};
   }
   const named = writeOf(ix);
   if (!named || firstWrite === null) return null;
@@ -642,7 +646,9 @@ export function customStepHolds(facts: CustomStepFacts, action: string, installa
         && typeof expected.sourceHash === 'string' && expected.sourceHash === step.sourceHash && statedUnits(expected.amount) === step.deposit;
     case 'write_values': return action === 'create_wallet' && !!stored && writes({values: step.values}, stored);
     case 'commit_values': return action === 'create_wallet' && !!stored && writes({commit: step.id}, stored);
-    case 'stage_values': return (action === 'create_wallet' || action === 'stage_params') && part(step);
+    // The creation's first part carries the assertion of its own write, and no other part does.
+    case 'stage_values': return (action === 'create_wallet' ? (step.first !== undefined) === (step.offset === 0)
+      : action === 'stage_params' && step.first === undefined) && part(step);
     case 'update_params':
       return action === 'update_params' && step.agent === installation.agent && step.server === installation.server
         && typeof expected.sourceHash === 'string' && expected.sourceHash === step.sourceHash && !!stored && writes(step.write, stored);
@@ -735,13 +741,15 @@ export async function customStepRefusal(network: string, facts: CustomStepFacts,
     if ((step.kind === 'update_params' || action !== 'create_wallet') && !written) return 'The creation of this wallet is not complete: it has no values to update yet.';
     // The creation's own write is bound to the check state as the network holds it now, which has no values of this
     // creation: its assertion holds now, and values written for this creation before the step runs make it fail.
-    if (step.kind === 'write_values' || step.kind === 'commit_values') {
+    // The creation's first staged part is bound alike: it locks the staging account's deposit.
+    const first = step.kind === 'write_values' || step.kind === 'commit_values' || step.kind === 'stage_values' ? step.first : undefined;
+    if (first) {
       if (action !== 'create_wallet') return 'The values of a wallet change only by an update.';
       const at = checkStateOf(facts.wallet, facts.checkProgram);
       const held = !!values && values.owner === facts.checkProgram;
-      const holds = 'notOwned' in step.first ? !held
+      const holds = 'notOwned' in first ? !held
         : held && values.data.length >= 41 && readU64(values.data, 33) !== step.created
-          && dataGuardHolds({account: at, start: 33, length: 8, digest: step.first.slot}, at, 33, values.data.subarray(33, 41));
+          && dataGuardHolds({account: at, start: 33, length: 8, digest: first.slot}, at, 33, values.data.subarray(33, 41));
       if (!holds) return 'This write was prepared for another state of the check state of the wallet than the network holds now.';
     }
     if (written) {

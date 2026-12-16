@@ -135,10 +135,14 @@ export type VaultStep =
    * Move `amount` from the owner's token account into the vault if the vault exists and its settings match.
    */
   | {kind: 'fund'; amount: bigint; guards: DataGuard[]}
-  | {kind: 'pause'; version: number}
+  /** Pause at `version`. A data assertion binds the creation slot first: a vault created again at the address is not paused. */
+  | {kind: 'pause'; version: number; creation: DataGuard}
   | {kind: 'resume'; version: number; guards: DataGuard[]}
-  /** Move `amount` from the vault to the token account `to`, which the vault requires the owner to own. */
-  | {kind: 'withdraw'; amount: bigint; to: string; opens?: boolean; all?: true}
+  /**
+   * Move `amount` from the vault to the token account `to`, which the vault requires the owner to own. A data
+   * assertion binds the creation slot first: nothing moves out of a vault that was created again at the address.
+   */
+  | {kind: 'withdraw'; amount: bigint; to: string; opens?: boolean; all?: true; creation: DataGuard}
   /**
    * Open the owner's token account when it is not open, move the balance there and close the vault. A wallet of a
    * program with vault operations first moves every share of each vault of `closeRecovers` to the owner's share
@@ -284,9 +288,16 @@ export function readDataGuard(ix: Instruction): DataGuard {
   return guard;
 }
 
+/** Whether `ix` is a data assertion of the form that `dataGuardInstruction` makes. */
+const isDataGuard = (ix: Instruction | undefined): boolean => !!ix && ix.program === LIGHTHOUSE_PROGRAM && ix.accounts.length === 1
+  && equal(ix.data.subarray(0, 3), Uint8Array.from(DATA_GUARD));
+
 export function dataGuardHolds(guard: DataGuard, account: string, start: number, bytes: Uint8Array): boolean {
   return guard.account === account && guard.start === start && guard.length === bytes.length && guard.digest === hex(keccak_256(bytes));
 }
+
+/** Whether `guard` is the assertion of the creation slot of the vault of `ids`: its eight bytes at 168. */
+const bindsCreation = (ids: VaultIds, guard: DataGuard): boolean => guard.account === ids.wallet && guard.start === 168 && guard.length === 8;
 
 /** The instructions of `step` on the vault of `ids`, as the crate's `Vault` and its runtime make them. */
 function stepInstructions(ids: VaultIds, step: VaultStep): Instruction[] {
@@ -303,7 +314,9 @@ function stepInstructions(ids: VaultIds, step: VaultStep): Instruction[] {
     }
     case 'fund': return [vault(concat([4], u64(0n)), ownerTransfer(ownerTokenAccount)),
       ...step.guards.map(dataGuardInstruction), depositInstruction(ids, step.amount)];
-    case 'pause': return [vault(concat([2, 1], version(step.version)), [w(ids.wallet), rs(ids.owner)])];
+    case 'pause':
+      if (!bindsCreation(ids, step.creation)) throw new Error('A pause must bind the wallet creation slot.');
+      return [dataGuardInstruction(step.creation), vault(concat([2, 1], version(step.version)), [w(ids.wallet), rs(ids.owner)])];
     case 'resume': return [...step.guards.map(dataGuardInstruction), vault(concat([2, 0], version(step.version)), [w(ids.wallet), rs(ids.owner)])];
     case 'withdraw':
       if (step.amount <= 0n) throw new Error('A withdrawal moves a positive amount.');
@@ -311,7 +324,8 @@ function stepInstructions(ids: VaultIds, step: VaultStep): Instruction[] {
       key(step.to);
       if (step.all && step.to !== ownerTokenAccount) throw new Error("The full balance returns to the owner's associated token account.");
       if (step.opens && step.to !== ownerTokenAccount) throw new Error("The return opens only the owner's associated token account.");
-      return [...(step.opens ? [openOwnerTokenAccount(ids.owner, ids.mint)] : []),
+      if (!bindsCreation(ids, step.creation)) throw new Error('A withdrawal must bind the wallet creation slot.');
+      return [dataGuardInstruction(step.creation), ...(step.opens ? [openOwnerTokenAccount(ids.owner, ids.mint)] : []),
         ...(step.all ? [tokenBalanceGuard(tokenAccount, step.amount)] : []),
         vault(concat([4], u64(step.amount)), ownerTransfer(step.to))];
     case 'close': {
@@ -398,13 +412,20 @@ function readStep(body: Instruction[], program: string): {step: VaultStep; mint:
     && first.data[0] === 4 && first.data.subarray(1).every(byte => byte === 0) && first.accounts.length === 6 && isDeposit(deposit)) {
     return {step: {kind: 'fund', amount: amountOf(deposit), guards: body.slice(1, -1).map(readDataGuard)}, mint: deposit.accounts[1].address};
   }
-  const opens = first.program === ASSOCIATED_TOKEN_PROGRAM;
-  const all = isTokenBalanceGuard(body[opens ? 1 : 0]);
-  const recover = body[(opens ? 1 : 0) + (all ? 1 : 0)];
-  if (recover === body.at(-1) && recover?.program === program
+  // A pause or a withdrawal: the assertion of the creation first. A withdrawal then opens the owner's token
+  // account or not, asserts the whole balance or not, and recovers.
+  const guarded = isDataGuard(first);
+  if (guarded && body.length === 2 && second.program === program && second.data.length === 6 && second.data[0] === 2 && second.data[1] === 1) {
+    const version = new DataView(second.data.buffer, second.data.byteOffset, second.data.byteLength).getUint32(2, true);
+    return {step: {kind: 'pause', version, creation: readDataGuard(first)}, mint: null};
+  }
+  const opens = body[1]?.program === ASSOCIATED_TOKEN_PROGRAM;
+  const all = isTokenBalanceGuard(body[opens ? 2 : 1]);
+  const recover = body[1 + (opens ? 1 : 0) + (all ? 1 : 0)];
+  if (guarded && recover === body.at(-1) && recover?.program === program
     && recover.data[0] === 4 && recover.data.length === 9 && recover.accounts.length === 6) {
     return {step: {kind: 'withdraw', amount: amountOf(recover), to: recover.accounts[4].address,
-      ...(opens ? {opens: true} : {}), ...(all ? {all: true} : {})}, mint: recover.accounts[2].address};
+      ...(opens ? {opens: true} : {}), ...(all ? {all: true} : {}), creation: readDataGuard(first)}, mint: recover.accounts[2].address};
   }
   const last = body.at(-1)!;
   if ((body.length === 3 || body.length === 4) && last.program === program && last.data.length === 6
@@ -457,11 +478,6 @@ function readStep(body: Instruction[], program: string): {step: VaultStep; mint:
       if (!walletKind || !policyFits(walletKind, policy) || first.accounts.length !== 7 || (body.length === 2 && !isDeposit(second))) return null;
       read = {step: {kind: 'create_wallet', walletKind, instance, agent, server, policy, deposit: body.length === 2 ? amountOf(second) : 0n},
         mint: first.accounts[2].address};
-      break;
-    }
-    case 2: {
-      if (reader.byte() !== 1) return null;
-      read = {step: {kind: 'pause', version: u32At()}, mint: null};
       break;
     }
     default: return null;
@@ -638,8 +654,10 @@ export async function vaultStepRefusal(network: string, facts: VaultStepFacts, i
         : 'The withdrawal goes to a token account that is not yours, or not of this token: the wallet refuses it.';
     }
   }
-  if (step.kind === 'update_params' && (state.data.length < 176 || !dataGuardHolds(step.creation, facts.wallet, 168, state.data.subarray(168, 176)))) {
-    return 'This update was prepared for another creation of the wallet.';
+  if ((step.kind === 'update_params' || step.kind === 'pause' || step.kind === 'withdraw')
+    && (state.data.length < 176 || !dataGuardHolds(step.creation, facts.wallet, 168, state.data.subarray(168, 176)))) {
+    const named = step.kind === 'update_params' ? 'update' : step.kind === 'pause' ? 'pause' : 'withdrawal';
+    return `This ${named} was prepared for another creation of the wallet.`;
   }
   if (step.kind === 'close') {
     if (state.data.length < 176 || !dataGuardHolds(step.creation, facts.wallet, 168, state.data.subarray(168, 176))) {

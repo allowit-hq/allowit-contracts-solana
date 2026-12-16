@@ -111,21 +111,28 @@ export type VaultStep =
     kind: 'fund';
     amount: bigint;
     guards: DataGuard[];
-} | {
+}
+/** Pause at `version`. A data assertion binds the creation slot first: a vault created again at the address is not paused. */
+ | {
     kind: 'pause';
     version: number;
+    creation: DataGuard;
 } | {
     kind: 'resume';
     version: number;
     guards: DataGuard[];
 }
-/** Move `amount` from the vault to the token account `to`, which the vault requires the owner to own. */
+/**
+ * Move `amount` from the vault to the token account `to`, which the vault requires the owner to own. A data
+ * assertion binds the creation slot first: nothing moves out of a vault that was created again at the address.
+ */
  | {
     kind: 'withdraw';
     amount: bigint;
     to: string;
     opens?: boolean;
     all?: true;
+    creation: DataGuard;
 }
 /**
  * Open the owner's token account when it is not open, move the balance there and close the vault. A wallet of a

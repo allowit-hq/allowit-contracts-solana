@@ -1150,12 +1150,16 @@ test('every step of a Custom wallet is signed through the element, only for the 
   const part = (offset, end, funding = offset === 0 ? 3_000_000n : 0n) =>
     ({kind: 'stage_values', funding, created: 7n, id, total: stored.length, offset, part: stored.subarray(offset, end)});
   const created = {...deployed(), ...vaultAt()};
-  await signs(part(0, half), 'create_wallet', created);
+  // The creation's first part asserts that the check program holds no check state: it locks the staging deposit.
+  const firstPart = (funding) => ({...part(0, half, funding), first: {notOwned: true}});
+  await signs(firstPart(), 'create_wallet', created);
+  await invalid(part(0, half), 'create_wallet');
+  await refused(firstPart(), 'create_wallet', {...created, ...valuesWritten()}, /has its values already/);
   await signs(part(half, stored.length), 'create_wallet', {...created, ...staged(half)});
   await refused(part(half, stored.length), 'create_wallet', created, /not the ones that this step goes on with/);
   await refused(part(half, stored.length), 'create_wallet', {...created, ...staged(half - 1)}, /not the ones that this step goes on with/);
   await refused(part(half, stored.length), 'create_wallet', {...created, ...staged(half, 'cd'.repeat(32))}, /not the ones that this step goes on with/);
-  await refused(part(0, half, BigInt(RENT + 1)), 'create_wallet', created, /deposit lacks/);
+  await refused(firstPart(BigInt(RENT + 1)), 'create_wallet', created, /deposit lacks/);
   const commit = {kind: 'commit_values', first: {notOwned: true}, funding: 1_000_000n, created: 7n, id};
   await signs(commit, 'create_wallet', {...created, ...staged(stored.length)});
   await refused(commit, 'create_wallet', {...created, ...staged(half)}, /not the ones that this step goes on with/);

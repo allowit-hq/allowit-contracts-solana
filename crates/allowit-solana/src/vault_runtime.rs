@@ -1193,7 +1193,16 @@ impl Runtime {
                     }));
                 }
                 if paused {
-                    return Ok(("pause", vec![vault.set_pause(true, next)], None));
+                    // Bound to the creation that was read: a vault that was created again at
+                    // the address, even at the same version, is not paused by this step.
+                    return Ok((
+                        "pause",
+                        vec![
+                            vault.creation_guard(held.state.created_slot),
+                            vault.set_pause(true, next),
+                        ],
+                        None,
+                    ));
                 }
                 self.require_installed_custom_values(config, held.state.created_slot)?;
                 let values = (config.kind() == WalletKind::Custom)
@@ -1232,7 +1241,9 @@ impl Runtime {
                         "The full balance must return to the owner's associated token account",
                     ));
                 }
-                let mut ixs = Vec::new();
+                // Bound to the creation that was read: nothing moves out of a vault that was
+                // created again at the address with the same version and balance.
+                let mut ixs = vec![vault.creation_guard(held.state.created_slot)];
                 if to == owner_ata {
                     ixs.push(vault.open_owner_token_account());
                 }
@@ -1415,8 +1426,22 @@ impl Runtime {
                 })
                 .map_or(0, |(_, _, _, part)| part.len());
             if written < values.len() {
-                let end = values.len().min(written + vault::STAGED_PART);
+                // The creation's first part, which locks the staging account's deposit, is
+                // bound as the creation's own write is: to a check state that holds no values
+                // of this creation. Values installed after this read make it fail, so no
+                // deposit is locked for a staging that no commit can take. The assertion takes
+                // room in the transaction, so this part is shorter.
+                let guarded = first && written == 0;
+                let room = if guarded {
+                    vault::FIRST_STAGED_PART
+                } else {
+                    vault::STAGED_PART
+                };
+                let end = values.len().min(written + room);
                 let mut ixs = Vec::new();
+                if guarded {
+                    ixs.push(self.first_values_guard(vault, created)?);
+                }
                 if written == 0 {
                     let deposit = self
                         .chain

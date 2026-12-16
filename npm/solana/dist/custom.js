@@ -262,9 +262,9 @@ function stepInstructions(ids, step) {
             return ixs;
         }
         case 'write_values': return [firstGuard(step.first), ...funded(checkState, step.funding, [write(step.created, { values: step.values })])];
-        case 'stage_values': return funded(staging, step.funding, [
-            check(concat([1], u64(step.created), hash32(step.id), u16(step.total), u16(step.offset), step.part), [r(ids.wallet), ws(ids.owner), w(staging), r(SYSTEM_PROGRAM)])
-        ]);
+        case 'stage_values': return [...(step.first ? [firstGuard(step.first)] : []), ...funded(staging, step.funding, [
+                check(concat([1], u64(step.created), hash32(step.id), u16(step.total), u16(step.offset), step.part), [r(ids.wallet), ws(ids.owner), w(staging), r(SYSTEM_PROGRAM)])
+            ])];
         case 'commit_values': return [firstGuard(step.first), ...funded(checkState, step.funding, [write(step.created, { commit: step.id })])];
         case 'update_params': {
             if (!Number.isInteger(step.version) || step.version < 0 || step.version > 0xffff_ffff)
@@ -355,9 +355,9 @@ function readStep(body, program) {
     if (rest.length !== 1 || rest[0].program === program)
         return null;
     const [ix] = rest;
-    if (firstWrite === null && ix.data[0] === 1 && ix.data.length > 1 + STAGING_HEAD) {
+    if (ix.data[0] === 1 && ix.data.length > 1 + STAGING_HEAD) {
         const total = ix.data[41] | ix.data[42] << 8, offset = ix.data[43] | ix.data[44] << 8;
-        return { step: { kind: 'stage_values', funding, created: readU64(ix.data, 1), id: hex(ix.data.subarray(9, 41)), total, offset, part: ix.data.subarray(45) }, checkProgram: ix.program, mint: null };
+        return { step: { kind: 'stage_values', ...(firstWrite ? { first: firstWrite } : {}), funding, created: readU64(ix.data, 1), id: hex(ix.data.subarray(9, 41)), total, offset, part: ix.data.subarray(45) }, checkProgram: ix.program, mint: null };
     }
     const named = writeOf(ix);
     if (!named || firstWrite === null)
@@ -656,7 +656,9 @@ export function customStepHolds(facts, action, installation, expected) {
                 && typeof expected.sourceHash === 'string' && expected.sourceHash === step.sourceHash && statedUnits(expected.amount) === step.deposit;
         case 'write_values': return action === 'create_wallet' && !!stored && writes({ values: step.values }, stored);
         case 'commit_values': return action === 'create_wallet' && !!stored && writes({ commit: step.id }, stored);
-        case 'stage_values': return (action === 'create_wallet' || action === 'stage_params') && part(step);
+        // The creation's first part carries the assertion of its own write, and no other part does.
+        case 'stage_values': return (action === 'create_wallet' ? (step.first !== undefined) === (step.offset === 0)
+            : action === 'stage_params' && step.first === undefined) && part(step);
         case 'update_params':
             return action === 'update_params' && step.agent === installation.agent && step.server === installation.server
                 && typeof expected.sourceHash === 'string' && expected.sourceHash === step.sourceHash && !!stored && writes(step.write, stored);
@@ -768,14 +770,16 @@ export async function customStepRefusal(network, facts, installation, expected, 
             return 'The creation of this wallet is not complete: it has no values to update yet.';
         // The creation's own write is bound to the check state as the network holds it now, which has no values of this
         // creation: its assertion holds now, and values written for this creation before the step runs make it fail.
-        if (step.kind === 'write_values' || step.kind === 'commit_values') {
+        // The creation's first staged part is bound alike: it locks the staging account's deposit.
+        const first = step.kind === 'write_values' || step.kind === 'commit_values' || step.kind === 'stage_values' ? step.first : undefined;
+        if (first) {
             if (action !== 'create_wallet')
                 return 'The values of a wallet change only by an update.';
             const at = checkStateOf(facts.wallet, facts.checkProgram);
             const held = !!values && values.owner === facts.checkProgram;
-            const holds = 'notOwned' in step.first ? !held
+            const holds = 'notOwned' in first ? !held
                 : held && values.data.length >= 41 && readU64(values.data, 33) !== step.created
-                    && dataGuardHolds({ account: at, start: 33, length: 8, digest: step.first.slot }, at, 33, values.data.subarray(33, 41));
+                    && dataGuardHolds({ account: at, start: 33, length: 8, digest: first.slot }, at, 33, values.data.subarray(33, 41));
             if (!holds)
                 return 'This write was prepared for another state of the check state of the wallet than the network holds now.';
         }

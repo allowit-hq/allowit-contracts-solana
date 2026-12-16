@@ -886,6 +886,52 @@ fn vault_close_refuses_recreated_vault() {
     assert_eq!(f.balance(&f.vault.token_account()), 5 * TOKEN);
 }
 
+/// Pause, a withdrawal and a full Return are bound to the creation that was read: prepared for
+/// the vault created in the slot 500, none of them runs on a vault that was created again at the
+/// address in the slot 600, at the same version and with the same balance.
+#[test]
+fn vault_pause_and_recovery_refuse_recreated_vault() {
+    let f = vault_fixture(5 * TOKEN);
+    let reviewed = f.state();
+    assert_eq!(reviewed.created_slot, 500);
+    assert!(!reviewed.paused);
+    let i = f.installed();
+    let prepare = |action| f.runtime.prepare_owner(&i, action, 10_000, NOW).unwrap();
+    let pause = prepare(OwnerAction::SetPause { paused: true });
+    let withdraw = prepare(OwnerAction::Recover {
+        units: Some(i128::from(TOKEN)),
+        recipient: None,
+    });
+    let all = prepare(OwnerAction::Recover {
+        units: None,
+        recipient: None,
+    });
+    {
+        let mut bank = f.chain.0.lock().unwrap();
+        bank.svm.warp_to_slot(601);
+        let mut account = bank.svm.get_account(&f.vault.state()).unwrap();
+        account.data = borsh::to_vec(&VaultState {
+            created_slot: 600,
+            ..reviewed.clone()
+        })
+        .unwrap();
+        bank.svm.set_account(f.vault.state(), account).unwrap();
+    }
+    for packet in [&pause, &withdraw, &all] {
+        assert_eq!(owner_step(&f, packet), Status::Failed);
+    }
+    assert!(!f.state().paused);
+    assert_eq!(f.state().created_slot, 600);
+    assert_eq!(f.balance(&f.vault.token_account()), 5 * TOKEN);
+    // Prepared for the vault that the ledger holds, the withdrawal runs.
+    let again = prepare(OwnerAction::Recover {
+        units: Some(i128::from(TOKEN)),
+        recipient: None,
+    });
+    assert_eq!(owner_step(&f, &again), Status::Confirmed);
+    assert_eq!(f.balance(&f.vault.token_account()), 4 * TOKEN);
+}
+
 /// A Standard source of two canonical rules: a payment limit and a day's spending limit.
 const DAILY_SOURCE: &str = "use allowit::prelude::*;
 pub fn execute(ctx: &AllowitContext) -> allowit::Result {
@@ -3291,7 +3337,10 @@ fn the_owners_client_stages_values_that_do_not_fit_one_transaction() {
     let d = custom_deployment_with(8);
     let f = &d.f;
     let stored = vault::check_values(&f.config.params).unwrap();
-    assert!(stored.len() > vault::STAGED_PART && stored.len() <= 2 * vault::STAGED_PART);
+    assert!(
+        stored.len() > vault::STAGED_PART
+            && stored.len() <= vault::FIRST_STAGED_PART + vault::STAGED_PART
+    );
     d.hand_over_the_buffer();
     let server = d.server();
     let key = OwnerKey(&f.owner, Default::default());
@@ -3365,7 +3414,7 @@ fn a_stopped_staging_goes_on_and_other_values_start_it_again() {
                 d.f.state().created_slot,
                 vault::staging_id(&stored),
                 stored.len(),
-                &stored[..vault::STAGED_PART]
+                &stored[..vault::FIRST_STAGED_PART]
             ))
         );
         assert_eq!(values_on_the_ledger(&d.f), None);
@@ -5662,6 +5711,72 @@ fn custom_first_write_refuses_values_installed_after_preparation() {
     assert_eq!(values_on_the_ledger(&f), Some(one));
     // The rail prepares no other write of the creation's values: the wallet has them.
     assert!(create(&f, NOW + 1).is_err());
+}
+
+/// The first staged part of a Custom creation locks the staging account's deposit. It is bound
+/// to the check state as it was read, as the creation's own write is: values that were installed
+/// for the same creation after the step was prepared make it fail, and no staging deposit is
+/// locked. The part, its deposit, the assertion and the owner's tag fit one packet.
+#[test]
+fn custom_first_stage_refuses_values_installed_after_preparation() {
+    CHECK.set("authored_policy.so");
+    VALUES.set(false);
+    SOURCE.set(include_str!("../../../programs/check/policy/policy.rs"));
+    let int = |units: u64| allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(units)));
+    let mut f = custom_fixture(10 * TOKEN);
+    f.config.params = BTreeMap::from([
+        ("daily_spending_limit".to_string(), int(5 * TOKEN)),
+        ("daily_volume_limit".to_string(), int(6 * TOKEN)),
+        ("payment_cap".to_string(), int(3 * TOKEN)),
+        ("day_payments".to_string(), int(3)),
+    ]);
+    for at in 0..3 {
+        f.config.params.insert(
+            format!("note_{at}"),
+            allowit_core::policy::PolicyValue(AllowitValue::Str(allowit_core::String::from(
+                format!("{at}").repeat(240).as_str(),
+            ))),
+        );
+    }
+    f.config.validate().unwrap();
+    let stored = f.config.check_values().unwrap();
+    assert!(stored.len() > vault::DIRECT_VALUES);
+    let created = f.state().created_slot;
+    f.chain.0.lock().unwrap().svm.warp_to_slot(created + 1);
+    let first = f
+        .runtime
+        .prepare_owner(
+            &f.installed(),
+            OwnerAction::Create {
+                wasm: Vec::new(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            5_000,
+            NOW,
+        )
+        .unwrap();
+    let bytes = STANDARD
+        .decode(first.info().unwrap().signing_payload)
+        .unwrap();
+    assert!(1 + 64 + bytes.len() <= 1_232, "{} bytes", bytes.len());
+    let message: Message = wincode::deserialize(&bytes).unwrap();
+    // The step stages the first part, after the assertion of the check state.
+    let stage = &message.instructions[message.instructions.len() - 2];
+    assert_eq!(
+        message.account_keys[usize::from(stage.program_id_index)],
+        f.vault.check_program()
+    );
+    assert_eq!(stage.data[0], vault::STAGE_CHECK_VALUES);
+    assert_eq!(
+        message.account_keys[usize::from(message.instructions[0].program_id_index)],
+        allowit_solana::native::LIGHTHOUSE_PROGRAM
+    );
+    // The same values are installed for this creation before the step runs.
+    hold_values(&f.chain, &f.vault, &f.config);
+    assert_eq!(owner_step(&f, &first), Status::Failed);
+    assert!(account_on_the_ledger(&f, &f.vault.check_staging()).is_none());
+    assert_eq!(values_on_the_ledger(&f), Some(stored));
 }
 
 /// The creation's own write of a Custom wallet's values takes the place of the check state of
