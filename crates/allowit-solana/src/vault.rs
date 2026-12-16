@@ -108,24 +108,21 @@ pub fn program_digest(network: &str) -> Result<[u8; 32]> {
 /// with the feature `rules`, `scripts/build-sbf.sh`): one immutable program for every
 /// custom-policy wallet whose policy has a rules plan.
 ///
-/// PLACEHOLDER UNTIL THE DEPLOYMENT OF THIS REVISION. The address is the one of the build of an
-/// earlier revision of `programs/check`, which takes a vault state of the earlier vault program
-/// only and holds no write to this revision's bounds. This revision's code is not deployed
-/// yet. The deployment puts it at an address of its own: that address replaces this one, here
-/// and in `RULES_PROGRAMS` of the browser package (`npm/solana/src/vault.ts`), and the test
-/// vectors are written again (`ALLOWIT_WRITE_VECTORS=1`, `tests/npm_vectors.rs`). Until then the
-/// rail prepares no creation, no write of the values and no payment of a rules wallet on
-/// Devnet: the code at this address is not the code of [`RULES_DEVNET_SHA256`], which an
-/// installation names, and the rail compares the two before each of them.
-pub const RULES_DEVNET: Address = address!("35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx");
+/// Deployed on Devnet at this address, immutable (no upgrade authority), with the code of
+/// [`RULES_DEVNET_SHA256`] (136,600 bytes), in the transaction
+/// `3ohp4gX6F1qBiHmMPGHcihqRNX3qPpgTsVki2VTX9Vg81GHjBDHnS64WsngURqz13XbSBK975iB6bTFqKNAoAbEb`
+/// (slot 533,693,697). The rail still compares the code on the ledger with the installation's
+/// module digest before it prepares a creation, a write of the values or a payment.
+pub const RULES_DEVNET: Address = address!("D13ekNBrmZGGUg6aSccmEamdfxCHbpL2wVXkshumSLZ6");
 
 /// The SHA-256 of the shared rules program's code on Solana Devnet: an installation that names
 /// it as its module digest is a wallet of the shared rules program ([`Vault::rules`]).
 ///
 /// It is the hash of `target/deploy/allowit_rules.so` as `scripts/build-sbf.sh` builds this
-/// revision (`610db86c…1ae6`, 136,600 bytes), the code that the deployment puts on the ledger
-/// (`.github/workflows/vault.yml` keeps the build equal to it). A change to `programs/check` or
-/// `crates/policy` before the deployment is another code: this hash changes with it.
+/// revision (`610db86c…1ae6`, 136,600 bytes), the code that the deployment at [`RULES_DEVNET`]
+/// holds (`.github/workflows/vault.yml` keeps the build equal to it). A change to
+/// `programs/check` or `crates/policy` is another code and a new deployment: this hash and
+/// [`RULES_DEVNET`] change with it.
 pub const RULES_DEVNET_SHA256: [u8; 32] = [
     0x61, 0x0d, 0xb8, 0x6c, 0x01, 0xbd, 0xbd, 0xb9, 0x9c, 0xf2, 0xa1, 0xfa, 0x85, 0xf7, 0xf0, 0x39,
     0x6b, 0xb7, 0x34, 0xfe, 0x82, 0x8d, 0xd3, 0xc1, 0x8a, 0xd8, 0x44, 0xdb, 0x93, 0x17, 0x1a, 0xe6,
@@ -1967,6 +1964,63 @@ mod tests {
         for program in [DEVNET_PROGRAM, DEVNET_EARLIER_PROGRAM, RULES_DEVNET] {
             assert!(document.contains(&program.to_string()), "{program}");
         }
+    }
+
+    /// The program of new rules wallets on Devnet is the deployment of the code that the rail
+    /// names: its address is none of the earlier deployments', whose code is another, and the
+    /// ABI document's deployment state names the address with that code.
+    #[test]
+    fn current_devnet_rules_pin_matches_deployed_code() {
+        let hex: String = RULES_DEVNET_SHA256
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "610db86c01bdbdb99cf2a1fa85f7f0396bb734fe828dd3c18ad844db93171ae6"
+        );
+        assert_eq!(
+            RULES_DEVNET.to_string(),
+            "D13ekNBrmZGGUg6aSccmEamdfxCHbpL2wVXkshumSLZ6"
+        );
+        for earlier in [RULES_DEVNET_EARLIER, RULES_DEVNET_INTERIM] {
+            assert_ne!(earlier, RULES_DEVNET);
+        }
+        let devnet = crate::networks::DEVNET;
+        assert_eq!(rules_program(devnet).unwrap(), RULES_DEVNET);
+        assert_eq!(rules_program_sha256(devnet).unwrap(), RULES_DEVNET_SHA256);
+        // Each address of the table is one code.
+        let table = rules_programs(devnet).unwrap();
+        for rules in table {
+            let mut same = table.iter().filter(|other| other.program == rules.program);
+            assert!(same.all(|other| other.sha256 == rules.sha256));
+        }
+        let document = include_str!("../../../docs/vault-abi3.md");
+        let state = document
+            .split("Deployment state:")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n").next())
+            .unwrap();
+        assert!(state.contains(&format!("`{RULES_DEVNET}`")), "{state}");
+        assert!(state.contains(&hex), "{state}");
+        assert!(state.contains("136,600"), "{state}");
+        let workflow = include_str!("../../../.github/workflows/vault.yml");
+        assert!(workflow.contains(&RULES_DEVNET.to_string()));
+    }
+
+    /// The saved dump of the program at [`RULES_DEVNET`] is the code that the rail names. The
+    /// dump is not kept in the repository: `ALLOWIT_RULES_DEVNET_DUMP` names the file
+    /// (`solana program dump D13ekNBrmZGGUg6aSccmEamdfxCHbpL2wVXkshumSLZ6 <file>`).
+    #[test]
+    #[ignore = "reads a dump of the Devnet program named by ALLOWIT_RULES_DEVNET_DUMP"]
+    fn current_devnet_rules_dump_is_the_pinned_code() {
+        use sha2::{Digest as _, Sha256};
+        let path = std::env::var("ALLOWIT_RULES_DEVNET_DUMP")
+            .expect("ALLOWIT_RULES_DEVNET_DUMP names the dump of the Devnet rules program");
+        let dump = std::fs::read(&path).unwrap();
+        assert_eq!(dump.len(), 136_600);
+        let digest: [u8; 32] = Sha256::digest(&dump).into();
+        assert_eq!(digest, RULES_DEVNET_SHA256);
     }
 
     #[test]

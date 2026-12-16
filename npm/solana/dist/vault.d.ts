@@ -36,9 +36,8 @@ export declare function shareMint(state: string): string;
  * `rules`, `vault::RULES_DEVNET` of the crate): one immutable program for every wallet whose policy has a rules plan.
  * The owner writes the plan before the values; the program runs it on every payment (`custom.ts`).
  *
- * PLACEHOLDER UNTIL THE DEPLOYMENT OF THIS REVISION, as `vault::RULES_DEVNET` of the crate says: the address is the
- * one of an earlier build. The deployment's address replaces it here and there; `tests/vectors.json` is written from
- * the crate's, and a test holds this one to it.
+ * Deployed on Devnet, immutable, with the code `610db86c…1ae6` of `RULES_CODES`. `tests/vectors.json` is written from
+ * the crate's address, and a test holds this one to it.
  */
 export declare const RULES_PROGRAMS: Readonly<Record<string, string>>;
 /**
@@ -54,8 +53,8 @@ export interface RulesCode {
 /**
  * The shared rules programs of each network that this package knows by their code: the program of new wallets, whose
  * code is this revision's, an earlier build and the interim deployment of an earlier commit, whose wallets keep working
- * and take no write of the values that this package makes. The address does not tell them apart: while the program of new wallets is not deployed, its address
- * is the earlier build's (the placeholder of `RULES_PROGRAMS`). `tests/vectors.json` holds the crate's table.
+ * and take no write of the values that this package makes. Each has an address of its own; the code, not the address,
+ * decides what a review authorizes. `tests/vectors.json` holds the crate's table.
  */
 export declare const RULES_CODES: Readonly<Record<string, readonly RulesCode[]>>;
 /** Whether `program` is a known shared rules program, including a deployment for existing wallets. */

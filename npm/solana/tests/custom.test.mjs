@@ -39,6 +39,8 @@ test('refuses_short_nonfinal_staging_part', () => {
 });
 
 const earlierRulesFile = process.env.EARLIER_RULES_SO;
+// The earlier build of the shared rules program, which has an address of its own: a node serves its code there only.
+const earlierRules = v.rules.codes.find(code => !code.writes && !code.vaults.includes(vault.program));
 
 test('refuses_creation_with_unsignable_agent', () => {
   const create = read(v.rules.steps[0].message);
@@ -92,8 +94,7 @@ test('refuses_unchanged_custom_params_update', () => {
   assert.equal(customStepHolds(update, 'update_params', installation, expected), false);
 });
 
-function rulesCloseNode(wallet, owner, state, file) {
-  const rules = v.rules.program;
+function rulesCloseNode(wallet, owner, state, file, rules = v.rules.program) {
   const dataAt = programAddress([address(rules)], UPGRADEABLE_LOADER).address;
   const held = (owner, data) => ({value: {owner, data: [base64(data), 'base64'], lamports: 2_000_000}});
   const answers = {
@@ -119,17 +120,22 @@ test('refuses_reinitializing_finalized_vault', {skip: !existsSync(rulesFile)}, a
 });
 
 test('refuses_rules_close_for_unsupported_vault_program', {skip: !earlierRulesFile || !existsSync(earlierRulesFile)}, async () => {
-  const {vaultStepOf, vaultStepRefusal} = await import('../dist/vault.js');
+  const {vaultStepOf, vaultStepMessage, vaultStepRefusal} = await import('../dist/vault.js');
   const rules = v.rules;
   const bytes = unbase64(rules.steps[2].message);
-  const closing = vaultStepOf(bytes, readMessage(bytes), v.network, vault.wallet);
+  const read = vaultStepOf(bytes, readMessage(bytes), v.network, vault.wallet);
+  // The wallet of the vault program of new wallets pins the earlier build, at its own address.
+  // The package makes no such close, and refuses one made elsewhere against what the network holds.
+  const step = {...read.step, check: {...read.step.check, program: earlierRules.program}};
+  assert.throws(() => vaultStepMessage(read, step, vault.tag, v.blockhash), /takes no wallet of this vault program/);
+  const closing = {...read, step};
   const data = new Uint8Array(240);
   data.set([3, vault.bump, 3, 1, 3, 0, 0, 0]);
   [v.owner, v.agent, v.server, v.mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
   new DataView(data.buffer).setBigUint64(168, BigInt(rules.created), true);
-  data.set(address(rules.program), 208);
-  assert.equal(hex(sha256(readFileSync(earlierRulesFile))), rules.codes.find(code => !code.writes).codeHash);
-  const send = rulesCloseNode(vault.wallet, vault.program, data, earlierRulesFile);
+  data.set(address(earlierRules.program), 208);
+  assert.equal(hex(sha256(readFileSync(earlierRulesFile))), earlierRules.codeHash);
+  const send = rulesCloseNode(vault.wallet, vault.program, data, earlierRulesFile, earlierRules.program);
   assert.match(await vaultStepRefusal(v.network, closing, installation, send), /does not support this vault program/);
 });
 
@@ -142,8 +148,12 @@ test('refuses_funding_rules_wallet_under_incompatible_vault_program', {skip: !ea
   const data = new Uint8Array(240);
   data.set([3, vault.bump, 3]);
   [v.owner, v.agent, v.server, v.mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
-  data.set(address(v.rules.program), 208);
-  const refusal = file => vaultStepRefusal(v.network, facts, installation, rulesCloseNode(vault.wallet, vault.program, data, file));
+  const refusal = (file, rules = v.rules.program) => {
+    data.set(address(rules), 208);
+    return vaultStepRefusal(v.network, facts, installation, rulesCloseNode(vault.wallet, vault.program, data, file, rules));
+  };
+  // The earlier build at its address takes no state of this vault program; nor does its code at the current address.
+  assert.match(await refusal(earlierRulesFile, earlierRules.program), /does not support this vault program/);
   assert.match(await refusal(earlierRulesFile), /does not support this vault program/);
   assert.match(await refusal(null), /does not support this vault program/);
   assert.equal(await refusal(rulesFile), null);
@@ -661,9 +671,9 @@ test('a wallet of the shared rules program is created without a deployment, writ
   // Held only with the reviewed plan, and the plan only with the shared program, whose code the review names.
   const planned = {...reviewed, amount: '0', plan, params: rules.params, codeHash: rules.codeHash};
   assert.equal(customStepHolds(create, 'create_wallet', installation, planned), true);
-  // The browser package knows the shared rules programs by their code, as the crate does. The address does not tell
-  // them apart: a review that names the earlier build's code, which takes a state of the earlier vault program only
-  // and no write of this package, holds no step; nor does a review of a code that no rules program has.
+  // The browser package knows the shared rules programs by their code, as the crate does: a review that names the
+  // earlier build's code, which takes a state of the earlier vault program only and no write of this package, holds no
+  // step; nor does a review of a code that no rules program has.
   const {RULES_CODES, rulesCodeOf} = await import('../dist/vault.js');
   assert.deepEqual(RULES_CODES[v.network].map(code => ({network: v.network, program: code.program, codeHash: code.codeHash, vaults: [...code.vaults], writes: code.writes})), rules.codes);
   assert.equal(rulesCodeOf(rules.program, rules.codeHash).writes, true);
@@ -845,17 +855,29 @@ test('a wallet of the shared rules program under the earlier vault program is wr
   assert.deepEqual(closes[0].step, {kind: 'close', version: 4, check: {program: rules.program, created: BigInt(rules.created)}});
   assert.deepEqual(closes[1].step, {kind: 'close', version: 5, check: {program: rules.program, created: BigInt(rules.created), pause: true}});
   // On the network the state is the earlier program's, and it pins the shared program.
-  const pinned = ({owner = program, paused = 1, version = 3, file = rulesFile} = {}) => {
+  const pinned = ({owner = program, paused = 1, version = 3, file = rulesFile, at = rules.program} = {}) => {
     const data = new Uint8Array(240);
     data.set([3, 255, 3, paused, version, 0, 0, 0]);
     [v.owner, v.agent, v.server, v.mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
     data.set(Uint8Array.from({length: 8}, (_, i) => Number(BigInt(rules.created) >> BigInt(8 * i) & 0xffn)), 168);
-    data.set(address(rules.program), 208);
-    return rulesCloseNode(earlier.wallet, owner, data, file);
+    data.set(address(at), 208);
+    return rulesCloseNode(earlier.wallet, owner, data, file, at);
   };
-  for (const file of [rulesFile, earlierRulesFile]) if (file && existsSync(file)) {
-    assert.equal(await vaultStepRefusal(v.network, closes[0], installation, pinned({file})), null);
-    assert.equal(await vaultStepRefusal(v.network, closes[1], installation, pinned({paused: 0, file})), null);
+  if (existsSync(rulesFile)) {
+    assert.equal(await vaultStepRefusal(v.network, closes[0], installation, pinned()), null);
+    assert.equal(await vaultStepRefusal(v.network, closes[1], installation, pinned({paused: 0})), null);
+  }
+  // A wallet of the earlier build pins that build's address, and its close closes the check state there. The earlier
+  // code at the address of the current program is no program that the rail knows: the close is refused.
+  if (earlierRulesFile && existsSync(earlierRulesFile)) {
+    const atEarlier = closes.map(facts => {
+      const bytes = messageBytes(vaultStepMessage(facts, {...facts.step, check: {...facts.step.check, program: earlierRules.program}}, vault.tag, v.blockhash));
+      return vaultStepOf(bytes, readMessage(bytes), v.network, earlier.wallet);
+    });
+    const file = earlierRulesFile, at = earlierRules.program;
+    assert.equal(await vaultStepRefusal(v.network, atEarlier[0], installation, pinned({file, at})), null);
+    assert.equal(await vaultStepRefusal(v.network, atEarlier[1], installation, pinned({paused: 0, file, at})), null);
+    assert.match(await vaultStepRefusal(v.network, closes[0], installation, pinned({file})), /does not support this vault program/);
   }
   assert.match(await vaultStepRefusal(v.network, closes[0], installation, pinned({paused: 0})), /does not pause the wallet first/);
   assert.match(await vaultStepRefusal(v.network, closes[0], installation, pinned({owner: vault.program})), /does not exist/);

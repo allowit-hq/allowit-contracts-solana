@@ -265,16 +265,16 @@ package hold the same list (`vault::rules_vault_programs`, `rulesServe`) and mak
 another vault program: such a vault would be created and never get its values. Ledger tests run a rules wallet under
 each vault program: the write of the plan and the values, payments, refusals by the plan, and the close.
 
-Deployment state: the code of this revision is not deployed yet. `scripts/build-sbf.sh` gives
-`target/deploy/allowit_rules.so` of 136,600 bytes, SHA-256
-`610db86c01bdbdb99cf2a1fa85f7f0396bb734fe828dd3c18ad844db93171ae6`, which is `vault::RULES_DEVNET_SHA256` and the
-line of the `Vault program` workflow. `vault::RULES_DEVNET` and `RULES_PROGRAMS` of the browser package still name
-`35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx`, the immutable build of an earlier revision (SHA-256
-`4d2301e9…20b4`), as a placeholder: that program takes a state of the earlier vault program only and holds no write
-to the bounds below. The rail compares the code on the ledger with the installation's module digest before it
-prepares a creation, a write of the values or a payment, so it makes none of them for a rules wallet on Devnet until
-this revision is deployed, once and immutable, at an address of its own, and that address replaces the placeholder
-in both places and in the test vectors.
+Deployment state: the code of this revision is deployed on Devnet at
+`D13ekNBrmZGGUg6aSccmEamdfxCHbpL2wVXkshumSLZ6`, immutable (no upgrade authority), in the transaction
+`3ohp4gX6F1qBiHmMPGHcihqRNX3qPpgTsVki2VTX9Vg81GHjBDHnS64WsngURqz13XbSBK975iB6bTFqKNAoAbEb` (slot 533,693,697). The
+program's code on the ledger is the build of `scripts/build-sbf.sh`: `target/deploy/allowit_rules.so` of 136,600
+bytes, SHA-256 `610db86c01bdbdb99cf2a1fa85f7f0396bb734fe828dd3c18ad844db93171ae6`, which is `vault::RULES_DEVNET_SHA256`
+and the line of the `Vault program` workflow. `vault::RULES_DEVNET` and `RULES_PROGRAMS` of the browser package name
+that address, and the test vectors are written from it. The rail still compares the code on the ledger with the
+installation's module digest before it prepares a creation, a write of the values or a payment. A change to
+`programs/check` or `crates/policy` is another code and a new deployment: the address, the hash, the workflow line and
+this section change together.
 
 The earlier build at `35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx` (SHA-256 `4d2301e9…20b4`,
 `vault::RULES_DEVNET_EARLIER`) has wallets of its own: installations that name its code, under the earlier vault
@@ -284,9 +284,8 @@ writes a check state of layout 3 and takes writes without the vault's version, s
 wallet and an update of an existing wallet's values with that code. The owner can close the wallet and create a
 new one with the current build. The browser package holds the same table (`RULES_CODES`,
 `rulesCodeOf`): it signs a step that writes the values of a rules wallet only for the code that the review names, of
-a program that takes the wallet's vault program and the writes of this revision. The address alone does not tell
-the two builds apart while the placeholder stands, so a review that names the earlier build's code authorizes no
-creation under the vault program of new wallets.
+a program that takes the wallet's vault program and the writes of this revision, so a review that names the earlier
+build's code authorizes no creation under the vault program of new wallets.
 
 An interim deployment at `9hCQb3sFXYyQUijNVgDFSwoQtYs7QVMSzjmDdVciWtDy` (SHA-256 `98af0ae5…8226`, 135,840 bytes,
 `vault::RULES_DEVNET_INTERIM`) holds the build of an earlier commit of this revision. Its share recovery refuses a

@@ -29,10 +29,10 @@ jobs:
         run: echo "23e538ce9cb13da0aadadc3cfe920196bd8f742a0349d0d566a84186791b57e1  target/deploy/allowit_vault.so" | sha256sum -c -
       - name: The rules program is the code that the rail names
         # vault::RULES_DEVNET_SHA256 of the crate and docs/vault-abi3.md, "Shared rules program of custom-policy
-        # wallets"; a test of the crate holds the three to one value. NOT DEPLOYED YET: this is the build of this
-        # revision of programs/check and crates/policy, which the deployment puts on Devnet. A change to either
-        # crate before the deployment is another code: update this hash, that constant and that section together.
-        # After the deployment a change is a new deployment, as for the vault program.
+        # wallets"; a test of the crate holds the three to one value. Deployed on Devnet, immutable, at
+        # D13ekNBrmZGGUg6aSccmEamdfxCHbpL2wVXkshumSLZ6 (vault::RULES_DEVNET). A change to programs/check or
+        # crates/policy is a new deployment, as for the vault program: update this hash, that constant, the address
+        # and that section together.
         run: echo "610db86c01bdbdb99cf2a1fa85f7f0396bb734fe828dd3c18ad844db93171ae6  target/deploy/allowit_rules.so" | sha256sum -c -
       - name: Format and lints of the tests
         working-directory: sbf-tests
