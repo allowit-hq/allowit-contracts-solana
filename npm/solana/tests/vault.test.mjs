@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import {existsSync, readFileSync} from 'node:fs';
+import {join} from 'node:path';
 import test from 'node:test';
 import {node, v} from './helpers.mjs';
 
 const {base64, concat, u64, unbase64, utf8} = await import('../dist/bytes.js');
 const {address, compile, instructionsOf, messageBytes, readMessage} =await import('../dist/message.js');
-const {MEMO_PROGRAM, TOKEN_PROGRAM} = await import('../dist/native-wallet.js');
-const {associatedTokenAccount, closeRecovers, describeVaultStep, policyLines, programAddress, shareMint, vaultStepRefusal, vaultProgram, vaultPrograms,
+const {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} = await import('../dist/native-wallet.js');
+const {RULES_PROGRAMS, UPGRADEABLE_LOADER, associatedTokenAccount, closeRecovers, describeVaultStep, policyLines, programAddress, programDataOf, shareMint, vaultStepRefusal, vaultProgram, vaultPrograms,
   vaultState, vaultStepHolds, vaultStepMessage, vaultStepOf} = await import('../dist/vault.js');
 
 const vault = v.vault;
@@ -25,6 +27,395 @@ const read = (message, wallet = vault.wallet) => {
   return vaultStepOf(bytes, readMessage(bytes), v.network, wallet);
 };
 const step = (action, at = 0) => vault.steps.filter(s => s.action === action)[at];
+
+test('refuses_invalid_standard_operation_name', () => {
+  const update = read(step('update_params').message).step;
+  const withOperation = name => {
+    const policy = {...update.policy, params: [update.policy.params[0], {type: 'operations', value: [name]}]};
+    return read(base64(messageBytes(vaultStepMessage(ids, {...update, policy}, vault.tag, v.blockhash))));
+  };
+  for (const name of ['refund', '*', 'custom.', 'custom:bad-contract.send', 'custom.send\n']) {
+    assert.equal(withOperation(name), null, name);
+  }
+  for (const name of ['transfer', 'swap', 'deposit', 'redeem', 'custom', 'custom.send', `custom:${v.recipient}.send`]) {
+    assert.ok(withOperation(name), name);
+  }
+});
+
+const standardUpdate = read(step('update_params').message).step;
+const standardPolicy = (cap, calls) => ({
+  ...standardUpdate.policy, rules: [0, 4],
+  params: [{type: 'amount', value: cap}, {type: 'count', value: calls}],
+});
+const standardUpdateMessage = policy => vaultStepMessage(ids, {...standardUpdate, policy}, vault.tag, v.blockhash);
+const standardState = (cap, calls = 10n) => policyState(calls === null ? paymentLimitPolicy(cap) : standardPolicy(cap, calls));
+const policyState = policy => {
+  const head = new Uint8Array(312);
+  head.set([3, vault.bump, 2, 0, 4, 0, 0, 0]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
+  head.set(hexBytes(vault.sourceHash), 176);
+  const rulesAndParams = instructionsOf(standardUpdateMessage(policy))[0].data.subarray(133);
+  const data = concat(head, rulesAndParams);
+  return node({getAccountInfo: {value: {owner: vault.program, data: [base64(data), 'base64'], lamports: 2_000_000}}});
+};
+
+const paymentLimitPolicy = cap => ({...standardUpdate.policy, rules: [0], params: [{type: 'amount', value: cap}]});
+
+test('accepts_standard_update_of_offchain_param', async () => {
+  // The installation changes its off-chain call_limit from 10 to 20. Both reviewed
+  // projections hold only the on-chain payment_limit, as does the message; the whole
+  // installation before and after states the off-chain change.
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit'],
+    params: {payment_limit: '1000000'},
+    currentRules: ['payment_limit'], currentParams: {payment_limit: 1_000_000},
+    currentInstalledParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}},
+    installedParams: {call_limit: {Int: '20'}, payment_limit: {Int: '1000000'}},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(paymentLimitPolicy(1_000_000n)))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n, null), expected.kind, expected);
+  assert.equal(await refusal(reviewed), null);
+  // Without the whole installation, or with one that changes nothing, the update changes nothing that the browser can
+  // see.
+  for (const changed of [
+    {installedParams: undefined}, {currentInstalledParams: undefined},
+    {installedParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}}},
+    {installedParams: [1]},
+  ]) {
+    assert.match(await refusal({...reviewed, ...changed}), /changes no installed param/, JSON.stringify(changed));
+  }
+  // An installation after it that names other params is no update that Core takes.
+  assert.match(await refusal({...reviewed, installedParams: {payment_limit: {Int: '1000000'}, report_limit: {Int: '20'}}}),
+    /drops or adds an installed param/);
+});
+
+test('refuses_unchanged_standard_params_update', async () => {
+  // A version-4 wallet whose only params are a 1 USDC payment_limit and a call_limit of 10, and a version-5 update
+  // and review that keep both.
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit', 'call_limit'],
+    params: {payment_limit: '1000000', call_limit: '10'},
+    currentRules: ['payment_limit', 'call_limit'], currentParams: {call_limit: 10, payment_limit: 1_000_000},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(standardPolicy(1_000_000n, 10n)))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n), expected.kind, expected);
+  assert.match(await refusal(reviewed), /changes no installed param/);
+  const installed = {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}};
+  assert.match(await refusal({...reviewed, currentInstalledParams: installed, installedParams: {...installed}}), /changes no installed param/);
+  // A stored value that changes is a change.
+  const raised = read(base64(messageBytes(standardUpdateMessage(standardPolicy(2_000_000n, 10n)))));
+  assert.equal(await vaultStepRefusal(v.network, raised, installation, standardState(1_000_000n), 'standard',
+    {...reviewed, params: {payment_limit: '2000000', call_limit: '10'}}), null);
+});
+
+test('refuses_standard_update_that_drops_an_installed_param', async () => {
+  // A version-4 wallet with a live 1 USDC payment_limit and an installed off-chain call_limit of 10, and a version-5
+  // update that raises the cap to 2 USDC while the reviewed installation after it drops call_limit: Core keeps the
+  // installed names, so it takes no such update.
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit'], params: {payment_limit: '2000000'},
+    currentRules: ['payment_limit'], currentParams: {payment_limit: 1_000_000},
+    currentInstalledParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}},
+    installedParams: {payment_limit: {Int: '2000000'}},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(paymentLimitPolicy(2_000_000n)))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n, null), 'standard', expected);
+  assert.match(await refusal(reviewed), /drops or adds an installed param/);
+  // A param that the installation after it adds is refused as well; the same names are signed.
+  assert.match(await refusal({...reviewed, installedParams: {payment_limit: {Int: '2000000'}, call_limit: {Int: '10'}, report_limit: {Int: '1'}}}),
+    /drops or adds an installed param/);
+  assert.equal(await refusal({...reviewed, installedParams: {payment_limit: {Int: '2000000'}, call_limit: {Int: '10'}}}), null);
+});
+
+test('refuses_unchanged_simple_params_update', async () => {
+  // A version-4 Simple wallet whose only installed param is the off-chain call_limit of 10, and a version-5 update with
+  // the same source and roles that keeps it.
+  const policy = {...standardUpdate.policy, rules: [], params: []};
+  const message = vaultStepMessage(ids, {...standardUpdate, policy}, vault.tag, v.blockhash);
+  const head = new Uint8Array(312);
+  head.set([3, vault.bump, 1, 0, 4, 0, 0, 0]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
+  head.set(hexBytes(vault.sourceHash), 176);
+  const data = concat(head, instructionsOf(message)[0].data.subarray(133));
+  const simpleState = node({getAccountInfo: {value: {owner: vault.program, data: [base64(data), 'base64'], lamports: 2_000_000}}});
+  const facts = read(base64(messageBytes(message)));
+  const installed = {call_limit: {Int: '10'}};
+  const reviewed = {sourceHash: vault.sourceHash, rules: [], params: {}, currentInstalledParams: installed, installedParams: {...installed}};
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, simpleState, 'simple', expected);
+  assert.match(await refusal(reviewed), /changes no installed param/);
+  assert.match(await refusal({...reviewed, currentInstalledParams: undefined, installedParams: undefined}), /changes no installed param/);
+  // The installation after the update states another call_limit: a change that the vault does not store.
+  assert.equal(await refusal({...reviewed, installedParams: {call_limit: {Int: '20'}}}), null);
+});
+
+test('refuses_simple_update_with_33_changed_params', async () => {
+  // A live version-4 Simple vault and a version-5 update whose review changes 33 installed Int values from "1" to "2":
+  // Core changes at most 32 params in one update, so the fee-bearing version advance would be for no update it takes.
+  const policy = {...standardUpdate.policy, rules: [], params: []};
+  const message = vaultStepMessage(ids, {...standardUpdate, policy}, vault.tag, v.blockhash);
+  const head = new Uint8Array(312);
+  head.set([3, vault.bump, 1, 0, 4, 0, 0, 0]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
+  head.set(hexBytes(vault.sourceHash), 176);
+  const data = concat(head, instructionsOf(message)[0].data.subarray(133));
+  const simpleState = node({getAccountInfo: {value: {owner: vault.program, data: [base64(data), 'base64'], lamports: 2_000_000}}});
+  const facts = read(base64(messageBytes(message)));
+  const installed = Object.fromEntries(Array.from({length: 33}, (_, i) => [`p_${i}`, {Int: '1'}]));
+  const changed = count => Object.fromEntries(Object.entries(installed).map(([key, value], i) => [key, i < count ? {Int: '2'} : value]));
+  const review = count => ({sourceHash: vault.sourceHash, rules: [], params: {}, currentInstalledParams: installed, installedParams: changed(count)});
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, review(33)));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, simpleState, 'simple', expected);
+  assert.match(await refusal(review(33)), /more than 32 installed params/);
+  assert.equal(await refusal(review(32)), null);
+  assert.equal(await refusal(review(1)), null);
+});
+
+test('refuses_offchain_update_that_changes_param_type', async () => {
+  // A version-4 Standard wallet with its on-chain 1 USDC payment_limit, and a version-5 update that keeps it while the
+  // reviewed installation changes only its off-chain call_limit from {Int: "10"} to {Bool: true}: Core refuses it.
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit'], params: {payment_limit: '1000000'},
+    currentRules: ['payment_limit'], currentParams: {payment_limit: 1_000_000},
+    currentInstalledParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}},
+    installedParams: {payment_limit: {Int: '1000000'}, call_limit: {Bool: true}},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(paymentLimitPolicy(1_000_000n)))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n, null), expected.kind, expected);
+  assert.match(await refusal(reviewed), /another type/);
+  assert.equal(await refusal({...reviewed, installedParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '20'}}}), null);
+  // A raised on-chain cap beside the retyped param is refused as well.
+  const raised = read(base64(messageBytes(standardUpdateMessage(paymentLimitPolicy(2_000_000n)))));
+  assert.match(await vaultStepRefusal(v.network, raised, installation, standardState(1_000_000n, null), 'standard',
+    {...reviewed, params: {payment_limit: '2000000'}, installedParams: {payment_limit: {Int: '2000000'}, call_limit: {Bool: true}}}), /another type/);
+  // operations takes a text or a list, which Core declares for it.
+  assert.equal(await refusal({...reviewed,
+    currentInstalledParams: {...reviewed.currentInstalledParams, operations: {Str: 'transfer'}},
+    installedParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}, operations: {List: [{Str: 'transfer'}]}}}), null);
+  assert.match(await refusal({...reviewed,
+    currentInstalledParams: {...reviewed.currentInstalledParams, report: {Str: 'a'}},
+    installedParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '20'}, report: {List: []}}}), /another type/);
+
+  // The same off-chain retyping on a version-4 Simple wallet.
+  const policy = {...standardUpdate.policy, rules: [], params: []};
+  const message = vaultStepMessage(ids, {...standardUpdate, policy}, vault.tag, v.blockhash);
+  const head = new Uint8Array(312);
+  head.set([3, vault.bump, 1, 0, 4, 0, 0, 0]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => head.set(address(key), 8 + 32 * i));
+  head.set(hexBytes(vault.sourceHash), 176);
+  const data = concat(head, instructionsOf(message)[0].data.subarray(133));
+  const simpleState = node({getAccountInfo: {value: {owner: vault.program, data: [base64(data), 'base64'], lamports: 2_000_000}}});
+  const simpleFacts = read(base64(messageBytes(message)));
+  const simple = {sourceHash: vault.sourceHash, rules: [], params: {},
+    currentInstalledParams: {call_limit: {Int: '10'}}, installedParams: {call_limit: {Bool: true}}};
+  assert.ok(vaultStepHolds(simpleFacts, 'update_params', installation, simple));
+  const simpleRefusal = expected => vaultStepRefusal(v.network, simpleFacts, installation, simpleState, 'simple', expected);
+  assert.match(await simpleRefusal(simple), /another type/);
+  assert.equal(await simpleRefusal({...simple, installedParams: {call_limit: {Int: '20'}}}), null);
+});
+
+test('refuses_unchanged_standard_update_with_conflicting_installation_projection', async () => {
+  // A version-4 wallet whose only installed params are its on-chain 1 USDC payment_limit and call_limit of 10. The
+  // version-5 update keeps both, while the whole installation after it states a 2 USDC cap: no off-chain param changes.
+  const rules = ['payment_limit', 'call_limit'], params = {payment_limit: '1000000', call_limit: '10'};
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules, params, currentRules: rules, currentParams: params,
+    currentInstalledParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}},
+    installedParams: {payment_limit: {Int: '2000000'}, call_limit: {Int: '10'}},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(standardPolicy(1_000_000n, 10n)))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n), expected.kind, expected);
+  assert.match(await refusal(reviewed), /installation after this update differs from the values that the wallet stores/);
+  // Both maps stating another value of a stored param than the vault holds, beside an off-chain change, are no review.
+  const off = {payment_limit: {Int: '2000000'}, call_limit: {Int: '10'}};
+  assert.match(await refusal({...reviewed, currentInstalledParams: {...off, report_limit: {Int: '1'}},
+    installedParams: {...off, report_limit: {Int: '2'}}}), /installation before this update differs/);
+  // An off-chain param that changes beside the stored ones, as the vault holds them, is a change.
+  const held = {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}};
+  assert.equal(await refusal({...reviewed, currentInstalledParams: {...held, report_limit: {Int: '1'}},
+    installedParams: {...held, report_limit: {Int: '2'}}}), null);
+});
+
+test('refuses_standard_update_whose_message_disagrees_with_installed_cap', async () => {
+  // A live 1 USDC cap; the whole installation after the update states 2 USDC, while the transaction and the on-chain
+  // review state 3 USDC. The crate builds the update from the installation's new values: no such update is signed.
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit'], params: {payment_limit: '3000000'},
+    currentRules: ['payment_limit'], currentParams: {payment_limit: '1000000'},
+    currentInstalledParams: {payment_limit: {Int: '1000000'}, call_limit: {Int: '10'}},
+    installedParams: {payment_limit: {Int: '2000000'}, call_limit: {Int: '10'}},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(paymentLimitPolicy(3_000_000n)))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n, null), expected.kind, expected);
+  assert.match(await refusal(reviewed), /installation after this update differs from the values that the wallet stores after it/);
+  // The installation before the update holds the live cap too.
+  assert.match(await refusal({...reviewed, currentInstalledParams: {payment_limit: {Int: '5000000'}, call_limit: {Int: '10'}},
+    installedParams: {payment_limit: {Int: '3000000'}, call_limit: {Int: '10'}}}), /installation before this update differs/);
+  // An installation that states the 3 USDC cap, or none at all, holds the transaction.
+  assert.equal(await refusal({...reviewed, installedParams: {payment_limit: {Int: '3000000'}, call_limit: {Int: '10'}}}), null);
+  assert.equal(await refusal({...reviewed, currentInstalledParams: undefined, installedParams: undefined}), null);
+  // A stored list and operations are compared in the form that the crate reads (`{List: [{Addr}]}`, `{Str: "*"}`).
+  const listPolicy = {...standardUpdate.policy, rules: [0, 5, 8],
+    params: [{type: 'amount', value: 3_000_000n}, {type: 'addresses', value: [v.recipient]}, {type: 'operations', value: '*'}]};
+  const listFacts = read(base64(messageBytes(standardUpdateMessage(listPolicy))));
+  const listReviewed = {kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit', 'destinations', 'operations'],
+    params: {payment_limit: '3000000', destinations: [v.recipient], operations: '*'}};
+  assert.ok(vaultStepHolds(listFacts, 'update_params', installation, listReviewed));
+  // The live wallet stores the same list and operations with a 1 USDC cap.
+  const listState = policyState({...listPolicy, params: [{type: 'amount', value: 1_000_000n}, ...listPolicy.params.slice(1)]});
+  const listed = installed => vaultStepRefusal(v.network, listFacts, installation, listState, 'standard', {...listReviewed,
+    currentRules: listReviewed.rules, currentParams: {...listReviewed.params, payment_limit: '1000000'}, installedParams: installed});
+  assert.equal(await listed({payment_limit: {Int: '3000000'}, destinations: {List: [{Addr: v.recipient}]}, operations: {Str: '*'}}), null);
+  assert.match(await listed({payment_limit: {Int: '3000000'}, destinations: {List: [{Addr: v.agent}]}, operations: {Str: '*'}}),
+    /installation after this update differs/);
+  assert.match(await listed({payment_limit: {Int: '3000000'}, destinations: {List: [{Addr: v.recipient}]}, operations: {List: []}}),
+    /installation after this update differs/);
+});
+
+test('refuses_noncanonical_offchain_integer_in_unchanged_standard_update', async () => {
+  // An unchanged 1 USDC on-chain cap, while the off-chain report_limit goes from {Int: "0"} to {Int: "-0"}: Core takes
+  // no such text, and both are the same value. The update changes no installed param.
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit'], params: {payment_limit: '1000000'},
+    currentRules: ['payment_limit'], currentParams: {payment_limit: '1000000'},
+    currentInstalledParams: {payment_limit: {Int: '1000000'}, report_limit: {Int: '0'}},
+    installedParams: {payment_limit: {Int: '1000000'}, report_limit: {Int: '-0'}},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(paymentLimitPolicy(1_000_000n)))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n, null), expected.kind, expected);
+  assert.match(await refusal(reviewed), /form that Core does not take/);
+  for (const text of ['00', '+1', '01', '1.0', ' 1', '170141183460469231731687303715884105728']) {
+    assert.match(await refusal({...reviewed, installedParams: {payment_limit: {Int: '1000000'}, report_limit: {Int: text}}}),
+      /form that Core does not take/, text);
+  }
+  for (const value of [{Int: 1}, {Bool: 'true'}, {Str: 1}, {List: [1]}, {Int: '1', Bool: true}]) {
+    assert.match(await refusal({...reviewed, currentInstalledParams: {payment_limit: {Int: '1000000'}, report_limit: value},
+      installedParams: {payment_limit: {Int: '1000000'}, report_limit: value}}), /another type|form that Core does not take/, JSON.stringify(value));
+  }
+  // A canonical change of the off-chain value is a change, down to the i128 bounds.
+  assert.equal(await refusal({...reviewed, installedParams: {payment_limit: {Int: '1000000'}, report_limit: {Int: '-1'}}}), null);
+  assert.equal(await refusal({...reviewed, installedParams: {payment_limit: {Int: '1000000'},
+    report_limit: {Int: '-170141183460469231731687303715884105728'}}}), null);
+});
+
+test('refuses_unpaired_surrogate_in_standard_offchain_param', async () => {
+  // An unchanged 1 USDC on-chain cap, while the off-chain note goes from {Str: "old"} to a text of one unpaired UTF-16
+  // surrogate: Core takes UTF-8 text only and refuses the update, so it is no change that a version advance makes.
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit'], params: {payment_limit: '1000000'},
+    currentRules: ['payment_limit'], currentParams: {payment_limit: '1000000'},
+    currentInstalledParams: {payment_limit: {Int: '1000000'}, note: {Str: 'old'}},
+    installedParams: {payment_limit: {Int: '1000000'}, note: {Str: '\uD800'}},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(paymentLimitPolicy(1_000_000n)))));
+  const refusal = expected => vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n, null), expected.kind, expected);
+  assert.match(await refusal(reviewed), /form that Core does not take/);
+  for (const text of ['\uDC00', 'a\uD800b', '\uDC00\uD800', '\uD83D']) {
+    assert.match(await refusal({...reviewed, installedParams: {payment_limit: {Int: '1000000'}, note: {Str: text}}}),
+      /form that Core does not take/, JSON.stringify(text));
+    assert.match(await refusal({...reviewed, installedParams: {payment_limit: {Int: '1000000'}, note: {List: [{Str: text}]}},
+      currentInstalledParams: {payment_limit: {Int: '1000000'}, note: {List: [{Str: 'old'}]}}}), /form that Core does not take/);
+  }
+  // An unpaired surrogate in a param's name is no UTF-8 text either.
+  assert.match(await refusal({...reviewed, currentInstalledParams: {payment_limit: {Int: '1000000'}, ['\uD800']: {Str: 'old'}},
+    installedParams: {payment_limit: {Int: '1000000'}, ['\uD800']: {Str: 'new'}}}), /form that Core does not take/);
+  // A pair of surrogates is one character of UTF-8 text: a change of the note to it is a change.
+  assert.equal(await refusal({...reviewed, installedParams: {payment_limit: {Int: '1000000'}, note: {Str: '\uD83D\uDE00'}}}), null);
+});
+
+test('refuses_standard_update_from_stale_values', async () => {
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit', 'call_limit'],
+    params: {payment_limit: '3000000', call_limit: '20'},
+    currentRules: ['payment_limit', 'call_limit'], currentParams: {payment_limit: '3000000', call_limit: '10'},
+  };
+  const facts = read(base64(messageBytes(standardUpdateMessage(standardPolicy(3_000_000n, 20n)))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  const refusal = (cap, expected = reviewed) => vaultStepRefusal(v.network, facts, installation, standardState(cap), expected.kind, expected);
+  assert.match(await refusal(1_000_000n), /differ from the installation/);
+  assert.match(await refusal(3_000_000n, {...reviewed, currentParams: undefined}), /requires the installation's current rules and values/);
+  assert.match(await refusal(3_000_000n, {...reviewed, currentRules: ['call_limit', 'payment_limit']}), /differ from the installation/);
+  assert.equal(await refusal(3_000_000n), null);
+});
+
+test('refuses_standard_update_that_drops_an_installed_rule', async () => {
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['call_limit'], params: {call_limit: '20'},
+    currentRules: ['payment_limit', 'call_limit'], currentParams: {payment_limit: '1000000', call_limit: '10'},
+  };
+  const policy = {...standardUpdate.policy, rules: [4], params: [{type: 'count', value: 20n}]};
+  const facts = read(base64(messageBytes(standardUpdateMessage(policy))));
+  assert.ok(vaultStepHolds(facts, 'update_params', installation, reviewed));
+  assert.match(await vaultStepRefusal(v.network, facts, installation, standardState(1_000_000n), reviewed.kind, reviewed),
+    /must keep the wallet's current rules/);
+});
+
+test('refuses_standard_update_that_replaces_agent', async () => {
+  const reviewed = {
+    kind: 'standard', sourceHash: vault.sourceHash, rules: ['payment_limit', 'call_limit'],
+    params: {payment_limit: '2000000', call_limit: '10'},
+    currentRules: ['payment_limit', 'call_limit'], currentParams: {payment_limit: '1000000', call_limit: '10'},
+  };
+  for (const role of ['agent', 'server']) {
+    const other = {...installation, [role]: v.recipient};
+    const update = {...standardUpdate, [role]: other[role], policy: standardPolicy(2_000_000n, 10n)};
+    const facts = read(base64(messageBytes(vaultStepMessage(ids, update, vault.tag, v.blockhash))));
+    assert.ok(vaultStepHolds(facts, 'update_params', other, reviewed));
+    assert.match(await vaultStepRefusal(v.network, facts, other, standardState(1_000_000n), reviewed.kind, reviewed), /agent or the server/);
+  }
+});
+
+test('refuses_standard_creation_without_rules', () => {
+  const standard = read(step('create_wallet').message).step;
+  const empty = {...standard, policy: {...standard.policy, rules: [], params: []}};
+  assert.equal(read(base64(messageBytes(vaultStepMessage(ids, empty, vault.tag, v.blockhash)))), null);
+});
+
+test('refuses_creation_with_zero_instance', () => {
+  const zero = new Uint8Array(32);
+  const wallet = vaultState(vault.program, v.owner, zero);
+  const simple = read(step('create_wallet', 1).message).step;
+  const creation = {...simple, instance: '00'.repeat(32), deposit: 200_000n};
+  assert.equal(read(base64(messageBytes(vaultStepMessage({...ids, wallet}, creation, vault.tag, v.blockhash))), wallet), null);
+});
+
+test('refuses_creation_with_unsignable_agent', () => {
+  for (const [at, review] of [[0, reviewed], [1, reviewedSimple]]) {
+    const first = read(step('create_wallet', at).message);
+    assert.ok(vaultStepHolds(first, 'create_wallet', installation, review));
+    for (const role of ['agent', 'server']) {
+      const other = {...installation, [role]: vault.wallet};
+      const creation = {...first.step, [role]: vault.wallet};
+      const facts = read(base64(messageBytes(vaultStepMessage(ids, creation, vault.tag, v.blockhash))));
+      assert.ok(facts);
+      assert.equal(vaultStepHolds(facts, 'create_wallet', other, review), false, role);
+    }
+  }
+});
+
+test('refuses_reinitializing_finalized_vault', async () => {
+  const facts = read(step('create_wallet', 1).message);
+  const state = new Uint8Array(314);
+  state.set([3, vault.bump, 1]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
+  state.set(hexBytes(vault.sourceHash), 176);
+  const held = (owner, data) => ({owner, data: [base64(data), 'base64'], lamports: 2_000_000});
+  const refusal = value => vaultStepRefusal(v.network, facts, installation, node({getAccountInfo: ([at, config]) => {
+    assert.equal(at, vault.wallet);
+    assert.equal(config.commitment, 'finalized');
+    return {value};
+  }}));
+  assert.equal(await refusal(null), null);
+  assert.equal(await refusal(held(SYSTEM_PROGRAM, new Uint8Array())), null);
+  assert.match(await refusal(held(vault.program, state)), /already holds an account/);
+});
 
 test('the addresses of a vault are the ones that the crate derives', () => {
   assert.equal(vaultProgram(v.network), vault.program);
@@ -164,17 +555,22 @@ test('a step on an existing vault is signed only for the vault that the network 
   // The stored version is one below the version of the step that is asked, and a resume finds the vault paused.
   const versions = {pause: 1, resume: 2, close: 3, update_params: 4};
   let asked = 'fund';
+  const stored = {...standardUpdate.policy, params: [{type: 'amount', value: 7_000_000n}, standardUpdate.policy.params[1]]};
+  const rulesAndParams = instructionsOf(standardUpdateMessage(stored))[0].data.subarray(133);
   const state = ({abi = 3, kind = 2, owner = v.owner, agent = v.agent, server = v.server, mint = v.mint, program = vault.program,
-    version = versions[asked] ?? 1, paused = asked === 'resume'} = {}) => {
-    const data = new Uint8Array(200);
+    version = versions[asked] ?? 1, paused = asked === 'resume', source = vault.sourceHash, length = 312 + rulesAndParams.length} = {}) => {
+    const data = new Uint8Array(length);
     data.set([abi, vault.bump, kind, paused ? 1 : 0, version, 0, 0, 0]);
     [owner, agent, server, mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
+    if (length >= 208) data.set(Uint8Array.from(source.match(/../g), byte => parseInt(byte, 16)), 176);
+    if (length >= 312 + rulesAndParams.length) data.set(rulesAndParams, 312);
     return node({getAccountInfo: {value: {lamports: 2_000_000, owner: program, data: [base64(data), 'base64']}}});
   };
   const facts = action => read(step(action).message);
   const refusal = (action, make) => {
     asked = action;
-    return vaultStepRefusal(v.network, facts(action), installation, typeof make === 'function' && make.length === 0 ? make() : make);
+    return vaultStepRefusal(v.network, facts(action), installation, typeof make === 'function' && make.length === 0 ? make() : make,
+      undefined, {currentRules: reviewedUpdate.rules, currentParams: {...reviewedUpdate.params, daily_spending_limit: '7000000'}});
   };
   for (const action of ['fund', 'pause', 'resume', 'withdraw', 'close', 'update_params']) assert.equal(await refusal(action, () => state()), null, action);
   // A step for another version than the vault's next one, a pause of a paused vault and a resume of an active one.
@@ -200,11 +596,17 @@ test('a step on an existing vault is signed only for the vault that the network 
   assert.match(await refusal('update_params', () => state({mint: v.recipient})), /another token/);
   assert.match(await refusal('resume', () => state({agent: v.recipient})), /differs from the ones shown/);
   assert.match(await refusal('resume', () => state({server: v.recipient})), /differs from the ones shown/);
-  // The update writes the roles, so it is not held to the stored ones; a Simple vault takes no rules.
-  assert.equal(await refusal('update_params', () => state({agent: v.recipient})), null);
+  // An update keeps the installed roles. A Simple vault takes no rules.
+  assert.match(await refusal('update_params', () => state({agent: v.recipient})), /differs from the ones shown/);
   assert.match(await refusal('update_params', () => state({kind: 1})), /stores no rules/);
+  // An update keeps the wallet's source: one that was reviewed for another policy is not signed for this vault, at
+  // the expected version or not, nor for a state too short to say.
+  assert.match(await refusal('update_params', () => state({source: 'cd'.repeat(32)})), /another policy/);
+  assert.match(await refusal('update_params', () => state({length: 200})), /another policy/);
+  assert.match(await refusal('update_params', () => state({length: 312})), /current policy is unreadable/);
+  assert.equal(await refusal('fund', () => state({source: 'cd'.repeat(32)})), null);
   // A creation needs no state: the node is not asked.
-  assert.equal(await refusal('create_wallet', node({})), null);
+  await assert.rejects(refusal('create_wallet', node({})), /refused getAccountInfo/);
 });
 
 test('a step holds only for the token and the standard rules that the host states', () => {
@@ -301,6 +703,77 @@ test('the close of a wallet of the current program recovers the shares of every 
   assert.equal(read(forged(step('pause').message, ixs => {ixs.splice(0, 0, ...instructionsOf(readMessage(unbase64(close.message))).slice(0, 3));})), null);
 });
 
+test('a conditional close binds the immutable helper and every listed share account', () => {
+  const {message} = vault.conditionalClose;
+  const facts = read(message);
+  assert.deepEqual(facts.step, {kind: 'close', version: 4, conditionalRecovery: true});
+  assert.equal(base64(messageBytes(vaultStepMessage(ids, facts.step, vault.tag, v.blockhash))), message);
+  assert.ok(vaultStepHolds(facts, 'close', installation));
+  assert.match(describeVaultStep(facts, v.network)[0], /If shares move and your share account is missing/);
+  assert.equal(read(forged(message, ixs => {ixs.splice(1, 1);})), null);
+  assert.equal(read(forged(message, ixs => {ixs[0].program = v.recipient;})), null);
+  assert.equal(read(forged(message, ixs => {ixs[0].accounts[4] = ixs[1].accounts[4];})), null);
+});
+
+test('close_returns_a_listed_share_mint_as_the_wallet_asset', () => {
+  const asset = shareMint(vault.knownVaults[0]);
+  for (const conditionalRecovery of [true, false]) {
+    const step = {kind: 'close', version: 4, conditionalRecovery};
+    const message = vaultStepMessage({...ids, mint: asset}, step, vault.tag, v.blockhash);
+    const expected = vault.knownVaults.slice(1).map(shareMint);
+    const instructions = instructionsOf(message);
+    const recoveries = instructions.filter(ix =>
+      conditionalRecovery ? ix.program === RULES_PROGRAMS[v.network] && ix.data[0] === 5 : ix.program === ids.program && ix.data[0] === 8);
+    assert.deepEqual(recoveries.map(ix => ix.accounts[2].address), expected);
+    assert.equal(instructions.at(-2).accounts[2].address, asset);
+    assert.equal(instructions.at(-2).accounts[4].address, associatedTokenAccount(ids.owner, asset));
+  }
+});
+
+test('the browser refuses a conditional close without the pinned recovery code', async () => {
+  const facts = read(vault.conditionalClose.message);
+  const state = new Uint8Array(240);
+  state.set([3, vault.bump, 1, 0, 3]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
+  const held = (owner, data) => ({value: {owner, lamports: 2_000_000, data: [base64(data), 'base64']}});
+  const helper = RULES_PROGRAMS[v.network], dataAt = programDataOf(helper);
+  const accounts = {
+    [vault.wallet]: held(vault.program, state),
+    [helper]: held(UPGRADEABLE_LOADER, concat([2, 0, 0, 0], address(dataAt))),
+  };
+  const send = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}});
+  for (const [size, authority] of [[0, 0], [46, 1], [46, 0]]) {
+    if (size) {
+      const data = new Uint8Array(size);
+      data[0] = 3;
+      data[12] = authority;
+      accounts[dataAt] = held(UPGRADEABLE_LOADER, data);
+    }
+    assert.match(await vaultStepRefusal(v.network, facts, installation, send), /immutable share recovery program is unavailable/);
+  }
+});
+
+const rulesBinary = process.env.SBF_OUT_DIR ? join(process.env.SBF_OUT_DIR, 'allowit_rules.so')
+  : new URL('../../../target/deploy/allowit_rules.so', import.meta.url);
+test('refuses_fallback_close_when_pinned_helper_is_available', {skip: !existsSync(rulesBinary)}, async () => {
+  const state = new Uint8Array(240);
+  state.set([3, vault.bump, 1, 0, 3]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
+  const held = (owner, data) => ({value: {owner, lamports: 2_000_000, data: [base64(data), 'base64']}});
+  const helper = RULES_PROGRAMS[v.network], dataAt = programDataOf(helper);
+  const accounts = {
+    [vault.wallet]: held(vault.program, state),
+    [helper]: held(UPGRADEABLE_LOADER, concat([2, 0, 0, 0], address(dataAt))),
+    [dataAt]: held(UPGRADEABLE_LOADER, concat([3], new Uint8Array(44), readFileSync(rulesBinary))),
+  };
+  const send = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}});
+  const fallback = read(step('close').message), conditional = read(vault.conditionalClose.message);
+  assert.equal(await vaultStepRefusal(v.network, conditional, installation, send), null);
+  assert.match(await vaultStepRefusal(v.network, fallback, installation, send), /must use conditional share recovery/);
+  delete accounts[dataAt];
+  assert.equal(await vaultStepRefusal(v.network, fallback, installation, send), null);
+});
+
 test('a wallet of the earlier program keeps its steps, and its close recovers no shares', () => {
   const earlier = vault.earlier;
   assert.deepEqual(vaultPrograms(v.network), [vault.program, earlier.program]);
@@ -390,6 +863,24 @@ test('the recovery of the shares of one vault is read back only as the rail make
     [v.owner, v.agent, v.server, v.mint].forEach((key, i) => data.set(address(key), 8 + 32 * i));
     return node({getAccountInfo: {value: {lamports: 2_000_000, owner: program, data: [base64(data), 'base64']}}});
   };
-  assert.equal(await vaultStepRefusal(v.network, read(opening.message), installation, state()), null);
   assert.match(await vaultStepRefusal(v.network, read(opening.message), installation, state(vault.earlier.program)), /does not exist/);
+});
+
+test('refuses_share_account_opening_for_zero_balance', async () => {
+  const [opening, alone] = vault.recoverShares.map(made => read(made.message));
+  const mint = opening.step.shareMint;
+  const state = new Uint8Array(240);
+  state.set([3, vault.bump, 1, 0, 1]);
+  [v.owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
+  const held = (owner, data) => ({value: {owner, lamports: 2_000_000, data: [base64(data), 'base64']}});
+  const sharesAt = associatedTokenAccount(vault.wallet, mint);
+  const shares = amount => concat(address(mint), address(vault.wallet), u64(amount), new Uint8Array(93));
+  const send = (amount, owner = TOKEN_PROGRAM) => node({getAccountInfo: ([at]) => at === vault.wallet
+    ? held(vault.program, state) : at === sharesAt && amount !== null ? held(owner, shares(amount)) : {value: null}});
+  assert.match(await vaultStepRefusal(v.network, opening, installation, send(0n)), /holds no shares/);
+  assert.equal(await vaultStepRefusal(v.network, alone, installation, send(0n)), null);
+  assert.equal(await vaultStepRefusal(v.network, opening, installation, send(1n)), null);
+  assert.match(await vaultStepRefusal(v.network, alone, installation, send(1n)), /prepare the recovery again/);
+  assert.match(await vaultStepRefusal(v.network, opening, installation, send(null)), /share account/);
+  assert.match(await vaultStepRefusal(v.network, opening, installation, send(1n, vault.program)), /share account/);
 });
