@@ -25,6 +25,7 @@ use allowit_core::vendor::{
 use sha2::{Digest, Sha256};
 use solana_address::Address;
 use solana_hash::Hash;
+use std::time::Duration;
 
 /// An account as the ledger holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -421,6 +422,48 @@ pub fn resolve(ledger: &dyn Ledger, retained: &Retained) -> Result<Resolution> {
     })
 }
 
+/// How many times an owner step reads its sent transaction before it answers that the
+/// transaction is not final yet, and the time between two reads. A Solana transaction is
+/// finalized some 13 seconds after it lands, so the reads span a minute.
+pub const FINALITY_READS: u32 = 30;
+pub const FINALITY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Wait for the transaction of `kept`, which a send answered with `outcome`, to be final: read
+/// it up to [`FINALITY_READS`] times, with `sleep` of [`FINALITY_INTERVAL`] between two reads. The identical bytes are sent again while the ledger shows no status and their
+/// blockhash is valid. Only a pending or unconfirmed outcome of the retained transaction
+/// waits. The answer is the final outcome, or `outcome` itself when the transaction is not
+/// final within the reads, when its blockhash lapsed, or when a read fails: the same request
+/// then resolves it later, and nothing is signed here.
+pub fn wait_final(
+    ledger: &dyn Ledger,
+    kept: Option<&Retained>,
+    outcome: Outcome,
+    sleep: &dyn Fn(Duration),
+) -> Outcome {
+    let (Outcome::Pending { signature } | Outcome::Unconfirmed { signature }) = outcome else {
+        return outcome;
+    };
+    let Some(kept) = kept.filter(|kept| kept.signature == signature) else {
+        return outcome;
+    };
+    for read in 0..FINALITY_READS {
+        if read > 0 {
+            sleep(FINALITY_INTERVAL);
+        }
+        match resolve(ledger, kept) {
+            Ok(Resolution::Settled) => return Outcome::Settled { signature },
+            Ok(Resolution::Failed) => return Outcome::Failed { signature },
+            Ok(Resolution::Pending) => {}
+            // The identical bytes may still land: a lost submission costs nothing.
+            Ok(Resolution::Unsent) => {
+                let _ = ledger.submit(&kept.wire);
+            }
+            Ok(Resolution::Lapsed) | Err(_) => break,
+        }
+    }
+    outcome
+}
+
 /// Send the owner's `request` for `wallet` on `network` under `request_id`, or resolve the
 /// transaction that the id already names. The owner's `signer` signs only when no retained
 /// transaction can still settle.
@@ -654,6 +697,82 @@ mod tests {
             Outcome::Unconfirmed { signature } => signature,
             other => panic!("not unconfirmed: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_sent_step_answers_once_the_ledger_finalized_it() {
+        let (book, owner) = (Book::default(), signer(1));
+        let chain = Chain::new(&book);
+        let sent = send(DEVNET, &chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap();
+        let signature = pending(sent);
+        let kept = book.load("a").unwrap();
+        // The ledger holds it, and finalizes it after the third wait.
+        chain.status.set(Status::Pending);
+        let waits = Cell::new(0);
+        let finalize_after = |n: u32, failed: bool| {
+            let waits = &waits;
+            let chain = &chain;
+            move |pause: Duration| {
+                assert_eq!(pause, FINALITY_INTERVAL);
+                waits.set(waits.get() + 1);
+                if waits.get() == n {
+                    chain.status.set(Status::Finalized { failed });
+                }
+            }
+        };
+        assert_eq!(
+            wait_final(&chain, kept.as_ref(), sent, &finalize_after(3, false)),
+            Outcome::Settled { signature }
+        );
+        assert_eq!(waits.get(), 3);
+        waits.set(0);
+        chain.status.set(Status::Pending);
+        assert_eq!(
+            wait_final(&chain, kept.as_ref(), sent, &finalize_after(1, true)),
+            Outcome::Failed { signature }
+        );
+        // A step that is still pending after every read answers as it was sent.
+        waits.set(0);
+        chain.status.set(Status::Pending);
+        assert_eq!(
+            wait_final(&chain, kept.as_ref(), sent, &|_| waits.set(waits.get() + 1)),
+            sent
+        );
+        assert_eq!(waits.get(), FINALITY_READS - 1);
+        // Bytes that the ledger does not show are sent again, identical, while they are valid.
+        let before = chain.sent.borrow().len();
+        chain.status.set(Status::Unknown);
+        assert_eq!(wait_final(&chain, kept.as_ref(), sent, &|_| {}), sent);
+        let resent = chain.sent.borrow();
+        assert_eq!(resent.len(), before + FINALITY_READS as usize);
+        assert!(
+            resent
+                .iter()
+                .all(|(wire, _)| *wire == kept.as_ref().unwrap().wire)
+        );
+        drop(resent);
+        // A lapse ends the wait at once: the same request resolves it later.
+        chain.height.set(10_000);
+        let waits = Cell::new(0);
+        assert_eq!(
+            wait_final(&chain, kept.as_ref(), sent, &|_| waits.set(1)),
+            sent
+        );
+        assert_eq!(waits.get(), 0);
+        // Only a sent step of the retained transaction waits.
+        chain.status.set(Status::Finalized { failed: false });
+        chain.height.set(100);
+        let settled = Outcome::Settled { signature };
+        assert_eq!(
+            wait_final(&chain, kept.as_ref(), settled, &|_| panic!()),
+            settled
+        );
+        let other = Outcome::Pending { signature: [9; 64] };
+        assert_eq!(
+            wait_final(&chain, kept.as_ref(), other, &|_| panic!()),
+            other
+        );
+        assert_eq!(wait_final(&chain, None, sent, &|_| panic!()), sent);
     }
 
     #[test]

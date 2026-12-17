@@ -413,6 +413,7 @@ pub fn setup(cx: &Context<'_>, r: Setup<'_>) -> Result<Value> {
             },
         )?
     };
+    let outcome = finality(cx, &chain, r.request_id, outcome)?;
     let mut document = json!({
         "requestId": r.request_id,
         "network": network,
@@ -572,6 +573,7 @@ pub fn fund(
             },
         )?
     };
+    let outcome = finality(cx, &chain, request_id, outcome)?;
     let signature = match outcome {
         Outcome::Settled { signature } => signature,
         Outcome::Pending { .. } | Outcome::Unconfirmed { .. } => {
@@ -609,6 +611,26 @@ pub fn fund(
         units,
         &signature,
         owner::remaining(&chain, &wallet),
+    ))
+}
+
+/// The outcome of the owner's transaction of `request_id` once it is final, as an owner step
+/// waits for it ([`owner::wait_final`]): a setup or a refill answers when the ledger finalized
+/// its transaction, as a step of an installed wallet does. The journal is read and closed
+/// before the wait.
+fn finality(cx: &Context<'_>, chain: &Rpc, request_id: &str, outcome: Outcome) -> Result<Outcome> {
+    if !matches!(
+        outcome,
+        Outcome::Pending { .. } | Outcome::Unconfirmed { .. }
+    ) {
+        return Ok(outcome);
+    }
+    let kept = owner::Journal::load(&(cx.store)()?, request_id)?;
+    Ok(owner::wait_final(
+        chain,
+        kept.as_ref(),
+        outcome,
+        &std::thread::sleep,
     ))
 }
 

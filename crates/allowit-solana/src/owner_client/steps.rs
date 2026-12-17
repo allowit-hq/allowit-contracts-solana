@@ -2,7 +2,7 @@
 use super::{OwnerKey, installation_of, network, transaction, transport};
 use crate::config::{Route, WalletConfig, hex32};
 use crate::native::{MEMO_PROGRAM, OwnerStep, Prepared};
-use crate::owner::{self, Journal, Outcome, Resolution};
+use crate::owner::{self, Journal, Outcome};
 use crate::rpc::Rpc;
 use crate::runtime::Runtime;
 use allowit_core::vendor::{
@@ -14,7 +14,7 @@ use allowit_core::vendor::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use solana_instruction::Instruction;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 pub(super) fn checked_installation(cx: &Context<'_>, document: &[u8]) -> Result<WalletConfig> {
     let config = installation_of(document)?;
@@ -344,26 +344,9 @@ impl Step<'_> {
                 outcome,
                 Outcome::Pending { .. } | Outcome::Unconfirmed { .. }
             )
-            && let Some(kept) = self.journal.load(id)?
         {
-            for _ in 0..30 {
-                match owner::resolve(chain, &kept)? {
-                    Resolution::Settled => {
-                        outcome = Outcome::Settled {
-                            signature: kept.signature,
-                        };
-                        break;
-                    }
-                    Resolution::Failed => {
-                        outcome = Outcome::Failed {
-                            signature: kept.signature,
-                        };
-                        break;
-                    }
-                    Resolution::Lapsed => break,
-                    _ => std::thread::sleep(Duration::from_secs(1)),
-                }
-            }
+            let kept = self.journal.load(id)?;
+            outcome = owner::wait_final(chain, kept.as_ref(), outcome, &std::thread::sleep);
         }
         match outcome {
             Outcome::Settled { signature } => Ok(json!({
