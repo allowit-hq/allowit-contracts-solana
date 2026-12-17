@@ -25,11 +25,12 @@ deployment in [`docs/vault-abi3.md`](docs/vault-abi3.md); [`sbf-tests`](sbf-test
   `policy verify` and `policy owner-status` inspect owner operations. `policy pause`, `policy resume`,
   `policy withdraw`, and `policy close` manage a wallet.
 - `wallet show` reads the wallet's finalized token balance and the server's counted spending limits for
-  Native wallets where available. A Native balance shows the amount within its active delegate's allowance
-  and the total held. A paused vault, an expired Standard vault, or a frozen token account reports zero
-  available units and the total held. A Standard vault's available balance is capped by its
-  remaining on-chain limits, and by the remaining calls times the payment limit. A deposit is charged
-  only its conversion loss, so where the vault can deposit, the spending limits do not cap that balance.
+  Native wallets where available. A Native balance shows the amount within its active delegate's allowance,
+  less the base unit that a payment leaves, and the total held. A paused vault, an expired Standard vault, or
+  a frozen token account reports zero available units and the total held. A Standard vault's available
+  balance is capped by its remaining on-chain limits, and by the remaining calls times the payment limit.
+  A deposit is charged only its conversion loss, so where the vault can deposit, the spending limits do not
+  cap that balance.
   The display omits spending limits from the imported profile because the owner can change them after export.
   `policy show` inspects the policy, and `policy generate` prepares a draft.
 - `exec` transfers from every wallet kind. Simple and Standard can also deposit into and redeem from an

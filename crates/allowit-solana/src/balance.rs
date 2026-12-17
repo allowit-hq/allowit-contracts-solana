@@ -166,7 +166,10 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
             }
             _ => (total, 0),
         };
-        (total.min(allowance), total, None, None)
+        // A payment leaves the last base unit of the allowance, so that the wallet keeps naming
+        // its server (`Runtime::revalidate`, `Wallet::payment_keeping_delegate`). That unit is not
+        // available to spend.
+        (total.min(allowance.saturating_sub(1)), total, None, None)
     } else {
         let programs = vault::programs(network).map_err(|e| e.to_string())?;
         if !programs
@@ -1785,18 +1788,19 @@ mod tests {
         multisig[..3].copy_from_slice(&[2, 2, 1]);
         multisig[3..35].copy_from_slice(wallet.agent.as_ref());
         multisig[35..67].copy_from_slice(wallet.server.as_ref());
-        for (delegate, held, expected) in [
-            (
-                wallet.delegate(),
-                account(TOKEN_PROGRAM, &multisig),
-                "2000000",
-            ),
-            (wallet.paused_delegate(), Value::Null, "0"),
+        // A payment leaves the last base unit of the allowance, so the balance does not count it.
+        let active = || account(TOKEN_PROGRAM, &multisig);
+        for (delegate, held, allowance, expected) in [
+            (wallet.delegate(), active(), 2_000_000_u64, "1999999"),
+            (wallet.delegate(), active(), 4_000_000, "3999999"),
+            (wallet.delegate(), active(), 5_000_000, "4000000"),
+            (wallet.delegate(), active(), 1, "0"),
+            (wallet.paused_delegate(), Value::Null, 2_000_000, "0"),
         ] {
             let mut data = token(wallet.owner, 3_000_000);
             data[72..76].copy_from_slice(&1_u32.to_le_bytes());
             data[76..108].copy_from_slice(delegate.as_ref());
-            data[121..129].copy_from_slice(&2_000_000_u64.to_le_bytes());
+            data[121..129].copy_from_slice(&allowance.to_le_bytes());
             let first = account(TOKEN_PROGRAM, &data);
             data[64..72].copy_from_slice(&4_000_000_u64.to_le_bytes());
             let latest = account(TOKEN_PROGRAM, &data);
@@ -1808,7 +1812,7 @@ mod tests {
                 ],
                 12,
             );
-            assert_eq!(observed["balance"], expected);
+            assert_eq!(observed["balance"], expected, "allowance {allowance}");
             assert_eq!(observed["total"], "4000000");
         }
     }
@@ -1944,7 +1948,7 @@ mod tests {
             &[
                 AllowitValue::Addr(allowit_core::Address::new(holder.to_string())),
                 AllowitValue::Addr(allowit_core::Address::new(USDC_DEVNET.to_owned())),
-                AllowitValue::Int(2_000_000),
+                AllowitValue::Int(1_999_999),
                 AllowitValue::Int(3_000_000),
                 AllowitValue::Int(6),
                 AllowitValue::Int(1_800_000_000),
