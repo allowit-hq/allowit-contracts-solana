@@ -516,6 +516,47 @@ test('a Native return goes to the owner\'s token account as the network holds it
   await mismatch(withAccount(close.reads, intent.wallet, data => {data.writeBigUInt64LE(1n, 64); return data;}), /holds 0\.000001 USDC: a token account closes only when it is empty/, close);
 });
 
+test('a return moves the amount of the request, and a return of no amount moves the whole balance', async () => {
+  // Native: a return of 7 USDC, not of the whole balance, from a wallet that holds 7 USDC.
+  const back = honest('native return USDC'), {intent} = back, home = associatedTokenAccount(intent.owner, intent.reviewed.asset.issuer);
+  const roles = {owner: intent.owner, mint: intent.reviewed.asset.issuer, agent: intent.agent, server: v.server};
+  const bytes = messageBytes(ownerStepsMessage(roles, [{kind: 'open_owner_token_account'}, {kind: 'recover', to: home, amount: 7_000_000n, decimals: 6}],
+    'allowit:owner:return', v.blockhash));
+  const part = {action: 'withdraw', payload: base64(bytes), hash: messageHash(bytes), expiresAt: now + 240};
+  const run = (step, more, reads = back.reads) => ownerStepCheck(network, step, {intent: {...intent, ...more}}, ledger(reads), now);
+  assert.equal(await run(part, {amount: '7'}), intent.owner);
+  const other = await refusal(() => run(part, {amount: '10'}));
+  assert.equal(other.code, 'owner_step_differs', other.message);
+  assert.match(other.message, /^The step moves 7 USDC: the return is not the amount of your request\./);
+  const partial = await refusal(() => run(part, {}));
+  assert.equal(partial.code, 'owner_step_differs', partial.message);
+  assert.match(partial.message, /^The step moves part of the funds: a return of the whole balance fails when the balance changed before it runs\./);
+  // The honest step returns the whole balance: it moves what the network holds, and no other amount.
+  assert.ok(readStep(network, stepMessage(back.step), ownerIntentOf(intent)).steps.steps.some(each => each.kind === 'recover' && each.all));
+  const grown = withAccount(back.reads, intent.wallet, data => {data.writeBigUInt64LE(8_000_000n, 64); return data;});
+  const whole = await refusal(() => run(back.step, {}, grown));
+  assert.equal(whole.code, 'wallet_mismatch', whole.message);
+  assert.match(whole.message, /^The step returns 7 USDC as the whole balance, and the wallet holds 8 USDC on the network\./);
+  // A vault: the honest step returns the whole balance, 7 USDC; a request of 2 USDC is no request of that step.
+  const vault = honest('standard return');
+  assert.equal(await ownerStepCheck(network, vault.step, {intent: vault.intent, installed: vault.installed}, ledger(vault.reads), now), vault.intent.owner);
+  const two = await refusal(() => ownerStepCheck(network, vault.step, {intent: {...vault.intent, amount: '2'}, installed: vault.installed}, ledger(vault.reads), now));
+  assert.equal(two.code, 'owner_step_differs', two.message);
+});
+
+test('a step whose signed transaction exceeds the packet is no step', () => {
+  // One signature count byte and the owner's 64-byte signature beside the message: 1_167 bytes of message fit the
+  // 1_232 bytes of a packet, 1_168 do not.
+  const sized = length => {
+    const base = messageBytes(compile([{program: SYSTEM_PROGRAM, accounts: [], data: new Uint8Array(200)}], fixture.owner, v.blockhash)).length - 200;
+    const bytes = messageBytes(compile([{program: SYSTEM_PROGRAM, accounts: [], data: new Uint8Array(length - base)}], fixture.owner, v.blockhash));
+    assert.equal(bytes.length, length);
+    return {action: 'withdraw', payload: base64(bytes), hash: messageHash(bytes), expiresAt: now + 240};
+  };
+  assert.ok(stepMessage(sized(1_167)));
+  assert.equal(stepMessage(sized(1_168)), null);
+});
+
 test('the setup of a Native wallet is the setup of the owner\'s request', async () => {
   const absent = {getAccountInfo: {context: {slot: 10}, value: null}, getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 2_039_280 : 2_260_000,
     getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 100}}};
