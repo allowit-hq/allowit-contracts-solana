@@ -252,7 +252,7 @@ test('an approval text of another form, network, route or hash is not read', () 
     message.replace('Allowit:', 'AllowIt:'), `${message} `, message.replace('{"', '{ "'), `Allowit: I approve this policy source for my wallet.\n[]`,
     // A key twice: the text is not the plain form of its own content.
     message.replace('{"agent"', '{"agent":"x","agent"'),
-    approvalOf({network: 'solana:other'}).message, approvalOf({route: 'policyWallet'}).message, approvalOf({revision: 0}).message,
+    approvalOf({network: 'solana:other'}).message, approvalOf({route: 'vault'}).message, approvalOf({revision: 0}).message,
     approvalOf({policyId: ''}).message, approvalOf({wallet: 'x'}).message, approvalOf({sourceHash: 'ab'.repeat(32)}).message,
     approvalOf({paramsHash: 'ab'.repeat(32)}).message, body, 7, null,
   ]) assert.equal(policyApproval(bad, v.network), null, String(bad).slice(0, 80));

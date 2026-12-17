@@ -319,7 +319,7 @@ mod tests {
         refused(&|p| p["revision"] = json!(2));
         refused(&|p| p["network"] = json!("solana:other"));
         refused(&|p| p["code"] = json!(format!("{SOURCE} ")));
-        refused(&|p| p["runtime"]["instanceBinding"]["route"] = json!("policyWallet"));
+        refused(&|p| p["runtime"]["instanceBinding"]["route"] = json!("vault"));
         refused(&|p| p["runtime"]["instanceBinding"]["wallet"] = json!(config.owner));
         refused(&|p| p["runtime"]["instanceBinding"]["assetIssuer"] = json!(config.owner));
         refused(&|p| p["runtime"]["instanceBinding"]["maxFeeUnits"] = json!(1));

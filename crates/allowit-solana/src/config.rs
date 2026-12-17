@@ -527,11 +527,17 @@ impl WalletConfig {
     }
 }
 
+/// The route of a Native wallet's documents.
+pub const NATIVE_ROUTE: &str = "native";
+/// The route of a vault's documents, and of the draft that creates a vault: the server writes
+/// a new vault's draft with this encoding of its custody.
+pub const VAULT_ROUTE: &str = "vault";
+
 /// How a custody is written in a document of this rail: the route.
 pub fn custody_encoding(custody: Custody) -> Result<Value> {
     match custody {
-        Custody::Owner => Ok(json!("native")),
-        Custody::Policy => Ok(json!("vault")),
+        Custody::Owner => Ok(json!(NATIVE_ROUTE)),
+        Custody::Policy => Ok(json!(VAULT_ROUTE)),
         Custody::Retired => Err(Error::unsupported("The Solana rail has no retired wallets")),
     }
 }

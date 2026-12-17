@@ -1250,7 +1250,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             "wallet": config.wallet, "asset": config.mint, "assetSymbol": config.asset_symbol,
             "assetIssuer": config.mint, "maxFeeUnits": config.max_fee_lamports,
             "portable": {
-                "language": "allowit-portable-v1", "sourceHash": hash, "tier": "native",
+                "language": "allowit-portable-v1", "sourceHash": hash, "tier": "standard",
                 "rules": ["payment_limit", "daily_spending_limit"],
                 "params": {"payment_limit": {"Int": "5000000"},
                     "daily_spending_limit": {"Int": "20000000"}},

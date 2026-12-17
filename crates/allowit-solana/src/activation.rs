@@ -496,7 +496,7 @@ mod tests {
                 "wallet": wallet.token_account().to_string(), "asset": USDC_DEVNET,
                 "assetSymbol": "USDC", "assetIssuer": USDC_DEVNET, "maxFeeUnits": 20_000,
                 "portable": {
-                    "language": "allowit-portable-v1", "sourceHash": source_hash, "tier": "native",
+                    "language": "allowit-portable-v1", "sourceHash": source_hash, "tier": "standard",
                     "rules": ["payment_limit"], "params": {"payment_limit": {"Int": "1000000"}},
                     "paramsHash": "cd".repeat(32), "unresolved": [],
                 },
@@ -602,7 +602,7 @@ mod tests {
         };
         refused(&|p| p["network"] = json!("solana:other"));
         refused(&|p| p["code"] = json!(format!("{SOURCE} ")));
-        refused(&|p| p["runtime"]["instanceBinding"]["route"] = json!("policyWallet"));
+        refused(&|p| p["runtime"]["instanceBinding"]["route"] = json!("vault"));
         refused(&|p| p["runtime"]["instanceBinding"]["assetIssuer"] = json!(agent));
         refused(&|p| p["revision"] = json!(0));
         let open = refused(&|p| {

@@ -3176,7 +3176,7 @@ fn custom_draft(config: &WalletConfig) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "id": "policy-1", "revision": 1, "network": DEVNET, "code": config.policy_source,
         "sourceHash": hash, "walletKind": "custom",
-        "runtime": {"instanceBinding": {"route": "policyWallet", "template": true,
+        "runtime": {"instanceBinding": {"route": "vault", "template": true,
             "tier": "custom", "policyInstance": hex(&config.policy_instance),
             "asset": USDC_DEVNET, "assetIssuer": USDC_DEVNET, "assetSymbol": "USDC",
             "maxFeeUnits": 20_000,

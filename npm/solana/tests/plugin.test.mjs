@@ -137,12 +137,13 @@ test('assets, units and wallet kinds', () => {
   assert.equal(plugin.walletKind({route: 'vault', tier: 'simple'}), 'simple');
   assert.equal(plugin.walletKind({config: {route: 'vault', tier: 'common'}}), 'standard');
   assert.equal(plugin.walletKind({route: 'vault'}), null);
-  // The draft of a new vault names its route as the crate's client requires it.
-  assert.equal(plugin.walletKind({runtime: {instanceBinding: {route: 'policyWallet', template: true, tier: 'common'}}}), 'standard');
-  assert.equal(plugin.walletKind({route: 'policyWallet', tier: 'simple'}), 'simple');
-  assert.equal(plugin.walletKind({route: 'policyWallet'}), null);
+  // The draft of a new vault names the route of a vault, as the server writes it.
+  assert.equal(plugin.walletKind({runtime: {instanceBinding: {route: 'vault', template: true, tier: 'common'}}}), 'standard');
   assert.equal(plugin.walletKind({route: 'vault', tier: 'custom'}), 'custom');
-  assert.equal(plugin.walletKind({runtime: {instanceBinding: {route: 'policyWallet', template: true, tier: 'custom'}}}), 'custom');
+  assert.equal(plugin.walletKind({runtime: {instanceBinding: {route: 'vault', template: true, tier: 'custom'}}}), 'custom');
+  // Another route is no vault of this rail.
+  assert.equal(plugin.walletKind({runtime: {instanceBinding: {route: 'policyWallet', template: true, tier: 'common'}}}), null);
+  assert.equal(plugin.walletKind({route: 'policyWallet', tier: 'simple'}), null);
   assert.equal(plugin.walletKind({route: 'vault', tier: 'other'}), null);
   assert.equal(plugin.walletKind({}), null);
   assert.equal(plugin.walletKind(null), null);

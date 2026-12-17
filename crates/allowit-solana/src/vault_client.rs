@@ -141,7 +141,7 @@ pub fn check_draft(
     let mint = binding["assetIssuer"]
         .as_str()
         .or_else(|| binding["asset"].as_str());
-    if binding["route"] != "policyWallet"
+    if binding["route"] != config::VAULT_ROUTE
         || binding["template"] != true
         || binding["tier"] != tier
         || mint != Some(template.mint.as_str())
@@ -184,7 +184,7 @@ pub fn installation(
 ) -> Result<WalletConfig> {
     let invalid = |what: &str| Error::usage(format!("The draft is not a vault draft: {what}"));
     let binding = &draft["runtime"]["instanceBinding"];
-    if binding["route"] != "policyWallet" || binding["template"] != true {
+    if binding["route"] != config::VAULT_ROUTE || binding["template"] != true {
         return Err(invalid("it binds no new policy wallet"));
     }
     let unresolved: Vec<String> = serde_json::from_value(binding["portable"]["unresolved"].clone())
@@ -986,7 +986,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         let hash = hex32::encode(&config::source_hash(SOURCE));
         json!({"id": "policy-1", "revision": 1, "network": DEVNET, "code": SOURCE,
             "sourceHash": hash, "walletKind": "standard",
-            "runtime": {"instanceBinding": {"route": "policyWallet", "template": true,
+            "runtime": {"instanceBinding": {"route": "vault", "template": true,
                 "tier": tier, "policyInstance": "07".repeat(32), "asset": USDC_DEVNET,
                 "assetIssuer": USDC_DEVNET, "assetSymbol": "USDC", "maxFeeUnits": 20_000,
                 "portable": {"sourceHash": hash, "unresolved": [],
@@ -1028,6 +1028,54 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         check_draft(&custom, DEVNET, &t, WalletKind::Custom).unwrap();
         assert!(check_draft(&custom, DEVNET, &t, WalletKind::Standard).is_err());
         assert!(check_draft(&draft("common"), DEVNET, &t, WalletKind::Custom).is_err());
+    }
+
+    /// A new vault's draft as the server writes it: every key of its binding, with the route
+    /// and the tier in this rail's own encodings of the custody and the tier.
+    fn server_draft(tier: Tier) -> Value {
+        use allowit_core::vendor::runtime::owner::Custody;
+        let hash = hex32::encode(&config::source_hash(SOURCE));
+        let instance = "07".repeat(32);
+        json!({"id": "policy-1", "revision": 1, "network": DEVNET, "code": SOURCE,
+            "sourceHash": hash, "walletKind": WalletKind::from_binding(Custody::Policy, Some(tier)),
+            "runtime": {"fundingMode": "installed", "instanceBinding": {
+                "profile": crate::server::VAULT_PROFILE, "language": "allowit-portable-v1",
+                "deploymentId": instance, "policyInstance": instance, "moduleDigest": "",
+                "wallet": "", "route": config::custody_encoding(Custody::Policy).unwrap(),
+                "tier": config::tier_encoding(Some(tier)).unwrap(), "template": true,
+                "asset": USDC_DEVNET, "assetSymbol": "USDC", "assetIssuer": USDC_DEVNET,
+                "maxFeeUnits": 20_000,
+                "portable": {"language": "allowit-portable-v1", "sourceHash": hash,
+                    "tier": "standard", "unresolved": [], "rules": ["payment_limit"],
+                    "params": {"payment_limit": {"Int": "5000000"}}}}}})
+    }
+
+    #[test]
+    fn a_new_vault_draft_of_the_server_is_checked_and_deployed_in_the_route_it_is_written_with() {
+        let t = template(&templates(), DEVNET, crate::server::VAULT_PROFILE).unwrap();
+        for (tier, kind) in [
+            (Tier::Simple, WalletKind::Simple),
+            (Tier::Standard, WalletKind::Standard),
+            (Tier::Custom, WalletKind::Custom),
+        ] {
+            let draft = server_draft(tier);
+            assert_eq!(draft["runtime"]["instanceBinding"]["route"], "vault");
+            assert!(check_draft(&draft, DEVNET, &t, kind).unwrap().is_empty());
+            let code: &[u8] = if tier == Tier::Custom { b"code" } else { &[] };
+            if tier != Tier::Custom {
+                let config =
+                    installation(&draft, &address(1), &address(2), &address(3), code).unwrap();
+                assert_eq!(config.tier, Some(tier));
+            }
+            // Another route is no new vault of this rail.
+            for route in ["policyWallet", "native"] {
+                let mut other = draft.clone();
+                other["runtime"]["instanceBinding"]["route"] = json!(route);
+                let error = check_draft(&other, DEVNET, &t, kind).unwrap_err();
+                assert_eq!(error.code, Error::uncertain("").code);
+                assert!(installation(&other, &address(1), &address(2), &address(3), code).is_err());
+            }
+        }
     }
 
     #[test]

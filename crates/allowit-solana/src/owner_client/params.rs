@@ -1,6 +1,6 @@
 //! Draft revisions and installed policy values.
 use super::{installation_of, network, sign_in, steps::checked_installation, transport};
-use crate::config::{Route, WalletConfig, hex32};
+use crate::config::{NATIVE_ROUTE, Route, VAULT_ROUTE, WalletConfig, hex32};
 use crate::generation::selected;
 use crate::rpc::Rpc;
 use crate::runtime::Runtime;
@@ -40,10 +40,10 @@ fn portable(policy: &Value) -> &Value {
 fn kind(policy: &Value) -> Result<WalletKind> {
     let binding = &policy["runtime"]["instanceBinding"];
     match (binding["route"].as_str(), binding["tier"].as_str()) {
-        (Some("native"), None) => Ok(WalletKind::Native),
-        (Some("policyWallet"), Some("simple")) => Ok(WalletKind::Simple),
-        (Some("policyWallet"), Some("common")) => Ok(WalletKind::Standard),
-        (Some("policyWallet"), Some("custom")) => Ok(WalletKind::Custom),
+        (Some(NATIVE_ROUTE), None) => Ok(WalletKind::Native),
+        (Some(VAULT_ROUTE), Some("simple")) => Ok(WalletKind::Simple),
+        (Some(VAULT_ROUTE), Some("common")) => Ok(WalletKind::Standard),
+        (Some(VAULT_ROUTE), Some("custom")) => Ok(WalletKind::Custom),
         _ => Err(Error::usage("The policy names no Solana wallet kind")),
     }
 }
@@ -952,6 +952,7 @@ fn native_policy(document: &Value) -> Result<Value> {
     profile.validate()?;
     let config = &profile.config;
     let consent = &profile.consent.payload;
+    let tier = portable_tier(consent)?;
     Ok(json!({
         "id": profile.policy_id, "network": config.network, "code": config.policy_source,
         "revision": consent["revision"], "sourceHash": consent["sourceHash"], "irHash": consent["irHash"],
@@ -962,10 +963,33 @@ fn native_policy(document: &Value) -> Result<Value> {
             "portable": {
                 "sourceHash": consent["sourceHash"], "params": config.params,
                 "paramsHash": consent["paramsHash"], "language": consent["language"],
-                "rules": consent["rules"], "tier": "native", "unresolved": [],
+                "rules": consent["rules"], "tier": tier, "unresolved": [],
             },
         }},
     }))
+}
+
+/// The portable tier of the draft that a signed Native consent approved. The consent names no
+/// tier, since a Native wallet has none; the module digest that it names binds the draft's
+/// language, portable tier, rules, source and params, as the server derives it.
+fn portable_tier(consent: &Value) -> Result<&'static str> {
+    crate::owner_runtime::PORTABLE_TIERS
+        .into_iter()
+        .find(|tier| {
+            module_digest(consent, &json!(tier))
+                .is_ok_and(|digest| consent["moduleDigest"] == digest)
+        })
+        .ok_or_else(|| {
+            Error::usage("The signed policy profile names a module of no draft of this rail")
+        })
+}
+
+/// The module digest of a Native draft: its language, portable tier, rules, source hash and
+/// params hash, as the server writes it into the draft's binding.
+fn module_digest(portable: &Value, tier: &Value) -> Result<String> {
+    digest(&json!({"language": portable["language"], "tier": tier,
+        "rules": portable.get("rules").cloned().unwrap_or_else(|| json!([])),
+        "sourceHash": portable["sourceHash"], "paramsHash": portable["paramsHash"]}))
 }
 
 fn native_update(
@@ -991,11 +1015,8 @@ fn native_update(
     let portable = &mut binding["portable"];
     portable["params"] = json!(params);
     portable["paramsHash"] = json!(digest(&portable["params"])?);
-    let module = digest(
-        &json!({"language": portable["language"], "tier": portable["tier"],
-        "rules": portable.get("rules").cloned().unwrap_or_else(|| json!([])),
-        "sourceHash": portable["sourceHash"], "paramsHash": portable["paramsHash"]}),
-    )?;
+    let tier = portable["tier"].clone();
+    let module = module_digest(portable, &tier)?;
     binding["moduleDigest"] = json!(module);
     crate::activation::approval(
         &config.network,
@@ -1480,10 +1501,83 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         json!({
             "id": "policy-1", "status": "active", "network": crate::DEVNET, "code": code,
             "sourceHash": hash, "runtime": {"instanceBinding": {
-                "route": "policyWallet", "tier": tier, "wallet": "wallet-1",
+                "route": "vault", "tier": tier, "wallet": "wallet-1",
                 "portable": {"sourceHash": hash, "params": params}
             }}
         })
+    }
+
+    /// A signed Native profile whose consent approved a draft of the portable tier `tier`: its
+    /// module digest is the server's digest of that draft.
+    fn native_profile(tier: &str) -> Value {
+        use crate::runtime::{Bundle, Consent, consent_message, consent_payload};
+        use allowit_core::vendor::runtime::Signer as _;
+        let mut config = crate::config::tests::sample();
+        config.params = cap(5_000_000);
+        let (language, rules) = ("allowit-portable-v1", vec!["payment_limit".to_string()]);
+        let params = json!(config.params);
+        let params_hash = digest(&params).unwrap();
+        // The server's module digest of a portable draft: the canonical JSON of its language,
+        // tier, rules, source hash and params hash.
+        let module = serde_json_canonicalizer::to_vec(&json!({"language": language, "tier": tier,
+            "rules": rules, "sourceHash": hex32::encode(&config.source_hash),
+            "paramsHash": params_hash}))
+        .unwrap();
+        config.module_digest = Sha256::digest(module).into();
+        let payload = consent_payload(
+            &config,
+            "policy-1",
+            1,
+            "",
+            language,
+            &rules,
+            &params,
+            &params_hash,
+        );
+        let message = consent_message(&payload).unwrap();
+        let signature = crate::packets::tests::key(1)
+            .sign_bytes(message.as_bytes())
+            .unwrap();
+        serde_json::to_value(Bundle {
+            version: 1,
+            policy_id: "policy-1".into(),
+            config,
+            consent: Consent {
+                payload,
+                signature: bs58::encode(signature).into_string(),
+            },
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_native_profile_is_the_policy_of_the_portable_tier_that_its_module_names() {
+        use allowit_core::vendor::runtime::Signer as _;
+        let roles = |seed: u8| crate::packets::tests::key(seed).identity().to_owned();
+        for tier in ["standard", "custom"] {
+            let policy = native_policy(&native_profile(tier)).unwrap();
+            assert_eq!(
+                policy["runtime"]["instanceBinding"]["portable"]["tier"],
+                tier
+            );
+            // The rebuilt policy is the approval that the owner signed.
+            let approval = crate::activation::approval(
+                crate::DEVNET,
+                &policy,
+                &roles(1),
+                &roles(2),
+                &roles(3),
+            )
+            .unwrap();
+            assert_eq!(
+                hex32::encode(&approval.config.module_digest),
+                policy["runtime"]["instanceBinding"]["moduleDigest"]
+            );
+        }
+        // A module of a draft without a portable tier of this rail is no draft of it.
+        for tier in ["native", "common"] {
+            assert!(native_policy(&native_profile(tier)).is_err(), "{tier}");
+        }
     }
 
     #[test]

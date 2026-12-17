@@ -784,7 +784,7 @@ fn deployed_custom(code: Vec<u8>, sample: &Sample) -> Live {
     let draft = serde_json::to_vec(&serde_json::json!({
         "id": policy_id, "revision": 1, "network": DEVNET, "code": config.policy_source,
         "sourceHash": hex(&config.source_hash), "walletKind": "custom",
-        "runtime": {"instanceBinding": {"route": "policyWallet", "template": true,
+        "runtime": {"instanceBinding": {"route": "vault", "template": true,
             "tier": "custom", "policyInstance": hex(&config.policy_instance),
             "asset": USDC_DEVNET, "assetIssuer": USDC_DEVNET, "assetSymbol": "USDC",
             "maxFeeUnits": config.max_fee_lamports,
