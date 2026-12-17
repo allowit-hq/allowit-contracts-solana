@@ -140,7 +140,10 @@ export interface CustomExpected {
      * `unnamed` for a read whose type Rust infers, whose whole number must fit each of the three (0 to 4294967295) and
      * whose installed list of addresses only stays one on an update (Rust may infer a `Vec<Address>`), and
      * `bool`, `text`, `address`, `list`, `addresses` or `any` for a read of a `bool`, a `String`, an `Address`, a
-     * `Vec<AllowitValue>`, a `Vec<Address>` (a list of addresses only) or an `AllowitValue`. Without it, an update keeps each
+     * `Vec<AllowitValue>`, a `Vec<Address>` (a list of addresses only) or an `AllowitValue`. A canonical rule's read
+     * (`custom_plan::rule_reads` of the crate) is `{key, type: 'rule', rule}`, with `rule` the rule's name of
+     * `custom_plan::RULES` (`call_limit`, say): its value must be one that Core's rule decodes, on the first write and on
+     * every update. Without it, an update keeps each
      * whole number in the narrowest of the three ranges that holds the installed one, and a list that holds addresses only
      * a list of addresses only.
      */

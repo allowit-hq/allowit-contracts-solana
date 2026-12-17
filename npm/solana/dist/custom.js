@@ -547,6 +547,9 @@ function ruleTakes(rule, value) {
         default: return false;
     }
 }
+/** The canonical rules by their index in a plan's stored form: `custom_plan::RULES` of the crate. */
+const RULES = ['payment_limit', 'lifetime_spending_limit', 'daily_spending_limit', 'daily_volume_limit', 'call_limit',
+    'destinations', 'tokens', 'expires_at', 'operations'];
 /** The value that each read of another type than an integer takes. */
 const SHAPES = {
     bool: value => Object.hasOwn(value, 'Bool'),
@@ -564,7 +567,8 @@ function statedReads(expected) {
     if (!Array.isArray(reads))
         return null;
     const known = ['i128', 'u64', 'u32', 'unnamed', ...Object.keys(SHAPES)];
-    return reads.every(read => read && typeof read === 'object' && typeof read.key === 'string' && known.includes(read.type))
+    return reads.every(read => read && typeof read === 'object' && typeof read.key === 'string'
+        && (read.type === 'rule' ? RULES.includes(read.rule) : known.includes(read.type) && read.rule === undefined))
         ? reads : null;
 }
 /**
@@ -572,15 +576,19 @@ function statedReads(expected) {
  * any type and a whole number only from 0 to 4294967295, and a read of another type a value of that type, `addresses` a
  * list of addresses only. Every read needs its value: the program stops a payment at a read of a param that it lacks.
  * The `first` values of a wallet hold no `unnamed` read: Rust infers its type from a later use, a `String` or a `u32`
- * alike, which nothing here tells. An update keeps the kind of the installed value instead.
+ * alike, which nothing here tells. An update keeps the kind of the installed value instead. A canonical rule's read
+ * takes a value that the rule decodes, on the first write and on every update: a call limit below zero, say, stops every
+ * payment at the rule.
  */
 function readsHold(reads, params, first = false) {
     if (!params || typeof params !== 'object')
         return false;
     const values = params;
-    return reads.every(({ key, type }) => {
+    return reads.every(({ key, type, rule }) => {
         if (!Object.hasOwn(values, key))
             return false;
+        if (type === 'rule')
+            return ruleTakes(RULES.indexOf(rule), values[key]);
         // Rust infers the type of an `unnamed` read from a later use, which nothing here tells: no first value is one that the
         // compiled read is known to decode.
         if (type === 'unnamed' && first)

@@ -703,6 +703,43 @@ test('dedicated_custom_first_write_refuses_integer_for_inferred_string', () => {
   assert.equal(holds(6, 'update_params', [{key: 'daily_spending_limit', type: 'unnamed'}]), true);
 });
 
+// A program of the wallet's own runs `allowit::call_limit(ctx, &ctx.params["allowed_calls"].ok())`: the rule takes a whole
+// number of a u64, so a first write or an update to -1 would stop every payment at the rule. The reviewed reads name the
+// rule's read, and the step holds only values that the rule decodes.
+test('browser_dedicated_custom_update_rejects_negative_aliased_call_limit', async () => {
+  const {ledger, update} = dedicatedUpdate();
+  const on = ledger({allowed_calls: {Int: '3'}, retries: {Int: '3'}});
+  const reads = {reads: [{key: 'retries', type: 'u32'}, {key: 'allowed_calls', type: 'rule', rule: 'call_limit'}]};
+  assert.equal(await update({allowed_calls: {Int: '-1'}, retries: {Int: '3'}}, on, reads), 'not held');
+  assert.equal(await update({allowed_calls: {Int: '18446744073709551616'}, retries: {Int: '3'}}, on, reads), 'not held');
+  assert.equal(await update({allowed_calls: {Int: '18446744073709551615'}, retries: {Int: '3'}}, on, reads), null);
+  assert.equal(await update({allowed_calls: {Int: '0'}, retries: {Int: '3'}}, on, reads), null);
+  // The rule's read needs its value, and names a rule of the crate's list.
+  assert.equal(await update({retries: {Int: '3'}}, ledger({retries: {Int: '3'}}), reads), 'not held');
+  for (const read of [{key: 'allowed_calls', type: 'rule'}, {key: 'allowed_calls', type: 'rule', rule: 'call_limits'},
+    {key: 'allowed_calls', type: 'u64', rule: 'call_limit'}]) {
+    assert.equal(await update({allowed_calls: {Int: '3'}, retries: {Int: '3'}}, on, {reads: [read]}), 'not held');
+  }
+  // The first write is held to the rule alike.
+  const ids = facts(2);
+  for (const [value, accepted] of [['3', true], ['-1', false]]) {
+    const params = {allowed_calls: {Int: value}};
+    const step = {kind: 'write_values', first: {notOwned: true}, created: 6n, funding: 0n, values: storedValues(params)};
+    const write = read(base64(messageBytes(customStepMessage(ids, step, vault.tag, v.blockhash))));
+    assert.ok(write);
+    const review = {...reviewed, params, reads: [{key: 'allowed_calls', type: 'rule', rule: 'call_limit'}]};
+    assert.equal(customStepHolds(write, 'create_wallet', installation, review), accepted, value);
+  }
+  // Each rule decodes its own value.
+  for (const [rule, value, accepted] of [['destinations', {List: [{Addr: v.owner}]}, true], ['destinations', {List: [{Str: 'x'}]}, false],
+    ['operations', {Str: '*'}, true], ['operations', {List: [{Str: 'send'}]}, false], ['expires_at', {Int: '-1'}, false],
+    ['payment_limit', {Int: '-1'}, false], ['payment_limit', {Int: '5'}, true]]) {
+    const held = ledger({ruled: value});
+    const refusal = await update({ruled: value}, held, {reads: [{key: 'ruled', type: 'rule', rule}]});
+    assert.equal(refusal === null, accepted, `${rule} ${JSON.stringify(value)}`);
+  }
+});
+
 // The program may read a number as a u32, a u64 or an i128 with a type that the browser cannot read: an update keeps
 // each number in the narrowest of these ranges that holds the installed one.
 test('browser_dedicated_custom_update_refuses_out_of_range_u32', async () => {
