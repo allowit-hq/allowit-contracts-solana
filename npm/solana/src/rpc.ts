@@ -27,7 +27,24 @@ export async function call(network: string, method: string, params: unknown[], s
 }
 
 const FINALIZED = {commitment: 'finalized'};
-export interface Account {lamports: bigint; owner: string; data: Uint8Array}
+export interface Account {lamports: bigint; owner: string; data: Uint8Array; executable?: boolean}
+
+/** The account at `at` in the finalized bank, or null when there is none. */
+export async function account(network: string, at: string, send?: Send, maxEncodedBytes = 16_384, timeoutMs = 15_000): Promise<Account | null> {
+  const result = await call(network, 'getAccountInfo', [at, {encoding: 'base64', ...FINALIZED}], send, timeoutMs);
+  if (!object(result) || !('value' in result)) throw new Error('The Solana RPC node gave no account answer.');
+  return readAccount(result.value, maxEncodedBytes);
+}
+
+/** Accounts from one finalized bank, in the order requested. */
+export async function accounts(network: string, addresses: string[], send?: Send): Promise<Array<Account | null>> {
+  const result = await call(network, 'getMultipleAccounts', [addresses, {encoding: 'base64', ...FINALIZED}], send);
+  if (!object(result) || !object(result.context) || !count(result.context.slot)
+    || !Array.isArray(result.value) || result.value.length !== addresses.length) {
+    throw new Error('The Solana RPC node gave no account snapshot.');
+  }
+  return result.value.map(value => readAccount(value, 16_384));
+}
 
 async function accountResult(network: string, at: string, send?: Send, minContextSlot?: number): Promise<Record<string, unknown>> {
   const options = {encoding: 'base64', ...FINALIZED, ...(minContextSlot === undefined ? {} : {minContextSlot})};
@@ -42,25 +59,29 @@ function accountSlot(result: Record<string, unknown>): number {
   return slot;
 }
 
-function readAccount(value: unknown): Account | null {
+/** An account of an RPC answer, with whether the network runs it as a program: the loader marks a program so when it deploys it. */
+function readAccount(value: unknown, maxEncodedBytes: number): Account | null {
   if (value === null) return null;
-  const data = object(value) && Array.isArray(value.data) && value.data[1] === 'base64' ? unbase64(value.data[0], 16_384) : null;
+  const data = object(value) && Array.isArray(value.data) && value.data[1] === 'base64' ? unbase64(value.data[0], maxEncodedBytes) : null;
   if (!object(value) || !count(value.lamports) || !address(value.owner) || !data) throw new Error('The Solana RPC node gave an unreadable account.');
-  return {lamports: BigInt(value.lamports), owner: value.owner as string, data};
+  return {lamports: BigInt(value.lamports), owner: value.owner as string, data, executable: value.executable === true};
 }
 
-/** The finalized account at `at`, or null. If a slot is required, the reply itself must meet that bound. */
-export async function account(network: string, at: string, send?: Send, minContextSlot?: number): Promise<Account | null> {
+/**
+ * The finalized account at `at`, or null. With a slot `minContextSlot`, the reply itself must be of a bank at or after
+ * that slot; without one, it is `account`.
+ */
+export async function accountAt(network: string, at: string, minContextSlot: number | undefined, send?: Send): Promise<Account | null> {
+  if (minContextSlot === undefined) return account(network, at, send);
   const result = await accountResult(network, at, send, minContextSlot);
-  if (minContextSlot !== undefined && accountSlot(result) < minContextSlot)
-    throw new Error(`The Solana RPC node read the account before the required slot ${minContextSlot}.`);
-  return readAccount(result.value);
+  if (accountSlot(result) < minContextSlot) throw new Error(`The Solana RPC node read the account before the required slot ${minContextSlot}.`);
+  return readAccount(result.value, 16_384);
 }
 
 /** The account at `at` and the finalized bank slot that supplied it. */
 export async function accountContext(network: string, at: string, send?: Send): Promise<{account: Account | null; slot: number}> {
   const result = await accountResult(network, at, send);
-  return {account: readAccount(result.value), slot: accountSlot(result)};
+  return {account: readAccount(result.value, 16_384), slot: accountSlot(result)};
 }
 
 /** The deposit that keeps an account of `length` bytes, in lamports. */

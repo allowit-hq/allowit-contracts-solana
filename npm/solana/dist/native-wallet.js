@@ -1,7 +1,7 @@
 import { base58, base64, concat, equal, hex, readU64, sha256, u32, u64, unbase64, utf8 } from './bytes.js';
-import { address, canSign, compile, instructionsOf, messageBytes, readMessage, readWire, verify, withSeed } from './message.js';
+import { MAX_TRANSACTION_BYTES, address, canSign, compile, instructionsOf, messageBytes, readMessage, readWire, verify, withSeed } from './message.js';
 import { assets, canonicalNetwork } from './networks.js';
-import { account, deposit, recentBlockhashContext, sendRaw, status } from './rpc.js';
+import { account, accountAt, deposit, recentBlockhashContext, sendRaw, status } from './rpc.js';
 import { approvalFinalizedAt, approving } from './approvals.js';
 import { remember } from './signatures.js';
 /** The action of the owner step that sets up the agent's wallet. */
@@ -106,7 +106,7 @@ export function setupMessage(terms) {
     ixs.push(token(13, [w(own.tokenAccount), r(mint), r(own.delegate), rs(owner)], concat(u64(allowance), [decimals])));
     ixs.push({ program: MEMO_PROGRAM, accounts: [], data: memo });
     const message = compile(ixs, owner, terms.blockhash);
-    if (1 + 64 * message.signers + messageBytes(message).length > 1_232)
+    if (1 + 64 * message.signers + messageBytes(message).length > MAX_TRANSACTION_BYTES)
         throw new Error('The setup transaction is too large.');
     return message;
 }
@@ -270,7 +270,7 @@ export function plainDecimal(value, decimals) {
  * or nothing for the account itself. Null for another account. An unreadable node throws.
  */
 async function foundAt(network, at, length, ready, send, minContextSlot) {
-    const [needs, seen] = [await deposit(network, length, send), await account(network, at, send, minContextSlot)];
+    const [needs, seen] = [await deposit(network, length, send), await accountAt(network, at, minContextSlot, send)];
     if (!seen || (seen.lamports === 0n && seen.data.length === 0))
         return { nothing: needs };
     if (seen.owner === SYSTEM_PROGRAM && seen.data.length === 0)
@@ -433,7 +433,7 @@ export function stepsAre(facts, action) {
 export async function walletOnChain(network, wallet, send) {
     if (!address(wallet))
         return 'foreign';
-    const held = await account(network, wallet, send, approvalFinalizedAt(network, wallet));
+    const held = await accountAt(network, wallet, approvalFinalizedAt(network, wallet), send);
     if (!held)
         return 'absent';
     if (held.owner !== TOKEN_PROGRAM || held.data.length !== TOKEN_ACCOUNT_LEN)

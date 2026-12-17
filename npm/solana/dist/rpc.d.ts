@@ -10,9 +10,17 @@ export interface Account {
     lamports: bigint;
     owner: string;
     data: Uint8Array;
+    executable?: boolean;
 }
-/** The finalized account at `at`, or null. If a slot is required, the reply itself must meet that bound. */
-export declare function account(network: string, at: string, send?: Send, minContextSlot?: number): Promise<Account | null>;
+/** The account at `at` in the finalized bank, or null when there is none. */
+export declare function account(network: string, at: string, send?: Send, maxEncodedBytes?: number, timeoutMs?: number): Promise<Account | null>;
+/** Accounts from one finalized bank, in the order requested. */
+export declare function accounts(network: string, addresses: string[], send?: Send): Promise<Array<Account | null>>;
+/**
+ * The finalized account at `at`, or null. With a slot `minContextSlot`, the reply itself must be of a bank at or after
+ * that slot; without one, it is `account`.
+ */
+export declare function accountAt(network: string, at: string, minContextSlot: number | undefined, send?: Send): Promise<Account | null>;
 /** The account at `at` and the finalized bank slot that supplied it. */
 export declare function accountContext(network: string, at: string, send?: Send): Promise<{
     account: Account | null;

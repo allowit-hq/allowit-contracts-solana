@@ -16,8 +16,8 @@
 //!
 //! ```json
 //! {"standard": {"rules": ["payment_limit"]} | {"error": "…"},
-//!  "custom": {"plan": "01…", "keys": ["payment_limit"], "kept": 4}
-//!    | {"refusal": "…", "kept": 4} | {"error": "…"}}
+//!  "custom": {"plan": "01…", "keys": ["payment_limit"], "kept": 4, "state": []}
+//!    | {"refusal": "…", "kept": 4, "state": ["spent_today"]} | {"error": "…"}}
 //! ```
 //!
 //! `standard.rules` are the canonical checks that a Standard wallet enforces, in source order.
@@ -25,10 +25,17 @@
 //! params that it reads; `refusal` says why the source has no plan, and its wallet then takes a
 //! check program of its own. `kept` is the number of bytes that the wallet's check state holds
 //! after the owner's values: the kept state's length and the room of the state that the policy
-//! keeps on chain (`vault::check_state_len` of the crate). `error` is a source that no wallet of
-//! that kind holds.
-#[path = "../../../../crates/allowit-solana/src/custom_plan.rs"]
-pub mod custom_plan;
+//! keeps on chain (`vault::check_state_len` of the crate), and `state` names those state keys
+//! (`vault::kept_keys` of the crate). `error` is a source that no wallet of that kind holds.
+// The crate's folder of sources: `custom_plan.rs` reads its own module `custom_plan/earlier.rs`
+// from there, as in the crate. The reading of an earlier rules build serves the crate's
+// recovery of earlier wallets, which the browser does not read.
+#[path = "../../../../crates/allowit-solana/src"]
+#[allow(dead_code)]
+mod rail {
+    pub mod custom_plan;
+}
+pub use rail::custom_plan;
 
 use allowit_core::vendor::error::{Error, Result};
 use serde_json::{Value, json};
@@ -156,12 +163,25 @@ fn plan_keys(steps: &[custom_plan::Step]) -> Vec<String> {
 }
 
 fn custom(source: &str) -> Value {
-    let read = custom_plan::plan(source).and_then(|plan| Ok((plan, vault::kept_len(source)?)));
+    let read = custom_plan::plan(source).and_then(|plan| {
+        let state: Vec<String> = vault::kept_keys(source)?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        Ok((plan, vault::kept_len(source)?, state))
+    });
     match read {
         Err(error) => json!({"error": error.message}),
-        Ok((Err(refusal), kept)) => json!({"refusal": refusal.0, "kept": kept}),
-        Ok((Ok(steps), kept)) => match custom_plan::encode(&steps) {
-            Ok(plan) => json!({"plan": hex(&plan), "keys": plan_keys(&steps), "kept": kept}),
+        Ok((Err(refusal), kept, state)) => {
+            json!({"refusal": refusal.0, "kept": kept, "state": state})
+        }
+        Ok((Ok(steps), kept, state)) => match custom_plan::encode(&steps) {
+            Ok(plan) => json!({
+                "plan": hex(&plan),
+                "keys": plan_keys(&steps),
+                "kept": kept,
+                "state": state
+            }),
             Err(error) => json!({"error": error.message}),
         },
     }

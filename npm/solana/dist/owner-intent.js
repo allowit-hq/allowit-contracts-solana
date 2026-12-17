@@ -1,12 +1,12 @@
 import { approvalFinalizedAt, earlierApproval } from './approvals.js';
 import { base58, hex, readU32, readU64, sha256, unbase64, utf8 } from './bytes.js';
-import { checkCodeRefusal, customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram } from './custom.js';
-import { canSign, readMessage } from './message.js';
+import { checkCodeRefusal, customParamsOnChain, customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram, rulesCodeOf } from './custom.js';
+import { MAX_TRANSACTION_BYTES, canSign, readMessage } from './message.js';
 import { APPROVE_POLICY, MAX_FEE_LAMPORTS, MIN_FEE_LAMPORTS, SET_UP_WALLET, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, canonical, delegateIsSetUp, messageHash, ownerStepsOf, plainDecimal, policyApproval, nativePolicyInstance, sameFound, setupFound, setupOf, units, walletAddressOf, walletOnChain } from './native-wallet.js';
 import { SOL_MINT, assets, canonicalNetwork } from './networks.js';
 import { translate } from './policy-translator.js';
 import { account, accountContext } from './rpc.js';
-import { RULE_TYPES, RULES_PROGRAMS, STANDARD_PARAMS, VAULT_DECIMALS, associatedTokenAccount, describeVaultStep, policyIsReviewed, storedPolicyOf, vaultProgram, vaultPrograms, vaultState, vaultStepHolds, vaultStepOf, vaultStepRefusal } from './vault.js';
+import { RULE_TYPES, RULES_PROGRAMS, STANDARD_PARAMS, VAULT_DECIMALS, associatedTokenAccount, describeVaultStep, policyIsReviewed, storedPolicyOf, vaultProgram, vaultPrograms, vaultInitializationRefusal, vaultState, vaultStepHolds, vaultStepOf, vaultStepRefusal } from './vault.js';
 export class OwnerStepRefused extends Error {
     code;
     constructor(message, code = 'owner_step_differs') {
@@ -56,8 +56,11 @@ export function ownerIntentOf(value) {
 }
 export function stepMessage(step) {
     const bytes = unbase64(step.payload, 2_048);
-    const parsed = bytes ? readMessage(bytes) : null;
-    return bytes && parsed && parsed.signers === 1 && messageHash(bytes) === step.hash ? { bytes, owner: parsed.keys[0], parsed } : null;
+    // A one-signer transaction has a one-byte signature count and the owner's 64-byte signature.
+    if (!bytes || bytes.length + 1 + 64 > MAX_TRANSACTION_BYTES)
+        return null;
+    const parsed = readMessage(bytes);
+    return parsed && parsed.signers === 1 && messageHash(bytes) === step.hash ? { bytes, owner: parsed.keys[0], parsed } : null;
 }
 /**
  * The token of the reviewed policy as the rail lists it, `'native'` for SOL, or `'unlisted'`. A policy that names no
@@ -198,6 +201,15 @@ async function vaultOnChain(network, wallet, send) {
     const at = (offset) => base58(state.data.subarray(offset, offset + 32));
     return { program: state.owner, kind: state.data[2], paused: state.data[3] === 1, version: readU32(state.data, 4), owner: at(8), agent: at(40), server: at(72), mint: at(104),
         data: state.data, state, slot };
+}
+/** The rules and values that the vault of the state `data` stores, in the form of a review, or null when it stores none that reads. */
+function currentOf(data) {
+    const policy = storedPolicyOf(data);
+    if (!policy || policy.rules.some(rule => STANDARD_PARAMS[rule] === undefined))
+        return null;
+    const stated = (param) => param.type === 'addresses' ? [...param.value] : param.type === 'operations' ? (param.value === '*' ? '*' : [...param.value]) : param.value.toString();
+    return { currentRules: policy.rules.map(rule => STANDARD_PARAMS[rule]),
+        currentParams: Object.fromEntries(policy.rules.map((rule, i) => [STANDARD_PARAMS[rule], stated(policy.params[i])])) };
 }
 const sourceHash = (intent) => hex(sha256(utf8(intent.reviewed.source)));
 const mismatch = (message) => new OwnerStepRefused(message, 'wallet_mismatch');
@@ -411,6 +423,10 @@ async function compare(id, step, tx, intent, send, now) {
             // The server's key is the service's own value at a creation.
             if (!vaultStepHolds(facts, 'create_wallet', { wallet: reading.wallet, agent: one.agent, server: one.server }, expected))
                 throw differs('The step creates a wallet with values: its set of values is not the values that you reviewed.');
+            // A creation takes an address that holds no account yet.
+            const used = await vaultInitializationRefusal(id, reading.wallet, send);
+            if (used)
+                throw mismatch(used);
             return;
         }
         const held = await vaultOnChain(id, reading.wallet, send);
@@ -448,7 +464,11 @@ async function compare(id, step, tx, intent, send, now) {
             throw differs(one.kind === 'update_params' ? 'The step writes values to the wallet: its set of values is not the values that you reviewed.' : does(id, reading));
         // The state of the wallet is read once: its version, its pause and its roles are checked on the read whose policy
         // is compared below, so that no step passes with the policy of one state and the version of another.
-        const refusal = await vaultStepRefusal(id, facts, installation, send, kind, held.state);
+        // A change of values is held to the rules and values that the wallet stores now, as the network holds them: the
+        // update keeps those rules in their order and changes a value that the vault stores. An update that changes only a
+        // param that the vault does not store, as every update of a Simple wallet does, states nothing that this page can
+        // compare with the network, and is not signed.
+        const refusal = await vaultStepRefusal(id, facts, installation, send, kind, one.kind === 'update_params' ? currentOf(held.data) : null, held.state);
         if (refusal)
             throw mismatch(refusal);
         // A deposit and a resume let the wallet pay under the policy that it holds: that policy is the one that the owner
@@ -503,6 +523,10 @@ async function compare(id, step, tx, intent, send, now) {
     // Every step of this kind writes values that the check program reads: its code is the owner's build.
     if (intent.codeHash === undefined || !HASH.test(intent.codeHash))
         throw differs('This page names no code hash of your build of the policy, so the code of the wallet cannot be compared with it.');
+    // The shared rules program is a build that this package knows at its address: a code hash of another build is no
+    // review of it.
+    if (plan !== null && !rulesCodeOf(facts.checkProgram, intent.codeHash))
+        throw differs('This page names a code hash that is not the code of the shared rules program of this network, so the code of the wallet cannot be compared with it.');
     const expected = { ...reviewed, mint: facts.mint, ...(intent.codeHash === undefined ? {} : { codeHash: intent.codeHash }) };
     let installation;
     if (one.kind === 'create_wallet') {
@@ -529,6 +553,14 @@ async function compare(id, step, tx, intent, send, now) {
             throw intent.agent === undefined ? keepsAgent(held.agent, one.agent) : differs(`The step sets the agent ${one.agent}: its agent key is not the agent key of this policy.`);
         if (one.kind === 'update_params' && one.server !== installation.server)
             throw differs(`The step sets the server ${one.server}, which is not the server of this wallet on the network.`);
+        // A change of values is held to the values that the wallet holds now, as the network holds them: it changes one of
+        // them at least, and keeps each param's type, as Core takes an update.
+        if (!creating) {
+            const current = held.data.length >= 240 ? await customParamsOnChain(id, reading.wallet, facts.checkProgram, readU64(held.data, 168), send) : null;
+            if (!current)
+                throw mismatch('The creation of this wallet is not complete: it has no values to update yet.');
+            expected.currentParams = current;
+        }
     }
     if (!customStepHolds(facts, action, installation, expected))
         throw differs(one.kind === 'create_wallet' ? 'The step creates a wallet that the values that you reviewed do not fit.' : 'The step writes values to the wallet: its set of values is not the values that you reviewed.');
@@ -538,13 +570,13 @@ async function compare(id, step, tx, intent, send, now) {
 }
 /**
  * What a Custom wallet of the reviewed policy holds, read from its source: its kind, its source hash, its values, the
- * rules plan of a source that has one and the room of the state that the policy keeps on chain.
+ * rules plan of a source that has one and the state keys that the policy keeps on chain.
  */
 async function customExpected(intent, send, differs) {
     const read = (await translated(intent, send)).custom;
     if ('error' in read)
         throw differs(`The policy that you reviewed makes no Custom wallet on this network: ${read.error}.`);
-    return { kind: 'custom', sourceHash: sourceHash(intent), params: intent.reviewed.params, kept: read.kept, ...('plan' in read ? { plan: read.plan } : {}) };
+    return { kind: 'custom', sourceHash: sourceHash(intent), params: intent.reviewed.params, stateKeys: read.state, ...('plan' in read ? { plan: read.plan } : {}) };
 }
 /** The translator's answer for the reviewed source. A translator that cannot be loaded is a refusal that the owner can retry. */
 async function translated(intent, send) {

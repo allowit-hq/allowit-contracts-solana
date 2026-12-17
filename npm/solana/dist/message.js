@@ -5,6 +5,8 @@
  */
 import { ed25519 } from '@noble/curves/ed25519';
 import { Reader, base58, compact, concat, equal, sha256, unbase58, utf8 } from './bytes.js';
+/** The largest serialized Solana transaction, including signatures. */
+export const MAX_TRANSACTION_BYTES = 1_232;
 /** The 32 bytes of an address, or null. */
 export const address = (text) => unbase58(text, 32);
 /** The 64 bytes of a transaction signature, or null. */

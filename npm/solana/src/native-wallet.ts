@@ -13,9 +13,9 @@
  */
 import type {ReviewedPolicy, WalletAsset} from '@allowit/core';
 import {base58, base64, concat, equal, hex, readU64, sha256, u32, u64, unbase64, utf8} from './bytes.js';
-import {address, canSign, compile, instructionsOf, messageBytes, readMessage, readWire, verify, withSeed, type Instruction, type Message} from './message.js';
+import {MAX_TRANSACTION_BYTES, address, canSign, compile, instructionsOf, messageBytes, readMessage, readWire, verify, withSeed, type Instruction, type Message} from './message.js';
 import {assets, canonicalNetwork} from './networks.js';
-import {account, deposit, recentBlockhashContext, sendRaw, status, type Send} from './rpc.js';
+import {account, accountAt, deposit, recentBlockhashContext, sendRaw, status, type Send} from './rpc.js';
 import {approvalFinalizedAt, approving} from './approvals.js';
 import {remember} from './signatures.js';
 
@@ -136,7 +136,7 @@ export function setupMessage(terms: SetupTerms): Message {
   ixs.push(token(13, [w(own.tokenAccount), r(mint), r(own.delegate), rs(owner)], concat(u64(allowance), [decimals])));
   ixs.push({program: MEMO_PROGRAM, accounts: [], data: memo});
   const message = compile(ixs, owner, terms.blockhash);
-  if (1 + 64 * message.signers + messageBytes(message).length > 1_232) throw new Error('The setup transaction is too large.');
+  if (1 + 64 * message.signers + messageBytes(message).length > MAX_TRANSACTION_BYTES) throw new Error('The setup transaction is too large.');
   return message;
 }
 
@@ -319,7 +319,7 @@ export function plainDecimal(value: bigint, decimals: number): string {
  * or nothing for the account itself. Null for another account. An unreadable node throws.
  */
 async function foundAt(network: string, at: string, length: number, ready: (data: Uint8Array) => boolean, send?: Send, minContextSlot?: number): Promise<Found | null> {
-  const [needs, seen] = [await deposit(network, length, send), await account(network, at, send, minContextSlot)];
+  const [needs, seen] = [await deposit(network, length, send), await accountAt(network, at, minContextSlot, send)];
   if (!seen || (seen.lamports === 0n && seen.data.length === 0)) return {nothing: needs};
   if (seen.owner === SYSTEM_PROGRAM && seen.data.length === 0) return {funded: needs > seen.lamports ? needs - seen.lamports : 0n};
   if (seen.owner === TOKEN_PROGRAM && ready(seen.data)) return 'ready';
@@ -520,7 +520,7 @@ export function stepsAre(facts: OwnerStepsFacts, action: string): boolean {
 }
 export async function walletOnChain(network: string, wallet: string, send?: Send): Promise<HeldWallet> {
   if (!address(wallet)) return 'foreign';
-  const held = await account(network, wallet, send, approvalFinalizedAt(network, wallet));
+  const held = await accountAt(network, wallet, approvalFinalizedAt(network, wallet), send);
   if (!held) return 'absent';
   if (held.owner !== TOKEN_PROGRAM || held.data.length !== TOKEN_ACCOUNT_LEN) return 'foreign';
   const [mint, owner, delegate] = [base58(held.data.subarray(0, 32)), base58(held.data.subarray(32, 64)), base58(held.data.subarray(76, 108))];

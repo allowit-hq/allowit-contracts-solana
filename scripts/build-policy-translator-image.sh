@@ -14,7 +14,7 @@ cd "$(dirname "$0")/.."
 # The sources go into the Wasm as the checkout holds them: a checkout that Git converted to CRLF
 # line endings builds other bytes, and its hash pins do not compare.
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
-  [ -n "$(git ls-files --eol crates/allowit-solana/src/custom_plan.rs npm/solana/translator scripts | grep -E 'w/(crlf|mixed)' | head -n 1)" ]; then
+  [ -n "$(git ls-files --eol crates/allowit-solana/src/custom_plan.rs crates/allowit-solana/src/custom_plan npm/solana/translator scripts | grep -E 'w/(crlf|mixed)' | head -n 1)" ]; then
   echo "$0: this checkout has CRLF line endings, which change the translator's bytes." >&2
   echo "Clone the repository again and run the script there." >&2
   exit 1

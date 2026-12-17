@@ -15,16 +15,16 @@ export interface Translated {
    * The rules plan of a Custom wallet, in its stored form as hexadecimal text, with the params that it reads; `refusal`
    * for a source without a plan, whose wallet takes a check program of its own; or why the source makes no wallet.
    * `kept` is the number of bytes that the wallet's check state holds after the owner's values: the length of the
-   * state that the policy keeps on chain and its room.
+   * state that the policy keeps on chain and its room. `state` names the state keys that the policy keeps on chain.
    */
-  custom: {plan: string; keys: string[]; kept: number} | {refusal: string; kept: number} | {error: string};
+  custom: {plan: string; keys: string[]; kept: number; state: string[]} | {refusal: string; kept: number; state: string[]} | {error: string};
 }
 
 type Translator = {memory: WebAssembly.Memory; input: () => number; read: (length: number) => number};
 
 /** The most bytes of a source and of an answer: the buffer of the translator. */
 const BUFFER_BYTES = 512 * 1024;
-const translatorHash = '7893a6e1c746edaf8c3f950851b7df3236c8040da8b47dc1c0eab7b46829e23c';
+const translatorHash = 'f228832d393a7be57155db212eda845bc1e103a6416041daa3502debf914a8c3';
 let translator: Promise<Translator> | undefined;
 
 const unavailable = (message: string) => Object.assign(new Error(message), {code: 'network_unavailable'});
@@ -50,8 +50,9 @@ function answerOf(value: unknown): Translated | null {
   const {standard, custom} = value;
   const rules = texts(standard.rules) ? {rules: standard.rules} : typeof standard.error === 'string' ? {error: standard.error} : null;
   const kept = Number.isSafeInteger(custom.kept) && (custom.kept as number) >= 4 ? custom.kept as number : null;
-  const plan = typeof custom.plan === 'string' && /^([0-9a-f]{2})+$/.test(custom.plan) && texts(custom.keys) && kept !== null ? {plan: custom.plan, keys: custom.keys, kept}
-    : typeof custom.refusal === 'string' && kept !== null ? {refusal: custom.refusal, kept} : typeof custom.error === 'string' ? {error: custom.error} : null;
+  const state = texts(custom.state) ? custom.state : null;
+  const plan = typeof custom.plan === 'string' && /^([0-9a-f]{2})+$/.test(custom.plan) && texts(custom.keys) && kept !== null && state ? {plan: custom.plan, keys: custom.keys, kept, state}
+    : typeof custom.refusal === 'string' && kept !== null && state ? {refusal: custom.refusal, kept, state} : typeof custom.error === 'string' ? {error: custom.error} : null;
   return rules && plan ? {standard: rules, custom: plan} : null;
 }
 

@@ -8,6 +8,8 @@ export const USDC = {symbol: 'USDC', issuer: v.mint};
 export const installation = {wallet: v.tokenAccount, agent: v.agent, server: v.server};
 export const found = value => value === 'ready' ? 'ready' : 'nothing' in value ? {nothing: BigInt(value.nothing)} : {funded: BigInt(value.funded)};
 
+export const snapshot = read => ([addresses]) => ({context: {slot: 101}, value: addresses.map(at => read([at]).value)});
+
 /** A fake RPC node: `answers` maps a method to its result, or to a function of the params. */
 export function node(answers, asked = []) {
   return async (url, init) => {
@@ -57,7 +59,19 @@ export function ledger(reads, unknown = []) {
     }
     const body = JSON.parse(init.body);
     // A browser names the endpoint with the path of its root.
-    const read = reads.find(r => r.url === new URL(url).href && ordered(r.body) === ordered(body));
+    const find = wanted => reads.find(r => r.url === new URL(url).href && ordered(r.body) === ordered(wanted));
+    // Accounts of one bank are the case's reads of each account.
+    if (body.method === 'getMultipleAccounts' && Array.isArray(body.params?.[0])) {
+      const [addresses, options] = body.params;
+      const each = addresses.map(at => find({...body, method: 'getAccountInfo', params: [at, options]}));
+      if (each.some(read => !read)) {
+        unknown.push(body);
+        return {ok: false, json: async () => ({})};
+      }
+      const slot = Math.max(...each.map(read => read.reply.result.context.slot));
+      return {ok: true, json: async () => ({jsonrpc: '2.0', id: body.id, result: {context: {slot}, value: each.map(read => read.reply.result.value)}})};
+    }
+    const read = find(body);
     if (!read) unknown.push(body);
     return read ? {ok: true, json: async () => read.reply} : {ok: false, json: async () => ({})};
   };

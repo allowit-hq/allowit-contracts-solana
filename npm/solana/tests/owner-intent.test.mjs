@@ -6,7 +6,7 @@ import test from 'node:test';
 import {base64, hex, sha256, utf8} from '../dist/bytes.js';
 import {customStepMessage} from '../dist/custom.js';
 import {approving} from '../dist/approvals.js';
-import {address, compile, instructionsOf, messageBytes, readWire} from '../dist/message.js';
+import {address, compile, instructionsOf, messageBytes, readMessage, readWire} from '../dist/message.js';
 import {SYSTEM_PROGRAM, approvalMessage, approvalStep, canonical, messageHash, ownerStepsMessage, plainJson, prepareSetup, setupMessage, walletAddressOf, walletOf} from '../dist/native-wallet.js';
 import {OwnerStepRefused, approvalCheck, asked, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage} from '../dist/owner-intent.js';
 import {translate} from '../dist/policy-translator.js';
@@ -30,17 +30,22 @@ test('the translator of the package reads a source as the crate reads it', async
   const [sample] = fixture.cases;
   const read = await translate(sample.intent.reviewed.source, ledger([]));
   // The source keeps no state on chain: its check state holds the kept state's length and its count of keys after the values.
-  assert.deepEqual(read, {standard: {rules: ['payment_limit']}, custom: {plan: fixture.plan, keys: ['payment_limit'], kept: 4}});
+  assert.deepEqual(read, {standard: {rules: ['payment_limit']}, custom: {plan: fixture.plan, keys: ['payment_limit'], kept: 4, state: []}});
   // A source that is no policy makes no wallet, and a source whose on-chain part no plan expresses has none.
   const none = await translate('fn main() {}', ledger([]));
   assert.ok('error' in none.standard && 'error' in none.custom, JSON.stringify(none));
   const own = await translate(sample.intent.reviewed.source.replace('    Ok(())', '    let _unused = 1 + 1;\n    Ok(())'), ledger([]));
-  assert.ok('refusal' in own.custom && own.custom.kept === 4, JSON.stringify(own));
+  assert.ok('refusal' in own.custom && own.custom.kept === 4 && own.custom.state.length === 0, JSON.stringify(own));
   // The room of the state that a policy keeps on chain is the crate's, for a source that keeps none and for sources
   // that keep some: a translator that counted less would let a creation through whose values the check state cannot
   // hold beside that state.
   assert.ok(fixture.kept.length >= 3 && fixture.kept.filter(item => item.kept > 4).length >= 2, JSON.stringify(fixture.kept.map(item => item.kept)));
-  for (const {source, kept} of fixture.kept) assert.equal((await translate(source, ledger([]))).custom.kept, kept, source);
+  for (const {source, kept} of fixture.kept) {
+    const read = (await translate(source, ledger([]))).custom;
+    assert.equal(read.kept, kept, source);
+    // The state keys that it names take that room, as the browser package sizes a check state of them.
+    assert.equal(4 + read.state.reduce((room, key) => room + 1 + key.length + 8 + 64, 0), kept, source);
+  }
 });
 
 test('every honest step of the crate passes the check for its intent, with the reads that the fixture states', async () => {
@@ -264,7 +269,7 @@ test('the reviewed source, values and kind bind what a creation and a change of 
   // and the plan of the reviewed source.
   const custom = honest('custom create_wallet'), written = honest('custom create_wallet values');
   await other(custom, {codeHash: undefined}, /names no code hash/);
-  await other(custom, {codeHash: 'ab'.repeat(32)}, /not the code that was reviewed/, 'wallet_mismatch');
+  await other(custom, {codeHash: 'ab'.repeat(32)}, /not the code of the shared rules program of this network/);
   await other(written, {reviewed: {...written.intent.reviewed, params: {payment_limit: {Int: '8000001'}}}}, /set of values is not/);
   const unplanned = written.intent.reviewed.source.replace('    Ok(())', '    let _unused = 1 + 1;\n    Ok(())');
   await other(written, {reviewed: {...written.intent.reviewed, source: unplanned}}, /has no rules plan/);
@@ -357,11 +362,12 @@ test('a step is signed only for the wallet as the network holds it', async () =>
   await mismatch(honest('standard fund'), [], /could not be read/, 'network_unavailable');
   await mismatch(honest('native fund USDC'), [], /could not be read/, 'network_unavailable');
   // The values of a Custom wallet are written once by its creation, and changed only by an update.
-  // The creation leaves the wallet at version 0 and its first write moves it to version 1: on the network a wallet with
-  // its values is past the version of the first write, and a wallet without them is before the version of an update.
+  // The creation leaves the wallet at version 0 and its first write names that version; later steps move the version on:
+  // on the network a wallet with its values is past the version of the first write, and a wallet without them has no
+  // values that an update changes.
   const write = honest('custom create_wallet values'), update = honest('custom update_params'), wallet = update.intent.wallet;
   await mismatch(write, update.reads, /prepared for another state of the wallet/);
-  await mismatch(update, write.reads, /prepared for another state of the wallet/);
+  await mismatch(update, write.reads, /creation of this wallet is not complete/);
   // At the version of the step, the values themselves refuse it.
   const versioned = (reads, version) => withAccount(reads, wallet, data => {new DataView(data.buffer, data.byteOffset).setUint32(4, version, true); return data;});
   await mismatch(write, versioned(update.reads, 0), /has its values already/);
@@ -526,7 +532,11 @@ test('standard_creation_rejects_empty_rules', async () => {
   const intent = {...entry.intent, reviewed: {...entry.intent.reviewed, source, params: {}}};
   const error = await refusal(() => ownerStepCheck(network, step, {intent}, ledger(entry.reads), now));
   assert.equal(error.code, 'owner_step_differs', error.message);
-  assert.match(error.message, /keeps no check on the network: a Standard wallet enforces at least one/);
+  // The package reads no Standard creation without rules as a step of a vault at all.
+  assert.match(error.message, /is no step of the wallet of this policy that this page can read/);
+  // Read for a Standard wallet, the reviewed source alone refuses it.
+  const {vaultStepOf} = await import('../dist/vault.js');
+  assert.equal(vaultStepOf(bytes, readMessage(bytes), network, vault.wallet), null);
 });
 
 test('native_approval_requires_policy_instance', () => {
@@ -737,8 +747,9 @@ test('a deposit and a resume are for the policy that the wallet holds on the net
     const loader = 'BPFLoaderUpgradeab1e11111111111111111111111';
     const programData = entry.reads.find(read => read.reply.result?.value?.owner === loader && Buffer.from(read.reply.result.value.data[0], 'base64')[0] === 3).body.params[0];
     await mismatch({...entry, intent: {...entry.intent, codeHash: 'ab'.repeat(32)}}, entry.reads, /not the code that was reviewed/);
-    await mismatch(entry, withAccount(entry.reads, programData, data => {data[data.length - 1] ^= 1; return data;}), /not the code that was reviewed/);
-    await mismatch(entry, withAccount(entry.reads, programData, data => {data[12] = 1; return data;}), /it has an upgrade authority/);
+    // Another code, or a code that can change, is not the rules build that serves the wallet's vault program either.
+    await mismatch(entry, withAccount(entry.reads, programData, data => {data[data.length - 1] ^= 1; return data;}), /not the code that was reviewed|does not support this vault program/);
+    await mismatch(entry, withAccount(entry.reads, programData, data => {data[12] = 1; return data;}), /it has an upgrade authority|does not support this vault program/);
     const unnamed = await refusal(() => ownerStepCheck(network, entry.step, {intent: {...entry.intent, codeHash: undefined}}, ledger(entry.reads), now));
     assert.equal(unnamed.code, 'owner_step_differs', unnamed.message);
     assert.match(unnamed.message, /names no code hash of your build/);
@@ -846,18 +857,28 @@ test('a staged part of a change of values is named stage_params, and the change 
   assert.match(named.message, /The step is named stage_params\. You asked to change the values/);
   // Values too long for one instruction are staged first. A part is named stage_params: named update_params, a host
   // would take it for the completed change while the wallet still reads the earlier values.
+  // A change keeps the names of the installed params: the wallet holds those long values already, and the change
+  // writes another limit beside them.
   const params = {...update.intent.reviewed.params};
   for (let i = 0; i < 24; i++) params[`a_long_value_name_number_${String(i).padStart(2, '0')}`] = {Int: String(1_000_000 + i)};
   const intent = {...update.intent, reviewed: {...update.intent.reviewed, params}};
   const {storedValues} = await import('../dist/custom.js');
-  const stored = Buffer.concat([Buffer.from([fixture.plan.length / 2 & 0xff, fixture.plan.length / 2 >> 8]), Buffer.from(fixture.plan, 'hex'), Buffer.from(storedValues(params))]);
+  const blob = values => Buffer.concat([Buffer.from([fixture.plan.length / 2 & 0xff, fixture.plan.length / 2 >> 8]), Buffer.from(fixture.plan, 'hex'), Buffer.from(storedValues(values))]);
+  const stored = blob(params), held = blob({...params, payment_limit: {Int: '8000000'}});
   assert.ok(stored.length > 600 && stored.length < 1_500, String(stored.length));
   const {custom} = reading, ids = {program: custom.program, wallet: custom.wallet, owner: custom.owner, mint: custom.mint, checkProgram: custom.checkProgram};
   const part = {kind: 'stage_values', funding: 1_500_000n, created: custom.step.created, id: hex(sha256(stored)), total: stored.length, offset: 0, part: Uint8Array.from(stored.subarray(0, 760))};
   const bytes = messageBytes(customStepMessage(ids, part, `allowit:owner:${'cd'.repeat(32)}`, v.blockhash));
   const staged = action => ({action, payload: base64(bytes), hash: messageHash(bytes), expiresAt: now + 240});
   const staging = programAddress([address(custom.wallet), utf8('staging')], custom.checkProgram).address;
-  const reads = [...update.reads, accountRead(staging, null), {url: update.reads[0].url,
+  const checkState = programAddress([address(custom.wallet)], custom.checkProgram).address;
+  // The check state of the wallet with those values: its head, the values, and the state that the policy keeps.
+  const written = withAccount(update.reads, checkState, data => {
+    const head = Buffer.from(data.subarray(0, 45)), length = Buffer.alloc(2);
+    length.writeUInt16LE(held.length);
+    return Buffer.concat([head, length, held, Buffer.from([2, 0, 0, 0])]);
+  });
+  const reads = [...written, accountRead(staging, null), {url: update.reads[0].url,
     body: {jsonrpc: '2.0', id: 1, method: 'getMinimumBalanceForRentExemption', params: [44 + stored.length, {commitment: 'finalized'}]},
     reply: {jsonrpc: '2.0', id: 1, result: 1_500_000}}];
   const unknown = [];
@@ -884,7 +905,7 @@ test('a Custom creation of a source that keeps state is refused for values that 
   // key's length and key, its tag, its text's length and its text: ten bytes and the text for the keys `note_<digit>`.
   const sized = extra => {
     const params = {daily_spending_limit: {Int: '1'}, daily_volume_limit: {Int: '1'}, payment_cap: {Int: '1'}, day_payments: {Int: '1'}};
-    let missing = 2_048 - 43 - kept - storedValues(params).length + extra;
+    let missing = 2_048 - 47 - kept - storedValues(params).length + extra;
     for (let i = 0; missing > 0; i++) {
       let text = Math.min(256, missing - 10);
       const after = missing - 10 - text;
@@ -895,7 +916,7 @@ test('a Custom creation of a source that keeps state is refused for values that 
     }
     return params;
   };
-  assert.equal(storedValues(sized(0)).length, 2_048 - 43 - kept);
+  assert.equal(storedValues(sized(0)).length, 2_048 - 47 - kept);
   const intent = params => ({...created.intent, codeHash: 'ab'.repeat(32), reviewed: {...created.intent.reviewed, source, params}});
   const over = await refusal(() => ownerStepCheck(network, owned, {intent: intent(sized(1))}, ledger(created.reads), now));
   assert.equal(over.code, 'owner_step_differs', over.message);
@@ -911,12 +932,10 @@ test('a Custom creation is refused for values that the check state does not hold
   const installation = {wallet: reading.wallet, agent: reading.custom.step.agent, server: reading.custom.step.server};
   const expected = {kind: 'custom', sourceHash: hex(sha256(utf8(created.intent.reviewed.source))), params: created.intent.reviewed.params, plan: fixture.plan,
     amount: '25000000', mint: reading.custom.mint, codeHash: fixture.codeHash};
-  assert.equal(customStepHolds(reading.custom, 'create_wallet', installation, {...expected, kept: 4}), true);
-  // The values and the kept state of a policy that keeps state on chain fill the whole check state.
-  const {storedValues} = await import('../dist/custom.js');
-  const length = 2 + fixture.plan.length / 2 + storedValues(created.intent.reviewed.params).length;
-  assert.equal(customStepHolds(reading.custom, 'create_wallet', installation, {...expected, kept: 2_048 - 43 - length}), true);
-  assert.equal(customStepHolds(reading.custom, 'create_wallet', installation, {...expected, kept: 2_048 - 43 - length + 1}), false);
+  assert.equal(customStepHolds(reading.custom, 'create_wallet', installation, {...expected, stateKeys: []}), true);
+  assert.equal(customStepHolds(reading.custom, 'create_wallet', installation, expected), true);
+  // The shared rules program keeps no state of a policy: a review that names state keys is no wallet of it.
+  assert.equal(customStepHolds(reading.custom, 'create_wallet', installation, {...expected, stateKeys: ['spent_today']}), false);
 });
 
 test('a deposit and the write of a creation are signed for the version of the wallet that the owner reviewed', async () => {
@@ -928,21 +947,19 @@ test('a deposit and the write of a creation are signed for the version of the wa
     const error = await refusal(() => ownerStepCheck(network, entry.step, {intent: entry.intent}, ledger(moved(entry, wallet)), now));
     assert.equal(error.code, 'wallet_mismatch', `${name}: ${error.message}`);
     assert.match(error.message, /prepared for another state of the wallet/, name);
-    // The step moves the version itself, before its deposit or its write, and says so.
+    // A deposit moves the version itself, before its transfer, and a write names the version: each says so.
     const lines = stepLines(network, readStep(network, stepMessage(entry.step), ownerIntentOf(entry.intent)));
-    assert.ok(lines.some(line => /next version|lands only while the wallet holds the values that you reviewed/.test(line)), `${name}: ${lines.join(' ')}`);
-    // A paused wallet keeps its pause: a step made for an active one is not signed for it.
+    assert.ok(lines.some(line => /next version|lands only while the wallet holds the values that you reviewed|names the wallet's version/.test(line)), `${name}: ${lines.join(' ')}`);
+    // A paused wallet keeps its pause: a deposit made for an active one is not signed for it. A write moves no pause.
+    if (name.endsWith('values')) continue;
     const paused = withAccount(entry.reads, wallet, data => {data[3] = 1; return data;});
     const resumes = await refusal(() => ownerStepCheck(network, entry.step, {intent: entry.intent}, ledger(paused), now));
     assert.equal(resumes.code, 'wallet_mismatch', `${name}: ${resumes.message}`);
   }
-  // A write of the creation without the move of the version, as the rail made it before, is no step of the wallet.
-  const written = honest('custom create_wallet values'), parsed = stepMessage(written.step).parsed;
-  const vaultProgram = instructionsOf(parsed).find(ix => ix.data[0] === 2 && ix.data.length === 6).program;
-  const {compile} = await import('../dist/message.js');
-  const unbound = messageBytes(compile(instructionsOf(parsed).filter(ix => ix.program !== vaultProgram), parsed.keys[0], parsed.blockhash));
-  const error = await refusal(() => ownerStepCheck(network, {...written.step, payload: base64(unbound), hash: messageHash(unbound)}, {intent: written.intent}, ledger(written.reads), now));
-  assert.match(error.message, /is no step of the wallet of this policy that this page can read/);
+  // The write of the creation names the version that the creation leaves: the check program takes it at that version,
+  // once.
+  const written = honest('custom create_wallet values');
+  assert.equal(readStep(network, stepMessage(written.step), ownerIntentOf(written.intent)).custom.step.version, 0);
 });
 
 test('an approval of a Native wallet is not signed while another approval of it that this browser signed can still land', async () => {

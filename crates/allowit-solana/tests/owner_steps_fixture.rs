@@ -358,9 +358,12 @@ fn fixture(code: &[u8]) -> Value {
         let blob = |units: i128| {
             custom_plan::values_blob(&plan, &vault::check_values(&values(units)).unwrap()).unwrap()
         };
-        let mut check_state = vec![3u8];
+        // The check state in its layout with the version of the last write: the creation's write
+        // at version 0.
+        let mut check_state = vec![vault::CHECK_STATE_LAYOUT];
         check_state.extend_from_slice(wallet.as_ref());
         check_state.extend_from_slice(&CREATED.to_le_bytes());
+        check_state.extend_from_slice(&0u32.to_le_bytes());
         check_state.extend_from_slice(&(blob(8_000_000).len() as u16).to_le_bytes());
         check_state.extend_from_slice(&blob(8_000_000));
         // The state that the policy keeps, as the check program writes it at the first write: its
@@ -404,11 +407,12 @@ fn fixture(code: &[u8]) -> Value {
             }
             intent("create_wallet", stated)
         };
+        // A creation takes an address that holds no account yet.
         let created = || {
             if custom {
-                coded().without(&held.check_state())
+                coded().without(&held.check_state()).without(&wallet)
             } else {
-                none.clone()
+                none.clone().without(&wallet)
             }
         };
         let mut add = |case: &str,
@@ -494,12 +498,22 @@ fn fixture(code: &[u8]) -> Value {
             .iter()
             .map(|state| state.parse().unwrap())
             .collect();
+        // The network holds the immutable rules program, so the close recovers the shares
+        // through it, as the rail's runtime prepares it.
+        let with_helper = || {
+            let mut bank = active();
+            for (at, account) in &coded().0 {
+                bank.0.insert(at.clone(), account.clone());
+            }
+            bank
+        };
         add(
             "",
             "close",
-            held.close_step(2, CREATED, false, &known).unwrap(),
+            held.close_step_with_recovery(2, CREATED, false, &known, Some(rules_program))
+                .unwrap(),
             intent("close", json!({})),
-            active(),
+            with_helper(),
             vec![],
             None,
         );
@@ -654,16 +668,14 @@ fn fixture(code: &[u8]) -> Value {
             _ => {
                 // The owner writes the plan and the values after the creation, and an update writes
                 // the values of the change with the same plan.
-                let length = 43 + blob(8_000_000).len() + 4;
-                // The write of the creation moves the wallet to its next version first, so that a
-                // write that lands after another one fails. The creation leaves the wallet at
-                // version 0, so its first write moves it to version 1, the version of the wallet
-                // with its values.
+                let length = vault::CHECK_STATE_HEAD + blob(8_000_000).len() + 4;
+                // The write of the creation names the version of the wallet that the creation
+                // leaves, version 0: the rules program writes values once at a version, so a write
+                // that lands after another one fails.
                 let write = |units: i128| {
                     vec![
                         allowit_solana::loader::transfer(&owner_at, &held.check_state(), RENT),
-                        held.holds_version(false, 1),
-                        held.set_check_values(CREATED, &blob(units)),
+                        held.set_check_values(CREATED, 0, &blob(units)),
                     ]
                 };
                 let unwritten = || {
@@ -678,7 +690,11 @@ fn fixture(code: &[u8]) -> Value {
                 let update = |units: i128| {
                     vec![
                         held.update_policy(2, &agent_at, &server_at, &policy(units)),
-                        held.set_check_values(CREATED, &blob(units)),
+                        vault::bind_check_values_update(held.set_check_values(
+                            CREATED,
+                            2,
+                            &blob(units),
+                        )),
                     ]
                 };
                 add(
@@ -1281,9 +1297,11 @@ fn honest_custom_first_write_follows_fixture_creation() {
 
     svm.warp_to_slot(SLOT);
     send(&mut svm, write);
+    // The write moves no version: the check state records the version that it names.
     let state: VaultState = borsh::from_slice(&svm.get_account(&wallet).unwrap().data).unwrap();
-    assert_eq!((state.version, state.paused), (1, false));
+    assert_eq!((state.version, state.paused), (0, false));
     let written = svm.get_account(&held.check_state()).unwrap();
     assert_eq!(written.owner, vault::RULES_DEVNET);
     assert_eq!(written.data[0], vault::CHECK_STATE_LAYOUT);
+    assert_eq!(written.data[41..45], 0u32.to_le_bytes());
 }
