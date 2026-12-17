@@ -21,7 +21,7 @@ import type {OwnerIntent, OwnerIntentAction, OwnerStep, ReviewedPolicy, WalletKi
 import {approvalFinalizedAt, earlierApproval} from './approvals.js';
 import {base58, hex, readU32, readU64, sha256, unbase64, utf8} from './bytes.js';
 import {checkCodeRefusal, customParamsOnChain, customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram, rulesCodeOf, type CustomExpected, type CustomStepFacts} from './custom.js';
-import {MAX_TRANSACTION_BYTES, canSign, readMessage, type Message} from './message.js';
+import {MAX_TRANSACTION_BYTES, address, canSign, readMessage, type Message} from './message.js';
 import {APPROVE_POLICY, MAX_FEE_LAMPORTS, MIN_FEE_LAMPORTS, SET_UP_WALLET, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, canonical, delegateIsSetUp, messageHash, ownerStepsOf, plainDecimal, policyApproval,
   nativePolicyInstance, sameFound, setupFound, setupOf, units, walletAddressOf, walletOnChain, type OwnerStepsFacts, type PolicyApproval, type SetupFacts} from './native-wallet.js';
 import {SOL_MINT, assets, canonicalNetwork, type AssetInfo} from './networks.js';
@@ -73,6 +73,51 @@ export function ownerIntentOf(value: unknown): OwnerIntent | null {
     ...(wallet === undefined ? {} : {wallet}), ...(installation === undefined ? {} : {installation}), ...(agent === undefined ? {} : {agent}),
     ...(amount === undefined ? {} : {amount}), ...(codeHash === undefined ? {} : {codeHash}),
   };
+}
+
+/**
+ * The settings that a vault wallet holds before a change of its values, as the service stores them for the wallet and
+ * the page shows them for the review (`data.installed` of `owner-sign`): the wallet, the revision of the wallet that
+ * they are of (the vault's version on the network when they were stored), and every installed param by its name, on
+ * chain and off chain, in Core's form (`{Int: "10"}`). A vault stores none of a Simple wallet's params and only the
+ * canonical checks of a Standard one, so the values before a change of a param that the vault does not store are read
+ * here; the values that the vault stores are read from the network and must be these.
+ */
+export interface StoredSettings {wallet: string; revision: number; params: Record<string, unknown>}
+
+/** A copy of stored settings, taken once, or null for a value that is no such settings. */
+export function storedSettingsOf(value: unknown): StoredSettings | null {
+  if (!object(value)) return null;
+  const {wallet, revision, params} = value;
+  if (typeof wallet !== 'string' || !address(wallet) || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0 || revision > 0xffff_ffff
+    || !object(params)) return null;
+  try {
+    const copy = JSON.parse(JSON.stringify(params)) as unknown;
+    return object(copy) ? {wallet, revision, params: copy} : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The stored settings that a host states for a step: none (`undefined`), a record, or a read that resolves with one,
+ * which runs when the step needs them, right before the wallet opens. A read that fails, or answers no settings, is
+ * refused with `network_unavailable`: nothing is signed against values that were not read.
+ */
+async function settingsRead(value: unknown): Promise<StoredSettings | undefined> {
+  if (value === undefined || value === null) return undefined;
+  const failed = (why: string) => new OwnerStepRefused(`The stored settings of this wallet could not be read${why}, so the values before this change are unknown and the step cannot be compared with your request. Nothing was signed. Try again.`, 'network_unavailable');
+  let read: unknown = value;
+  if (typeof value === 'function') {
+    try {
+      read = await (value as () => unknown)();
+    } catch (error) {
+      throw failed(`: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  const settings = storedSettingsOf(read);
+  if (!settings) throw failed('');
+  return settings;
 }
 
 /** The message of a transaction step: one that only its fee payer signs, whose hash is the hash of the step. */
@@ -263,7 +308,7 @@ async function checkEarlierApproval(network: string, wallet: string, hash: strin
 }
 
 /** The comparison of one transaction step with the owner's intent. It resolves for the step of the owner's request. */
-async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: OwnerIntent, send: Send | undefined, now: number): Promise<void> {
+async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: OwnerIntent, send: Send | undefined, now: number, installed?: unknown): Promise<void> {
   const request = asked(intent, id);
   const differs = (what: string) => new OwnerStepRefused(`${what} ${request}`);
   const checkVaultRoles = (agent: string, server: string): void => {
@@ -442,11 +487,26 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
     // A change of values changes the values only: the wallet keeps the source and the agent that the network holds,
     // as the rail's update writes them. A page that still shows an earlier source or agent of the wallet would write
     // that source or that agent back.
+    // The values before a change: the ones that the vault stores, from the network, and every installed param, from the
+    // wallet's stored settings that the page shows. Those settings are of this wallet and of the revision that the
+    // network holds now: settings of another wallet, or of a revision before a later change, state other values before.
+    let before: Pick<VaultExpected, 'currentInstalledParams' | 'installedParams'> = {};
     if (one.kind === 'update_params') {
       const stored = storedPolicyOf(held.data);
       if (!stored || stored.sourceHash !== expected.sourceHash)
         throw mismatch('This wallet on the network runs another policy source than the policy that you reviewed: a change of values keeps the source. Load the policy of the wallet again before you change its values.');
       if (held.agent !== one.agent) throw keepsAgent(held.agent, one.agent);
+      const settings = await settingsRead(installed);
+      // A Simple wallet stores none of its values on the network: only its stored settings say what the change changes.
+      if (!settings && kind === 'simple')
+        throw differs('This page states no stored settings of the wallet, and a Simple wallet holds none of its values on the network, so the values before this change are unknown.');
+      if (settings) {
+        if (settings.wallet !== reading.wallet)
+          throw differs(`The stored settings that this page states are of the wallet ${settings.wallet}, which is not the wallet of this step.`);
+        if (settings.revision !== held.version)
+          throw mismatch(`The stored settings that this page states are of revision ${settings.revision} of the wallet, and the network holds revision ${held.version}: they are not the values of the wallet now. Load the policy of the wallet again before you change its values.`);
+        before = {currentInstalledParams: settings.params, installedParams: intent.reviewed.params};
+      }
     }
     if (one.kind === 'fund') expected.amount = amount(VAULT_DECIMALS, 'the funding');
     if (one.kind === 'fund' && one.amount !== expected.amount) throw differs(does(id, reading));
@@ -461,9 +521,10 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
     // is compared below, so that no step passes with the policy of one state and the version of another.
     // A change of values is held to the rules and values that the wallet stores now, as the network holds them: the
     // update keeps those rules in their order and changes a value that the vault stores. An update that changes only a
-    // param that the vault does not store, as every update of a Simple wallet does, states nothing that this page can
-    // compare with the network, and is not signed.
-    const refusal = await vaultStepRefusal(id, facts, installation, send, kind, one.kind === 'update_params' ? currentOf(held.data) : null, held.state);
+    // param that the vault does not store, as every update of a Simple wallet does, is held to the wallet's stored
+    // settings: they hold the stored values that the network holds, and the change differs from them in a param that
+    // the vault does not store. Without them such an update is not signed.
+    const refusal = await vaultStepRefusal(id, facts, installation, send, kind, one.kind === 'update_params' ? {...currentOf(held.data), ...before} : null, held.state);
     if (refusal) throw mismatch(refusal);
     // A deposit and a resume let the wallet pay under the policy that it holds: that policy is the one that the owner
     // reviewed. A record that the page holds of an earlier policy of the wallet funds nothing that pays under another.
@@ -586,9 +647,12 @@ function labelsOf(intent: OwnerIntent, reading: StepReading | null): readonly st
  * says what the owner asked for; a step without one is not signed. Resolves with the owner's account, which signs.
  * Rejects with `OwnerStepRefused`: `owner_step_differs` with a text that says what the step does and what the owner
  * asked for, `wallet_mismatch` when the wallet on the network does not fit the step, and `network_unavailable` when
- * the network or the translator could not be read. `send` and `now` (Unix seconds) are for tests.
+ * the network or the translator could not be read. `data.installed` gives the wallet's stored settings before a change
+ * of a vault's values (`StoredSettings`), or a read of them: a change of a Simple wallet's values is signed only with
+ * them, and a Standard wallet's change is held to them when the page states them. `send` and `now` (Unix seconds) are
+ * for tests.
  */
-export async function ownerStepCheck(network: string, step: OwnerStep, data: {intent?: unknown; owner?: unknown}, send?: Send, now = Math.floor(Date.now() / 1000)): Promise<string> {
+export async function ownerStepCheck(network: string, step: OwnerStep, data: {intent?: unknown; owner?: unknown; installed?: unknown}, send?: Send, now = Math.floor(Date.now() / 1000)): Promise<string> {
   const id = canonicalNetwork(network);
   const intent = ownerIntentOf(data.intent);
   if (!id || !intent) throw new OwnerStepRefused('This page did not say what you asked for with this step, so the step cannot be compared with your request.');
@@ -599,7 +663,7 @@ export async function ownerStepCheck(network: string, step: OwnerStep, data: {in
   if (!tx) throw new OwnerStepRefused(`The step is no transaction that your account alone signs, or its bytes are not the bytes of its hash. ${request}`);
   if (tx.owner !== intent.owner) throw new OwnerStepRefused(`The step is a transaction of the account ${tx.owner}, which is not the signed-in owner. ${request}`);
   try {
-    await compare(id, step, tx, intent, send, now);
+    await compare(id, step, tx, intent, send, now, data.installed);
     // The bytes are the owner's request. The name of the step is the service's word for it, and must fit them.
     const reading = readStep(id, tx, intent);
     if (!labelsOf(intent, reading).includes(step.action)) throw new OwnerStepRefused(`The step is named ${step.action}. ${request}`);

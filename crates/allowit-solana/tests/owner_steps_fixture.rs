@@ -244,6 +244,9 @@ struct Case {
     bank: Bank,
     lengths: Vec<usize>,
     refusal: Option<&'static str>,
+    /// The wallet's stored settings before a change of its values, as the page states them to
+    /// the signing element (`data.installed`): the wallet, its revision and every installed param.
+    installed: Option<Value>,
 }
 
 fn fixture(code: &[u8]) -> Value {
@@ -440,6 +443,7 @@ fn fixture(code: &[u8]) -> Value {
                 bank,
                 lengths,
                 refusal,
+                installed: None,
             });
         };
         let pause = || vec![held.set_pause(true, 2)];
@@ -631,8 +635,23 @@ fn fixture(code: &[u8]) -> Value {
             json!({"reviewed": {"source": SOURCE, "params": params(2_000_000), "asset": asset}}),
         );
         match kind {
-            // A Simple wallet stores no values: a change of its values is no transaction of its own.
-            WalletKind::Simple => {}
+            // A Simple wallet stores none of its values: a change of them moves the wallet to its
+            // next version and writes the same source, roles and no rules. The values before the
+            // change are the wallet's stored settings, which the page states beside the intent.
+            WalletKind::Simple => {
+                add(
+                    "",
+                    "update_params",
+                    vec![held.update_policy(2, &agent_at, &server_at, &policy(2_000_000))],
+                    changed.clone(),
+                    active(),
+                    vec![],
+                    None,
+                );
+                cases.last_mut().unwrap().installed = Some(json!({
+                    "wallet": wallet.to_string(), "revision": 1, "params": params(8_000_000),
+                }));
+            }
             WalletKind::Standard => {
                 let update = |units: i128| {
                     vec![held.update_policy(2, &agent_at, &server_at, &policy(units))]
@@ -944,6 +963,7 @@ fn fixture(code: &[u8]) -> Value {
             bank: bank(if closing { 0 } else { 7_000_000 }),
             lengths: vec![],
             refusal,
+            installed: None,
         });
     }
 
@@ -971,6 +991,9 @@ fn fixture(code: &[u8]) -> Value {
             }
             entry.insert("step".into(), json!({"action": case.action, "payload": STANDARD.encode(prepared.message_bytes()), "hash": hash, "expiresAt": NOW + 240}));
             entry.insert("intent".into(), case.intent);
+            if let Some(installed) = case.installed {
+                entry.insert("installed".into(), installed);
+            }
             let mut reads = case.bank.reads(&case.lengths);
             let accounts = reads.as_array_mut().unwrap();
             if entry["intent"]["walletKind"] == "custom" && matches!(case.action, "fund" | "resume") {

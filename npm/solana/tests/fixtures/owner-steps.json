@@ -1487,6 +1487,118 @@
       }
     },
     {
+      "installed": {
+        "params": {
+          "payment_limit": {
+            "Int": "8000000"
+          }
+        },
+        "revision": 1,
+        "wallet": "4afHGXxq5BnMbUG48XbhmtzgYF2ZvvxNqJUF6GRjsUWg"
+      },
+      "intent": {
+        "action": "update_params",
+        "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",
+        "installation": "0909090909090909090909090909090909090909090909090909090909090909",
+        "owner": "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9",
+        "reviewed": {
+          "asset": {
+            "issuer": "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+            "symbol": "USDC"
+          },
+          "params": {
+            "payment_limit": {
+              "Int": "2000000"
+            }
+          },
+          "source": "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    allowit::payment_limit(ctx, &ctx.params[\"payment_limit\"].ok())?;\n    Ok(())\n}\n"
+        },
+        "wallet": "4afHGXxq5BnMbUG48XbhmtzgYF2ZvvxNqJUF6GRjsUWg",
+        "walletKind": "simple"
+      },
+      "name": "simple update_params",
+      "of": "simple update_params",
+      "reads": [
+        {
+          "body": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "getAccountInfo",
+            "params": [
+              "4afHGXxq5BnMbUG48XbhmtzgYF2ZvvxNqJUF6GRjsUWg",
+              {
+                "commitment": "finalized",
+                "encoding": "base64"
+              }
+            ]
+          },
+          "reply": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "result": {
+              "context": {
+                "slot": 4242
+              },
+              "value": {
+                "data": [
+                  "A/0BAAEAAACKiOPddAnxlf1S2y08ul1yymcJvx2UEhvzdIgBtA9vXIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOU7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9E7RCyzkSFX8TqTPQE0KC0DK1/+zQGi2/G3eQYI3wAupwkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJkRAAAAAAAACEpV0mSDemRVty70o6dOIzpH1bkSDdbFCsG30axeW23QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                  "base64"
+                ],
+                "executable": false,
+                "lamports": 1500000,
+                "owner": "49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC",
+                "rentEpoch": 0,
+                "space": 320
+              }
+            }
+          },
+          "url": "https://api.devnet.solana.com/"
+        }
+      ],
+      "settled": [
+        {
+          "body": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "getSignatureStatuses",
+            "params": [
+              [
+                "2XfRqG8xHd7mwbz5FS9N6j9tnox2Tu4M4YfEAwzo5bCtPBeSScYfkS5HrqhmKyPgspaVmrUJi6bnTTRBMFT4xHAu"
+              ],
+              {
+                "searchTransactionHistory": true
+              }
+            ]
+          },
+          "reply": {
+            "id": 1,
+            "jsonrpc": "2.0",
+            "result": {
+              "context": {
+                "slot": 4242
+              },
+              "value": [
+                {
+                  "confirmationStatus": "finalized",
+                  "confirmations": null,
+                  "err": null,
+                  "slot": 4242
+                }
+              ]
+            }
+          },
+          "url": "https://api.devnet.solana.com/"
+        }
+      ],
+      "signed": "AUx1j4ReZx05OBABaLnXiHkzJ5cwjOlh/xzz2mhmliMkdBkk3AT3pCnQm3+JD7AmFZ3KMzrEf4fMREu6uPG9uAYBAAMFiojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w1MoLoKK9JLrxTOEq9Zu3s5QHNuukGw3Erdd58WX3DNQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABUpTWpkpIQZNJOhxYNo4fHw1td28kruB5B+oQEEFRI0u2iHbBuy/r6cdTY0sUguYzB/csG2kO0dhhWF0iicJyQcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHAgQDAQACjQEFAgAAAIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOU7UkoxijRwsbq6QM4kFmVYSlZJzpcY/k2NsFGFKyHN9GEpV0mSDemRVty70o6dOIzpH1bkSDdbFCsG30axeW23QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAE5hbGxvd2l0Om93bmVyOmM4NDExODZmNDcyMzVjM2QxMzUyODFkZTUyMTM3NWZkYzYxZTcwZTQ4ZGE2OWIyMDg1NTUxNmJhZDQ4MGY5MGQ=",
+      "step": {
+        "action": "update_params",
+        "expiresAt": 1800000240,
+        "hash": "0fc7d503bdc5f935f6299c949a7eff0a9e655efd2cfdfe5280247cf32da68a1e",
+        "payload": "AQADBYqI4910CfGV/VLbLTy6XXLKZwm/HZQSG/N0iAG0D29cNTKC6CivSS68UzhKvWbt7OUBzbrpBsNxK3XefFl9wzUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVKU1qZKSEGTSTocWDaOHx8NbXdvJK7geQfqEBBBUSNLtoh2wbsv6+nHU2NLFILmMwf3LBtpDtHYYVhdIonCckHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwIEAwEAAo0BBQIAAACBOXcOqH0XX1ajVGbDTH7My42KkbTuN6Jd9g9bj8mzlO1JKMYo0cLG6ukDOJBZlWEpWSc6XGP5NjbBRhSshzfRhKVdJkg3pkVbcu9KOnTiM6R9W5Eg3WxQrBt9GsXltt0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwBOYWxsb3dpdDpvd25lcjpjODQxMTg2ZjQ3MjM1YzNkMTM1MjgxZGU1MjEzNzVmZGM2MWU3MGU0OGRhNjliMjA4NTU1MTZiYWQ0ODBmOTBk"
+      }
+    },
+    {
       "intent": {
         "action": "create_wallet",
         "agent": "9hSR6S7WPtxmTojgo6GG3k4yDPecgJY292j7xrsUGWBu",

@@ -393,7 +393,8 @@ async function atFixture(reads, run, wallet = {}) {
     Date.now = nowBefore;
   }
 }
-const ownerSign = (entry, more = {}) => element('owner-sign', {network, step: entry.step, summary: [{label: 'Policy', value: 'Pay for data'}], owner: fixture.owner, intent: entry.intent, ...more});
+const ownerSign = (entry, more = {}) => element('owner-sign', {network, step: entry.step, summary: [{label: 'Policy', value: 'Pay for data'}], owner: fixture.owner, intent: entry.intent,
+  ...(entry.installed ? {installed: entry.installed} : {}), ...more});
 
 test('the plugin states that owner-sign compares every step with the owner\'s intent', () => {
   assert.equal(plugin.ownerSignComparesIntent, true);
@@ -457,6 +458,32 @@ test('owner-sign refuses every changed step before the wallet opens', async () =
       assert.match(made.textContent, /This step was not signed\./, entry.name);
       assert.deepEqual(page.asked, [], entry.name);
     });
+  }
+});
+
+test('owner-sign reads the wallet\'s stored settings for a change of a Simple wallet\'s values, and signs nothing without them', async () => {
+  const entry = honest('simple update_params');
+  const run = data => atFixture(entry.reads, async page => {
+    const made = ownerSign(entry, data);
+    const seen = events(made, 'allowit-signed', 'allowit-error');
+    await click(made, 'Sign in wallet');
+    return {seen: seen.map(([type, detail]) => [type, detail.code ?? null]), asked: page.asked.length};
+  });
+  // A read of the settings runs when the owner asks to sign; a record is copied when the step is shown.
+  let reads = 0;
+  assert.deepEqual(await run({installed: async () => {reads++; return entry.installed;}}), {seen: [['allowit-signed', null]], asked: 1});
+  assert.equal(reads, 1);
+  const shown = {...entry.installed, params: {...entry.installed.params}};
+  assert.deepEqual(await atFixture(entry.reads, async () => {
+    const made = ownerSign(entry, {installed: shown});
+    shown.params.payment_limit = {Int: '2000000'};
+    const seen = events(made, 'allowit-signed', 'allowit-error');
+    await click(made, 'Sign in wallet');
+    return seen.map(([type]) => type);
+  }), ['allowit-signed']);
+  for (const [installed, code] of [[undefined, 'owner_step_differs'], [async () => {throw new Error('down');}, 'network_unavailable'],
+    [{...entry.installed, revision: 0}, 'wallet_mismatch'], [{...entry.installed, wallet: 'nope'}, 'network_unavailable']]) {
+    assert.deepEqual(await run({installed}), {seen: [['allowit-error', code]], asked: 0}, String(installed));
   }
 });
 

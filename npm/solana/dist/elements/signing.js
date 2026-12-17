@@ -4,7 +4,7 @@ import { canonicalNetwork } from '../networks.js';
 import { APPROVE_POLICY } from '../native-wallet.js';
 import { approving, withApprovalPrompt } from '../approvals.js';
 import { isRulesProgram } from '../custom.js';
-import { OwnerStepRefused, approvalCheck, approvesDelegate, describe, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage } from '../owner-intent.js';
+import { OwnerStepRefused, approvalCheck, approvesDelegate, describe, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage, storedSettingsOf } from '../owner-intent.js';
 import { reviewAnswer } from '../review-answer.js';
 import { blockhashValid } from '../rpc.js';
 import { signInAccount } from '../sign-in.js';
@@ -209,7 +209,11 @@ export function ownerSignElement() {
             // The intent is copied once, here: the step is shown, compared and signed for this copy, and a host that changes
             // its object later changes none of them. A step shown without an intent is signed without one: never.
             const intent = ownerIntentOf(data.intent);
-            const stated = { intent: intent ?? undefined, owner: typeof data.owner === 'string' ? data.owner : undefined };
+            // The wallet's stored settings before a change of its values, `data.installed`, are copied here too; a read of
+            // them (a function) runs when the owner asks to sign. Settings that are no settings are kept as such, and refused.
+            const installed = typeof data.installed === 'function' ? data.installed
+                : data.installed === undefined || data.installed === null ? undefined : storedSettingsOf(data.installed) ?? { unreadable: true };
+            const stated = { intent: intent ?? undefined, owner: typeof data.owner === 'string' ? data.owner : undefined, installed };
             const reading = intent ? readStep(id, tx, intent) : null;
             if (reading) {
                 const server = reading.kind === 'setup' ? reading.setup.server : reading.kind === 'native' ? reading.steps.server

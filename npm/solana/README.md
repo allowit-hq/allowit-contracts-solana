@@ -23,7 +23,7 @@ tags. `define()` registers the elements once; importing the module touches no DO
 | `explorer-link` | `allowit-solana-explorer-link` | `{network, kind, id, text?}` | none |
 | `amount` | `allowit-solana-amount` | `{network, asset, units}` | none |
 | `wallet-sign-in` | `allowit-solana-wallet-sign-in` | `{network, message}` | `allowit-signed-in {address, signature}`, `allowit-error` |
-| `owner-sign` | `allowit-solana-owner-sign` | `{network, step, summary, intent, owner?}` | `allowit-signed {signedPayload, hash}`, `allowit-cancel`, `allowit-error` |
+| `owner-sign` | `allowit-solana-owner-sign` | `{network, step, summary, intent, owner?, installed?}` | `allowit-signed {signedPayload, hash}`, `allowit-cancel`, `allowit-error` |
 | `owner-answer` | `allowit-solana-owner-answer` | `{network, owner, message}` | `allowit-signed {signature, answer, snapshot}`, `allowit-cancel`, `allowit-error` |
 | `receipt` | `allowit-solana-receipt` | `{network, receipt}` | none |
 | `binding-review` | `allowit-solana-binding-review` | `{network, installation}` | `allowit-verified {ok, detail}` |
@@ -92,6 +92,25 @@ as `ownerSignComparesIntent`: a host offers the owner steps of a rail only when 
   take away what the wallet can pay, and need no code hash.
 - A change of values of a Simple or Standard wallet keeps the source and the agent that the wallet holds on the
   network: a step that would write another source or another agent back is refused with `wallet_mismatch`.
+- The values before a change of a Simple or Standard wallet's values are read where the wallet holds them. The
+  values that the vault stores (a Standard wallet's canonical checks) are read from the vault's state in the
+  finalized bank. Every installed param, the ones that the vault does not store included, is read from the wallet's
+  stored settings that the page shows for the review, `data.installed` (`StoredSettings`): `{wallet, revision,
+  params}`, the wallet, the revision of the wallet that they are of (the vault's version on the network when the
+  service stored them, the revision that the service checks an update against) and every installed param by name in
+  Core's form (`{Int: "8000000"}`). A host gives the record, copied when the step is shown, or a function that
+  reads it and resolves with it, which runs when the owner asks to sign. A Simple wallet stores none of its values
+  on the network, so its change is signed only with these settings: they must be of the step's wallet (else
+  `owner_step_differs`) and of the revision that the network holds now (else `wallet_mismatch`: the page shows
+  settings from before a later change). The change is then held to them as the vault check below states: the same
+  names before and after, the values that the vault stores equal to the network's, and a param that the vault does
+  not store with another value after; a change that differs from them is refused with `wallet_mismatch`.
+  A Standard wallet's change is held to the settings in the same way when the page states them; without them only a
+  change of a stored value is signed, as before. No settings for a Simple change is `owner_step_differs`; a read
+  that fails, or that answers no such record, is `network_unavailable`, and nothing is signed. A Custom wallet's
+  values are in its check state on the network, which is read instead (see "Custom wallet"); `data.installed`
+  changes nothing there. The step of a Simple change writes no value: it moves the vault to its next version with
+  the same source, roles and no rules, and the service saves the new values when it confirms the step.
 - A Native refill approves the amount of the intent, and no other allowance: SPL Token's approval states an
   absolute allowance, which replaces what the delegate may still spend. A refill that added what the network showed
   would approve again what the delegate spent while the owner signed. A Native pause approves nothing to the wallet's
@@ -302,8 +321,10 @@ on-chain rules and values: such an update is signed only when `expected.currentI
 form), have the same names and differ in the value of a param that the vault does not store. Each param that the
 vault stores keeps one value in both maps, the stored one for a number (`{Int: "1000000"}`): a map that differs only
 there states a change that the update does not make. A Simple params update stores no values, so it is signed only
-when those two maps state such a change. The owner's intent states the params after the change only: `owner-sign`
-signs no update that changes only a param that the vault does not store, and so no update of a Simple wallet. Core also keeps each param's type: where both maps are stated, no update is
+when those two maps state such a change. `owner-sign` takes the map after from the owner's intent
+(`intent.reviewed.params`) and the map before from the wallet's stored settings, `data.installed` (see "The check
+against the owner's intent"); without them it signs no update that changes only a param that the vault does not
+store, and so no update of a Simple wallet. Core also keeps each param's type: where both maps are stated, no update is
 signed whose map after gives a param another type than before (`{Int: "10"}` to `{Bool: true}`), except a text and
 a list for `operations`, which Core declares with both types. A stated map holds each value in a form that Core
 takes (`Int` as canonical decimal text in the `i128` range: no `-0`, `+1` or `01`), and values are compared as Core

@@ -14,7 +14,7 @@ import {RULES_PROGRAMS, associatedTokenAccount, programAddress, vaultStepMessage
 import {fixture, honest, ledger, node, v} from './helpers.mjs';
 
 const {network, now} = fixture;
-const check = (entry, more = {}) => ownerStepCheck(network, entry.step, {intent: entry.intent, owner: fixture.owner, ...more}, ledger(entry.reads), now);
+const check = (entry, more = {}) => ownerStepCheck(network, entry.step, {intent: entry.intent, owner: fixture.owner, installed: entry.installed, ...more}, ledger(entry.reads), now);
 /** The refusal of a step, or a failed assertion when it is signed. */
 async function refusal(run) {
   try {
@@ -54,7 +54,7 @@ test('every honest step of the crate passes the check for its intent, with the r
   for (const entry of cases) {
     const unknown = [];
     try {
-      assert.equal(await ownerStepCheck(network, entry.step, {intent: entry.intent, owner: fixture.owner}, ledger(entry.reads, unknown), now), fixture.owner);
+      assert.equal(await ownerStepCheck(network, entry.step, {intent: entry.intent, owner: fixture.owner, installed: entry.installed}, ledger(entry.reads, unknown), now), fixture.owner);
     } catch (error) {
       assert.fail(`${entry.name}: ${error.message} ${JSON.stringify(unknown)}`);
     }
@@ -70,7 +70,7 @@ test('every honest step of the crate passes the check for its intent, with the r
   // holds tokens.
   const close = honest('native close USDC'), wallet = close.reads.find(read => read.body.params[0] === close.intent.wallet);
   assert.equal(Buffer.from(wallet.reply.result.value.data[0], 'base64').readBigUInt64LE(64), 0n);
-  for (const name of ['standard update_params', 'custom update_params', 'custom create_wallet values']) assert.ok(honest(name), name);
+  for (const name of ['simple update_params', 'standard update_params', 'custom update_params', 'custom create_wallet values']) assert.ok(honest(name), name);
 });
 
 test('every changed step is refused with what it does and what the owner asked for', async () => {
@@ -1077,4 +1077,72 @@ test('a changed fixture step cannot also carry an unused signed key', () => {
   const bytes = messageBytes({...parsed, keys: [...parsed.keys, v.agent], readonlyOthers: parsed.readonlyOthers + 1});
   const step = {...entry.step, payload: base64(bytes), hash: messageHash(bytes)};
   assert.throws(() => sameFrame({...entry, step}, honest(entry.of)), /account-key table/);
+});
+
+test('a change of values is held to the wallet\'s stored settings before it, for a param that the vault does not store', async () => {
+  const outcome = async (entry, installed, more = {}) => {
+    try {
+      return await ownerStepCheck(network, more.step ?? entry.step, {intent: more.intent ?? entry.intent, owner: fixture.owner, installed}, ledger(more.reads ?? entry.reads), now);
+    } catch (error) {
+      assert.ok(error instanceof OwnerStepRefused, String(error?.stack ?? error));
+      return error;
+    }
+  };
+  const refused = async (entry, installed, code, word, more) => {
+    const error = await outcome(entry, installed, more);
+    assert.ok(error instanceof OwnerStepRefused, `${entry.name}: signed with ${JSON.stringify(installed)}`);
+    assert.equal(error.code, code, `${entry.name}: ${error.message}`);
+    assert.match(error.message, word, entry.name);
+  };
+  // A Simple wallet stores none of its values: its change is signed with the settings that the wallet holds before it,
+  // stated as a record or as a read that runs right before the wallet opens.
+  const simple = honest('simple update_params'), settings = simple.installed;
+  assert.deepEqual(settings, {wallet: simple.intent.wallet, revision: 1, params: {payment_limit: {Int: '8000000'}}});
+  assert.equal(await outcome(simple, settings), fixture.owner);
+  assert.equal(await outcome(simple, async () => structuredClone(settings)), fixture.owner);
+  // Wrong values before the change: the same values as after it change nothing, and other names are no installation
+  // that the change keeps.
+  await refused(simple, {...settings, params: {payment_limit: {Int: '2000000'}}}, 'wallet_mismatch', /changes no installed param/);
+  await refused(simple, {...settings, params: {...settings.params, call_limit: {Int: '3'}}}, 'wallet_mismatch', /drops or adds an installed param/);
+  await refused(simple, {...settings, params: {payment_limit: {Bool: true}}}, 'wallet_mismatch', /another type/);
+  // Settings of another wallet, and settings of an earlier revision of this one.
+  await refused(simple, {...settings, wallet: honest('standard pause').intent.wallet}, 'owner_step_differs', /stored settings that this page states are of the wallet .* which is not the wallet of this step/);
+  await refused(simple, {...settings, revision: 0}, 'wallet_mismatch', /are of revision 0 of the wallet, and the network holds revision 1/);
+  // No settings, and a read that fails or answers none: nothing is signed.
+  await refused(simple, undefined, 'owner_step_differs', /states no stored settings of the wallet/);
+  await refused(simple, async () => {throw new Error('the service is down');}, 'network_unavailable', /could not be read: the service is down/);
+  await refused(simple, async () => null, 'network_unavailable', /could not be read/);
+  await refused(simple, {...settings, revision: '1'}, 'network_unavailable', /could not be read/);
+  await refused(simple, {...settings, params: [settings.params]}, 'network_unavailable', /could not be read/);
+  // A read that runs only for a change of values: a pause reads nothing.
+  let asked = 0;
+  assert.equal(await outcome(honest('simple pause'), () => {asked++; throw new Error('read');}), fixture.owner);
+  assert.equal(asked, 0);
+
+  // A Standard wallet: a change of a value that the vault stores is signed as before, with or without the settings;
+  // settings whose stored values differ from the network's are refused.
+  const standard = honest('standard update_params');
+  const before = {wallet: standard.intent.wallet, revision: 1, params: {payment_limit: {Int: '8000000'}}};
+  assert.equal(await outcome(standard, undefined), fixture.owner);
+  assert.equal(await outcome(standard, before), fixture.owner);
+  await refused(standard, {...before, params: {payment_limit: {Int: '7000000'}}}, 'wallet_mismatch', /installation before this update differs from the values that the wallet stores before it/);
+  await refused(standard, {...before, wallet: simple.intent.wallet}, 'owner_step_differs', /which is not the wallet of this step/);
+  await refused(standard, {...before, revision: 2}, 'wallet_mismatch', /revision 2/);
+  await refused(standard, async () => {throw new Error('offline');}, 'network_unavailable', /could not be read: offline/);
+  // A change of a param that a Standard vault does not store: the step keeps the stored value, and the settings state
+  // what changes. Without them it is not signed, as before.
+  const tx = stepMessage(standard.step), {vault} = readStep(network, tx, ownerIntentOf(standard.intent));
+  const tag = new TextDecoder().decode(instructionsOf(tx.parsed).at(-1).data);
+  const policy = {...vault.step.policy, params: [{type: 'amount', value: 8_000_000n}]};
+  const bytes = messageBytes(vaultStepMessage(vault, {...vault.step, policy}, tag, tx.parsed.blockhash));
+  const step = {...standard.step, payload: base64(bytes), hash: messageHash(bytes)};
+  const intent = {...standard.intent, reviewed: {...standard.intent.reviewed, params: {payment_limit: {Int: '8000000'}, note: {Str: 'after'}}}};
+  const offChain = {...before, params: {payment_limit: {Int: '8000000'}, note: {Str: 'before'}}};
+  assert.equal(await outcome(standard, offChain, {step, intent}), fixture.owner);
+  await refused(standard, undefined, 'wallet_mismatch', /changes no installed param/, {step, intent});
+  await refused(standard, {...offChain, params: {...offChain.params, note: {Str: 'after'}}}, 'wallet_mismatch', /changes no installed param/, {step, intent});
+
+  // A Custom wallet's values are on the network: its change is held to them, and settings change nothing there.
+  const custom = honest('custom update_params');
+  for (const installed of [undefined, {...before, wallet: simple.intent.wallet}]) assert.equal(await outcome(custom, installed), fixture.owner);
 });

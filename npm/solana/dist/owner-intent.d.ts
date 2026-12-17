@@ -34,6 +34,21 @@ export declare class OwnerStepRefused extends Error {
  * to its object later. Null for data that is no intent.
  */
 export declare function ownerIntentOf(value: unknown): OwnerIntent | null;
+/**
+ * The settings that a vault wallet holds before a change of its values, as the service stores them for the wallet and
+ * the page shows them for the review (`data.installed` of `owner-sign`): the wallet, the revision of the wallet that
+ * they are of (the vault's version on the network when they were stored), and every installed param by its name, on
+ * chain and off chain, in Core's form (`{Int: "10"}`). A vault stores none of a Simple wallet's params and only the
+ * canonical checks of a Standard one, so the values before a change of a param that the vault does not store are read
+ * here; the values that the vault stores are read from the network and must be these.
+ */
+export interface StoredSettings {
+    wallet: string;
+    revision: number;
+    params: Record<string, unknown>;
+}
+/** A copy of stored settings, taken once, or null for a value that is no such settings. */
+export declare function storedSettingsOf(value: unknown): StoredSettings | null;
 /** The message of a transaction step: one that only its fee payer signs, whose hash is the hash of the step. */
 export interface StepMessage {
     bytes: Uint8Array;
@@ -86,11 +101,15 @@ export declare function stepLines(network: string, reading: StepReading): string
  * says what the owner asked for; a step without one is not signed. Resolves with the owner's account, which signs.
  * Rejects with `OwnerStepRefused`: `owner_step_differs` with a text that says what the step does and what the owner
  * asked for, `wallet_mismatch` when the wallet on the network does not fit the step, and `network_unavailable` when
- * the network or the translator could not be read. `send` and `now` (Unix seconds) are for tests.
+ * the network or the translator could not be read. `data.installed` gives the wallet's stored settings before a change
+ * of a vault's values (`StoredSettings`), or a read of them: a change of a Simple wallet's values is signed only with
+ * them, and a Standard wallet's change is held to them when the page states them. `send` and `now` (Unix seconds) are
+ * for tests.
  */
 export declare function ownerStepCheck(network: string, step: OwnerStep, data: {
     intent?: unknown;
     owner?: unknown;
+    installed?: unknown;
 }, send?: Send, now?: number): Promise<string>;
 /** A policy approval that holds for an intent: the approval, its wallet and the roles that it names. */
 export interface ApprovalReading {
