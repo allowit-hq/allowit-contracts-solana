@@ -396,10 +396,20 @@ pub fn message_hash(message: &[u8]) -> [u8; 32] {
     Sha256::digest(message).into()
 }
 
-/// The compute budget of a payment of this module: its transfer and its 72-byte memo, which
+/// The compute budget of a payment of this module: its transfer, the transfer of nothing that
+/// keeps the wallet's delegate ([`Wallet::payment_keeping_delegate`]) and its 72-byte memo, which
 /// the deployed Memo program takes about 27,000 units for ([`payment::memo_units`]). The priority
 /// fee stays one lamport, so the fee of a payment is the same as with a smaller limit.
 pub const PAYMENT_BUDGET: Budget = Budget {
+    units: 46_000,
+    micro_lamports_per_unit: 1,
+};
+
+/// The compute budget of a Native payment that the rail made before its payments kept the
+/// wallet's delegate: the plain `exact` transfer and the memo. Such a payment can be on the
+/// ledger, and its retained packet still reads ([`PreparedDoc::validate`]); the rail signs none
+/// any more ([`PreparedDoc::validate_signable`]). Its fee is the same, 10,001 lamports.
+pub const PLAIN_PAYMENT_BUDGET: Budget = Budget {
     units: 40_000,
     micro_lamports_per_unit: 1,
 };
@@ -516,7 +526,9 @@ pub fn payment_message(
             "A Native wallet of the Solana rail makes transfers only: a deposit or a redeem needs a Simple or Standard wallet",
         ));
     }
-    wallet.payment(
+    // SPL Token clears the delegate of an account whose allowance a transfer spends whole: the
+    // payment fails instead, so the wallet keeps naming its server on the ledger.
+    wallet.payment_keeping_delegate(
         &recipient,
         request.units,
         config.decimals,
@@ -627,8 +639,29 @@ pub fn request_hash(request: &Request) -> Result<[u8; 32]> {
 }
 
 impl PreparedDoc {
-    /// Check the document by itself and return its wallet and message bytes.
+    /// Check the document by itself and return its wallet and message bytes. The message is the
+    /// payment that the rail makes, or the plain payment of a Native wallet that the rail made
+    /// before its payments kept the wallet's delegate ([`PLAIN_PAYMENT_BUDGET`]): a payment
+    /// signed before the upgrade can settle after it, and its packet is read for its status, its
+    /// receipt and its settlement.
     pub fn validate(&self) -> Result<(Wallet, Vec<u8>)> {
+        self.checked().map(|(wallet, message, _)| (wallet, message))
+    }
+
+    /// [`PreparedDoc::validate`] for a payment that is admitted or signed now: its message is the
+    /// payment that the rail makes now, never the earlier plain one, whose last transfer could
+    /// clear the wallet's delegate.
+    pub fn validate_signable(&self) -> Result<(Wallet, Vec<u8>)> {
+        match self.checked()? {
+            (wallet, message, true) => Ok((wallet, message)),
+            _ => Err(bad(
+                "the payment is of the rail's earlier form, which is no longer signed",
+            )),
+        }
+    }
+
+    /// The wallet, the message, and whether the message is the payment that the rail makes now.
+    fn checked(&self) -> Result<(Wallet, Vec<u8>, bool)> {
         let wallet = self.config.validate()?;
         if self.version != 1 || self.request.policy_instance != self.config.policy_instance {
             return Err(bad("the payment belongs to another installation"));
@@ -650,17 +683,39 @@ impl PreparedDoc {
         {
             return Err(bad("the vault's expiry is not the payment's"));
         }
+        let blockhash = payment::blockhash(&message)?;
         let expected = payment_message(
             &wallet,
             &self.config,
             &self.request,
-            payment::blockhash(&message)?,
+            blockhash,
             self.vault.as_ref(),
         )?;
-        if expected.message_bytes() != message {
-            return Err(bad("the message is not the requested payment"));
+        if expected.message_bytes() == message {
+            return Ok((wallet, message, true));
         }
-        Ok((wallet, message))
+        // A Native transfer as the rail made it before: the same transfer and memo, with no
+        // transfer of nothing after it, under the earlier compute limit.
+        if self.vault.is_none() && self.request.operation.is_none() {
+            let recipient: Address = self
+                .request
+                .recipient
+                .parse()
+                .map_err(|_| bad("the recipient is not an address"))?;
+            let plain = wallet.payment(
+                &recipient,
+                self.request.units,
+                self.config.decimals,
+                PLAIN_PAYMENT_BUDGET,
+                Some(&memo(&self.request)),
+                &wallet.server,
+                blockhash,
+            )?;
+            if plain.message_bytes() == message {
+                return Ok((wallet, message, false));
+            }
+        }
+        Err(bad("the message is not the requested payment"))
     }
 }
 
@@ -1196,7 +1251,8 @@ pub(crate) mod tests {
     fn the_payment_budget_covers_the_memo_that_the_deployed_program_meters() {
         let memo = memo(&request(&sample(), 1));
         assert_eq!(memo.len(), 72);
-        assert!(PAYMENT_BUDGET.units >= payment::min_units(memo.len()));
+        // The payment's transfer, the transfer of nothing that keeps the delegate, and the memo.
+        assert!(PAYMENT_BUDGET.units >= payment::min_units(memo.len()) + payment::TRANSFER_UNITS);
         // The measured costs on Devnet stay under the bound for each measured length.
         for (len, measured) in [
             (8, 4_273),

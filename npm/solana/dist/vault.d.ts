@@ -10,7 +10,7 @@
  */
 import { type CanonicalFunctionName } from '@allowit/core';
 import { type Message } from './message.js';
-import { type Send } from './rpc.js';
+import { type Account, type Send } from './rpc.js';
 export declare const ASSOCIATED_TOKEN_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 export declare const UPGRADEABLE_LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
 export declare const PROGRAM_LEN = 36;
@@ -132,12 +132,15 @@ export type VaultStep =
     deposit: bigint;
 }
 /**
- * Move `amount` from the owner's token account into the vault. The transaction first has the vault's program read
- * the vault's state (a return of nothing to the owner), so the deposit fails when the vault is closed.
+ * Move `amount` from the owner's token account into the vault. The transaction first moves the vault to `version`,
+ * the version after the reviewed one, and keeps its pause `paused`: the deposit fails when the vault is closed or
+ * another step moved its version first, such as a change of its values.
  */
  | {
     kind: 'fund';
     amount: bigint;
+    version: number;
+    paused: boolean;
 } | {
     kind: 'pause' | 'resume';
     version: number;
@@ -192,6 +195,14 @@ export interface VaultIds {
     owner: string;
     mint: string;
 }
+/**
+ * The policy that the state of a vault stores (`docs/vault-abi3.md`): its source hash and check program at bytes 176
+ * to 240, its rules and values after the nonce and the figures, at byte 312, to the end of the state. Null for bytes
+ * that are no ABI 3 state.
+ */
+export declare function storedPolicyOf(data: Uint8Array): StoredPolicy | null;
+/** The type of the value that the vault stores for the rule of each index. */
+export declare const RULE_TYPES: readonly VaultParam['type'][];
 /** The message of one owner step: its instructions, then the memo `tag`. Only the owner signs, and the owner pays the fee. */
 export declare function vaultStepMessage(ids: VaultIds, step: VaultStep, tag: string, blockhash: string): Message;
 /** What an owner step of a vault does, read from its bytes. */
@@ -208,6 +219,11 @@ export interface VaultStepFacts extends VaultIds {
  * makes exactly them from what was read: every account is then the vault's own, its token account or the owner's.
  */
 export declare function vaultStepOf(messageBytesIn: Uint8Array, parsed: Message, network: string, wallet: string, mint?: string | null): VaultStepFacts | null;
+/**
+ * Whether the policy that a step stores is the reviewed one: exactly the rules `rules`, by their canonical names and
+ * in their order, each with its value of `params`, and no value that names no stored rule.
+ */
+export declare function policyIsReviewed(policy: StoredPolicy, rules: unknown, params: unknown): boolean;
 /** The most params that one update changes: Core refuses an update of more (`ParamsUpdate::MAX_CHANGES`). */
 export declare const MAX_PARAM_CHANGES = 32;
 /**
@@ -274,14 +290,16 @@ export declare function vaultInitializationRefusal(network: string, wallet: stri
  * rules, and the vault is of the reviewed `kind` when the host states one. An update on a Standard vault requires
  * the current rules and values of the installation, preserves the rule list in its stored order and changes a stored
  * value or, as the whole installation before and after states, an off-chain param. An update on a Simple vault changes
- * an off-chain param, as the whole installation before and after states. A deposit into or a resume of a
- * rules wallet requires a rules program on the network that serves the wallet's vault program. A creation requires an
- * unused vault address. An unreadable node throws.
+ * an off-chain param, as the whole installation before and after states. A deposit keeps the wallet's pause. A deposit
+ * into or a resume of a rules wallet requires a rules program on the network that serves the wallet's vault program. A
+ * creation requires an unused vault address. An unreadable node throws.
+ * A caller that compares more of the state, such as the policy that it holds, passes the state that it read as `read`:
+ * every check of the step is then made on that one read, never on two states of the wallet.
  */
 export declare function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {
     agent: string;
     server: string;
-}, send?: Send, kind?: unknown, expected?: Pick<VaultExpected, 'currentRules' | 'currentParams' | 'installedParams' | 'currentInstalledParams'> | null): Promise<string | null>;
+}, send?: Send, kind?: unknown, expected?: Pick<VaultExpected, 'currentRules' | 'currentParams' | 'installedParams' | 'currentInstalledParams'> | null, read?: Account | null): Promise<string | null>;
 /** The rules that a policy stores, one line each: the standard param and its value as the vault will read it. */
 export declare function policyLines(policy: StoredPolicy, symbol: string): string[];
 /**

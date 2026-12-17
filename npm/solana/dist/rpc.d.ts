@@ -10,15 +10,31 @@ export interface Account {
     lamports: bigint;
     owner: string;
     data: Uint8Array;
+    executable?: boolean;
 }
 /** The account at `at` in the finalized bank, or null when there is none. */
 export declare function account(network: string, at: string, send?: Send, maxEncodedBytes?: number, timeoutMs?: number): Promise<Account | null>;
 /** Accounts from one finalized bank, in the order requested. */
 export declare function accounts(network: string, addresses: string[], send?: Send): Promise<Array<Account | null>>;
+/**
+ * The finalized account at `at`, or null. With a slot `minContextSlot`, the reply itself must be of a bank at or after
+ * that slot; without one, it is `account`.
+ */
+export declare function accountAt(network: string, at: string, minContextSlot: number | undefined, send?: Send): Promise<Account | null>;
+/** The account at `at` and the finalized bank slot that supplied it. */
+export declare function accountContext(network: string, at: string, send?: Send): Promise<{
+    account: Account | null;
+    slot: number;
+}>;
 /** The deposit that keeps an account of `length` bytes, in lamports. */
 export declare function deposit(network: string, length: number, send?: Send): Promise<bigint>;
 /** A blockhash of the finalized bank. */
 export declare function recentBlockhash(network: string, send?: Send): Promise<string>;
+/** A finalized blockhash and the slot of the bank that supplied it. */
+export declare function recentBlockhashContext(network: string, send?: Send): Promise<{
+    blockhash: string;
+    at: number;
+}>;
 /** What the node holds for a signature: nothing, or its slot, whether it is finalized and whether it failed. */
 export interface Status {
     slot: number;

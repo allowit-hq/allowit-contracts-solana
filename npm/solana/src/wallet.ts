@@ -4,7 +4,7 @@
  * message and the signature of one transaction. It checks each answer against the bytes that it asked to sign.
  */
 import {base58, base64, equal, unbase64, utf8} from './bytes.js';
-import {readWire, verify} from './message.js';
+import {readWire, verify, wire} from './message.js';
 import {cluster} from './networks.js';
 
 interface StandardAccount {address: string; publicKey: Uint8Array; chains: readonly string[]; features: readonly string[]}
@@ -75,10 +75,22 @@ async function accountOf(address: string, network: string): Promise<Connected> {
   return wallet;
 }
 
+/**
+ * Whether the review that asks for a signature is still shown. A wallet can ask the owner for access first, which
+ * takes the owner's time: a review that ended in between opens no prompt to sign. The check can also throw the reason
+ * why nothing may be signed now, such as a step that expired while the wallet connected: that error is the answer.
+ */
+export type StillShown = () => boolean;
+const ended = () => Object.assign(new Error('The page replaced this step before the wallet opened. Nothing was signed.'), {code: 'review_replaced'});
+
 /** The account of the wallet on `network`. */
 export const connectWallet = async (network: string): Promise<string> => (await connect(network)).address;
 /** The signature of `address` over the text `message`, as base64 text. */
-export const signWalletMessage = async (message: string, address: string, network: string): Promise<string> => (await accountOf(address, network)).signMessage(message);
+export async function signWalletMessage(message: string, address: string, network: string, shown: StillShown = () => true): Promise<string> {
+  const wallet = await accountOf(address, network);
+  if (!shown()) throw ended();
+  return wallet.signMessage(message);
+}
 
 /**
  * The owner's signature of one transaction. `message` is the exact message that the owner reviewed. The wallet gets
@@ -86,10 +98,13 @@ export const signWalletMessage = async (message: string, address: string, networ
  * changed the transaction, such as by adding an instruction, is refused, and nothing is sent. Returns the signed
  * transaction as base64 text.
  */
-export async function signWalletTransaction(message: Uint8Array, owner: string, network: string): Promise<string> {
+export async function signWalletTransaction(message: Uint8Array, owner: string, network: string, shown: StillShown = () => true): Promise<string> {
   const wallet = await accountOf(owner, network);
-  const {wire} = await import('./message.js');
-  const signed = readWire(await wallet.signTransaction(wire([new Uint8Array(64)], message)));
+  // The wallet is asked in the same turn as the check: nothing is awaited in between, so a review that the host replaces
+  // or a step that expires meanwhile opens no prompt.
+  const unsigned = wire([new Uint8Array(64)], message);
+  if (!shown()) throw ended();
+  const signed = readWire(await wallet.signTransaction(unsigned));
   if (!signed || signed.signatures.length !== 1 || !equal(signed.message, message))
     throw Object.assign(new Error('The wallet returned another transaction than the reviewed one. Nothing was sent. Some wallets add their own instructions; turn that off or use another wallet.'), {code: 'wallet_signed_other_transaction'});
   if (!verify(owner, message, signed.signatures[0]))
