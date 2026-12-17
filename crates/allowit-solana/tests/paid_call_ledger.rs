@@ -32,7 +32,6 @@ struct World {
 
 fn world() -> World {
     let f = fixture(5 * TOKEN, 10 * TOKEN);
-    lighthouse::install(&mut f.chain.0.lock().unwrap().svm);
     let profile = serde_json::from_slice(&f.bundle(&f.owner)).unwrap();
     let facilitator = signer(40);
     let seller = address(&signer(41));

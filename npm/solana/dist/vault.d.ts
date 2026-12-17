@@ -9,13 +9,13 @@
  * holds what the crate makes, and the tests compare every byte.
  */
 import { type CanonicalFunctionName } from '@allowit/core';
-import { type Message } from './message.js';
+import { programAddress, type Instruction, type Message } from './message.js';
 import { type Send } from './rpc.js';
-export declare const ASSOCIATED_TOKEN_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
-export declare const UPGRADEABLE_LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
-export declare const PROGRAM_LEN = 36;
-export declare const PROGRAM_DATA_HEAD = 45;
-export declare const MAX_CODE = 390000;
+import { MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER } from './check-program.js';
+import type { CustomExpected } from './custom.js';
+import { ASSOCIATED_TOKEN_PROGRAM, associatedTokenAccount } from './native-wallet.js';
+export { ASSOCIATED_TOKEN_PROGRAM, associatedTokenAccount, programAddress };
+export { MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER };
 export declare const programDataOf: (program: string) => string;
 /** Verify the immutable program account and the hash of its executable bytes. */
 export declare function programRefusal(network: string, program: string, codeHash: string, send?: Send): Promise<'missing' | 'mutable' | 'different' | null>;
@@ -82,16 +82,6 @@ export declare const STANDARD_PARAMS: readonly CanonicalFunctionName[];
 /** The actions of a vault's owner steps, as the rail's runtime names them. Only a Custom wallet has `stage_params`. */
 export declare const VAULT_ACTIONS: readonly ["create_wallet", "fund", "pause", "resume", "withdraw", "close", "update_params", "stage_params", "recover_shares"];
 export type VaultAction = typeof VAULT_ACTIONS[number];
-/**
- * The program address of `seeds` under `program`, with its bump: the first bump from 255 down to 1 that is off the
- * curve, as Solana's `find_program_address` searches. The bump is one of the 16 seeds that an address may have.
- */
-export declare function programAddress(seeds: readonly Uint8Array[], program: string): {
-    address: string;
-    bump: number;
-};
-/** The associated token account of `holder` for `mint` under SPL Token. */
-export declare function associatedTokenAccount(holder: string, mint: string): string;
 /** The state address of the vault of `owner` and `instance`, 32 bytes: the wallet's address. */
 export declare function vaultState(program: string, owner: string, instance: Uint8Array): string;
 /** One stored value, typed as the vault decodes it. */
@@ -119,7 +109,18 @@ export interface StoredPolicy {
     params: VaultParam[];
 }
 export type VaultKind = 'simple' | 'standard' | 'custom';
+interface CheckCleanup {
+    program: string;
+    created: bigint;
+    pause?: true;
+}
 /** What one owner step does to the vault. */
+export interface DataGuard {
+    account: string;
+    start: number;
+    length: number;
+    digest: string;
+}
 export type VaultStep = 
 /** Create the vault and its token account, then move `deposit` in from the owner's token account when it is positive. */
 {
@@ -132,48 +133,62 @@ export type VaultStep =
     deposit: bigint;
 }
 /**
- * Move `amount` from the owner's token account into the vault. The transaction first has the vault's program read
- * the vault's state (a return of nothing to the owner), so the deposit fails when the vault is closed.
+ * Move `amount` from the owner's token account into the vault if the vault exists and its settings match.
  */
  | {
     kind: 'fund';
     amount: bigint;
-} | {
-    kind: 'pause' | 'resume';
-    version: number;
+    guards: DataGuard[];
 }
-/** Move `amount` from the vault to the token account `to`, which the vault requires the owner to own. */
+/** Pause at `version`. A data assertion binds the creation slot first: a vault created again at the address is not paused. */
+ | {
+    kind: 'pause';
+    version: number;
+    creation: DataGuard;
+} | {
+    kind: 'resume';
+    version: number;
+    guards: DataGuard[];
+}
+/**
+ * Move `amount` from the vault to the token account `to`, which the vault requires the owner to own. A data
+ * assertion binds the creation slot first: nothing moves out of a vault that was created again at the address.
+ */
  | {
     kind: 'withdraw';
     amount: bigint;
     to: string;
+    opens?: boolean;
+    all?: true;
+    creation: DataGuard;
 }
 /**
  * Open the owner's token account when it is not open, move the balance there and close the vault. A wallet of a
  * program with vault operations first moves every share of each vault of `closeRecovers` to the owner's share
  * account. With conditional recovery, only a transfer of held shares opens an owner share account. The legacy
  * instructions open both share accounts at the owner's cost. The wallet's emptied share account returns its deposit.
- * A Custom wallet of the shared rules program closes its check state right before the vault (`check`): its deposit
- * returns to the owner too. The shared program closes the check state only of a paused wallet, so the close of a
- * wallet that is not paused pauses it first (`pause`), at the version before the close's own.
+ * A Custom wallet with cleanup closes its check state and staging before the vault and returns their deposits.
+ * Cleanup requires a paused wallet. The transaction pauses an active wallet first, one version before Close.
+ * A data assertion binds the creation slot before any of these instructions run.
  */
  | {
     kind: 'close';
     version: number;
+    creation: DataGuard;
     conditionalRecovery?: true;
-    check?: {
-        program: string;
-        created: bigint;
-        pause?: true;
-    };
+    check?: CheckCleanup;
 }
-/** Replace the roles and the stored policy at `version`. */
+/**
+ * Replace the roles and the stored policy at `version`. A data assertion binds the creation slot first: the update
+ * writes every rule and value, so it never runs on a vault that was created again at the address.
+ */
  | {
     kind: 'update_params';
     version: number;
     agent: string;
     server: string;
     policy: StoredPolicy;
+    creation: DataGuard;
 }
 /**
  * Move every share of the wallet's share account of `shareMint` to the owner's share account of that mint, and close
@@ -192,6 +207,9 @@ export interface VaultIds {
     owner: string;
     mint: string;
 }
+export declare function dataGuardInstruction({ account, start, length, digest }: DataGuard): Instruction;
+export declare function readDataGuard(ix: Instruction): DataGuard;
+export declare function dataGuardHolds(guard: DataGuard, account: string, start: number, bytes: Uint8Array): boolean;
 /** The message of one owner step: its instructions, then the memo `tag`. Only the owner signs, and the owner pays the fee. */
 export declare function vaultStepMessage(ids: VaultIds, step: VaultStep, tag: string, blockhash: string): Message;
 /** What an owner step of a vault does, read from its bytes. */
@@ -281,7 +299,7 @@ export declare function vaultInitializationRefusal(network: string, wallet: stri
 export declare function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {
     agent: string;
     server: string;
-}, send?: Send, kind?: unknown, expected?: Pick<VaultExpected, 'currentRules' | 'currentParams' | 'installedParams' | 'currentInstalledParams'> | null): Promise<string | null>;
+}, send?: Send, kind?: unknown, review?: (VaultExpected & CustomExpected) | null): Promise<string | null>;
 /** The rules that a policy stores, one line each: the standard param and its value as the vault will read it. */
 export declare function policyLines(policy: StoredPolicy, symbol: string): string[];
 /**

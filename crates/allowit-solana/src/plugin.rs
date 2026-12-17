@@ -1,10 +1,7 @@
 //! The Solana rail plugin: the one value that the SDK registers.
 //!
-//! What a server needs of a rail is here in full for the Native wallet: the runtime, the owner
-//! runtime, the server hooks, the packets and the request proof. The client's own workflows
-//! (the CLI's `exec`, the owner's setup through a backend session) are not in this revision:
-//! they refuse, and the plugin's test support names each of them as skipped with its reason, so nothing
-//! reports a feature that it does not have.
+//! It connects the Native and vault runtimes, the server hooks, the agent's execution and status
+//! reads, and the owner's setup and management workflows to the host interfaces.
 use crate::client::{Client, HttpBackend, Record};
 use crate::config::{Route, WalletConfig, source_hash};
 use crate::networks::{self, DEVNET, USDC_DEVNET};
@@ -19,7 +16,9 @@ use allowit_core::{
     vendor::{
         KeyProvider, OwnerProvider, RuntimeProvider,
         error::{Error, Result},
-        execution::{Binding, Capabilities, Outcome, Recovery, RecoveryBinding, Request},
+        execution::{
+            Binding, Capabilities, LimitReport, Outcome, Recovery, RecoveryBinding, Request,
+        },
         generation::{GenerateRequest, GeneratedDraft},
         input::{
             Formats,
@@ -50,6 +49,20 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 pub static PLUGIN: Plugin = Plugin;
 pub struct Plugin;
 
+impl Plugin {
+    /// Read a Native wallet's current limits from its configured authority. The per-payment
+    /// cap is available independently of the counters returned by `ExecutionProvider::limits`.
+    pub fn wallet_limits(
+        &self,
+        profile: &Profile,
+        signer: Arc<dyn Signer>,
+    ) -> Result<crate::client::WalletLimits> {
+        with_agent_backend(profile, signer, |backend, _, bundle| {
+            crate::client::wallet_limits(backend, bundle)
+        })
+    }
+}
+
 struct Execution;
 static EXECUTION: Execution = Execution;
 struct Owner;
@@ -72,9 +85,6 @@ pub const WRAPPED_SOL_MINT: &str = "So11111111111111111111111111111111111111112"
 /// The name of the rail's text-message signature: a Solana wallet's `signMessage`.
 pub const MESSAGE_SIGNATURE_METHOD: &str = "solana-sign-message";
 
-const NOT_YET_CLIENT: &str =
-    "the Solana rail's client workflow is not in this revision; the server's runtime is";
-
 /// The verbs of the rail, in the order of the hosts' list.
 const VERBS: &[&str] = &[
     "wallet setup",
@@ -83,6 +93,15 @@ const VERBS: &[&str] = &[
     "policy fund",
     "policy activate",
     "policy export",
+    "policy export-pair",
+    "policy params set",
+    "policy revise",
+    "policy update",
+    "policy verify",
+    "policy pause",
+    "policy resume",
+    "policy withdraw",
+    "policy close",
     "policy owner-status",
     "wallet show",
     "policy show",
@@ -94,13 +113,10 @@ const VERBS: &[&str] = &[
 static TEST_SUPPORT: TestSupport = TestSupport {
     network: DEVNET,
     skips: &[
-        (Feature::EditParams, NOT_YET_CLIENT),
-        (Feature::Verify, NOT_YET_CLIENT),
-        (Feature::PairedExport, NOT_YET_CLIENT),
         (Feature::Live, "the rail has no funded Devnet key in tests"),
         (
             Feature::KeysFund,
-            "the Devnet faucet is closed to RPC requests",
+            "Devnet keys are funded outside the rail's operations",
         ),
         (Feature::Swap, "the rail prices and makes no swap"),
         (
@@ -111,14 +127,9 @@ static TEST_SUPPORT: TestSupport = TestSupport {
             Feature::Redeem,
             "the shared tests' wallet is a Native wallet, which makes transfers only; a Simple or Standard wallet redeems (ledger tests)",
         ),
-        (Feature::Deploy, "a Native wallet has no code to deploy"),
         (
-            Feature::Fund,
-            "the owner funds a Native wallet by its own approval",
-        ),
-        (
-            Feature::UpdateParams,
-            "the server keeps a Native wallet's params",
+            Feature::Deploy,
+            "the shared deploy test needs a replaceable program for the Simple wallet; Solana Simple wallets use the shared vault program",
         ),
     ],
     fixtures,
@@ -306,16 +317,14 @@ impl RailPlugin for Plugin {
     fn networks(&self) -> &'static [RailInfo] {
         networks::NETWORKS
     }
-    /// What a host may ask of this rail: every verb that its client workflow serves. A Native
-    /// wallet has no code, so `policy deploy` is not one; the Devnet faucet takes no RPC
-    /// request, so `keys fund` is not one either. A transfer is every wallet's; a deposit and a
-    /// redeem are a Simple or Standard wallet's, and a Native or Custom wallet refuses them.
+    /// Verbs the client workflow serves. Every wallet transfers. Simple and Standard wallets
+    /// also deposit and redeem.
     fn capabilities(&self, _: &str) -> Capabilities {
         Capabilities {
             curve: keys::KEY_TYPE,
             address_is_key: true,
             operations: &["transfer", "deposit", "redeem"],
-            build_only: false,
+            build_only: true,
             verbs: VERBS,
         }
     }
@@ -344,7 +353,7 @@ impl RailPlugin for Plugin {
     fn fund_key(&self, network: &str, _: &str, _: Option<&str>) -> Result<String> {
         networks::network(network)?;
         Err(Error::unsupported(
-            "The Solana Devnet faucet takes no RPC request; fund the key through its web form",
+            "Fund a Solana Devnet key through the faucet web form or a funded Devnet account",
         ))
     }
     fn draft_params(
@@ -394,7 +403,12 @@ impl RailPlugin for Plugin {
             source: c.policy_source.clone(),
             source_hash: crate::config::hex32::encode(&c.source_hash),
             module_digest: crate::config::hex32::encode(&c.module_digest),
-            params: c.params.clone(),
+            params: c
+                .params
+                .iter()
+                .filter(|(key, _)| crate::activation::display_profile_param(key))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
         };
         Ok((description, Box::new(bundle)))
     }
@@ -481,12 +495,14 @@ impl RailPlugin for Plugin {
     fn message_signature(&self) -> Option<&'static dyn MessageSignature> {
         Some(&MESSAGES)
     }
-    /// The price observation of a server policy and of `allowit price VAULT`: the share price
-    /// of a Devnet test vault ([`crate::price`]).
+    /// Finalized balance and Devnet test-vault price observations for policies and the CLI.
     fn policy_functions(
         &self,
     ) -> &'static [(&'static str, allowit_core::vendor::plugin::PolicyFunction)] {
-        &[(crate::price::FUNCTION, crate::price::price)]
+        &[
+            (crate::price::FUNCTION, crate::price::price),
+            (crate::balance::FUNCTION, crate::balance::balance),
+        ]
     }
     /// The x402 `exact` scheme: the seller's challenge that this rail reads and the proof that
     /// it builds. The payment itself is an operation of the wallet.
@@ -765,14 +781,11 @@ fn rail_request(
     )
 }
 
-/// Run `work` with the agent's client for `profile`: the backend of the configured authority,
-/// the caller's store, and the agent's own view of the ledger when it has an RPC endpoint.
-fn with_client<T>(
+/// Open the authenticated backend of the configured authority.
+fn with_agent_backend<T>(
     profile: &Profile,
     signer: Arc<dyn Signer>,
-    store: StoreOpener<'_>,
-    rpc: Option<&str>,
-    work: impl FnOnce(&Client<'_>, &Bundle) -> Result<T>,
+    work: impl FnOnce(&HttpBackend<'_>, &AgentKey, &Bundle) -> Result<T>,
 ) -> Result<T> {
     let bundle = bundle(profile)?;
     if signer.network() != bundle.config.network {
@@ -786,30 +799,48 @@ fn with_client<T>(
     }
     bundle.verify_server_role(authority.public_key())?;
     let agent = AgentKey(signer);
+    if agent.identity() != bundle.config.agent {
+        return Err(Error::config(
+            "The agent key differs from the wallet profile's agent",
+        ));
+    }
     let backend = HttpBackend::new(authority.origin(), &agent, &clock)?;
-    // The agent's own RPC, when it has one: the ledger then decides, not the server.
-    let chain = rpc
-        .filter(|endpoint| !endpoint.is_empty())
-        .map(|endpoint| {
-            Runtime::new(
-                &bundle.config.network,
-                Arc::new(Rpc(PLUGIN.connect(&bundle.config.network, endpoint)?)),
-            )
-        })
-        .transpose()?;
-    let records = store()?;
-    work(
-        &Client {
-            backend: &backend,
-            records: &records,
-            profile: bundle,
-            agent: &agent,
-            clock: &clock,
-            chain: chain.as_ref(),
-            sleep: &std::thread::sleep,
-        },
-        bundle,
-    )
+    work(&backend, &agent, bundle)
+}
+
+/// Run `work` with the agent's backend, journal and optional ledger endpoint.
+fn with_client<T>(
+    profile: &Profile,
+    signer: Arc<dyn Signer>,
+    store: StoreOpener<'_>,
+    rpc: Option<&str>,
+    work: impl FnOnce(&Client<'_>, &Bundle) -> Result<T>,
+) -> Result<T> {
+    with_agent_backend(profile, signer, |backend, agent, bundle| {
+        // The agent's own RPC, when it has one: the ledger then decides, not the server.
+        let chain = rpc
+            .filter(|endpoint| !endpoint.is_empty())
+            .map(|endpoint| {
+                Runtime::new(
+                    &bundle.config.network,
+                    Arc::new(Rpc(PLUGIN.connect(&bundle.config.network, endpoint)?)),
+                )
+            })
+            .transpose()?;
+        let records = store()?;
+        work(
+            &Client {
+                backend,
+                records: &records,
+                profile: bundle,
+                agent,
+                clock: &clock,
+                chain: chain.as_ref(),
+                sleep: &std::thread::sleep,
+            },
+            bundle,
+        )
+    })
 }
 
 /// A retained request as what a host recovers.
@@ -947,6 +978,15 @@ impl ExecutionProvider for Execution {
             client.status(id, wait)
         })
     }
+    fn limits(
+        &self,
+        profile: Profile,
+        signer: Arc<dyn Signer>,
+        _: StoreOpener<'_>,
+        _: Option<String>,
+    ) -> Result<Option<Vec<LimitReport>>> {
+        Ok(PLUGIN.wallet_limits(&profile, signer)?.limits)
+    }
     /// The request that the journal retains under `id` for `network`, and for `wallet` when the
     /// caller names one. Two wallets may use one id, so more than one match is refused.
     fn retained(
@@ -1045,6 +1085,24 @@ impl ExecutionProvider for Execution {
 }
 
 impl OwnerProvider for Owner {
+    fn wallet_step(&self, cx: &owner::Context<'_>, r: owner::WalletStep<'_>) -> Result<Value> {
+        crate::owner_client::steps::wallet_step(cx, r)
+    }
+    fn edit_params(&self, cx: &owner::Context<'_>, r: owner::EditParams<'_>) -> Result<Value> {
+        crate::owner_client::params::edit(cx, r)
+    }
+    fn revise(&self, cx: &owner::Context<'_>, r: owner::Revise<'_>) -> Result<Value> {
+        crate::owner_client::params::revise(cx, r)
+    }
+    fn update_params(&self, cx: &owner::Context<'_>, r: owner::UpdateParams<'_>) -> Result<Value> {
+        crate::owner_client::params::update(cx, r)
+    }
+    fn verify(&self, cx: &owner::Context<'_>, document: &[u8]) -> Result<owner::Verification> {
+        crate::owner_client::params::verify(cx, document)
+    }
+    fn paired_export(&self, network: &str, document: &[u8]) -> Result<owner::PairedExport> {
+        crate::owner_client::params::paired_export(network, document)
+    }
     /// The deployment of a vault draft: one owner transaction creates and funds the vault. A
     /// Native wallet is set up instead (`wallet setup`).
     fn deploy(&self, cx: &owner::Context<'_>, r: owner::Deploy<'_>) -> Result<Value> {
@@ -1177,10 +1235,15 @@ impl Transport for OfflineLedger {
 /// A generation reply for the fixture wallet: a Native policy with a per-payment and a daily
 /// limit in Devnet USDC.
 fn fixture_generation(config: &WalletConfig) -> Value {
-    let source = "pub fn execute(ctx: &AllowitContext) -> allowit::Result { Ok(()) }";
+    let source = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx)?;
+    allowit::daily_spending_limit(ctx)?;
+    Ok(())
+}";
     let hash = crate::config::hex32::encode(&source_hash(source));
     json!({"policy": {
-        "id": "fixture-policy", "revision": 1, "network": DEVNET, "code": source,
+        "id": "fixture-policy", "revision": 1, "network": DEVNET, "code": source, "status": "draft",
         "sourceHash": hash, "irHash": "",
         "runtime": {"instanceBinding": {
             "route": "native", "policyInstance": "05".repeat(32), "moduleDigest": "00".repeat(32),
@@ -1948,22 +2011,43 @@ mod tests {
     #[test]
     fn the_native_wallets_features_run_the_shared_tests_and_the_rest_are_named_as_skipped() {
         let support = PLUGIN.test_support();
+        assert!(PLUGIN.capabilities(DEVNET).build_only);
+        assert!(
+            PLUGIN
+                .policy_functions()
+                .iter()
+                .any(|(name, _)| *name == "balance")
+        );
         for feature in [
             Feature::Transfer,
             Feature::Recover,
             Feature::OwnerSetup,
+            Feature::Fund,
             Feature::Activate,
             Feature::Export,
             Feature::Limits,
             Feature::DraftDisplay,
             Feature::ExplorerLinks,
             Feature::PaidService,
+            Feature::EditParams,
+            Feature::Verify,
+            Feature::PairedExport,
+            Feature::UpdateParams,
         ] {
             assert!(support.skip(feature).is_none(), "{feature:?}");
         }
-        for feature in [Feature::Deploy, Feature::Swap, Feature::Verify] {
+        for feature in [Feature::Deploy, Feature::Swap] {
             assert!(support.skip(feature).is_some(), "{feature:?}");
         }
+        let draft = fixture_generation(&fixture_bundle().config);
+        let pair = crate::owner_client::params::paired_export(
+            DEVNET,
+            &serde_json::to_vec(&draft["policy"]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pair.host.rules, ["payment_limit", "daily_spending_limit"]);
+        assert_eq!(pair.host.params.len(), 2);
+        assert!(pair.native.rules.is_empty() && pair.native.params.is_empty());
         PLUGIN
             .execution()
             .check(DEVNET, "transfer", USDC_DEVNET, None, false)
@@ -2045,6 +2129,85 @@ mod tests {
             &config.server,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn wallet_show_omits_a_superseded_vault_daily_limit() {
+        use allowit_core::vendor::runtime::Tier;
+        use allowit_core::{AllowitValue, DAILY_SPENDING_LIMIT, EXPIRES_AT, policy::PolicyValue};
+
+        let mut bundle = fixture_bundle();
+        let c = &mut bundle.config;
+        c.route = Route::Vault;
+        c.tier = Some(Tier::Standard);
+        c.policy_source = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::daily_spending_limit(ctx)?;
+    Ok(())
+}"
+        .into();
+        c.source_hash = source_hash(&c.policy_source);
+        c.module_digest = crate::vault::program_digest(DEVNET).unwrap();
+        c.rules = vec![DAILY_SPENDING_LIMIT.into()];
+        c.params.insert(
+            DAILY_SPENDING_LIMIT.into(),
+            PolicyValue(AllowitValue::Int(10_000_000)),
+        );
+        c.params.insert(
+            "payment_cap".into(),
+            PolicyValue(AllowitValue::Int(5_000_000)),
+        );
+        c.params.insert(
+            EXPIRES_AT.into(),
+            PolicyValue(AllowitValue::Int(1_800_000_000)),
+        );
+        c.wallet = c.vault().unwrap().unwrap().state().to_string();
+        let params = json!(c.params);
+        let payload = consent_payload(
+            c,
+            &bundle.policy_id,
+            1,
+            "",
+            "portable",
+            &c.rules,
+            &params,
+            "",
+        );
+        let message = consent_message(&payload).unwrap();
+        let signature = crate::packets::tests::key(1)
+            .sign_bytes(message.as_bytes())
+            .unwrap();
+        bundle.consent = Consent {
+            payload,
+            signature: bs58::encode(signature).into_string(),
+        };
+
+        let document = json!(bundle);
+        let (description, binding) = PLUGIN
+            .decode_profile(DEVNET, &serde_json::to_vec(&document).unwrap())
+            .unwrap();
+        assert_eq!(binding.wallet_kind(), Some(WalletKind::Standard));
+        assert_eq!(
+            description.params.into_keys().collect::<Vec<_>>(),
+            [EXPIRES_AT]
+        );
+        let display = PLUGIN.draft_params(DEVNET, &document).unwrap();
+        assert_eq!(
+            display
+                .params
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>(),
+            [EXPIRES_AT]
+        );
+        assert!(
+            PLUGIN
+                .draft_params(DEVNET, &document["config"])
+                .unwrap()
+                .params
+                .iter()
+                .any(|(key, _)| key == DAILY_SPENDING_LIMIT)
+        );
     }
 
     #[test]

@@ -1,8 +1,8 @@
 import { type Message } from './message.js';
 import { type Send } from './rpc.js';
-export { RULES_CODES, RULES_PROGRAMS, UPGRADEABLE_LOADER, isRulesProgram, rulesCodeOf, rulesServe } from './vault.js';
-/** The check program of the Custom wallet of `owner` and `instance`: an account of the owner's key and a seed of the instance. */
-export declare const checkProgramOf: (owner: string, instance: Uint8Array) => string;
+export { UPGRADEABLE_LOADER, checkProgramOf } from './check-program.js';
+import { type VaultStepFacts } from './vault.js';
+export { RULES_CODES, RULES_PROGRAMS, isRulesProgram, rulesCodeOf, rulesServe } from './vault.js';
 /** The buffer that holds the check program's code before the owner deploys it: an account of the server's key. */
 export declare const checkBufferOf: (owner: string, server: string, instance: Uint8Array) => string;
 /** The check state of a wallet, which holds the owner's values, and its staging account. */
@@ -21,6 +21,17 @@ export interface Deployment {
     bufferDeposit: bigint;
     codeLength: bigint;
 }
+/**
+ * The data assertion before the creation's own write of the values, which the check program takes at any time without
+ * a move of the vault's version: the check state is no account of the check program (`notOwned`), or the slot that it
+ * names is still the earlier creation's that it named when the step was prepared (`slot`, the digest of its eight
+ * bytes). Values that were written for this creation after that make the write fail: they change only by an update.
+ */
+export type FirstWrite = {
+    notOwned: true;
+} | {
+    slot: string;
+};
 /** How a step writes the owner's values: with the one instruction, or by the commit of the staging of `id`. */
 export type ValuesWrite = {
     values: Uint8Array;
@@ -46,17 +57,23 @@ export type CustomStep =
     deposit: bigint;
     deployment: Deployment | null;
 }
-/** Write the owner's values to the check state with one instruction. */
+/** Write the owner's values to the check state with one instruction, the creation's own write (`first`). */
  | {
     kind: 'write_values';
+    first: FirstWrite;
     funding: bigint;
     created: bigint;
     version: number;
     values: Uint8Array;
 }
-/** Stage a part of the values in the staging account. */
+/**
+ * Stage a part of the values in the staging account. The creation's first part, which locks the staging account's
+ * deposit, carries the assertion of the creation's own write (`first`): values written for this creation after it
+ * was prepared make it fail.
+ */
  | {
     kind: 'stage_values';
+    first?: FirstWrite;
     funding: bigint;
     created: bigint;
     id: string;
@@ -64,9 +81,10 @@ export type CustomStep =
     offset: number;
     part: Uint8Array;
 }
-/** Commit the staged values of `id` to the check state. */
+/** Commit the staged values of `id` to the check state, the creation's own write (`first`). */
  | {
     kind: 'commit_values';
+    first: FirstWrite;
     funding: bigint;
     created: bigint;
     version: number;
@@ -122,6 +140,21 @@ export interface CustomExpected {
      */
     plan?: unknown;
     /**
+     * For a wallet of its own check program: the reads of the reviewed source, as a list of `{key, type}`
+     * (`custom_plan::typed_reads`, `custom_plan::shaped_reads` and `custom_plan::unnamed_reads` of the crate). `type` is
+     * `i128`, `u64` or `u32` for a read whose type the source names, whose value must be a whole number of that range,
+     * `unnamed` for a read whose type Rust infers, whose whole number must fit each of the three (0 to 4294967295) and
+     * whose installed list of addresses only stays one on an update (Rust may infer a `Vec<Address>`), and
+     * `bool`, `text`, `address`, `list`, `addresses` or `any` for a read of a `bool`, a `String`, an `Address`, a
+     * `Vec<AllowitValue>`, a `Vec<Address>` (a list of addresses only) or an `AllowitValue`. A canonical rule's read
+     * (`custom_plan::rule_reads` of the crate) is `{key, type: 'rule', rule}`, with `rule` the rule's name of
+     * `custom_plan::RULES` (`call_limit`, say): its value must be one that Core's rule decodes, on the first write and on
+     * every update. Without it, an update keeps each
+     * whole number in the narrowest of the three ranges that holds the installed one, and a list that holds addresses only
+     * a list of addresses only.
+     */
+    reads?: unknown;
+    /**
      * For a wallet of a check program of its own: the state keys that its policy keeps on chain, as Core derives them
      * from the source (`vault::kept_keys` of the crate), at most eight. The check state has room for each of them from the
      * first write on, so they fix its size and its deposit. A wallet of the shared rules program keeps none: the host
@@ -137,6 +170,8 @@ export interface CustomExpected {
  * the crate: version, step count, then each step; at most 32 steps, conditions 8 deep and 64 in all).
  */
 export declare function planKeys(plan: Uint8Array): string[] | null;
+/** Check the reviewed executable and values before resuming or funding a Custom vault. */
+export declare function customInstalledPolicyRefusal(network: string, facts: VaultStepFacts, state: Uint8Array, expected?: CustomExpected | null, send?: Send, bindsValues?: (account: string, prefix: Uint8Array) => boolean): Promise<string | null>;
 /**
  * Whether the step is the one that the request asked for: its action, and what the host states of the request in
  * `expected`. Nothing here is optional:

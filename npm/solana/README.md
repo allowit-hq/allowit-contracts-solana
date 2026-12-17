@@ -146,24 +146,34 @@ owner signs and pays it alone. `owner-sign` shows such a step only when all of t
   source, not what the vault stores of it, so the hash alone is not enough;
 - a creation is of the reviewed kind, `data.expected.kind` (`simple` or `standard`), and deposits the reviewed amount,
   `data.expected.amount` in base units (`0` for none);
-- a deposit moves `data.expected.amount`, and carries the vault's own check of its state (see below);
+- a deposit moves `data.expected.amount` and carries assertions for the vault's installed settings;
 - its policy is one that the vault takes: no check program and no Custom kind (a Custom wallet's creation and
   update are read by `custom.ts`, see below), no rules on a Simple wallet, and each rule a standard param, named
   once, with a value of its type;
-- a withdrawal goes to `data.expected.recipient` and moves `data.expected.amount` when the host states them;
+- a withdrawal moves `data.expected.amount` when supplied and goes to `data.expected.recipient` when supplied.
+  Without an amount, it returns the wallet balance to the owner's associated token account and includes a
+  Lighthouse balance assertion. The transaction fails if the balance changes before it runs. The same
+  assertion is used for a Native wallet's full return. A vault withdrawal to the owner's associated token account
+  must include its creation when the account is missing. Native withdrawals to other token accounts assert the
+  destination's authority in the execution bank;
 - the step is in the token `data.expected.mint` when the host states one.
 
-A funding step is two instructions: the vault program's return of nothing to the owner's token account, then the
-SPL Token transfer into the vault's token account. The first one loads the vault's state at the address of this owner
-and instance and fails when no such state exists, so the network refuses the whole deposit for a vault that closed
-after the owner reviewed it. A token transfer alone is not read as a funding step.
+A funding step first loads the vault's state with a zero-amount return. Lighthouse assertions check the vault's
+creation, revision, roles and policy before the SPL Token transfer. For Custom wallets, a further assertion checks
+the installed values. These assertions exclude the payment counters and Custom kept state, which can change during
+normal use. The whole deposit fails if the vault closes or its reviewed settings change before execution.
 
 Right before the wallet signs a step on an existing vault, the element reads the vault's state from the finalized bank
 (`vaultStepRefusal`). It refuses with `wallet_mismatch` unless the vault program holds an ABI 3 state there of the
-step's owner and token, with the agent and server shown. A step that names a version must be for the vault's next version, a pause
+step's owner and token, of a supported kind, with the agent and server shown. A step that names a version must be for
+the vault's next version, a pause
 finds the vault active and a resume finds it paused, a Simple vault takes no rules, and the vault is of the kind
 `data.expected.kind` when the host states one. A node that cannot be read is an error, and nothing is signed.
 A funding step needs this most: it names only the vault's token account, which anyone can open while no vault exists.
+Funding or resuming a Standard wallet compares its installed source hash, rules and values with the review.
+Funding or resuming a Custom wallet compares its installed executable and values with the review. Both actions
+check that every signed assertion covers the installed creation and settings, including any Custom values (in the
+layout that the wallet's check program wrote).
 For a Custom wallet that pins shared rules, funding and a resume also check that the immutable rules executable on
 the network supports the installed vault program: either step makes the wallet able to pay again.
 For a Standard params update, `data.expected.currentRules` and `data.expected.currentParams` give the installed
@@ -214,7 +224,20 @@ action `stage_params` where the values are staged first.
 - an update and each `stage_params` step require `currentParams`, the values from the wallet installation before
   the change, in the same format as `params`;
 - an authored check program's `stateKeys` lists the keys that its policy keeps on chain, including an empty list
-  for a policy with no kept state. The browser reserves space for each key when checking the account size and rent.
+  for a policy with no kept state. The browser reserves space for each key when checking the account size and rent;
+- for a wallet of its own check program, `reads` lists the reads of the reviewed source as `{key, type}`
+  (`custom_plan::typed_reads`, `custom_plan::shaped_reads` and `custom_plan::unnamed_reads` of the crate): `type` is
+  `i128`, `u64` or `u32` where the source names the type, and the value must be a whole number of that range; `unnamed`
+  where Rust infers it, and a whole number must fit all three (0 to 4,294,967,295); `bool`, `text`, `address`, `list`,
+  `addresses` or `any` for a read of a `bool`, a `String`, an `Address`, a `Vec<AllowitValue>`, a `Vec<Address>` or an
+  `AllowitValue`, and the value must be of that type, for `addresses` a list of addresses only. Every step that writes,
+  stages or commits values is held to them, and `customStepRefusal` refuses a part of a staging before the owner pays
+  for it. Without `reads`, an update and each of its staged parts keep each whole number in the narrowest of the three
+  ranges that holds the installed one, and a list that holds addresses only a list of addresses only.
+
+The creation's own write of the values, its commit and its first staged part start with an assertion of the check
+state as the network holds it when the step is prepared: no account of the check program, or one that names an
+earlier creation. Values written for this creation after that make the step fail.
 
 The code of a check program and the lamports of a step are not in what the bytes prove. Right before the wallet
 signs, `customStepRefusal` reads the finalized bank and refuses with `wallet_mismatch` unless: a creation that
@@ -240,7 +263,8 @@ plan must be a whole plan (`planKeys`; each key 1 to 32 ASCII letters, digits or
 it), and the reviewed values must hold every param that it reads among their own enumerable keys, which are the ones
 written: without one, every payment would stop at that step, and neither the creation nor the write is signed. The
 package checks the reviewed code digest against the known rules deployments and the vault programs each digest
-supports (`RULES_CODES`). Creation and updates require a deployment that accepts the versioned writes. Its close
+supports (`RULES_CODES`). Creation and updates require a deployment that accepts the versioned writes. Before signing
+an update or its staging steps, the element checks that each typed integer read can use the reviewed value. Its close
 is the close of every wallet of its vault program, including recovery of the listed vaults' shares. The browser
 checks the immutable helper's digest before signing a conditional recovery that opens share accounts only when
 needed. The shared-rules close also closes the check state right before the vault's own close, in the same
@@ -250,6 +274,12 @@ close of a wallet that pins the shared program without it, whose check state wou
 closes the check state only of a paused wallet: the close of a wallet that is not paused pauses it first, one version
 before the vault's own close, and the page signs that pause only in such a close and only for a wallet that is not
 paused on the network.
+
+Closing a Custom wallet of its own check program returns the check-state and staging deposits when the pinned program
+supports cleanup, in the same way. For such a wallet the host supplies the installed `codeHash` in `expected` to
+authorize the cleanup instruction. The page checks the immutable executable and simulates the cleanup instructions
+separately to identify older programs. A supported cleanup is required even when the server supplies a Close without
+it. Every close starts with an assertion of the vault's creation slot.
 
 The page holds the owner's values to the bounds of Core and of the check program (`storedValues`): keys of 1 to 32
 ASCII letters, digits or underscores, at most 32 params, texts of at most 256 bytes, at most 64 list items in one value,

@@ -3,10 +3,10 @@
 This repository is the Solana rail of [Allowit](https://allowit.xyz): the programs and the rail library that put an
 agent's stablecoin payments on Solana under its owner's policy.
 
-It holds the rail for Native wallets on Solana Devnet (plan task T9 of TASK-1066, with the npm half of T7):
+It serves Native, Simple, Standard and Custom wallets on Solana Devnet.
 
-- [`crates/allowit-solana`](crates/allowit-solana): the rail crate. Networks, tokens, keys, the Native wallet's
-  transactions, the server's runtime and hooks, the agent's and the owner's clients, and the request proof. It
+- [`crates/allowit-solana`](crates/allowit-solana) provides networks, tokens, keys, wallet transactions,
+  server hooks, agent and owner clients, and request proofs. It
   depends on allowit-core only.
 - [`npm/solana`](npm/solana): `@allowit/solana`, the browser side of the rail: its elements, Wallet Standard signing
   and the hooks of the owner workflows. Its [README](npm/solana/README.md) describes it.
@@ -15,6 +15,36 @@ A Native wallet is the owner's own SPL token account of one mint for one agent. 
 multisig of the agent and the server, two of two. No Allowit program runs. Simple, Standard and Custom wallets
 run the vault program [`programs/vault`](programs/vault) (ABI 3), described with its build and its Devnet
 deployment in [`docs/vault-abi3.md`](docs/vault-abi3.md); [`sbf-tests`](sbf-tests) tests it with Mollusk.
+
+## On Devnet
+
+- Use `wallet setup` for Native setup, `policy deploy` for vault deployment, and `wallet import` to
+  import a profile. `policy fund`, `policy activate`, `policy export`, and `policy export-pair` work
+  according to the wallet kind.
+- Use `policy params set` or `policy revise` for a draft, and `policy update` to change installed params.
+  `policy verify` and `policy owner-status` inspect owner operations. `policy pause`, `policy resume`,
+  `policy withdraw`, and `policy close` manage a wallet.
+- `wallet show` reads the wallet's finalized token balance and the server's counted spending limits for
+  Native wallets where available. A Native balance shows the amount within its active delegate's allowance
+  and the total held. A paused vault, an expired Standard vault, or a frozen token account reports zero
+  available units and the total held. A Standard vault's available balance is capped by its
+  remaining on-chain limits, and by the remaining calls times the payment limit. A deposit is charged
+  only its conversion loss, so where the vault can deposit, the spending limits do not cap that balance.
+  The display omits spending limits from the imported profile because the owner can change them after export.
+  `policy show` inspects the policy, and `policy generate` prepares a draft.
+- `exec` transfers from every wallet kind. Simple and Standard can also deposit into and redeem from an
+  approved tokenized vault. Use `exec --build-only` to print the request and `status` to read a submitted
+  request. The receipt states the network fee in SOL and a wallet charge of zero. Native spending
+  counters come from the server's policy ledger, where server-paid fees are excluded.
+  A receipt omits counters if the server reports a wallet fee in the policy asset.
+- Fund Devnet keys through the faucet web form or a funded Devnet account. The Devnet harness uses its
+  funding pool. A recipient opens the required token account before payment and pays its deposit.
+  The rail refuses a missing account before signing. A direct Native transfer names the recipient's token
+  account. A vault transfer or a paid call names the recipient's wallet address.
+
+Policies call `solana::balance` with a portable list containing the holder address and either the asset
+symbol or its mint address. The result is a list containing the holder, mint, balance and total in base units,
+decimals, the finalized block time in Unix seconds and the source identifying the finalized slot.
 
 The server's runtime runs an owner-signed step in passes through the caller's journal (Core's `run_owner_step`):
 a pass records the step as possibly sent before the bytes leave, sends it and reads its receipt. At its send cutoff a
@@ -125,9 +155,9 @@ verifier on the ledger test's authorization.
 ## The facilitator
 
 The crate's settlement service (`settlement_service`) is the rail's adapter of the Allowit facilitator for x402
-`exact` payments on Solana Devnet (plan task T12): it checks a seller's request, signs the client's transaction as
-fee payer and reads its settlement. It serves no routes and keeps no key, no fee budget and no lasting record:
-those are the host's (`allowit_core::vendor::settlement_service`). No host serves it yet.
+`exact` payments on Solana Devnet (plan task T12). It checks a seller's request, signs the client's transaction as
+fee payer and reads its settlement. The engine serves `facilitator/supported`, `facilitator/verify` and
+`facilitator/settle`. It manages the key, fee budget and records through `allowit_core::vendor::settlement_service`.
 
 ## Part of Allowit
 
@@ -137,7 +167,6 @@ repository. The SDK registers each rail. The server, the CLI and the app reach a
 - [allowit.xyz](https://allowit.xyz): what Allowit is and how owners use it.
 - [allowit-core](https://github.com/allowit-hq/allowit-core): common types, policy rules, primitives and TypeScript interfaces.
 - [allowit-sdk](https://github.com/allowit-hq/allowit-sdk): CLI developer workflows, client validation and shared SDK engine logic.
-- [allowit-contracts-stellar](https://github.com/allowit-hq/allowit-contracts-stellar): native Stellar contracts, signing and chain semantics.
 - [allowit-engine](https://github.com/allowit-hq/allowit-engine): shared server REST API, private enforcement, storage, ADK agent and app, and shared policy web components.
 
 [Wallet signing and contract custody](docs/architecture.md) states the custody rules that a program of this rail keeps.

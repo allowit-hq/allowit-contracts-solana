@@ -324,6 +324,12 @@ impl SignedPacket {
             Self::Code(doc) => doc.validate().map(Some),
         }
     }
+    pub(crate) fn validate_for_submission(&self) -> Result<()> {
+        match self {
+            Self::Payment(doc) => doc.validate_with(false).map(|_| ()),
+            Self::Code(doc) => doc.validate().map(|_| ()),
+        }
+    }
     pub fn network(&self) -> &str {
         match self {
             Self::Payment(doc) => &doc.prepared.config.network,
@@ -518,6 +524,17 @@ pub fn payment_message(
     blockhash: solana_hash::Hash,
     binding: Option<&VaultBinding>,
 ) -> Result<Message> {
+    payment_message_with(wallet, config, request, blockhash, binding, false)
+}
+
+fn payment_message_with(
+    wallet: &Wallet,
+    config: &WalletConfig,
+    request: &Request,
+    blockhash: solana_hash::Hash,
+    binding: Option<&VaultBinding>,
+    legacy_payee_guard: bool,
+) -> Result<Message> {
     let recipient: Address = request
         .recipient
         .parse()
@@ -569,12 +586,17 @@ pub fn payment_message(
         // the owner's values: the transaction names both.
         let check = (config.kind() == allowit_core::vendor::kinds::WalletKind::Custom)
             .then(|| (vault.check_program(), vault.check_state()));
+        let payee_guard = if legacy_payee_guard {
+            vault.legacy_payee_guard(&wallet.agent, &recipient)
+        } else {
+            native::token_owner_guard(&destination, &recipient)
+        };
         let ixs = [
             native::compute_unit_limit(budget.units),
             native::compute_unit_price(budget.micro_lamports_per_unit),
             // The policy evaluated the payee's wallet address. This instruction fails, and the
             // payment with it, unless that address owns the credited account at execution.
-            vault.payee_owns(&wallet.agent, &recipient),
+            payee_guard,
             vault.execute(
                 &wallet.agent,
                 &wallet.server,
@@ -777,6 +799,15 @@ pub fn request_hash(request: &Request) -> Result<[u8; 32]> {
 impl PreparedDoc {
     /// Check the document by itself and return its wallet and message bytes.
     pub fn validate(&self) -> Result<(Wallet, Vec<u8>)> {
+        self.validate_with(true)
+    }
+
+    /// Only the read-only ownership guard is eligible for new signatures.
+    pub(crate) fn validate_for_signing(&self) -> Result<(Wallet, Vec<u8>)> {
+        self.validate_with(false)
+    }
+
+    fn validate_with(&self, allow_legacy: bool) -> Result<(Wallet, Vec<u8>)> {
         let wallet = self.config.validate()?;
         if self.version != 1 || self.request.policy_instance != self.config.policy_instance {
             return Err(bad("the payment belongs to another installation"));
@@ -807,7 +838,24 @@ impl PreparedDoc {
             self.vault.as_ref(),
         )?;
         if expected.message_bytes() != message {
-            return Err(bad("the message is not the requested payment"));
+            // Older signed vault transfers must still be readable for settlement and status.
+            // Never sign or broadcast an older message that could create the payee account.
+            if !allow_legacy
+                || self.vault.is_none()
+                || self.request.operation.is_some()
+                || payment_message_with(
+                    &wallet,
+                    &self.config,
+                    &self.request,
+                    blockhash,
+                    self.vault.as_ref(),
+                    true,
+                )?
+                .message_bytes()
+                    != message
+            {
+                return Err(bad("the message is not the requested payment"));
+            }
         }
         // A payment that the seller's facilitator settles lapses within the seller's settlement
         // time, by the heights that the server read for its blockhash.
@@ -833,7 +881,11 @@ impl SignedDoc {
     /// `None`: it is a payment authorization, with the fee payer's place empty and the two
     /// signatures in the places of their keys.
     pub fn validate(&self) -> Result<Option<[u8; 64]>> {
-        let (wallet, message) = self.prepared.validate()?;
+        self.validate_with(true)
+    }
+
+    fn validate_with(&self, allow_legacy: bool) -> Result<Option<[u8; 64]>> {
+        let (wallet, message) = self.prepared.validate_with(allow_legacy)?;
         let wire = STANDARD.decode(&self.wire).map_err(|_| bad("the wire"))?;
         if self.prepared.request.facilitator().is_none() {
             let (server, agent, signed) = payment::parts(&wire)?;
@@ -1412,6 +1464,48 @@ pub(crate) mod tests {
             wire: STANDARD.encode(wire),
         }
     }
+
+    #[test]
+    fn a_legacy_vault_payment_can_be_read_but_cannot_be_signed_or_sent() {
+        use allowit_core::vendor::runtime::Tier;
+
+        let (mut prepared, seed) = prepared_doc(1_000_000);
+        prepared.config = crate::config::tests::vault_sample(Tier::Standard);
+        prepared.vault = Some(VaultBinding {
+            nonce: 0,
+            version: 1,
+            created_slot: 100,
+            expires_at: prepared.expires_at,
+            recipient_owner: prepared.request.recipient.clone(),
+            conversion: 0,
+        });
+        let wallet = prepared.config.validate().unwrap();
+        let blockhash = payment::blockhash(seed.message_bytes()).unwrap();
+        for legacy in [true, false] {
+            let message = payment_message_with(
+                &wallet,
+                &prepared.config,
+                &prepared.request,
+                blockhash,
+                prepared.vault.as_ref(),
+                legacy,
+            )
+            .unwrap();
+            prepared.message = STANDARD.encode(message.message_bytes());
+            prepared.transaction_hash = message_hash(message.message_bytes());
+            let server = message.sign(&key(3)).unwrap();
+            let agent = message.sign(&key(2)).unwrap();
+            let wire = message.wire(&[server, agent]).unwrap();
+            let signed = SignedPacket::Payment(Box::new(SignedDoc {
+                prepared: prepared.clone(),
+                wire: STANDARD.encode(wire),
+            }));
+            assert!(signed.validate().unwrap().is_some());
+            assert_eq!(prepared.validate_for_signing().is_ok(), !legacy);
+            assert_eq!(signed.validate_for_submission().is_ok(), !legacy);
+        }
+    }
+
     fn raw(value: &impl Serialize) -> Box<RawValue> {
         RawValue::from_string(serde_json::to_string(value).unwrap()).unwrap()
     }

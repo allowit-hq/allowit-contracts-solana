@@ -10,6 +10,8 @@
 //! - The owner alone stops (`Revoke`), recovers (a transfer of its own), refills (a new approval) and
 //!   closes (`CloseAccount`, whose deposit returns to the owner). SPL Token closes no multisig, so its
 //!   deposit stays, and a later wallet of the same agent and server reuses it.
+//! - Pause and Resume replace the delegate without changing its remaining allowance. Lighthouse
+//!   checks the old delegate and allowance in the same transaction as the replacement.
 //!
 //! The module builds exactly these transactions, as [`Prepared`] values: each is sized and checked
 //! when it is built, and the caller signs and sends it. The encodings follow the SPL Token, System,
@@ -110,6 +112,10 @@ pub enum Found {
 pub enum OwnerStep {
     /// Approve `allowance` to the delegate: the refill, which replaces the earlier allowance.
     Approve { allowance: u64, decimals: u8 },
+    /// Park the unused allowance at the non-signing address of this installation.
+    Pause { allowance: u64, decimals: u8 },
+    /// Restore the allowance from the non-signing address to the wallet's multisig.
+    Resume { allowance: u64, decimals: u8 },
     /// Revoke the delegate: no payment can follow.
     Stop,
     /// Move `amount` to the owner's token account `to`.
@@ -118,6 +124,14 @@ pub enum OwnerStep {
         amount: u64,
         decimals: u8,
     },
+    /// Return the full quoted balance, failing if the balance changes before execution.
+    RecoverAll {
+        to: Address,
+        amount: u64,
+        decimals: u8,
+    },
+    /// Open the owner's associated token account before a return.
+    OpenOwnerTokenAccount,
     /// Close the empty token account; its deposit returns to the owner.
     Close,
 }
@@ -208,6 +222,21 @@ impl Wallet {
     pub fn delegate(&self) -> Address {
         Address::create_with_seed(&self.owner, &self.delegate_seed(), &TOKEN_PROGRAM)
             .expect("a 32-character seed and the token program are valid")
+    }
+
+    /// An off-curve marker for this wallet and its current server that cannot sign a payment.
+    pub fn paused_delegate(&self) -> Address {
+        Address::find_program_address(
+            &[
+                b"allowit-native-paused-v1",
+                self.owner.as_ref(),
+                self.mint.as_ref(),
+                self.agent.as_ref(),
+                self.server.as_ref(),
+            ],
+            &TOKEN_PROGRAM,
+        )
+        .0
     }
 
     /// Whether `data` is this wallet's token account: the mint, the owner, initialized, not
@@ -371,7 +400,7 @@ impl Wallet {
         let destination = crate::x402::associated_token_account(pay_to, &self.mint);
         let mut ixs =
             self.payment_ixs(&destination, amount, decimals, budget, Some(memo), payer)?;
-        ixs.insert(3, seller_owner_guard(&destination, pay_to));
+        ixs.insert(3, token_owner_guard(&destination, pay_to));
         if let Some(expires_at) = expires_at {
             ixs.insert(4, seller_expiry_guard(expires_at)?);
         }
@@ -468,13 +497,39 @@ impl Wallet {
         }
         let mut ixs = Vec::with_capacity(steps.len());
         for step in steps {
-            ixs.push(match *step {
+            let ix = match *step {
                 OwnerStep::Approve {
                     allowance,
                     decimals,
                 } => self.approve(allowance, decimals),
+                OwnerStep::Pause {
+                    allowance,
+                    decimals,
+                }
+                | OwnerStep::Resume {
+                    allowance,
+                    decimals,
+                } => {
+                    let token = self.token_account();
+                    let (from, to) = if matches!(step, OwnerStep::Pause { .. }) {
+                        (self.delegate(), self.paused_delegate())
+                    } else {
+                        (self.paused_delegate(), self.delegate())
+                    };
+                    ixs.extend(allowance_guards(token, from, allowance));
+                    token_ix(
+                        13,
+                        vec![w(token), r(self.mint), r(to), rs(self.owner)],
+                        &amount_and_decimals(allowance, decimals),
+                    )
+                }
                 OwnerStep::Stop => token_ix(5, vec![w(self.token_account()), rs(self.owner)], &[]),
                 OwnerStep::Recover {
+                    to,
+                    amount,
+                    decimals,
+                }
+                | OwnerStep::RecoverAll {
                     to,
                     amount,
                     decimals,
@@ -487,18 +542,28 @@ impl Wallet {
                     if amount == 0 {
                         return Err(Error::usage("A recovery moves a positive amount"));
                     }
+                    if matches!(step, OwnerStep::RecoverAll { .. }) {
+                        ixs.push(token_balance_guard(self.token_account(), amount));
+                    }
+                    if to != crate::vault::associated_token_account(&self.owner, &self.mint) {
+                        ixs.push(token_owner_guard(&to, &self.owner));
+                    }
                     token_ix(
                         12,
                         vec![w(self.token_account()), r(self.mint), w(to), rs(self.owner)],
                         &amount_and_decimals(amount, decimals),
                     )
                 }
+                OwnerStep::OpenOwnerTokenAccount => {
+                    crate::vault::open_associated_token_account(&self.owner, &self.mint)
+                }
                 OwnerStep::Close => token_ix(
                     9,
                     vec![w(self.token_account()), w(self.owner), rs(self.owner)],
                     &[],
                 ),
-            });
+            };
+            ixs.push(ix);
         }
         Ok(ixs)
     }
@@ -647,12 +712,59 @@ pub(crate) const CLOCK_SYSVAR: Address =
 pub(crate) const SELLER_OWNER_ASSERTION: [u8; 3] = [9, 0, 1];
 pub(crate) const SELLER_EXPIRY_ASSERTION: [u8; 3] = [15, 0, 4];
 
-pub(crate) fn seller_owner_guard(token_account: &Address, owner: &Address) -> Instruction {
+pub(crate) fn token_owner_guard(token_account: &Address, owner: &Address) -> Instruction {
     // AssertTokenAccount, silent logging, Owner, then the pubkey and Equal.
     let mut data = SELLER_OWNER_ASSERTION.to_vec();
     data.extend_from_slice(owner.as_ref());
     data.push(0);
     Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(*token_account)])
+}
+
+/// Lighthouse AssertAccountInfo, silent logging, VerifyDatahash of a data slice.
+pub(crate) fn account_data_guard(account: Address, start: usize, bytes: &[u8]) -> Instruction {
+    use sha3::{Digest, Keccak256};
+
+    let mut data = vec![5, 0, 8];
+    data.extend_from_slice(&Keccak256::digest(bytes));
+    for mut value in [start, bytes.len()] {
+        // The start and length use unsigned LEB128.
+        while value >= 128 {
+            data.push((value as u8 & 0x7f) | 0x80);
+            value >>= 7;
+        }
+        data.push(value as u8);
+    }
+    Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(account)])
+}
+
+/// Lighthouse AssertAccountInfo, silent logging, Owner with EquatableOperator::NotEqual: the
+/// account is not an account of `owner`, as an account that no program has taken is not.
+pub(crate) fn account_not_owned_guard(account: Address, owner: &Address) -> Instruction {
+    let mut data = vec![5, 0, 2];
+    data.extend_from_slice(owner.as_ref());
+    data.push(1);
+    Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(account)])
+}
+
+/// AssertTokenAccount with silent logging, Amount and IntegerOperator::Equal.
+pub(crate) fn token_balance_guard(account: Address, amount: u64) -> Instruction {
+    let mut data = vec![9, 0, 2];
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.push(0);
+    Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(account)])
+}
+
+/// Test the delegate and the exact remaining allowance in the bank that executes the approval.
+/// Lighthouse AssertTokenAccount uses silent logging, Borsh Some for Delegate, and Equal.
+fn allowance_guards(token: Address, delegate: Address, allowance: u64) -> [Instruction; 2] {
+    let mut expected_delegate = vec![9, 0, 3, 1];
+    expected_delegate.extend_from_slice(delegate.as_ref());
+    expected_delegate.push(0);
+    let mut expected_allowance = vec![9, 0, 6];
+    expected_allowance.extend_from_slice(&allowance.to_le_bytes());
+    expected_allowance.push(0);
+    [expected_delegate, expected_allowance]
+        .map(|data| Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(token)]))
 }
 
 pub(crate) fn seller_expiry_guard(expires_at: u64) -> Result<Instruction> {

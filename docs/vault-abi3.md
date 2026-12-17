@@ -65,12 +65,10 @@ Owner instructions never call the check program. Agent and server never act alon
 ## What the program does not bind, and how the rail's transactions bind it
 - Execute binds the destination token account by its address, in the signed message, and reads the account's
   owner when it runs. SPL Token lets the holder of a token account give it another owner, so the owner at
-  execution can differ from the owner that a policy evaluated before signing. The rail's payment therefore
-  carries, before Execute, the Associated Token Account program's idempotent creation for the payee's wallet
-  address and the mint. For an account that exists, that instruction moves nothing and fails unless the
-  account is the associated account of that address, of the mint, and owned by that address; the payment fails
-  with it. Its funder is the agent, whose key holds no lamports: a missing account is not opened, the payment
-  fails.
+  execution can differ from the owner that a policy evaluated before signing. The rail derives the payee's
+  associated token account and uses a Lighthouse assertion before Execute to check that the payee owns it.
+  Execute checks the mint. A missing account fails the assertion and the payee pays the deposit when opening
+  the account separately.
 - A deposit is an SPL Token transfer into the vault's token account, which the program does not see. The
   rail's deposit therefore carries, before the transfer, `Recover { amount: 0 }` to the owner's token
   account: the program loads the state of this owner and instance, takes the owner's signature and moves
@@ -539,14 +537,20 @@ admin `FEEfPYaQ31HwrcAdoDtXg9SUVpMTbT7JotQDSkYivwuA`, in this order: `devnet-usd
 `523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM`, `devnet-usdc-b` `6F2a6aqKjhDdDCwxqHdvsxz3gm1DDBF7EnGGRZqt7RJS` and
 `devnet-usdc-c` `FffGEDRw6kdT4WZbWR2nDcmr7yiZPFUCK52868UwfMPD`. A ledger test closes with all three in one packet.
 
-The close is one step for every kind (`Vault::close_step_with_recovery`; `vault.ts` of the browser package builds and reads exactly
-it). A Custom wallet of the new program recovers the shares too: RecoverShares has no kind, and anyone can send
+The close is one step for every kind (`Vault::close_step_with_recovery`; `vault.ts` of the browser package builds and
+reads exactly it). The first instruction asserts the vault's creation slot, so a close signed for one creation fails
+for a later creation at the same address, even when its revision matches. A Custom wallet of the new program recovers
+the shares too: RecoverShares has no kind, and anyone can send
 shares to the wallet's share account. A wallet of the shared rules program adds, between the owner's token account
 and Close, the pause of a wallet that is not paused (`SetPause` at the next version) and the rules program's
 instruction `4`, which closes the check state and the staging account of the creation slot; Close is then at the
-version after the pause. With the three listed vaults and the pause, the conditional close is eight instructions
-including the memo. A rules wallet of the earlier vault program has no recovery and its close is five
-instructions. Ledger tests build, sign and run both.
+version after the pause. With the three listed vaults and the pause, the conditional close is nine instructions
+including the creation's assertion and the memo. A rules wallet of the earlier vault program has no recovery and its
+close is six instructions. Ledger tests build, sign and run both.
+
+To test recovery with the earlier immutable Devnet pair, set `EARLIER_VAULT_SO` and `EARLIER_RULES_SO` to the archived
+executables and run `cargo test --locked -p allowit-solana --test vault_runtime_ledger legacy_shared_rules_vault_closes -- --ignored --exact`.
+The test verifies both executable digests before running the close and checking the returned tokens and deposits.
 
 The owner recovers the shares of another vault of the same program with a step of its own (`recover_shares`) before
 the close. A share account that a close leaves behind stays the associated account of the state's address, which the

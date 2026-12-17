@@ -11,6 +11,14 @@ export declare const signature: (text: unknown) => Uint8Array | null;
 export declare function canSign(text: unknown): boolean;
 /** True when `sig` is the Ed25519 signature of `signer` over `message`. */
 export declare function verify(signer: string, message: Uint8Array, sig: Uint8Array): boolean;
+/**
+ * The program address of `seeds` under `program`, with its bump: the first bump from 255 down to 1 that is off the
+ * curve, as Solana's `find_program_address` searches. The bump is one of the 16 seeds that an address may have.
+ */
+export declare function programAddress(seeds: readonly Uint8Array[], program: string): {
+    address: string;
+    bump: number;
+};
 /** The address that `createAccountWithSeed` gives `base`, `seed` and the owning `program`. */
 export declare function withSeed(base: string, seed: string, program: string): string;
 export interface AccountMeta {

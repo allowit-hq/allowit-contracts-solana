@@ -9,17 +9,16 @@
  * holds what the crate makes, and the tests compare every byte.
  */
 import { canonicalFunctions } from '@allowit/core';
-import { ed25519 } from '@noble/curves/ed25519';
-import { Reader, base58, concat, equal, hex, readU32, readU64, sha256, u32, u64, utf8 } from './bytes.js';
-import { address, canSign, compile, instructionsOf, messageBytes } from './message.js';
+import { keccak_256 } from '@noble/hashes/sha3';
+import { Reader, base58, base64, compact, concat, equal, hex, readU32, readU64, sha256, statedUnits, u32, u64, utf8 } from './bytes.js';
+import { address, canSign, compile, instructionsOf, messageBytes, programAddress, wire } from './message.js';
 import { DEVNET, assets, canonicalNetwork } from './networks.js';
-import { account } from './rpc.js';
-import { MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM } from './native-wallet.js';
-export const ASSOCIATED_TOKEN_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
-export const UPGRADEABLE_LOADER = 'BPFLoaderUpgradeab1e11111111111111111111111';
-export const PROGRAM_LEN = 36;
-export const PROGRAM_DATA_HEAD = 45;
-export const MAX_CODE = 390_000;
+import { account, call } from './rpc.js';
+import { MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER, checkProgramDigest, checkProgramOf } from './check-program.js';
+import { ASSOCIATED_TOKEN_PROGRAM, LIGHTHOUSE_PROGRAM, MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, associatedTokenAccount, isTokenBalanceGuard, openOwnerTokenAccount, ownerTokenAccount, tokenBalanceGuard } from './native-wallet.js';
+export { ASSOCIATED_TOKEN_PROGRAM, associatedTokenAccount, programAddress };
+const EARLIER_VAULT_DEVNET = '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc';
+export { MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER };
 export const programDataOf = (program) => programAddress([key(program)], UPGRADEABLE_LOADER).address;
 /** Verify the immutable program account and the hash of its executable bytes. */
 export async function programRefusal(network, program, codeHash, send) {
@@ -44,7 +43,7 @@ async function immutableProgram(network, program, send) {
  * program of new wallets first, then the earlier one, which runs transfers only and whose wallets keep working.
  */
 const PROGRAMS = {
-    [DEVNET]: Object.freeze(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC', '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']),
+    [DEVNET]: Object.freeze(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC', EARLIER_VAULT_DEVNET]),
 };
 /** The vault program of new wallets on a network, or null when the rail serves none there. */
 export const vaultProgram = (network) => PROGRAMS[canonicalNetwork(network) ?? '']?.[0] ?? null;
@@ -90,7 +89,7 @@ export function shareMint(state) {
  * The most instructions of one owner step of a vault: a close with the recovery of three per known vault, the owner's
  * token account, the pause and the check-state close of a wallet of the shared rules program, and the vault's close.
  */
-const MAX_BODY = 4 + 3 * Math.max(0, ...Object.values(SHARE_RECOVERY).map(states => states.length));
+const MAX_BODY = 5 + 3 * Math.max(0, ...Object.values(SHARE_RECOVERY).map(states => states.length));
 /**
  * The shared rules program of custom-policy wallets on each network (`programs/check` built with the feature
  * `rules`, `vault::RULES_DEVNET` of the crate): one immutable program for every wallet whose policy has a rules plan.
@@ -145,38 +144,6 @@ const MAX_ENTRIES = 64;
 const MAX_NAME_BYTES = 256;
 /** The check program of a Simple or Standard vault: none, the all-zero address. */
 const NO_CHECK_PROGRAM = '11111111111111111111111111111111';
-/** True when 32 bytes are a point of the curve: such bytes are no program address. */
-function onCurve(bytes) {
-    try {
-        ed25519.ExtendedPoint.fromHex(bytes, true);
-        return true;
-    }
-    catch {
-        return false;
-    }
-}
-/**
- * The program address of `seeds` under `program`, with its bump: the first bump from 255 down to 1 that is off the
- * curve, as Solana's `find_program_address` searches. The bump is one of the 16 seeds that an address may have.
- */
-export function programAddress(seeds, program) {
-    const owner = address(program);
-    if (!owner || seeds.length > 15 || seeds.some(seed => seed.length > 32))
-        throw new Error('The program address is invalid.');
-    for (let bump = 255; bump >= 1; bump--) {
-        const candidate = sha256(concat(...seeds, [bump], owner, utf8('ProgramDerivedAddress')));
-        if (!onCurve(candidate))
-            return { address: base58(candidate), bump };
-    }
-    throw new Error('The seeds have no program address.');
-}
-/** The associated token account of `holder` for `mint` under SPL Token. */
-export function associatedTokenAccount(holder, mint) {
-    const [of, token, to] = [address(holder), address(TOKEN_PROGRAM), address(mint)];
-    if (!of || !token || !to)
-        throw new Error('The token account is invalid.');
-    return programAddress([of, token, to], ASSOCIATED_TOKEN_PROGRAM).address;
-}
 /** The state address of the vault of `owner` and `instance`, 32 bytes: the wallet's address. */
 export function vaultState(program, owner, instance) {
     const of = address(owner);
@@ -301,6 +268,28 @@ function depositInstruction(ids, amount) {
     return { program: TOKEN_PROGRAM, data: concat([12], u64(amount), [VAULT_DECIMALS]),
         accounts: [w(associatedTokenAccount(ids.owner, ids.mint)), r(ids.mint), w(associatedTokenAccount(ids.wallet, ids.mint)), rs(ids.owner)] };
 }
+const DATA_GUARD = [5, 0, 8]; // Lighthouse AssertAccountInfo, silent logging, VerifyDatahash.
+export function dataGuardInstruction({ account, start, length, digest }) {
+    return { program: LIGHTHOUSE_PROGRAM, accounts: [r(account)], data: concat(DATA_GUARD, hash32(digest), compact(start), compact(length)) };
+}
+export function readDataGuard(ix) {
+    if (ix.program !== LIGHTHOUSE_PROGRAM || ix.accounts.length !== 1 || !equal(ix.data.subarray(0, 3), Uint8Array.from(DATA_GUARD))) {
+        throw new Error('Expected a wallet settings assertion.');
+    }
+    const reader = new Reader(ix.data.subarray(3));
+    const guard = { account: ix.accounts[0].address, digest: hex(reader.take(32)), start: reader.compact(), length: reader.compact() };
+    if (!reader.done || guard.length === 0)
+        throw new Error('Invalid wallet settings assertion.');
+    return guard;
+}
+/** Whether `ix` is a data assertion of the form that `dataGuardInstruction` makes. */
+const isDataGuard = (ix) => !!ix && ix.program === LIGHTHOUSE_PROGRAM && ix.accounts.length === 1
+    && equal(ix.data.subarray(0, 3), Uint8Array.from(DATA_GUARD));
+export function dataGuardHolds(guard, account, start, bytes) {
+    return guard.account === account && guard.start === start && guard.length === bytes.length && guard.digest === hex(keccak_256(bytes));
+}
+/** Whether `guard` is the assertion of the creation slot of the vault of `ids`: its eight bytes at 168. */
+const bindsCreation = (ids, guard) => guard.account === ids.wallet && guard.start === 168 && guard.length === 8;
 /** The instructions of `step` on the vault of `ids`, as the crate's `Vault` and its runtime make them. */
 function stepInstructions(ids, step) {
     const tokenAccount = associatedTokenAccount(ids.wallet, ids.mint), ownerTokenAccount = associatedTokenAccount(ids.owner, ids.mint);
@@ -314,18 +303,28 @@ function stepInstructions(ids, step) {
             const create = vault(concat([0], instance, [KIND_BYTES[step.walletKind]], key(step.agent), key(step.server), writePolicy(step.policy)), [w(ids.wallet), ws(ids.owner), r(ids.mint), w(tokenAccount), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM), r(ASSOCIATED_TOKEN_PROGRAM)]);
             return step.deposit === 0n ? [create] : [create, depositInstruction(ids, step.deposit)];
         }
-        // The vault's program sees no token transfer. Its return of nothing to the owner's token account loads the state
-        // of this owner and instance and moves nothing: with it the deposit fails when the vault closed before it runs.
-        case 'fund': return [vault(concat([4], u64(0n)), ownerTransfer(ownerTokenAccount)), depositInstruction(ids, step.amount)];
+        case 'fund': return [vault(concat([4], u64(0n)), ownerTransfer(ownerTokenAccount)),
+            ...step.guards.map(dataGuardInstruction), depositInstruction(ids, step.amount)];
         case 'pause':
-        case 'resume': return [vault(concat([2], [step.kind === 'pause' ? 1 : 0], version(step.version)), [w(ids.wallet), rs(ids.owner)])];
+            if (!bindsCreation(ids, step.creation))
+                throw new Error('A pause must bind the wallet creation slot.');
+            return [dataGuardInstruction(step.creation), vault(concat([2, 1], version(step.version)), [w(ids.wallet), rs(ids.owner)])];
+        case 'resume': return [...step.guards.map(dataGuardInstruction), vault(concat([2, 0], version(step.version)), [w(ids.wallet), rs(ids.owner)])];
         case 'withdraw':
             if (step.amount <= 0n)
                 throw new Error('A withdrawal moves a positive amount.');
             if (step.to === tokenAccount)
                 throw new Error("A withdrawal goes to another account than the wallet's own.");
             key(step.to);
-            return [vault(concat([4], u64(step.amount)), ownerTransfer(step.to))];
+            if (step.all && step.to !== ownerTokenAccount)
+                throw new Error("The full balance returns to the owner's associated token account.");
+            if (step.opens && step.to !== ownerTokenAccount)
+                throw new Error("The return opens only the owner's associated token account.");
+            if (!bindsCreation(ids, step.creation))
+                throw new Error('A withdrawal must bind the wallet creation slot.');
+            return [dataGuardInstruction(step.creation), ...(step.opens ? [openOwnerTokenAccount(ids.owner, ids.mint)] : []),
+                ...(step.all ? [tokenBalanceGuard(tokenAccount, step.amount)] : []),
+                vault(concat([4], u64(step.amount)), ownerTransfer(step.to))];
         case 'close': {
             const known = closeRecovers(ids.program, ids.mint);
             if (step.conditionalRecovery && known.length === 0)
@@ -348,26 +347,21 @@ function stepInstructions(ids, step) {
                 ];
             });
             // Open the owner's associated token account when it is not open: the idempotent creation.
-            const open = { program: ASSOCIATED_TOKEN_PROGRAM, data: Uint8Array.of(1),
-                accounts: [ws(ids.owner), w(ownerTokenAccount), r(ids.owner), r(ids.mint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)] };
+            const open = openOwnerTokenAccount(ids.owner, ids.mint);
             const close = vault(concat([6], version(step.version)), ownerTransfer(ownerTokenAccount));
+            if (step.creation.account !== ids.wallet || step.creation.start !== 168 || step.creation.length !== 8) {
+                throw new Error('Close must bind the wallet creation slot.');
+            }
+            const guard = dataGuardInstruction(step.creation);
             if (!step.check)
-                return [...recovery, open, close];
-            // The shared rules program closes the wallet's check state and its staging account, named by the slot of the
-            // vault's creation; no other program takes the owner's signature here, and it takes a wallet of the vault
-            // programs that its code names only.
-            if (!isRulesProgram(step.check.program))
-                throw new Error('A close names no other program than the shared rules program.');
-            if (!rulesServe(step.check.program, ids.program))
-                throw new Error('The shared rules program takes no wallet of this vault program.');
-            const stateAt = programAddress([key(ids.wallet)], step.check.program).address;
-            const stagingAt = programAddress([key(ids.wallet), utf8('staging')], step.check.program).address;
-            // The pause of a wallet that is not paused, one version before the close.
-            const pause = step.check.pause ? [vault(concat([2], [1], version(step.version - 1)), [w(ids.wallet), rs(ids.owner)])] : [];
-            return [...recovery, open, ...pause, { program: step.check.program, data: concat([4], u64(step.check.created)),
-                    accounts: [r(ids.wallet), ws(ids.owner), w(stateAt), w(stagingAt)] }, close];
+                return [guard, ...recovery, open, close];
+            return [guard, ...recovery, open, ...closeCheckInstructions(ids, step.check, step.version), close];
         }
-        case 'update_params': return [vault(concat([5], version(step.version), key(step.agent), key(step.server), writePolicy(step.policy)), [w(ids.wallet), ws(ids.owner), r(SYSTEM_PROGRAM)])];
+        case 'update_params':
+            if (step.creation.account !== ids.wallet || step.creation.start !== 168 || step.creation.length !== 8) {
+                throw new Error('An update must bind the wallet creation slot.');
+            }
+            return [dataGuardInstruction(step.creation), vault(concat([5], version(step.version), key(step.agent), key(step.server), writePolicy(step.policy)), [w(ids.wallet), ws(ids.owner), r(SYSTEM_PROGRAM)])];
         case 'recover_shares': {
             if (!runsVaultOps(ids.program))
                 throw new Error('A wallet of this program holds no shares.');
@@ -383,6 +377,18 @@ function stepInstructions(ids, step) {
         }
     }
 }
+function closeCheckInstructions(ids, check, closeVersion) {
+    if (isRulesProgram(check.program) && !rulesServe(check.program, ids.program))
+        throw new Error('The shared rules program takes no wallet of this vault program.');
+    const state = programAddress([key(ids.wallet)], check.program).address;
+    const staging = programAddress([key(ids.wallet), utf8('staging')], check.program).address;
+    const cleanup = { program: check.program, data: concat([4], u64(check.created)),
+        accounts: [r(ids.wallet), ws(ids.owner), w(state), w(staging)] };
+    if (!check.pause)
+        return [cleanup];
+    const pause = { program: ids.program, data: concat([2], [1], version(closeVersion - 1)), accounts: [w(ids.wallet), rs(ids.owner)] };
+    return [pause, cleanup];
+}
 /** The message of one owner step: its instructions, then the memo `tag`. Only the owner signs, and the owner pays the fee. */
 export function vaultStepMessage(ids, step, tag, blockhash) {
     if (!OWNER_TAG.test(tag))
@@ -395,21 +401,53 @@ function readStep(body, program) {
     const isDeposit = (ix) => !!ix && ix.program === TOKEN_PROGRAM && ix.data.length === 10 && ix.data[0] === 12
         && ix.data[9] === VAULT_DECIMALS && ix.accounts.length === 4;
     const amountOf = (ix) => BigInt.asUintN(64, readSigned(ix.data.subarray(1, 9)));
-    // A deposit alone is no step: it would land in the token account of a vault that closed. A funding step is the
-    // vault's return of nothing, then the deposit.
-    if (body.length === 2 && first.program === program && first.data.length === 9 && first.data[0] === 4 && first.data.subarray(1).every(byte => byte === 0)
-        && first.accounts.length === 6 && isDeposit(second))
-        return { step: { kind: 'fund', amount: amountOf(second) }, mint: second.accounts[1].address };
-    // A share recovery: RecoverShares last, after the opening of the owner's share account or alone.
+    // Funding checks the vault and asserts its settings before the deposit. The Custom check
+    // state, when present, contributes a third assertion.
+    const deposit = body.at(-1);
+    if ((body.length === 4 || body.length === 5) && first.program === program && first.data.length === 9
+        && first.data[0] === 4 && first.data.subarray(1).every(byte => byte === 0) && first.accounts.length === 6 && isDeposit(deposit)) {
+        return { step: { kind: 'fund', amount: amountOf(deposit), guards: body.slice(1, -1).map(readDataGuard) }, mint: deposit.accounts[1].address };
+    }
+    // A pause or a withdrawal: the assertion of the creation first. A withdrawal then opens the owner's token
+    // account or not, asserts the whole balance or not, and recovers.
+    const guarded = isDataGuard(first);
+    if (guarded && body.length === 2 && second.program === program && second.data.length === 6 && second.data[0] === 2 && second.data[1] === 1) {
+        const version = new DataView(second.data.buffer, second.data.byteOffset, second.data.byteLength).getUint32(2, true);
+        return { step: { kind: 'pause', version, creation: readDataGuard(first) }, mint: null };
+    }
+    const opens = body[1]?.program === ASSOCIATED_TOKEN_PROGRAM;
+    const all = isTokenBalanceGuard(body[opens ? 2 : 1]);
+    const recover = body[1 + (opens ? 1 : 0) + (all ? 1 : 0)];
+    if (guarded && recover === body.at(-1) && recover?.program === program
+        && recover.data[0] === 4 && recover.data.length === 9 && recover.accounts.length === 6) {
+        return { step: { kind: 'withdraw', amount: amountOf(recover), to: recover.accounts[4].address,
+                ...(opens ? { opens: true } : {}), ...(all ? { all: true } : {}), creation: readDataGuard(first) }, mint: recover.accounts[2].address };
+    }
     const last = body.at(-1);
+    if ((body.length === 3 || body.length === 4) && last.program === program && last.data.length === 6
+        && last.data[0] === 2 && last.data[1] === 0) {
+        const version = new DataView(last.data.buffer, last.data.byteOffset, last.data.byteLength).getUint32(2, true);
+        return { step: { kind: 'resume', version, guards: body.slice(0, -1).map(readDataGuard) }, mint: null };
+    }
+    // A share recovery: RecoverShares last, after the opening of the owner's share account or alone.
     if (last.program === program && last.data[0] === 8 && last.data.length === 9 && last.accounts.length === 6 && body.length <= 2) {
         return { step: { kind: 'recover_shares', shareMint: last.accounts[2].address, opens: body.length === 2 }, mint: null };
     }
-    // A close ends with the vault's Close. Before it, a wallet of the shared rules program closes its check state (9
+    // A close ends with the vault's Close. Before it, a Custom wallet can close its check state (9
     // bytes of data, the first one 4), after its pause when it is not paused; before them the owner's token account
     // is opened, after the recovery of the shares that the vault's program names, if any. The caller rebuilds the
     // whole step, recovery and pause included, and compares.
-    if (body.length >= 2 && last.program === program && last.data[0] === 6) {
+    // An update: the assertion of the creation, then the vault's update.
+    if (body.length === 2 && first.program === LIGHTHOUSE_PROGRAM && second.program === program && second.data[0] === 5) {
+        const reader = new Reader(second.data);
+        reader.byte();
+        const at = Number(BigInt.asUintN(32, readSigned(reader.take(4)))), agent = base58(reader.take(32)), server = base58(reader.take(32));
+        const policy = readPolicy(reader);
+        if (!reader.done || !policyFits(null, policy))
+            return null;
+        return { step: { kind: 'update_params', version: at, agent, server, policy, creation: readDataGuard(first) }, mint: null };
+    }
+    if (body.length >= 3 && first.program === LIGHTHOUSE_PROGRAM && last.program === program && last.data[0] === 6) {
         const reader = new Reader(last.data);
         reader.byte();
         const at = readSigned(reader.take(4));
@@ -426,8 +464,10 @@ function readStep(body, program) {
         const open = body.at(check ? (check.pause ? -4 : -3) : -2);
         if (!open || open.program !== ASSOCIATED_TOKEN_PROGRAM || open.accounts.length !== 6)
             return null;
-        const conditionalRecovery = first.program === RULES_PROGRAMS[DEVNET] && first.data[0] === 5;
-        return { step: { kind: 'close', version: Number(BigInt.asUintN(32, at)),
+        // The creation's assertion comes first; a conditional recovery is the rules program's instruction 5 after it.
+        const recovery = body[1];
+        const conditionalRecovery = recovery?.program === RULES_PROGRAMS[DEVNET] && recovery.data[0] === 5;
+        return { step: { kind: 'close', version: Number(BigInt.asUintN(32, at)), creation: readDataGuard(first),
                 ...(conditionalRecovery ? { conditionalRecovery: true } : {}), ...(check ? { check } : {}) }, mint: open.accounts[3].address };
     }
     if (first.program !== program || body.length > 2)
@@ -444,25 +484,6 @@ function readStep(body, program) {
                 return null;
             read = { step: { kind: 'create_wallet', walletKind, instance: hex(instance), agent, server, policy, deposit: body.length === 2 ? amountOf(second) : 0n },
                 mint: first.accounts[2].address };
-            break;
-        }
-        case 2: {
-            const paused = reader.byte();
-            if (paused > 1)
-                return null;
-            read = { step: { kind: paused === 1 ? 'pause' : 'resume', version: u32At() }, mint: null };
-            break;
-        }
-        case 4:
-            if (first.accounts.length !== 6)
-                return null;
-            read = { step: { kind: 'withdraw', amount: BigInt.asUintN(64, readSigned(reader.take(8))), to: first.accounts[4].address }, mint: first.accounts[2].address };
-            break;
-        case 5: {
-            const at = u32At(), agent = base58(reader.take(32)), server = base58(reader.take(32)), policy = readPolicy(reader);
-            if (!policyFits(null, policy))
-                return null;
-            read = { step: { kind: 'update_params', version: at, agent, server, policy }, mint: null };
             break;
         }
         default: return null;
@@ -514,14 +535,6 @@ function stepOfProgram(messageBytesIn, parsed, network, program, wallet, mint) {
     catch {
         return null;
     }
-}
-/** A count of base units as the host states it: decimal text or a safe integer. */
-function statedUnits(value) {
-    if (typeof value === 'bigint')
-        return value >= 0n ? value : null;
-    if (typeof value === 'number')
-        return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
-    return typeof value === 'string' && /^(0|[1-9][0-9]{0,38})$/.test(value) ? BigInt(value) : null;
 }
 /** Whether a stored value is the reviewed one: integers as decimal text, lists in their order, `*` for any operation. */
 function sameValue(stored, reviewed) {
@@ -746,7 +759,7 @@ export function vaultRolesCanSign(owner, agent, server) {
  * installation's already: `vaultStepOf` read the step for it.
  */
 export function vaultStepHolds(facts, action, installation, expected) {
-    if (!installation || installation.wallet !== facts.wallet || facts.step.kind !== action)
+    if (!installation || installation.wallet !== facts.wallet || facts.step.kind !== (action === 'return' ? 'withdraw' : action))
         return false;
     // The token that the host states for the wallet is the token of the step: a step in another token holds nothing.
     if (expected?.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint)
@@ -775,8 +788,9 @@ export function vaultStepHolds(facts, action, installation, expected) {
     if (step.kind === 'recover_shares')
         return typeof expected?.vault === 'string' && shareMint(expected.vault) === step.shareMint;
     if (step.kind === 'withdraw')
-        return (!stated(expected?.recipient) || expected?.recipient === step.to)
-            && (!stated(expected?.amount) || statedUnits(expected?.amount) === step.amount);
+        return (action === 'return' ? step.to === facts.ownerTokenAccount
+            : !stated(expected?.recipient) || expected?.recipient === step.to)
+            && (stated(expected?.amount) ? statedUnits(expected?.amount) === step.amount : step.all === true);
     return true;
 }
 /** Initialization requires an unused vault address. An empty System account may already hold lamports. */
@@ -798,16 +812,19 @@ export async function vaultInitializationRefusal(network, wallet, send) {
  * rules wallet requires a rules program on the network that serves the wallet's vault program. A creation requires an
  * unused vault address. An unreadable node throws.
  */
-export async function vaultStepRefusal(network, facts, installation, send, kind, expected) {
+export async function vaultStepRefusal(network, facts, installation, send, kind, review) {
     if (facts.step.kind === 'create_wallet')
         return vaultInitializationRefusal(network, facts.wallet, send);
+    // The code that the host reviewed for a Custom wallet's own check program: a close that cleans up its check state is
+    // signed only for that code.
+    const codeHash = review?.codeHash;
     const state = await account(network, facts.wallet, send);
     // The state's fixed head: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
     if (!state || state.owner !== facts.program || state.data.length < 136 || state.data[0] !== 3)
         return 'This wallet does not exist on the network.';
     const at = (offset) => base58(state.data.subarray(offset, offset + 32));
-    // A Custom vault takes the steps of every vault that write no policy. Its creation and value writes are
-    // separate transactions, which `custom.ts` reads.
+    // A Custom vault shares the steps that write no policy, including closing its check accounts.
+    // Its creation and values writes are read by `custom.ts`.
     if (kindOf(state.data[2]) === null || (state.data[2] === KIND_BYTES.custom && facts.step.kind === 'update_params'))
         return 'This wallet is of a kind that this step does not fit.';
     // The kind that the host reviewed is the kind of the vault: an update names none, the state does.
@@ -836,6 +853,26 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
         if (step.version !== stored + moves)
             return 'This step was prepared for another state of the wallet than the network holds now.';
     }
+    const paused = state.data[3] === 1;
+    // The vault moves tokens only to an open token account of its token whose owner is the vault's owner: a withdrawal
+    // to any other account fails, after the owner paid its fee. A return that opens the owner's associated token
+    // account makes that account in the same transaction when it is not there; when it is, it must be the owner's, as
+    // for any withdrawal: the opening refuses an account that another key controls. An account of the System Program
+    // with no data at that address, one that someone sent lamports to, is not open yet: the opening allocates and
+    // assigns it, and adds what its deposit lacks.
+    if (step.kind === 'withdraw') {
+        const held = await account(network, step.to, send);
+        const destination = held && step.opens && step.to === facts.ownerTokenAccount && held.owner === SYSTEM_PROGRAM
+            && held.data.length === 0 ? null : held;
+        if (destination && (destination.owner !== TOKEN_PROGRAM || !ownerTokenAccount(destination.data, facts.mint, facts.owner))) {
+            return step.to === facts.ownerTokenAccount ? 'Your associated token account is not open for you in this token: another key controls it, or it is frozen.'
+                : 'The withdrawal goes to a token account that is not yours, or not of this token: the wallet refuses it.';
+        }
+        if (!destination && !step.opens) {
+            return step.to === facts.ownerTokenAccount ? 'The withdrawal needs your associated token account to be open.'
+                : 'The withdrawal goes to a token account that is not yours, or not of this token: the wallet refuses it.';
+        }
+    }
     if (step.kind === 'update_params') {
         const liveKind = kindOf(state.data[2]);
         const reader = new Reader(state.data);
@@ -854,21 +891,21 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
         }
         // Core keeps the type of every installed param: a review whose installation after the update gives one another type
         // states an update that Core refuses, whatever the vault stores.
-        if (installedParamRetyped(expected?.currentInstalledParams, expected?.installedParams)) {
+        if (installedParamRetyped(review?.currentInstalledParams, review?.installedParams)) {
             return 'This update gives an installed param another type than the installed value.';
         }
         // Core's update changes installed params only: the installation after it holds the same names as before, with no
         // param dropped and none added, whatever the vault stores.
-        if (installedNamesDiffer(expected?.currentInstalledParams, expected?.installedParams)) {
+        if (installedNamesDiffer(review?.currentInstalledParams, review?.installedParams)) {
             return 'This update drops or adds an installed param: Core keeps the names of the installed params.';
         }
         // Core changes at most 32 params in one update: an installation after it that differs in more is no update it takes.
-        if (changedParams(expected?.currentInstalledParams, expected?.installedParams) > MAX_PARAM_CHANGES) {
+        if (changedParams(review?.currentInstalledParams, review?.installedParams) > MAX_PARAM_CHANGES) {
             return `This update changes more than ${MAX_PARAM_CHANGES} installed params: Core takes at most ${MAX_PARAM_CHANGES} changes in one update.`;
         }
         // A stated installation holds each value in the form that Core takes, and the values that the vault stores before
         // and after the update: the crate builds the update's stored values from the installation's new ones.
-        for (const [installed, policy, when] of [[expected?.currentInstalledParams, live, 'before'], [expected?.installedParams, step.policy, 'after']]) {
+        for (const [installed, policy, when] of [[review?.currentInstalledParams, live, 'before'], [review?.installedParams, step.policy, 'after']]) {
             if (installed === undefined || installed === null || Array.isArray(installed) || typeof installed !== 'object')
                 continue;
             if (!installedMap(installed))
@@ -878,10 +915,10 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
             }
         }
         if (liveKind === 'standard') {
-            if (expected?.currentRules == null || expected.currentParams == null) {
+            if (review?.currentRules == null || review.currentParams == null) {
                 return "This update requires the installation's current rules and values.";
             }
-            if (!policyIsReviewed(live, expected.currentRules, expected.currentParams)) {
+            if (!policyIsReviewed(live, review.currentRules, review.currentParams)) {
                 return "The wallet's rules or values on the network differ from the installation. Read the wallet again before updating.";
             }
             const nextRules = step.policy.rules;
@@ -892,13 +929,13 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
             // update that changes no installed param, so such an update needs the whole installation before and after, and
             // the change it states is of a param that the vault does not store.
             if (step.policy.params.every((param, i) => sameValue(param, live.params[i].value))
-                && !installedParamsChange(expected.currentInstalledParams, expected.installedParams, live)) {
+                && !installedParamsChange(review.currentInstalledParams, review.installedParams, live)) {
                 return 'This update changes no installed param.';
             }
         }
         // Core takes no update that changes no installed param on a Simple wallet either. Such a vault stores no values,
         // so only the whole installation before and after can state the change.
-        if (liveKind === 'simple' && !installedParamsChange(expected?.currentInstalledParams, expected?.installedParams, live)) {
+        if (liveKind === 'simple' && !installedParamsChange(review?.currentInstalledParams, review?.installedParams, live)) {
             return 'This update changes no installed param.';
         }
     }
@@ -907,20 +944,28 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
     if (step.kind === 'close' && !step.check && state.data.length >= 240 && state.data[2] === KIND_BYTES.custom && isRulesProgram(at(208))) {
         return 'This close leaves the deposit of the rules state of the wallet behind: it must close that state too.';
     }
-    // A close that closes a check state closes the one of the program that the wallet pins, of the vault's creation.
-    if (step.kind === 'close' && step.check && (state.data.length < 240 || state.data[2] !== KIND_BYTES.custom || at(208) !== step.check.program
-        || new DataView(state.data.buffer, state.data.byteOffset, state.data.byteLength).getBigUint64(168, true) !== step.check.created)) {
-        return 'This close names another check program or another creation of the wallet than the network holds.';
+    if ((step.kind === 'update_params' || step.kind === 'pause' || step.kind === 'withdraw')
+        && (state.data.length < 176 || !dataGuardHolds(step.creation, facts.wallet, 168, state.data.subarray(168, 176)))) {
+        const named = step.kind === 'update_params' ? 'update' : step.kind === 'pause' ? 'pause' : 'withdrawal';
+        return `This ${named} was prepared for another creation of the wallet.`;
     }
-    const paused = state.data[3] === 1;
-    // The shared rules program closes the check state only of a paused wallet: the close pauses a wallet that is not
-    // paused, and only such a wallet.
-    if (step.kind === 'close' && step.check && !step.check.pause && !paused)
-        return 'This close does not pause the wallet first: the rules state of a wallet that is not paused does not close.';
-    if (step.kind === 'close' && step.check?.pause && paused)
-        return 'This wallet is paused already.';
+    if (step.kind === 'close') {
+        if (state.data.length < 176 || !dataGuardHolds(step.creation, facts.wallet, 168, state.data.subarray(168, 176))) {
+            return 'This close was prepared for another creation of the wallet.';
+        }
+        if (state.data[2] === KIND_BYTES.custom && state.data.length >= 240) {
+            const refusal = await checkCloseRefusal(network, facts, step, state.data, codeHash, send);
+            if (refusal)
+                return refusal;
+        }
+        else if (step.check || state.data[2] === KIND_BYTES.custom) {
+            return 'This close names another check program or another creation of the wallet than the network holds.';
+        }
+    }
     const codes = RULES_CODES[canonicalNetwork(network) ?? ''] ?? [];
-    let rules = step.kind === 'close' ? step.check?.program : undefined;
+    // A close names a rules program only for a wallet of the shared rules program; another Custom wallet's cleanup is
+    // checked against its own program (`checkCloseRefusal`).
+    let rules = step.kind === 'close' && step.check && isRulesProgram(step.check.program) ? step.check.program : undefined;
     // A deposit or a resume makes a rules wallet able to pay again: its pinned rules program must serve its vault program.
     if ((step.kind === 'fund' || step.kind === 'resume') && state.data[2] === KIND_BYTES.custom) {
         if (state.data.length < 240)
@@ -964,7 +1009,83 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
         return 'This wallet is paused already.';
     if (step.kind === 'resume' && !paused)
         return 'This wallet is not paused.';
+    if (step.kind !== 'resume' && step.kind !== 'fund')
+        return null;
+    const custom = state.data[2] === KIND_BYTES.custom;
+    if (state.data[2] === KIND_BYTES.standard) {
+        // In ABI 3 the source and check program precede the nonce and figures. The rules and values follow them.
+        try {
+            const reader = new Reader(state.data);
+            reader.take(176);
+            const sourceHash = hex(reader.take(32)), checkProgram = base58(reader.take(32));
+            reader.take(8 + 64);
+            const policy = { sourceHash, checkProgram, ...readRulesAndParams(reader) };
+            if (!reader.done || !policyFits('standard', policy) || sourceHash !== review?.sourceHash
+                || !policyIsReviewed(policy, review.rules, review.params))
+                return 'The installed Standard policy differs from the one reviewed.';
+        }
+        catch {
+            return 'The installed Standard policy is unreadable.';
+        }
+    }
+    const operation = step.kind === 'fund' ? 'deposit' : 'resume';
+    if (step.guards.length !== (custom ? 3 : 2)
+        || !dataGuardHolds(step.guards[0], facts.wallet, 0, state.data.subarray(0, 240))
+        || !dataGuardHolds(step.guards[1], facts.wallet, 312, state.data.subarray(312))) {
+        return `This ${operation} was prepared for different wallet settings. Prepare it again.`;
+    }
+    if (custom) {
+        const { customInstalledPolicyRefusal } = await import('./custom.js');
+        return customInstalledPolicyRefusal(network, facts, state.data, review, send, (at, prefix) => dataGuardHolds(step.guards[2], at, 0, prefix));
+    }
     return null;
+}
+async function checkCloseRefusal(network, facts, step, data, codeHash, send) {
+    const state = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const program = base58(data.subarray(208, 240)), created = state.getBigUint64(168, true), paused = data[3] === 1;
+    if (step.check && (step.check.program !== program || step.check.created !== created)) {
+        return 'This close names another check program or another creation of the wallet than the network holds.';
+    }
+    if (step.check && !step.check.pause && !paused)
+        return 'This close does not pause the wallet first: the check state of a wallet that is not paused does not close.';
+    if (step.check?.pause && paused)
+        return 'This wallet is paused already.';
+    if (rulesServe(program, facts.program)) {
+        return step.check ? null : 'This close leaves the deposit of the rules state of the wallet behind: it must close that state too.';
+    }
+    // A deployment of the shared rules program that does not serve this vault program: the checks of the known rules
+    // codes refuse it.
+    if (isRulesProgram(program))
+        return null;
+    if (checkProgramOf(facts.owner, data.subarray(136, 168)) !== program)
+        return 'The wallet pins another check program than the one derived for it.';
+    const executable = await checkProgramDigest(network, program, send);
+    if (executable === 'absent')
+        return step.check ? 'The check program of this wallet is not on the network.' : null;
+    if (executable === 'unreadable')
+        return 'The check program of this wallet is unreadable.';
+    if (executable === 'mutable')
+        return 'The code of the check program can still change: it has an upgrade authority.';
+    if (step.check && (typeof codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(codeHash))) {
+        return 'The close needs the reviewed check program hash.';
+    }
+    if (codeHash != null && codeHash !== executable.digest)
+        return 'The check program on the network is not the code that was reviewed.';
+    // Probe the cleanup alone so an unrelated share or token-account instruction cannot determine support.
+    const version = state.getUint32(4, true) + (paused ? 1 : 2);
+    const instructions = closeCheckInstructions(facts, { program, created, ...(!paused ? { pause: true } : {}) }, version);
+    const probe = messageBytes(compile(instructions, facts.owner, SYSTEM_PROGRAM));
+    const reply = await call(network, 'simulateTransaction', [base64(wire([new Uint8Array(64)], probe)),
+        { encoding: 'base64', commitment: 'finalized', sigVerify: false, replaceRecentBlockhash: true }], send);
+    const error = reply?.value?.err;
+    if (error === null)
+        return step.check ? null : 'This close leaves the deposit of the check state of the wallet behind: it must close that state too.';
+    const failure = error;
+    const detail = failure?.InstructionError;
+    if (Array.isArray(detail) && detail.length === 2 && detail[0] === instructions.length - 1 && detail[1] === 'NotEnoughAccountKeys') {
+        return step.check ? 'The check program of this wallet does not support cleanup.' : null;
+    }
+    throw new Error('Custom check cleanup could not be verified.');
 }
 /** Decimal text of base units of a 6-decimal token, with its sign. */
 function tokens(value) {
@@ -1015,7 +1136,9 @@ export function describeVaultStep(facts, network) {
         case 'resume': return [`Resume the wallet ${facts.wallet}: the agent and the server can pay again.`,
             'A payment that was prepared before this step is refused by the wallet.'];
         // The vault moves tokens only to a token account that its owner owns; this page cannot read whose account it is.
-        case 'withdraw': return [`Move ${tokens(step.amount)} ${symbol} from the wallet ${facts.wallet} to the token account ${step.to}. The wallet refuses an account that you do not own.`];
+        case 'withdraw': return [`Move ${tokens(step.amount)} ${symbol} from the wallet ${facts.wallet} to the token account ${step.to}. The wallet refuses an account that you do not own.`,
+            ...(step.all ? ['The return fails if the wallet balance has changed.'] : []),
+            ...(step.opens ? [`Open ${step.to} if needed. You pay its account deposit.`] : [])];
         case 'close': return [
             ...closeRecovers(facts.program, facts.mint).map(state => {
                 const accounts = step.conditionalRecovery
@@ -1034,6 +1157,7 @@ export function describeVaultStep(facts, network) {
         case 'update_params': return [
             `Replace the rules of the wallet ${facts.wallet}. After this step its agent is ${step.agent} and its server is ${step.server}; what it recorded of earlier payments stays.`,
             'A payment that was prepared before this step is refused by the wallet.',
+            'The step fails if the wallet was created again at its address after it was prepared.',
             ...stored(step.policy),
         ];
     }

@@ -79,10 +79,10 @@ const plugin = Object.freeze({
     test: Object.freeze({
         network: DEVNET,
         skips: Object.freeze({
-            swap: 'a Native wallet makes transfers only',
-            deposit: 'a Native wallet makes transfers only',
-            redeem: 'a Native wallet makes transfers only',
-            deploy: 'a Native wallet has no code to deploy',
+            swap: 'Solana does not provide a swap operation',
+            deposit: 'the shared fixture is Native; deposits use a Simple or Standard vault',
+            redeem: 'the shared fixture is Native; redemptions use a Simple or Standard vault',
+            deploy: 'the shared fixture is Native; deployment uses a vault wallet',
         }),
         fixtures: Object.freeze({
             address: 'AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9',

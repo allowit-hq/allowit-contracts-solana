@@ -473,14 +473,8 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
             .is_err(),
         "a stopped wallet takes no request"
     );
-    // A refill approves the wallet's own delegate again: it resumes the wallet with exactly
-    // that allowance, and a second refill adds to what is left.
-    assert!(
-        f.runtime
-            .prepare_owner(&i, OwnerAction::SetPause { paused: false }, 5_000, NOW)
-            .is_err(),
-        "a resume states no allowance"
-    );
+    // Resume restores the allowance parked by Pause. A refill of a paused wallet can also
+    // resume it with the explicit refill amount.
     let allowance = |f: &Fixture| {
         let state = f.chain.0.lock().unwrap();
         let data = state
@@ -490,7 +484,19 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
             .data;
         u64::from_le_bytes(data[121..129].try_into().unwrap())
     };
-    assert_eq!(allowance(&f), 0);
+    assert_eq!(allowance(&f), 5 * TOKEN);
+    assert_eq!(
+        run(OwnerAction::SetPause { paused: false }, NOW + 1).unwrap(),
+        Status::Confirmed
+    );
+    assert_eq!(
+        owner::remaining(f.chain.as_ref(), &f.wallet).unwrap(),
+        5 * TOKEN
+    );
+    assert_eq!(
+        run(OwnerAction::SetPause { paused: true }, NOW + 2).unwrap(),
+        Status::Confirmed
+    );
     assert_eq!(
         run(
             OwnerAction::Fund {
@@ -526,14 +532,13 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
         run(OwnerAction::SetPause { paused: true }, NOW + 6).unwrap(),
         Status::Confirmed
     );
-    // A close with a balance is refused; the owner returns it first.
-    assert!(f.runtime.prepare_close(&i, 5_000, NOW + 1).is_err());
-    let home = f.payee.to_string();
+    let home = paid::open_account(&f.chain, &address(&f.agent));
+    paid::hand_over(&f.chain, &home, &f.wallet.owner);
     assert_eq!(
         run(
             OwnerAction::Recover {
                 units: Some(4 * TOKEN as i128),
-                recipient: Some(home.clone())
+                recipient: Some(home.to_string())
             },
             NOW + 1
         )
@@ -544,14 +549,16 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
         run(
             OwnerAction::Recover {
                 units: None,
-                recipient: Some(home)
+                recipient: Some(f.wallet.owner.to_string())
             },
             NOW + 2
         )
         .unwrap(),
         Status::Confirmed
     );
-    assert_eq!(f.balance(&f.payee), 10 * TOKEN);
+    assert_eq!(f.balance(&home), 4 * TOKEN);
+    let ata = allowit_solana::vault::associated_token_account(&f.wallet.owner, &f.wallet.mint);
+    assert_eq!(f.balance(&ata), 6 * TOKEN);
     // The wallet is present for a caller that knows it at the bank's height or before. A read
     // of a height before the one that the caller knows decides nothing.
     let height = f.chain.0.lock().unwrap().height;
@@ -560,7 +567,7 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
     // A step that the owner signed and never sent, for the lapse below.
     let unsent = f
         .runtime
-        .prepare_owner(&i, OwnerAction::SetPause { paused: true }, 5_000, NOW + 3)
+        .prepare_owner(&i, OwnerAction::SetPause { paused: false }, 5_000, NOW + 3)
         .unwrap();
     let unsent = f
         .runtime
@@ -781,4 +788,300 @@ fn a_transaction_is_looked_up_by_its_signed_packet() {
     f.chain.0.lock().unwrap().genesis = DEVNET_GENESIS.into();
     // The lookup by a hash still refuses.
     assert!(f.runtime.observe_hash(&hash).is_err());
+}
+
+#[test]
+fn native_pause_preserves_only_unspent_allowance() {
+    let f = fixture(3 * TOKEN, 5 * TOKEN);
+    let installed = f.installed();
+    let prepare = |paused, now| {
+        f.runtime
+            .prepare_owner(&installed, OwnerAction::SetPause { paused }, 5_000, now)
+            .unwrap()
+    };
+    let run = |step: &allowit_core::vendor::runtime::OwnerPacket, now| {
+        let message = STANDARD
+            .decode(step.info().unwrap().signing_payload)
+            .unwrap();
+        let mut wire = vec![1u8];
+        wire.extend(f.owner.sign_bytes(&message).unwrap());
+        wire.extend(message);
+        let signed = f
+            .runtime
+            .read_owner_signed(step, STANDARD.encode(wire).as_bytes())
+            .unwrap();
+        f.runtime
+            .broadcast_owner(&signed, Some(&installed), now)
+            .unwrap();
+        f.runtime
+            .observe_owner(&signed)
+            .unwrap()
+            .unwrap()
+            .info()
+            .unwrap()
+            .status
+    };
+    let stale = prepare(true, NOW);
+    // Model a payment that settled after the owner read the allowance.
+    {
+        let mut bank = f.chain.0.lock().unwrap();
+        let at = f.wallet.token_account();
+        let mut held = bank.svm.get_account(&at).unwrap();
+        held.data[64..72].copy_from_slice(&(4 * TOKEN).to_le_bytes());
+        held.data[121..129].copy_from_slice(&(2 * TOKEN).to_le_bytes());
+        bank.svm.set_account(at, held).unwrap();
+    }
+    assert_eq!(run(&stale, NOW), Status::Failed);
+    assert_eq!(
+        owner::remaining(f.chain.as_ref(), &f.wallet).unwrap(),
+        2 * TOKEN
+    );
+    assert_eq!(run(&prepare(true, NOW + 1), NOW + 1), Status::Confirmed);
+    let stale_resume = prepare(false, NOW + 2);
+    assert_eq!(run(&prepare(false, NOW + 3), NOW + 3), Status::Confirmed);
+    assert_eq!(run(&stale_resume, NOW + 4), Status::Failed);
+    assert_eq!(
+        owner::remaining(f.chain.as_ref(), &f.wallet).unwrap(),
+        2 * TOKEN
+    );
+}
+
+#[test]
+fn native_withdraw_refuses_changed_destination_authority() {
+    let f = fixture(20 * TOKEN, 7 * TOKEN);
+    let installed = f.installed();
+    let destination = paid::open_account(&f.chain, &address(&f.agent));
+    paid::hand_over(&f.chain, &destination, &f.wallet.owner);
+    let packet = f
+        .runtime
+        .prepare_owner(
+            &installed,
+            OwnerAction::Recover {
+                units: Some(7),
+                recipient: Some(destination.to_string()),
+            },
+            5_000,
+            NOW,
+        )
+        .unwrap();
+    let message = STANDARD
+        .decode(packet.info().unwrap().signing_payload)
+        .unwrap();
+    let mut wire = vec![1u8];
+    wire.extend(f.owner.sign_bytes(&message).unwrap());
+    wire.extend(message);
+    let signed = f
+        .runtime
+        .read_owner_signed(&packet, STANDARD.encode(wire).as_bytes())
+        .unwrap();
+    paid::hand_over(&f.chain, &destination, &address(&f.agent));
+    f.runtime
+        .broadcast_owner(&signed, Some(&installed), NOW)
+        .unwrap();
+    assert_eq!(
+        f.runtime
+            .observe_owner(&signed)
+            .unwrap()
+            .unwrap()
+            .info()
+            .unwrap()
+            .status,
+        Status::Failed
+    );
+    let bank = f.chain.0.lock().unwrap();
+    assert_eq!(amount_of(&bank.svm, &destination).unwrap().1, 0);
+    assert_eq!(
+        amount_of(&bank.svm, &f.wallet.token_account()).unwrap().1,
+        7 * TOKEN
+    );
+}
+
+#[test]
+fn return_all_refuses_a_stale_balance() {
+    let f = fixture(20 * TOKEN, 7 * TOKEN);
+    let installed = f.installed();
+    let prepare = |now| {
+        f.runtime
+            .prepare_owner(
+                &installed,
+                OwnerAction::Recover {
+                    units: None,
+                    recipient: None,
+                },
+                5_000,
+                now,
+            )
+            .unwrap()
+    };
+    let run = |step: &allowit_core::vendor::runtime::OwnerPacket, now| {
+        let message = STANDARD
+            .decode(step.info().unwrap().signing_payload)
+            .unwrap();
+        let mut wire = vec![1u8];
+        wire.extend(f.owner.sign_bytes(&message).unwrap());
+        wire.extend(message);
+        let signed = f
+            .runtime
+            .read_owner_signed(step, STANDARD.encode(wire).as_bytes())
+            .unwrap();
+        f.runtime
+            .broadcast_owner(&signed, Some(&installed), now)
+            .unwrap();
+        f.runtime
+            .observe_owner(&signed)
+            .unwrap()
+            .unwrap()
+            .info()
+            .unwrap()
+            .status
+    };
+    let packet = prepare(NOW);
+    let token_account = f.wallet.token_account();
+    {
+        let mut bank = f.chain.0.lock().unwrap();
+        let mut held = bank.svm.get_account(&token_account).unwrap();
+        held.data[64..72].copy_from_slice(&(10 * TOKEN).to_le_bytes());
+        bank.svm.set_account(token_account, held).unwrap();
+    }
+    let owner_ata =
+        allowit_solana::vault::associated_token_account(&f.wallet.owner, &f.wallet.mint);
+    assert_eq!(run(&packet, NOW), Status::Failed);
+    {
+        let bank = f.chain.0.lock().unwrap();
+        assert_eq!(amount_of(&bank.svm, &token_account).unwrap().1, 10 * TOKEN);
+        assert!(bank.svm.get_account(&owner_ata).is_none());
+    }
+    assert_eq!(run(&prepare(NOW + 1), NOW + 1), Status::Confirmed);
+    let bank = f.chain.0.lock().unwrap();
+    assert_eq!(amount_of(&bank.svm, &token_account).unwrap().1, 0);
+    assert_eq!(amount_of(&bank.svm, &owner_ata).unwrap().1, 10 * TOKEN);
+}
+
+#[test]
+fn native_withdraw_refuses_another_server_installation() {
+    use allowit_core::vendor::owner::{WalletStep, WalletStepAction::*};
+    use allowit_solana::owner_client::steps::wallet_step_on;
+
+    let f = fixture(3 * TOKEN, 5 * TOKEN);
+    let mut stale = f.config.clone();
+    stale.server = signer(9).identity().to_string();
+    assert_eq!(
+        stale.roles().unwrap().token_account(),
+        f.wallet.token_account()
+    );
+    let book = Book::default();
+    for (id, action) in [
+        ("withdraw", Withdraw { amount: Some("1") }),
+        ("close", Close),
+    ] {
+        let error = wallet_step_on(
+            &f.runtime,
+            &book,
+            &f.owner,
+            &stale,
+            WalletStep {
+                document: b"",
+                request_id: id,
+                fee_limit: "5000",
+                action,
+                confirm: &|_| panic!("a stale installation must not reach confirmation"),
+            },
+        )
+        .unwrap_err();
+        assert!(error.message.contains("different roles"));
+        assert!(book.load(id).unwrap().is_none());
+    }
+}
+
+#[test]
+fn verify_accepts_the_installations_parked_allowance() {
+    use allowit_core::vendor::owner::{WalletStep, WalletStepAction};
+    use allowit_solana::owner_client::{params::verify_on, steps::wallet_step_on};
+    use serde_json::json;
+
+    let f = fixture(3 * TOKEN, 5 * TOKEN);
+    let book = Book::default();
+    let pause = || {
+        wallet_step_on(
+            &f.runtime,
+            &book,
+            &f.owner,
+            &f.config,
+            WalletStep {
+                document: b"",
+                request_id: "pause",
+                fee_limit: "5000",
+                action: WalletStepAction::Pause,
+                confirm: &|_| Ok(()),
+            },
+        )
+    };
+    pause().unwrap_err();
+    assert_eq!(pause().unwrap()["transactions"][0]["status"], "confirmed");
+    let verify = |maximum: u64| {
+        verify_on(
+            &f.runtime,
+            &f.config,
+            &json!({"allowance": maximum.to_string()}),
+        )
+        .unwrap()
+    };
+    let verified = verify(5 * TOKEN);
+    assert!(verified.state.paused);
+    assert!(verified.matches);
+    assert!(!verify(2 * TOKEN).matches);
+}
+
+#[test]
+fn native_owner_steps_save_the_remaining_allowance_and_return_to_the_owners_ata() {
+    use allowit_core::vendor::owner::{WalletStep, WalletStepAction::*};
+    use allowit_solana::owner_client::steps::wallet_step_on;
+    use std::cell::RefCell;
+
+    let f = fixture(3 * TOKEN, 5 * TOKEN);
+    let book = Book::default();
+    let confirmations = RefCell::new(Vec::new());
+    let confirm = |statement: &str| {
+        confirmations.borrow_mut().push(statement.to_owned());
+        Ok(())
+    };
+    let run = |request_id, action| {
+        let r = || WalletStep {
+            document: b"",
+            request_id,
+            fee_limit: "5000",
+            action,
+            confirm: &confirm,
+        };
+        let first = wallet_step_on(&f.runtime, &book, &f.owner, &f.config, r()).unwrap_err();
+        let sent = f.chain.0.lock().unwrap().submissions;
+        let second = wallet_step_on(&f.runtime, &book, &f.owner, &f.config, r()).unwrap();
+        assert_eq!(
+            second["transactions"][0]["transactionHash"],
+            first.details.unwrap()["transactions"][0]["transactionHash"]
+        );
+        assert_eq!(f.chain.0.lock().unwrap().submissions, sent);
+    };
+    run("pause", Pause);
+    assert_eq!(owner::remaining(f.chain.as_ref(), &f.wallet).unwrap(), 0);
+    let held = f.chain.account(&f.wallet.token_account()).unwrap().unwrap();
+    assert_eq!(held.data[76..108], f.wallet.paused_delegate().to_bytes());
+    run("resume", Resume);
+    assert_eq!(
+        owner::remaining(f.chain.as_ref(), &f.wallet).unwrap(),
+        3 * TOKEN
+    );
+
+    let ata = allowit_solana::vault::associated_token_account(&f.wallet.owner, &f.wallet.mint);
+    run("withdraw", Withdraw { amount: Some("1") });
+    assert_eq!(
+        amount_of(&f.chain.0.lock().unwrap().svm, &ata).unwrap().1,
+        TOKEN
+    );
+    run("close", Close);
+    let state = f.chain.0.lock().unwrap();
+    assert!(state.svm.get_account(&f.wallet.token_account()).is_none());
+    assert_eq!(amount_of(&state.svm, &ata).unwrap().1, 5 * TOKEN);
+    assert_eq!(confirmations.borrow().len(), 4);
+    assert!(confirmations.borrow()[1].contains("3000000 base units"));
 }

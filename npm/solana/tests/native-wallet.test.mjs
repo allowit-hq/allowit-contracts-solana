@@ -2,11 +2,66 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {base58, base64, hex, sha256, unbase58, unbase64, utf8} from '../dist/bytes.js';
-import {address, canSign, messageBytes, readMessage, readWire, verify} from '../dist/message.js';
+import {address, canSign, compile, instructionsOf, messageBytes, readMessage, readWire, verify} from '../dist/message.js';
 import {APPROVE_POLICY, SET_UP_WALLET, approvalHolds, approvalMessage, approvalSignedBy, approvalStep, canonical, messageHash,
-  policyApproval, prepareSetup, setupMessage, setupOf, signedSetupOf, walletConfiguration, walletOf, walletOwner} from '../dist/native-wallet.js';
+  associatedTokenAccount, ownerStepsMessage, ownerStepsOf, pausedDelegateOf, policyApproval, prepareSetup,
+  setupMessage, setupOf, signedSetupOf, stepsAre, walletConfiguration, walletOf, walletOwner} from '../dist/native-wallet.js';
 
 import {USDC, installation, found, node, roles, v} from './helpers.mjs';
+
+test('native_pause_rejects_revoke_that_discards_allowance', () => {
+  const message = ownerStepsMessage(roles, [{kind: 'stop'}], 'owner-step', v.blockhash);
+  const facts = ownerStepsOf(messageBytes(message), message, v.network);
+  assert.equal(stepsAre(facts, 'pause'), false);
+});
+
+test('native_return_refuses_ata_with_different_token_owner', () => {
+  const to = associatedTokenAccount(roles.owner, roles.mint);
+  const transfer = {kind: 'recover', amount: 7n, decimals: 6, to};
+  const accepts = steps => {
+    const message = ownerStepsMessage(roles, steps, 'owner-step', v.blockhash);
+    return stepsAre(ownerStepsOf(messageBytes(message), message, v.network), 'return');
+  };
+  // An address alone cannot assert token authority. The associated token program must
+  // check it in the same transaction, even when the account already exists.
+  assert.equal(accepts([transfer]), false);
+  assert.equal(accepts([{kind: 'open_owner_token_account'}, transfer]), true);
+});
+
+test('a Native pause keeps the allowance for the same installation and return pays the owner ATA', () => {
+  const read = steps => {
+    const message = ownerStepsMessage(roles, steps, 'owner-step', v.blockhash);
+    return ownerStepsOf(messageBytes(message), message, v.network);
+  };
+  assert.equal(canSign(pausedDelegateOf(roles)), false);
+  assert.notEqual(pausedDelegateOf(roles), pausedDelegateOf({...roles, server: v.recipient}));
+  const pause = {kind: 'pause', allowance: 2_500_000n, decimals: 6};
+  const resume = {...pause, kind: 'resume'};
+  const fromRust = (vector, step) => {
+    const made = ownerStepsMessage(roles, [step], 'allowit:owner:steps', v.blockhash);
+    assert.equal(base64(messageBytes(made)), vector.message);
+    const bytes = unbase64(vector.message);
+    return ownerStepsOf(bytes, readMessage(bytes), v.network);
+  };
+  const parked = fromRust(v.ownerSteps[4], pause);
+  assert.deepEqual(parked.steps, [pause]);
+  assert.equal(stepsAre(parked, 'pause'), true);
+  assert.equal(stepsAre(parked, 'resume'), false);
+  const resumed = fromRust(v.ownerSteps[5], resume);
+  assert.equal(stepsAre(resumed, 'resume'), true);
+  assert.equal(stepsAre(read([{...pause, kind: 'approve'}]), 'resume'), false);
+  const nativePause = ownerStepsMessage(roles, [pause], 'owner-step', v.blockhash);
+  const [delegate, allowance, approve, memo] = instructionsOf(nativePause);
+  for (const guards of [[delegate], [allowance], [allowance, delegate], [delegate, {...allowance, data: Uint8Array.of(9, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0)}]]) {
+    const altered = compile([...guards, approve, memo], roles.owner, v.blockhash);
+    assert.equal(ownerStepsOf(messageBytes(altered), altered, v.network), null);
+  }
+  const to = associatedTokenAccount(roles.owner, roles.mint);
+  const returned = read([{kind: 'open_owner_token_account'}, {kind: 'recover', amount: 5n, decimals: 6, to}]);
+  assert.equal(stepsAre(returned, 'return'), true);
+  assert.equal(stepsAre(returned, 'close'), false);
+  assert.equal(stepsAre(read([{kind: 'recover', amount: 5n, decimals: 6, to: v.recipient}]), 'return'), false);
+});
 
 test('base58 and base64 read only the one encoding of their bytes', () => {
   const key = address(v.owner);

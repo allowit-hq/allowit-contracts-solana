@@ -189,20 +189,13 @@ pub fn draft_params(
     document: &Value,
 ) -> Result<allowit_core::vendor::plugin::DraftParams> {
     let network = crate::networks::network(network)?.id;
-    let document = document.get("policy").unwrap_or(document);
-    let document = match document.get("configuration") {
-        Some(installed) if document["action"] == crate::owner_client::SETUP => installed,
-        _ => document,
-    };
-    // An installation holds its params and its token itself.
-    let installed = document["route"] == "native" && document["params"].is_object();
-    let config = if installed {
-        document
-    } else {
-        &document["config"]
-    };
-    let binding = &document["runtime"]["instanceBinding"];
-    let (params, mint, symbol) = if config.is_object() {
+    let policy = document.get("policy").unwrap_or(document);
+    let config = document
+        .get("configuration")
+        .or_else(|| document.get("config"))
+        .unwrap_or(document);
+    let binding = &policy["runtime"]["instanceBinding"];
+    let (params, mint, symbol) = if config["params"].is_object() && config["mint"].is_string() {
         (
             &config["params"],
             config["mint"].as_str(),
@@ -222,8 +215,13 @@ pub fn draft_params(
         .iter()
         .find(|t| mint.is_some() && t.issuer == mint && Some(t.code) == symbol)
         .ok_or_else(|| invalid("its token is not a token that the rail lists"))?;
+    let public_profile = document.get("consent").is_some() && document.get("config").is_some();
     Ok(allowit_core::vendor::plugin::DraftParams {
-        params: params.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        params: params
+            .iter()
+            .filter(|(key, _)| !public_profile || display_profile_param(key))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
         asset: allowit_core::vendor::input::asset::AssetDisplay {
             symbol: token.code.into(),
             decimals: token.decimals,
@@ -231,6 +229,19 @@ pub fn draft_params(
             native: token.native,
         },
     })
+}
+
+/// An exported profile holds the settings from approval time. Show the standard non-spending
+/// settings from the profile and get current spending limits from the server. A policy can use
+/// an authored parameter as a spending limit, so omit authored values from this display too.
+pub(crate) fn display_profile_param(key: &str) -> bool {
+    matches!(
+        key,
+        allowit_core::DESTINATIONS
+            | allowit_core::TOKENS
+            | allowit_core::EXPIRES_AT
+            | allowit_core::OPERATIONS
+    )
 }
 
 /// What the client retains of one approval, under its request id.

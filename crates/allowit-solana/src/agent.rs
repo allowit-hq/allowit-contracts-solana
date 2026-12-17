@@ -146,10 +146,32 @@ pub fn check_prepared(
     prepared: &[u8],
     now: u64,
 ) -> Result<(PreparedDoc, Vec<u8>)> {
+    check_prepared_with(profile, request, prepared, now, false)
+}
+
+pub(crate) fn check_retained_prepared(
+    profile: &Bundle,
+    request: &Request,
+    prepared: &[u8],
+) -> Result<(PreparedDoc, Vec<u8>)> {
+    check_prepared_with(profile, request, prepared, 0, true)
+}
+
+fn check_prepared_with(
+    profile: &Bundle,
+    request: &Request,
+    prepared: &[u8],
+    now: u64,
+    allow_legacy: bool,
+) -> Result<(PreparedDoc, Vec<u8>)> {
     profile.validate()?;
     let doc: PreparedDoc = serde_json::from_slice(prepared)
         .map_err(|_| Error::usage("The server's reply is not a prepared Solana payment"))?;
-    let (_, message) = doc.validate()?;
+    let (_, message) = if allow_legacy {
+        doc.validate()?
+    } else {
+        doc.validate_for_signing()?
+    };
     if doc.config != profile.config {
         return Err(Error::usage(
             "The server prepared a payment of another installation than the agent's wallet profile",

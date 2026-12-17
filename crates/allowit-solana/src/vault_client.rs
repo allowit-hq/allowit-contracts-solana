@@ -4,7 +4,7 @@
 //! next writes the owner's values to the wallet's check state; values that do not fit one
 //! transaction are staged in parts and committed ([`check_custom_values`] checks each). The
 //! client reads the ledger of the owner's own endpoint for all of them.
-//! [`check_custom_update`] checks an update of the values; nothing calls it yet.
+//! The installed params workflow holds each prepared update to the reviewed ledger revision.
 //!
 //! A vault does not exist before its policy: the server drafts it from the network's template
 //! of the vault program, and the deployment creates it. The owner's client trusts the draft it
@@ -27,7 +27,7 @@ use allowit_core::{
         owner::{Context, Deploy},
         owner_session,
         profiles::Description,
-        runtime::{PolicyInstallation, Tier},
+        runtime::{ParamsUpdate, PolicyInstallation, Tier},
         wallet::Signer,
     },
 };
@@ -353,6 +353,22 @@ pub fn check_custom_update(
             "The update changes more of the installation than its params. Nothing was signed.",
         ));
     }
+    if !config.params.keys().eq(updated.params.keys()) {
+        return Err(Error::usage(
+            "The update must preserve the installed param keys. Nothing was signed.",
+        ));
+    }
+    ParamsUpdate {
+        policy_id: String::new(),
+        expected_revision: None,
+        changes: updated
+            .params
+            .iter()
+            .filter(|(key, value)| config.params.get(*key) != Some(*value))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    }
+    .apply(&config.params)?;
     let held = runtime
         .vault_held(config)?
         .ok_or_else(|| Error::usage("The wallet's vault is closed"))?;
@@ -392,7 +408,7 @@ fn creation_is(
 
 /// `message` is the owner's step `what` of exactly the instructions `ixs`, then the server's
 /// tag memo, on the message's own blockhash: the owner of `config` pays and signs alone.
-fn message_is(
+pub(crate) fn message_is(
     config: &WalletConfig,
     message: &[u8],
     mut ixs: Vec<Instruction>,

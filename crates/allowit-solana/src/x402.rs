@@ -1436,7 +1436,7 @@ fn check_payment_wire(
         }
     }
     if let Some(guard) = owner_guard {
-        let expected = crate::native::seller_owner_guard(&account(2), &pay_to);
+        let expected = crate::native::token_owner_guard(&account(2), &pay_to);
         if legacy_guard.is_some()
             || guard.accounts != [transfer.accounts[2]]
             || guard.data != expected.data

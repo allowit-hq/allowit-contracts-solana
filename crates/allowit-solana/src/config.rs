@@ -236,6 +236,167 @@ impl WalletConfig {
         crate::custom_plan::values_blob(&steps, &values)
     }
 
+    fn rules_plan(&self) -> Result<Vec<crate::custom_plan::Step>> {
+        crate::custom_plan::plan(&self.policy_source)?.map_err(|refusal| {
+            Error::usage(format!(
+                "The wallet names the shared rules program, and its policy has no rules plan: {}",
+                refusal.0
+            ))
+        })
+    }
+
+    /// Validate values against the typed reads before creating a vault or writing its values:
+    /// the reads of the rules plan for a wallet of the shared rules program, and the reads that
+    /// the policy compiles for a program of the wallet's own
+    /// ([`crate::custom_plan::typed_reads`], [`crate::custom_plan::shaped_reads`], whose values
+    /// are of the type that the read takes, a `Vec<Address>` a list of addresses only, and
+    /// [`crate::custom_plan::unnamed_reads`], whose integer values fit every integer type that a
+    /// read takes). A value that its read's type cannot hold would stop every payment that runs
+    /// the read. Each canonical rule takes a value that Core's rule decodes
+    /// ([`crate::custom_plan::rule_reads`], [`crate::custom_plan::rule_takes`]): a call limit
+    /// below zero, say, stops every payment at the rule. The `first` values of a wallet are
+    /// refused for a read whose type the source does not name: Rust infers that type from a
+    /// later use, a `String` or a `u32` alike, which nothing here tells, so no value is one that
+    /// the compiled read is known to decode. An update keeps the kind of the installed value
+    /// instead ([`Self::validate_inferred_update`]).
+    pub(crate) fn validate_custom_param_reads(&self, first: bool) -> Result<()> {
+        use crate::custom_plan::{Step, Type};
+        use allowit_core::AllowitValue;
+
+        if self.kind() != WalletKind::Custom {
+            return Ok(());
+        }
+        let shared = self.vault()?.and_then(|vault| vault.rules).is_some();
+        let mut reads: Vec<(Type, String)> = Vec::new();
+        let mut rules: Vec<(&'static str, String)> = Vec::new();
+        if shared {
+            for step in self.rules_plan()? {
+                match step {
+                    Step::Read { ty, key } => reads.push((ty, key)),
+                    Step::Rule { rule, key } => rules.push((rule, key)),
+                    Step::Assert(_) => {}
+                }
+            }
+        } else {
+            reads = crate::custom_plan::typed_reads(&self.policy_source)?;
+            rules = crate::custom_plan::rule_reads(&self.policy_source)?;
+        }
+        // Core's rule decodes its value first: one of another type or range refuses every
+        // payment that runs the rule. A plan's step on a param that the values lack is refused
+        // with the others that they lack ([`Self::check_values`]).
+        for (rule, key) in rules {
+            match self.params.get(&key) {
+                None if shared => {}
+                Some(PolicyValue(value)) if crate::custom_plan::rule_takes(rule, value) => {}
+                _ => {
+                    return Err(Error::usage(format!(
+                        "The policy param {key:?} must be a value that its rule {rule} takes: a limit a whole number from 0, a call limit or an expiry one from 0 to 18446744073709551615, destinations or tokens a list of addresses, and operations \"*\" or a list of operation names"
+                    )));
+                }
+            }
+        }
+        for (ty, key) in reads {
+            let fits = match self.params.get(&key) {
+                Some(PolicyValue(AllowitValue::Int(value))) => int_fits(ty, *value),
+                _ => false,
+            };
+            if !fits {
+                return Err(Error::usage(format!(
+                    "The policy param {key:?} must fit its {ty:?} read"
+                )));
+            }
+        }
+        if self.vault()?.and_then(|vault| vault.rules).is_none() {
+            // A read of another type than an integer takes a value of that type only, and a
+            // read of a `Vec<Address>` a list of addresses only.
+            for (shape, key) in crate::custom_plan::shaped_reads(&self.policy_source)? {
+                if !self
+                    .params
+                    .get(&key)
+                    .is_some_and(|PolicyValue(value)| shape.takes(value))
+                {
+                    return Err(Error::usage(format!(
+                        "The policy param {key:?} must fit its {shape:?} read"
+                    )));
+                }
+            }
+            // A read whose type the source does not name may be compiled as any type that a
+            // later use gives it. On an update its integer value fits each integer type, and
+            // [`Self::validate_inferred_update`] keeps the installed kind. The first values
+            // have no installed kind to keep: the read must name its type. The read needs its
+            // value as any other read does: the program stops a payment at a read of a param
+            // that the values lack.
+            for key in crate::custom_plan::unnamed_reads(&self.policy_source)? {
+                match self.params.get(&key) {
+                    None => {
+                        return Err(Error::usage(format!(
+                            "The policy reads the param {key:?}: the values must hold it"
+                        )));
+                    }
+                    Some(_) if first => {
+                        return Err(Error::usage(format!(
+                            "The policy param {key:?} is read with a type that the policy does not name, which Rust infers from a later use that the check cannot tell: name the read's type, as `let NAME: T = allowit::param(ctx, KEY);`, before the wallet's first values"
+                        )));
+                    }
+                    Some(PolicyValue(AllowitValue::Int(value))) if !int_fits(Type::U32, *value) => {
+                        return Err(Error::usage(format!(
+                            "The policy param {key:?} is read with a type that the policy does not name, which may be a u32: it must be a whole number from 0 to 4294967295, or the read must name its type"
+                        )));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate an update of a Custom wallet with a check program of its own from the installed
+    /// values `installed` to the values of this document, for the reads whose type the source
+    /// does not name ([`crate::custom_plan::unnamed_reads`]): Rust infers that type, which the
+    /// installed value fits, so the new value keeps the kind of the installed one, and a list of
+    /// addresses only stays a list of addresses only, as a `Vec<Address>` takes it. A value that
+    /// the compiled read cannot take would stop every payment that runs the read.
+    pub(crate) fn validate_inferred_update(
+        &self,
+        installed: &std::collections::BTreeMap<String, PolicyValue>,
+    ) -> Result<()> {
+        use crate::custom_plan::Shape;
+        use allowit_core::AllowitValue;
+
+        if self.kind() != WalletKind::Custom
+            || self.vault()?.and_then(|vault| vault.rules).is_some()
+        {
+            return Ok(());
+        }
+        let shapes = [
+            Shape::Bool,
+            Shape::Text,
+            Shape::Address,
+            Shape::List,
+            Shape::Addresses,
+        ];
+        for key in crate::custom_plan::unnamed_reads(&self.policy_source)? {
+            let (Some(PolicyValue(held)), Some(PolicyValue(next))) =
+                (installed.get(&key), self.params.get(&key))
+            else {
+                continue;
+            };
+            let keeps = match held {
+                AllowitValue::Int(_) => matches!(next, AllowitValue::Int(_)),
+                _ => shapes
+                    .iter()
+                    .filter(|shape| shape.takes(held))
+                    .all(|shape| shape.takes(next)),
+            };
+            if !keeps {
+                return Err(Error::usage(format!(
+                    "The policy param {key:?} is read with a type that the policy does not name: an update keeps the type of its installed value, and a list of addresses only a list of addresses only"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// The token account that the wallet's payments debit.
     pub fn token_account(&self) -> Result<Address> {
         Ok(match self.vault()? {
@@ -447,6 +608,16 @@ pub fn configuration(network: &str, document: &[u8]) -> Result<Configuration> {
         .and_then(|text| RawValue::from_string(text.into()).ok())
         .ok_or_else(|| invalid("its encoding"))?;
     configured(&config, raw)
+}
+
+/// Whether an integer read of the type `ty` takes `value`.
+fn int_fits(ty: crate::custom_plan::Type, value: i128) -> bool {
+    use crate::custom_plan::Type;
+    match ty {
+        Type::I128 => true,
+        Type::U64 => u64::try_from(value).is_ok(),
+        Type::U32 => u32::try_from(value).is_ok(),
+    }
 }
 
 /// The configuration of `config`, as its canonical document.

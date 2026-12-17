@@ -69,6 +69,13 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     fn program(&self, _address: &Address) -> Result<Option<Program>> {
         Ok(None)
     }
+    /// Simulate the owner pause and check cleanup without a signature or ledger writes.
+    /// False means the check program rejected the cleanup instruction's account list.
+    fn supports_check_cleanup(&self, _probe: &crate::native::Prepared) -> Result<bool> {
+        Err(Error::uncertain(
+            "The ledger cannot check Custom cleanup support",
+        ))
+    }
     /// The code buffer at `address` under the upgradeable loader, or `None` when the finalized
     /// bank holds no buffer there.
     fn buffer(&self, address: &Address) -> Result<Option<crate::loader::CodeBuffer>> {
@@ -88,6 +95,24 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     /// block height of that bank. A read whose height cannot be established is an uncertain
     /// error.
     fn account_at(&self, address: &Address) -> Result<(u64, Option<Account>)>;
+    /// Read accounts from one finalized bank, with its block height. A ledger without a
+    /// batch read can use individual reads only when they all report the same height.
+    fn accounts_at(&self, addresses: &[Address]) -> Result<(u64, Vec<Option<Account>>)> {
+        let mut height = None;
+        let mut accounts = Vec::with_capacity(addresses.len());
+        for address in addresses {
+            let (observed, account) = self.account_at(address)?;
+            if height.is_some_and(|height| height != observed) {
+                return Err(Error::uncertain(
+                    "The wallet changed banks during the read. Try again.",
+                ));
+            }
+            height = Some(observed);
+            accounts.push(account);
+        }
+        let height = height.ok_or_else(|| Error::usage("An account read needs an address"))?;
+        Ok((height, accounts))
+    }
     /// The signatures of the finalized transactions that name `address` starting at
     /// `start`, newest first, from a node at slot `min_slot` or later.
     /// A read can stop at its own bound before reaching `start`: it then
@@ -447,10 +472,10 @@ fn description(config: &WalletConfig, policy_id: &str) -> Description {
 }
 
 /// What the ledger holds at a wallet's token account.
-struct Held {
-    delegate: Option<Address>,
-    allowance: u64,
-    balance: u64,
+pub(crate) struct Held {
+    pub(crate) delegate: Option<Address>,
+    pub(crate) allowance: u64,
+    pub(crate) balance: u64,
 }
 
 /// The rail's runtime over one network's ledger.
@@ -491,7 +516,7 @@ impl Runtime {
     }
 
     /// The wallet's token account as the finalized bank holds it; `None` when it is closed.
-    fn held(&self, wallet: &Wallet) -> Result<Option<Held>> {
+    pub(crate) fn held(&self, wallet: &Wallet) -> Result<Option<Held>> {
         self.chain
             .account(&wallet.token_account())?
             .map(|account| Self::held_in(wallet, &account))
@@ -501,8 +526,9 @@ impl Runtime {
     /// What `account`, read at the wallet's address, holds as the wallet's token account. An
     /// account of another length, or whose bytes are not those of the wallet's token account, is
     /// refused.
-    fn held_in(wallet: &Wallet, account: &Account) -> Result<Held> {
-        if account.data.len() != TOKEN_ACCOUNT_LEN as usize
+    pub(crate) fn held_in(wallet: &Wallet, account: &Account) -> Result<Held> {
+        if account.owner != TOKEN_PROGRAM
+            || account.data.len() != TOKEN_ACCOUNT_LEN as usize
             || !wallet.is_token_account(&account.data)
         {
             return Err(Error::config(
@@ -1003,7 +1029,7 @@ impl Runtime {
     ) -> Result<(PreparedDoc, Wallet, Vec<u8>)> {
         let (config, _) = self.config(i)?;
         let doc: PreparedDoc = decode(&p.0)?;
-        let (wallet, message) = doc.validate()?;
+        let (wallet, message) = doc.validate_for_signing()?;
         if doc.config != config {
             return Err(Error::config(
                 "The prepared payment belongs to another installation",
@@ -1860,7 +1886,7 @@ impl RuntimeProvider for Runtime {
 
     fn validate_signed(&self, p: &Signed, now: u64) -> Result<()> {
         let doc = SignedPacket::read(&p.0)?;
-        doc.validate()?;
+        doc.validate_for_submission()?;
         if doc.network() != self.network {
             return Err(Error::config("The payment belongs to another network"));
         }
@@ -2187,91 +2213,14 @@ impl RuntimeProvider for Runtime {
                 "The fee limit is below the fee of one owner signature",
             ));
         }
-        let held = self
-            .held(&wallet)?
-            .ok_or_else(|| Error::usage("The wallet's token account is closed"))?;
-        let to = |recipient: &str| -> Result<Address> {
-            recipient
-                .parse()
-                .map_err(|_| Error::usage("The recipient is not a token account address"))
-        };
-        let (action, step) = match a {
-            OwnerAction::SetPause { paused: true } => ("pause", OwnerStep::Stop),
-            OwnerAction::Recover {
-                units: Some(amount),
-                recipient: Some(recipient),
-            } => (
-                "withdraw",
-                OwnerStep::Recover {
-                    to: to(&recipient)?,
-                    amount: units(amount)?,
-                    decimals: config.decimals,
-                },
-            ),
-            OwnerAction::Recover {
-                units: None,
-                recipient: Some(recipient),
-            } => {
-                if held.balance == 0 {
-                    return Err(Error::usage("The wallet holds nothing to return"));
-                }
-                (
-                    "withdraw",
-                    OwnerStep::Recover {
-                        to: to(&recipient)?,
-                        amount: held.balance,
-                        decimals: config.decimals,
-                    },
-                )
-            }
-            OwnerAction::Recover {
-                units: None,
-                recipient: None,
-            } => {
-                if held.balance != 0 {
-                    return Err(Error::usage(
-                        "Return the wallet's balance before closing its token account",
-                    ));
-                }
-                ("close", OwnerStep::Close)
-            }
-            OwnerAction::Recover { .. } => {
-                return Err(Error::usage("A withdrawal names its recipient"));
-            }
-            OwnerAction::Fund { units: amount } => {
-                // What the wallet's own delegate may still spend; another delegate's allowance
-                // is not this wallet's and is replaced, not added to.
-                let remaining = if held.delegate == Some(wallet.delegate()) {
-                    held.allowance
-                } else {
-                    0
-                };
-                (
-                    "fund",
-                    OwnerStep::Approve {
-                        allowance: remaining
-                            .checked_add(units(amount)?)
-                            .ok_or_else(|| Error::usage("The allowance is out of range"))?,
-                        decimals: config.decimals,
-                    },
-                )
-            }
-            OwnerAction::SetPause { paused: false } => {
-                return Err(Error::usage(
-                    "A stopped wallet resumes with a refill: fund it with the allowance that it may spend",
-                ));
-            }
-            OwnerAction::Create { .. } | OwnerAction::Extend => {
-                return Err(unsupported("has no code to create or extend"));
-            }
-        };
+        let (action, steps) = self.native_owner_steps(&config, &wallet, a, false)?;
         let recent = self.chain.recent()?;
         // The tag separates this step from the same step prepared on the same blockhash.
         let tag = format!(
             "allowit:owner:{}",
             hex32::encode(&Sha256::digest(format!("{action}:{now}:{}", config.wallet)).into())
         );
-        let message = wallet.owner_steps_tagged(&[step], &tag, recent.blockhash)?;
+        let message = wallet.owner_steps_tagged(&steps, &tag, recent.blockhash)?;
         packets::owner_packet(&OwnerDoc {
             network: self.network.into(),
             action: action.into(),
@@ -2526,14 +2475,173 @@ impl RuntimeProvider for Runtime {
     }
 
     fn prepare_close(&self, i: &Installation, fee_limit: u64, now: u64) -> Result<OwnerPacket> {
-        self.prepare_owner(
-            i,
+        let (config, wallet) = self.config(i)?;
+        if fee_limit < config::MIN_FEE_LAMPORTS {
+            return Err(Error::usage(
+                "The fee limit is below the fee of one owner signature",
+            ));
+        }
+        if config.route == Route::Vault {
+            return self.vault_prepare_close(&config, now);
+        }
+        let action = OwnerAction::Recover {
+            units: None,
+            recipient: None,
+        };
+        let (_, steps) = self.native_owner_steps(&config, &wallet, action, true)?;
+        let recent = self.chain.recent()?;
+        let tag = format!("allowit:owner:close:{now}");
+        let message = wallet.owner_steps_tagged(&steps, &tag, recent.blockhash)?;
+        packets::owner_packet(&OwnerDoc {
+            network: self.network.into(),
+            action: "close".into(),
+            owner: config.owner,
+            message: STANDARD.encode(message.message_bytes()),
+            transaction_hash: message_hash(message.message_bytes()),
+            last_valid_block_height: recent.last_valid_height,
+            expires_at: now + MAX_VALIDITY_SECS,
+        })
+    }
+}
+
+impl Runtime {
+    pub(crate) fn native_owner_steps(
+        &self,
+        config: &WalletConfig,
+        wallet: &Wallet,
+        action: OwnerAction,
+        close: bool,
+    ) -> Result<(&'static str, Vec<OwnerStep>)> {
+        let held = self
+            .held(wallet)?
+            .ok_or_else(|| Error::usage("The wallet's token account is closed"))?;
+        let allowance = held.allowance;
+        let decimals = config.decimals;
+        let own_delegate = held.delegate == Some(wallet.delegate());
+        if (close || matches!(action, OwnerAction::Recover { .. })) && held.delegate.is_some() {
+            if !own_delegate && held.delegate != Some(wallet.paused_delegate()) {
+                return Err(Error::config("The wallet's delegate has different roles"));
+            }
+            self.check_native_delegate(wallet)?;
+        }
+        if close && held.balance == 0 {
+            return Ok(("close", vec![OwnerStep::Close]));
+        }
+        let step = match action {
+            OwnerAction::SetPause { paused: true } => {
+                if !own_delegate {
+                    return Err(Error::usage("The wallet is paused already"));
+                }
+                (
+                    "pause",
+                    OwnerStep::Pause {
+                        allowance,
+                        decimals,
+                    },
+                )
+            }
+            OwnerAction::SetPause { paused: false } => {
+                if held.delegate != Some(wallet.paused_delegate()) {
+                    return Err(Error::usage(
+                        "Resume requires the allowance saved by Pause. Use Fund to set a new allowance.",
+                    ));
+                }
+                self.check_native_delegate(wallet)?;
+                (
+                    "resume",
+                    OwnerStep::Resume {
+                        allowance,
+                        decimals,
+                    },
+                )
+            }
             OwnerAction::Recover {
-                units: None,
-                recipient: None,
-            },
-            fee_limit,
-            now,
-        )
+                units: amount,
+                recipient,
+            } => {
+                let all = amount.is_none() && !close;
+                let amount = amount.map(units).transpose()?.unwrap_or(held.balance);
+                if amount == 0 {
+                    return Err(Error::coded(
+                        "nothing_to_return",
+                        "The wallet holds nothing to return",
+                    ));
+                }
+                if amount > held.balance {
+                    return Err(Error::usage("The withdrawal exceeds the wallet's balance"));
+                }
+                let owner_ata = crate::vault::associated_token_account(&wallet.owner, &wallet.mint);
+                let to = match recipient.as_deref() {
+                    None => owner_ata,
+                    Some(text) if text == config.owner => owner_ata,
+                    Some(text) => text.parse().map_err(|_| {
+                        Error::usage("The recipient is not a token account address")
+                    })?,
+                };
+                if all && to != owner_ata {
+                    return Err(Error::usage(
+                        "The full balance must return to the owner's associated token account",
+                    ));
+                }
+                let mut steps = Vec::new();
+                if to == owner_ata {
+                    steps.push(OwnerStep::OpenOwnerTokenAccount);
+                }
+                steps.push(if all {
+                    OwnerStep::RecoverAll {
+                        to,
+                        amount,
+                        decimals,
+                    }
+                } else {
+                    OwnerStep::Recover {
+                        to,
+                        amount,
+                        decimals,
+                    }
+                });
+                if close {
+                    steps.push(OwnerStep::Close);
+                }
+                return Ok((if close { "close" } else { "withdraw" }, steps));
+            }
+            OwnerAction::Fund { units: amount } => {
+                let remaining = if own_delegate { allowance } else { 0 };
+                (
+                    "fund",
+                    OwnerStep::Approve {
+                        allowance: remaining
+                            .checked_add(units(amount)?)
+                            .ok_or_else(|| Error::usage("The allowance is out of range"))?,
+                        decimals,
+                    },
+                )
+            }
+            OwnerAction::Create { .. } | OwnerAction::Extend => {
+                return Err(unsupported("has no code to create or extend"));
+            }
+        };
+        Ok((step.0, vec![step.1]))
+    }
+
+    pub(crate) fn check_native_update_installation(&self, wallet: &Wallet) -> Result<()> {
+        let delegate = self.held(wallet)?.and_then(|held| held.delegate);
+        if delegate != Some(wallet.delegate()) && delegate != Some(wallet.paused_delegate()) {
+            return Err(Error::usage(
+                "The wallet's delegate does not belong to the reviewed installation. Nothing was signed.",
+            ));
+        }
+        self.check_native_delegate(wallet)
+    }
+
+    pub(crate) fn check_native_delegate(&self, wallet: &Wallet) -> Result<()> {
+        let account = self
+            .chain
+            .account(&wallet.delegate())?
+            .ok_or_else(|| Error::config("The wallet's delegate is missing"))?;
+        if account.owner != TOKEN_PROGRAM || !wallet.is_delegate(&account.data) {
+            return Err(Error::config("The wallet's delegate has different roles"));
+        }
+        Ok(())
     }
 }

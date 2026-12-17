@@ -260,6 +260,19 @@ fn asset_code(network: &str, mint: &Address) -> Option<&'static str> {
         .map(|token| token.code)
 }
 
+/// The supply of the share mint `mint` of the test vault at `vault`: an initialized SPL Token
+/// mint whose authority is the vault's state, or `None`.
+pub(crate) fn share_supply(mint: Option<&Account>, vault: &Address) -> Option<u64> {
+    mint.filter(|mint| {
+        mint.owner == TOKEN_PROGRAM
+            && mint.data.len() == MINT_LEN
+            && mint.data[..4] == [1, 0, 0, 0]
+            && key(&mint.data, 4) == *vault
+            && mint.data[45] == 1
+    })
+    .map(|mint| u64::from_le_bytes(mint.data[36..44].try_into().expect("8 bytes")))
+}
+
 /// The amount of the token account `account`, when it is an initialized SPL Token account of
 /// `mint` that `holder` owns.
 fn token_amount(account: &Account, mint: &Address, holder: &Address) -> Option<u64> {
@@ -350,23 +363,12 @@ pub fn observe_vault(
         .ok_or_else(|| {
             format!("{asset_account} is not the asset account of the test vault {vault}")
         })?;
-    // The share mint: an initialized SPL Token mint whose authority is the vault's state.
-    let share_supply = accounts[2]
-        .as_ref()
-        .filter(|mint| {
-            mint.owner == TOKEN_PROGRAM
-                && mint.data.len() == MINT_LEN
-                && mint.data[..4] == [1, 0, 0, 0]
-                && key(&mint.data, 4) == *vault
-                && mint.data[45] == 1
-        })
-        .map(|mint| u64::from_le_bytes(mint.data[36..44].try_into().expect("8 bytes")))
-        .ok_or_else(|| {
-            format!(
-                "{} is not the share mint of the test vault {vault}",
-                state.share_mint
-            )
-        })?;
+    let share_supply = share_supply(accounts[2].as_ref(), vault).ok_or_else(|| {
+        format!(
+            "{} is not the share mint of the test vault {vault}",
+            state.share_mint
+        )
+    })?;
     let code = asset_code(network, &state.asset_mint);
     if let Some(to) = to
         && to != state.asset_mint.to_string()

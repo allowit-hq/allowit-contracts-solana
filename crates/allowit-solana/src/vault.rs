@@ -227,6 +227,13 @@ pub fn rules_program(network: &str) -> Result<Address> {
     }
 }
 
+/// Whether `program` is a shared rules deployment of `network`: the program of new wallets or
+/// an earlier one whose wallets keep working ([`rules_programs`]). Each keeps the wallet's rules
+/// plan before its values in the check state.
+pub fn is_rules_program(network: &str, program: &Address) -> bool {
+    rules_programs(network).is_ok_and(|all| all.iter().any(|rules| rules.program == *program))
+}
+
 /// The vault programs whose Custom states the shared rules program of `network` takes.
 pub fn rules_vault_programs(network: &str) -> Result<&'static [Address]> {
     rules_program(network).map(|_| RULES_DEVNET_VAULTS.as_slice())
@@ -478,6 +485,25 @@ pub fn associated_token_account(holder: &Address, mint: &Address) -> Address {
     .0
 }
 
+pub(crate) fn check_state_address(state: &Address, program: &Address) -> Address {
+    Address::find_program_address(&[state.as_ref()], program).0
+}
+
+pub(crate) fn open_associated_token_account(owner: &Address, mint: &Address) -> Instruction {
+    Instruction::new_with_bytes(
+        ASSOCIATED_TOKEN_PROGRAM,
+        &[1],
+        vec![
+            ws(*owner),
+            w(associated_token_account(owner, mint)),
+            r(*owner),
+            r(*mint),
+            r(SYSTEM_PROGRAM),
+            r(TOKEN_PROGRAM),
+        ],
+    )
+}
+
 impl Vault {
     /// First creation is available only on the current vault program of the network.
     pub(crate) fn check_creation_program(&self, network: &str) -> Result<()> {
@@ -552,7 +578,7 @@ impl Vault {
     /// that the vault program derives from the vault's state. It holds the owner's values. Only
     /// the check program writes it, by the owner's instruction.
     pub fn check_state(&self) -> Address {
-        Address::find_program_address(&[self.state().as_ref()], &self.check_program()).0
+        check_state_address(&self.state(), &self.check_program())
     }
     /// The owner writes `values`, the stored form of the owner's values ([`check_values`]), to
     /// the check state of a Custom wallet. The check program takes the instruction only from
@@ -646,6 +672,28 @@ impl Vault {
             ],
         )
     }
+    /// The data assertion that binds an owner step to the vault's creation in the slot
+    /// `created`: a vault that was created again at the address, even at the same version,
+    /// fails it.
+    pub fn creation_guard(&self, created: u64) -> Instruction {
+        crate::native::account_data_guard(self.state(), 168, &created.to_le_bytes())
+    }
+
+    /// The data assertion of the creation's own write of the values to the check state: the
+    /// check state is no account of the check program (`earlier` is `None`), or it names the
+    /// earlier creation `earlier`, as the check state of a closed vault at the address does.
+    /// A write of values of the vault's creation after the assertion was prepared fails it.
+    pub fn first_values_guard(&self, earlier: Option<u64>) -> Instruction {
+        match earlier {
+            None => {
+                crate::native::account_not_owned_guard(self.check_state(), &self.check_program())
+            }
+            Some(slot) => {
+                crate::native::account_data_guard(self.check_state(), 33, &slot.to_le_bytes())
+            }
+        }
+    }
+
     /// The owner commits the staged values of the id `id`: the check program writes them to
     /// the check state as [`Self::set_check_values`] writes its data, at the version `version`,
     /// closes the staging account and gives its lamports to the owner. It takes only a staging
@@ -802,17 +850,8 @@ impl Vault {
         )
     }
 
-    /// The check that ties a payment to the wallet address that its policy evaluated: the
-    /// Associated Token Account program's idempotent creation of `payee`'s account of the mint.
-    /// For an account that exists the program moves nothing and fails unless the account sits
-    /// at the associated address, holds the mint and is owned by `payee`. In one transaction
-    /// with the vault's `Execute` it therefore proves, at execution, that the credited account
-    /// belongs to the payee: a finalized read before signing proves it only for that read.
-    ///
-    /// `funder` would pay the deposit of an account that does not exist. The rail names the
-    /// agent, whose key holds no lamports, so the check never opens an account for the payee at
-    /// the server's cost: the transaction fails instead.
-    pub fn payee_owns(&self, funder: &Address, payee: &Address) -> Instruction {
+    /// Reconstruct the ATA creation instruction in historical vault payment packets.
+    pub(crate) fn legacy_payee_guard(&self, funder: &Address, payee: &Address) -> Instruction {
         Instruction::new_with_bytes(
             ASSOCIATED_TOKEN_PROGRAM,
             &[1],
@@ -836,21 +875,71 @@ impl Vault {
         self.recover(0, &self.owner_token_account())
     }
 
+    /// Bind an owner action to the prepared creation and settings. The assertions skip the
+    /// payment nonce, spending figures and kept Custom state, which change during use.
+    /// `check_prefix`, for a Custom wallet, is the head and the values of its check state as the
+    /// ledger holds them ([`check_state_prefix`]): the creation, the version of the last write
+    /// and the values, in the layout that the check program wrote.
+    fn settings_guards(
+        &self,
+        state: &VaultState,
+        check_prefix: Option<&[u8]>,
+    ) -> Result<Vec<Instruction>> {
+        use crate::native::account_data_guard;
+
+        let data = borsh::to_vec(state)
+            .map_err(|_| Error::config("The vault's settings could not be encoded"))?;
+        let wallet = self.state();
+        // ABI 3 stores the nonce and figures between its fixed head and policy.
+        let mut instructions = vec![
+            account_data_guard(wallet, 0, &data[..240]),
+            account_data_guard(wallet, 312, &data[312..]),
+        ];
+        if let Some(prefix) = check_prefix {
+            let created = check_state_prefix(prefix, &wallet)
+                .filter(|held| held.len() == prefix.len())
+                .and_then(|held| held.get(33..41))
+                .map(|slot| u64::from_le_bytes(slot.try_into().expect("8 bytes")))
+                .ok_or_else(|| Error::config("The wallet's check state is unreadable"))?;
+            if created != state.created_slot {
+                return Err(Error::config(
+                    "The wallet's check state is of another creation of the wallet",
+                ));
+            }
+            instructions.push(account_data_guard(self.check_state(), 0, prefix));
+        }
+        Ok(instructions)
+    }
+
+    /// Fund the vault only while its settings match the prepared state.
+    pub fn fund_step(
+        &self,
+        state: &VaultState,
+        check_prefix: Option<&[u8]>,
+        amount: u64,
+    ) -> Result<Vec<Instruction>> {
+        let mut instructions = vec![self.holds_state()];
+        instructions.extend(self.settings_guards(state, check_prefix)?);
+        instructions.push(self.deposit(amount));
+        Ok(instructions)
+    }
+
+    /// Restore spending authority only for the reviewed vault creation and settings.
+    pub fn resume_step(
+        &self,
+        state: &VaultState,
+        check_prefix: Option<&[u8]>,
+        version: u32,
+    ) -> Result<Vec<Instruction>> {
+        let mut instructions = self.settings_guards(state, check_prefix)?;
+        instructions.push(self.set_pause(false, version));
+        Ok(instructions)
+    }
+
     /// Open the owner's associated token account of the mint if it is not open: the account
     /// that `stop` and `close` move the balance to. The owner pays its deposit.
     pub fn open_owner_token_account(&self) -> Instruction {
-        Instruction::new_with_bytes(
-            ASSOCIATED_TOKEN_PROGRAM,
-            &[1],
-            vec![
-                ws(self.owner),
-                w(self.owner_token_account()),
-                r(self.owner),
-                r(self.mint),
-                r(SYSTEM_PROGRAM),
-                r(TOKEN_PROGRAM),
-            ],
-        )
+        open_associated_token_account(&self.owner, &self.mint)
     }
 
     /// The vault's share account of `share_mint`: the associated token account of the state.
@@ -1007,9 +1096,11 @@ impl Vault {
     }
 
     /// The owner's close of the vault whose next version is `version`, as one transaction carries
-    /// it before its memo. A vault of a program that runs vault operations first recovers every
-    /// share of each tokenized vault of `known` except for the wallet's asset mint, in order,
-    /// whatever the ledger holds when the step is prepared: the idempotent creation of the wallet's share account and of the owner's, both
+    /// it before its memo. A data assertion binds the vault's creation slot `created`. A vault
+    /// of a program that runs vault operations then recovers every share of each tokenized
+    /// vault of `known` except for the wallet's asset mint, in order, whatever the ledger holds
+    /// when the step is prepared: the idempotent creation of the wallet's share account and of
+    /// the owner's, both
     /// at the owner's cost, then `RecoverShares` of the whole balance at execution. An empty share
     /// account closes and its deposit returns to the owner; the owner's share account stays, as
     /// the owner's own. A vault of an earlier program has no shares, and its close has no
@@ -1031,7 +1122,10 @@ impl Vault {
         self.close_step_with_recovery(version, created, paused, known, None)
     }
 
-    /// The close with conditional recovery when the network has the immutable helper.
+    /// The close with conditional recovery when the network has the immutable helper: with
+    /// `helper`, each listed vault's shares are recovered by the helper's instruction `5`,
+    /// which reads the wallet's share account at execution, in place of the idempotent
+    /// openings and `RecoverShares`.
     pub fn close_step_with_recovery(
         &self,
         version: u32,
@@ -1040,7 +1134,29 @@ impl Vault {
         known: &[Address],
         helper: Option<Address>,
     ) -> Result<Vec<Instruction>> {
-        let mut ixs = Vec::new();
+        self.close_step_with_check(
+            version,
+            created,
+            paused,
+            known,
+            helper,
+            self.rules.is_some(),
+        )
+    }
+
+    /// [`Self::close_step_with_recovery`] that closes the check state of a Custom wallet when
+    /// `close_check`: a wallet of the shared rules program always, one of a check program of
+    /// its own where that program takes the close.
+    pub(crate) fn close_step_with_check(
+        &self,
+        version: u32,
+        created: u64,
+        paused: bool,
+        known: &[Address],
+        helper: Option<Address>,
+        close_check: bool,
+    ) -> Result<Vec<Instruction>> {
+        let mut ixs = vec![self.creation_guard(created)];
         if runs_vault_ops(&self.program) {
             for state in known {
                 let share_mint = Tokenized::of(state, &self.mint).share_mint;
@@ -1058,7 +1174,7 @@ impl Vault {
         }
         ixs.push(self.open_owner_token_account());
         let mut version = version;
-        if self.rules.is_some() {
+        if close_check {
             if !paused {
                 ixs.push(self.set_pause(true, version));
                 version = version
@@ -1128,6 +1244,10 @@ pub const CHECK_STAGING_HEAD: usize = 44;
 pub const DIRECT_VALUES: usize = 600;
 /// The most bytes of one staged part: a part, its deposit and the owner's tag fit one packet.
 pub const STAGED_PART: usize = 760;
+/// The most bytes of the first staged part of a creation: the part, its deposit, the
+/// assertion that the check state holds no values of the creation and the owner's tag fit one
+/// packet.
+pub const FIRST_STAGED_PART: usize = STAGED_PART - 128;
 
 /// The id of the staging of the stored values `values`: their SHA-256. Every part and the
 /// commit name it, and the check program commits only a staging of the id that the commit
@@ -1273,6 +1393,23 @@ pub fn check_state_parts<'a>(data: &'a [u8], state: &Address) -> Option<CheckSta
     })
 }
 
+/// The head and the stored values of the check state bytes `data` of the vault at `state`, in
+/// the layout that the check program wrote: what an owner's deposit or resume asserts of a
+/// Custom wallet's check state. `None` when the bytes are not a check state of that vault.
+pub fn check_state_prefix<'a>(data: &'a [u8], state: &Address) -> Option<&'a [u8]> {
+    let head_len = match *data.first()? {
+        CHECK_STATE_LAYOUT => CHECK_STATE_HEAD,
+        EARLIER_CHECK_STATE_LAYOUT => EARLIER_CHECK_STATE_HEAD,
+        _ => return None,
+    };
+    let head = data.get(..head_len)?;
+    if head[1..33] != *state.as_ref() {
+        return None;
+    }
+    let end = head_len + usize::from(u16::from_le_bytes([head[head_len - 2], head[head_len - 1]]));
+    data.get(..end)
+}
+
 /// The kept state of its stored form `kept`: each state key with the last second of its window
 /// (0 for a lasting key) and its value. The form is the check program's: `count: u16`, then the
 /// entries in ascending key order, each `key length: u8`, the key, the end as `u64` and a
@@ -1374,6 +1511,26 @@ pub fn check_values(params: &BTreeMap<String, PolicyValue>) -> Result<Vec<u8>> {
         put_check_value(&mut out, key, &value.0, 0)?;
     }
     Ok(out)
+}
+
+/// Read the canonical values written to a Custom wallet's check state.
+pub(crate) fn read_check_values(bytes: &[u8]) -> Result<BTreeMap<String, PolicyValue>> {
+    fn read(mut rest: &[u8]) -> Option<BTreeMap<String, PolicyValue>> {
+        let count = u16::from_le_bytes(take(&mut rest, 2)?.try_into().ok()?);
+        let mut values = BTreeMap::new();
+        for _ in 0..count {
+            let len = usize::from(take(&mut rest, 1)?[0]);
+            let key = std::str::from_utf8(take(&mut rest, len)?).ok()?;
+            let value = get_check_value(&mut rest, 0)?;
+            if values.insert(key.to_owned(), PolicyValue(value)).is_some() {
+                return None;
+            }
+        }
+        rest.is_empty().then_some(values)
+    }
+    read(bytes)
+        .filter(|values| check_values(values).is_ok_and(|canonical| canonical == bytes))
+        .ok_or_else(|| Error::config("The wallet's check values are unreadable"))
 }
 
 fn put_check_value(out: &mut Vec<u8>, key: &str, value: &AllowitValue, depth: u8) -> Result<()> {
@@ -1781,17 +1938,18 @@ mod tests {
             crate::networks::TEST_VAULT_DEVNET
         );
         // The close recovers the shares of each known vault first; a wallet of the earlier
-        // program has none to recover. Without the shared rules program the creation slot and
-        // the pause change nothing.
+        // program has none to recover. Close is bound to the creation slot even without a
+        // check program. Only cleanup depends on whether the vault is paused.
         let known = [key(20), key(21)];
         let close = v.close_step(4, 9, false, &known).unwrap();
-        assert_eq!(close, v.close_step(4, 10, true, &known).unwrap());
-        assert_eq!(close.len(), 3 * known.len() + 2);
+        assert_eq!(close, v.close_step(4, 9, true, &known).unwrap());
+        assert_ne!(close[0], v.close_step(4, 10, true, &known).unwrap()[0]);
+        assert_eq!(close.len(), 3 * known.len() + 3);
         for (i, state) in known.iter().enumerate() {
             let shares = Tokenized::of(state, &v.mint).share_mint;
-            assert_eq!(close[3 * i], v.open_share_account(&v.owner, &shares));
-            assert_eq!(close[3 * i + 1], v.open_owner_share_account(&shares));
-            assert_eq!(close[3 * i + 2], v.recover_shares(&shares, u64::MAX));
+            assert_eq!(close[3 * i + 1], v.open_share_account(&v.owner, &shares));
+            assert_eq!(close[3 * i + 2], v.open_owner_share_account(&shares));
+            assert_eq!(close[3 * i + 3], v.recover_shares(&shares, u64::MAX));
         }
         assert_eq!(close[close.len() - 2], v.open_owner_token_account());
         assert_eq!(close[close.len() - 1], v.close(4));
@@ -1800,7 +1958,7 @@ mod tests {
             ..v
         };
         assert_eq!(
-            earlier.close_step(4, 9, false, &known).unwrap(),
+            earlier.close_step(4, 9, false, &known).unwrap()[1..],
             [earlier.open_owner_token_account(), earlier.close(4)]
         );
         // A wallet of the shared rules program closes its check state right before the vault:

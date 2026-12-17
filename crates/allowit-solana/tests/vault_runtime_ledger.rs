@@ -32,11 +32,12 @@ fn deployed(name: &str) -> PathBuf {
 }
 
 /// The earlier vault program's file, whose bytes are the earlier Devnet vault program
-/// ([`vault::DEVNET_EARLIER_PROGRAM`]; `solana program dump` gives them). A folder that lacks it
-/// runs no test of a wallet of the earlier program.
-fn earlier_program() -> Option<PathBuf> {
+/// ([`vault::DEVNET_EARLIER_PROGRAM`], the build of commit `a58bf18`; `solana program dump`
+/// gives them): from `EARLIER_VAULT_SO`, `SBF_OUT_DIR` or `target/deploy`. A test of the earlier program fails without it, and with a
+/// file of other bytes: it never passes without running that program.
+fn earlier_program() -> PathBuf {
     let name = "allowit_vault_earlier.so";
-    let found = [
+    let file = [
         std::env::var_os("EARLIER_VAULT_SO").map(PathBuf::from),
         std::env::var_os("SBF_OUT_DIR").map(|dir| PathBuf::from(dir).join(name)),
         Some(
@@ -47,13 +48,18 @@ fn earlier_program() -> Option<PathBuf> {
     ]
     .into_iter()
     .flatten()
-    .find(|file| file.exists());
-    if found.is_none() {
-        eprintln!(
-            "{name} is not in SBF_OUT_DIR or target/deploy (or EARLIER_VAULT_SO): the earlier program is not tested"
-        );
-    }
-    found
+    .find(|file| file.exists())
+    .unwrap_or_else(|| {
+        panic!("{name}: set EARLIER_VAULT_SO, or put it in SBF_OUT_DIR or target/deploy")
+    });
+    let digest: [u8; 32] = sha2::Sha256::digest(std::fs::read(&file).unwrap()).into();
+    assert_eq!(
+        digest,
+        vault::DEVNET_EARLIER_PROGRAM_SHA256,
+        "{} is not the earlier Devnet vault program",
+        file.display()
+    );
+    file
 }
 
 fn token_account(svm: &LiteSVM, mint: &Address, holder: &Address) -> Account {
@@ -217,6 +223,7 @@ fn fixture(tier: Tier, balance: u64) -> VaultFixture {
 /// Custom wallet no check program.
 fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
     let mut svm = LiteSVM::new();
+    lighthouse::install(&mut svm);
     svm.add_program_from_file(vault::DEVNET_PROGRAM, program_file())
         .unwrap();
     let earlier = EARLIER.with_borrow(Clone::clone);
@@ -275,6 +282,17 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
     let account = token_account(&svm, &mint, &payee_owner);
     svm.set_account(payee, account).unwrap();
     let source = SOURCE.get();
+    // A Standard vault stores the canonical rules that its source keeps on chain, each with a
+    // limit of 5 tokens; a Custom one stores none.
+    let rules = match tier {
+        Tier::Standard => vault::standard_rules(source).unwrap(),
+        _ => vec![],
+    };
+    let five = || allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(5 * TOKEN)));
+    let params = match tier {
+        Tier::Standard => rules.iter().map(|rule| (rule.clone(), five())).collect(),
+        _ => BTreeMap::from([("payment_limit".to_string(), five())]),
+    };
     let mut config = WalletConfig {
         network: DEVNET.into(),
         policy_instance: [5; 32],
@@ -284,20 +302,14 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
         server: address(&server).to_string(),
         route: Route::Vault,
         tier: Some(tier),
-        rules: match tier {
-            Tier::Standard => vec!["payment_limit".into()],
-            _ => vec![],
-        },
+        rules: rules.clone(),
         mint: USDC_DEVNET.into(),
         asset_symbol: "USDC".into(),
         decimals: DECIMALS,
         policy_source: source.into(),
         source_hash: source_hash(source),
         module_digest: vault::DEVNET_PROGRAM_SHA256,
-        params: BTreeMap::from([(
-            "payment_limit".to_string(),
-            allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(5 * TOKEN))),
-        )]),
+        params,
         max_fee_lamports: 20_000,
     };
     // A Custom vault's code is its check program: the shared rules program when the
@@ -803,6 +815,252 @@ fn owner_step(f: &VaultFixture, packet: &OwnerPacket) -> Status {
         .status
 }
 
+#[test]
+fn vault_fund_refuses_changed_settings_at_execution() {
+    use allowit_core::vendor::runtime::ParamsUpdate;
+
+    let mut f = fixture(Tier::Standard, 5 * TOKEN);
+    f.config.params.insert(
+        "payment_limit".into(),
+        allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+    );
+    let vault = f.vault;
+    let mut original = f.state();
+    original.params = f.config.stored_policy().unwrap().params;
+    {
+        let mut bank = f.chain.0.lock().unwrap();
+        let mut account = bank.svm.get_account(&vault.state()).unwrap();
+        account.data = borsh::to_vec(&original).unwrap();
+        bank.svm.set_account(vault.state(), account).unwrap();
+        let mut source = token_account(&bank.svm, &vault.mint, &vault.owner);
+        source.data[64..72].copy_from_slice(&(10 * TOKEN).to_le_bytes());
+        bank.svm
+            .set_account(vault.owner_token_account(), source)
+            .unwrap();
+    }
+    let installation = f.installed();
+    let fund = f
+        .runtime
+        .prepare_owner(
+            &installation,
+            OwnerAction::Fund {
+                units: i128::from(10 * TOKEN),
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    let update = f
+        .runtime
+        .prepare_params_update(
+            &installation,
+            &ParamsUpdate {
+                policy_id: "policy-2".into(),
+                expected_revision: Some(0),
+                changes: BTreeMap::from([(
+                    "payment_limit".into(),
+                    allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(5 * TOKEN))),
+                )]),
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(owner_step(&f, &update), Status::Confirmed);
+    assert_eq!(owner_step(&f, &fund), Status::Failed);
+    assert_eq!(f.balance(&vault.token_account()), 5 * TOKEN);
+}
+
+#[test]
+fn vault_close_refuses_recreated_vault() {
+    let f = vault_fixture(5 * TOKEN);
+    let reviewed = f.state();
+    assert_eq!(reviewed.created_slot, 500);
+    let close = f.runtime.prepare_close(&f.installed(), 5_000, NOW).unwrap();
+    {
+        let mut bank = f.chain.0.lock().unwrap();
+        bank.svm.warp_to_slot(601);
+        let mut account = bank.svm.get_account(&f.vault.state()).unwrap();
+        account.data = borsh::to_vec(&VaultState {
+            created_slot: 600,
+            ..reviewed
+        })
+        .unwrap();
+        bank.svm.set_account(f.vault.state(), account).unwrap();
+    }
+    assert_eq!(owner_step(&f, &close), Status::Failed);
+    assert_eq!(f.state().created_slot, 600);
+    assert_eq!(f.balance(&f.vault.token_account()), 5 * TOKEN);
+}
+
+/// Pause, a withdrawal and a full Return are bound to the creation that was read: prepared for
+/// the vault created in the slot 500, none of them runs on a vault that was created again at the
+/// address in the slot 600, at the same version and with the same balance.
+#[test]
+fn vault_pause_and_recovery_refuse_recreated_vault() {
+    let f = vault_fixture(5 * TOKEN);
+    let reviewed = f.state();
+    assert_eq!(reviewed.created_slot, 500);
+    assert!(!reviewed.paused);
+    let i = f.installed();
+    let prepare = |action| f.runtime.prepare_owner(&i, action, 10_000, NOW).unwrap();
+    let pause = prepare(OwnerAction::SetPause { paused: true });
+    let withdraw = prepare(OwnerAction::Recover {
+        units: Some(i128::from(TOKEN)),
+        recipient: None,
+    });
+    let all = prepare(OwnerAction::Recover {
+        units: None,
+        recipient: None,
+    });
+    {
+        let mut bank = f.chain.0.lock().unwrap();
+        bank.svm.warp_to_slot(601);
+        let mut account = bank.svm.get_account(&f.vault.state()).unwrap();
+        account.data = borsh::to_vec(&VaultState {
+            created_slot: 600,
+            ..reviewed.clone()
+        })
+        .unwrap();
+        bank.svm.set_account(f.vault.state(), account).unwrap();
+    }
+    for packet in [&pause, &withdraw, &all] {
+        assert_eq!(owner_step(&f, packet), Status::Failed);
+    }
+    assert!(!f.state().paused);
+    assert_eq!(f.state().created_slot, 600);
+    assert_eq!(f.balance(&f.vault.token_account()), 5 * TOKEN);
+    // Prepared for the vault that the ledger holds, the withdrawal runs.
+    let again = prepare(OwnerAction::Recover {
+        units: Some(i128::from(TOKEN)),
+        recipient: None,
+    });
+    assert_eq!(owner_step(&f, &again), Status::Confirmed);
+    assert_eq!(f.balance(&f.vault.token_account()), 4 * TOKEN);
+}
+
+/// A Standard source of two canonical rules: a payment limit and a day's spending limit.
+const DAILY_SOURCE: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])?;
+    allowit::daily_spending_limit(ctx, &ctx.params[allowit::DAILY_SPENDING_LIMIT])?;
+    Ok(())
+}
+";
+
+/// A Standard update writes every rule and value, the ones that the owner did not edit too. It
+/// is bound to the creation that was read: prepared for a vault with a day's limit of 10
+/// tokens, it does not run on a vault that was created again at the address, at the same
+/// version, with a limit of 2, and the limit of 2 stays.
+#[test]
+fn standard_update_refuses_recreated_vault() {
+    use allowit_core::{policy::PolicyValue, vendor::runtime::ParamsUpdate};
+    type Values = BTreeMap<String, PolicyValue>;
+
+    SOURCE.set(DAILY_SOURCE);
+    let mut f = vault_fixture(5 * TOKEN);
+    let int = |units: u64| PolicyValue(AllowitValue::Int(i128::from(units)));
+    let limits = |payment: u64, day: u64| -> Values {
+        BTreeMap::from([
+            ("payment_limit".to_string(), int(payment * TOKEN)),
+            ("daily_spending_limit".to_string(), int(day * TOKEN)),
+        ])
+    };
+    assert_eq!(f.config.rules, ["payment_limit", "daily_spending_limit"]);
+    let stored = |f: &VaultFixture, values: &Values| {
+        vault::standard_policy(&f.config.rules, values).unwrap()
+    };
+    let hold = |f: &VaultFixture, created: u64, values: &Values| {
+        let (rules, params) = stored(f, values);
+        let state = VaultState {
+            created_slot: created,
+            rules,
+            params,
+            ..f.state()
+        };
+        let mut bank = f.chain.0.lock().unwrap();
+        let mut account = bank.svm.get_account(&f.vault.state()).unwrap();
+        account.data = borsh::to_vec(&state).unwrap();
+        bank.svm.set_account(f.vault.state(), account).unwrap();
+    };
+    f.config.params = limits(5, 10);
+    hold(&f, 500, &limits(5, 10));
+    let prepare = |f: &VaultFixture, now| {
+        f.runtime
+            .prepare_params_update(
+                &f.installed(),
+                &ParamsUpdate {
+                    policy_id: "policy-1".into(),
+                    expected_revision: Some(u64::from(f.state().version)),
+                    changes: BTreeMap::from([("payment_limit".into(), int(4 * TOKEN))]),
+                },
+                10_000,
+                now,
+            )
+            .unwrap()
+    };
+    let update = prepare(&f, NOW);
+    f.chain.0.lock().unwrap().svm.warp_to_slot(601);
+    hold(&f, 600, &limits(5, 2));
+    assert_eq!(owner_step(&f, &update), Status::Failed);
+    assert_eq!(f.state().created_slot, 600);
+    assert_eq!(f.state().params, stored(&f, &limits(5, 2)).1);
+    // Prepared for the vault that the ledger holds, the update runs and keeps its day's limit.
+    f.config.params = limits(5, 2);
+    assert_eq!(owner_step(&f, &prepare(&f, NOW + 1)), Status::Confirmed);
+    assert_eq!(f.state().params, stored(&f, &limits(4, 2)).1);
+}
+
+#[test]
+fn vault_resume_requires_the_reviewed_creation_and_limit() {
+    let f = vault_fixture(3 * TOKEN);
+    send(&f.chain, &[f.vault.set_pause(true, 1)], &f.owner);
+    let reviewed = f.state();
+    let prepare = |now| {
+        f.runtime
+            .prepare_owner(
+                &f.installed(),
+                OwnerAction::SetPause { paused: false },
+                5_000,
+                now,
+            )
+            .unwrap()
+    };
+    let hold = |state: &VaultState| {
+        let mut bank = f.chain.0.lock().unwrap();
+        let mut account = bank.svm.get_account(&f.vault.state()).unwrap();
+        account.data = borsh::to_vec(state).unwrap();
+        bank.svm.set_account(f.vault.state(), account).unwrap();
+    };
+    let variants = [
+        VaultState {
+            created_slot: reviewed.created_slot + 1,
+            ..reviewed.clone()
+        },
+        VaultState {
+            params: vault::standard_policy(
+                &f.config.rules,
+                &BTreeMap::from([(
+                    "payment_limit".to_owned(),
+                    allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+                )]),
+            )
+            .unwrap()
+            .1,
+            ..reviewed.clone()
+        },
+    ];
+    for (offset, other) in variants.into_iter().enumerate() {
+        let resume = prepare(NOW + offset as u64);
+        hold(&other);
+        assert_eq!(owner_step(&f, &resume), Status::Failed);
+        assert!(f.state().paused);
+        hold(&reviewed);
+    }
+    assert_eq!(owner_step(&f, &prepare(NOW + 2)), Status::Confirmed);
+    assert!(!f.state().paused);
+}
+
 /// An owner step of a vault runs in passes through the caller's journal as a Native wallet's
 /// does: it is the same signed transaction of the owner. The first pass records and sends it,
 /// and the next one reads its receipt.
@@ -1038,6 +1296,16 @@ fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
         .unwrap();
     let next_config = WalletConfig::decode(next.bytes()).unwrap();
     assert_eq!(next_config.wallet, config.wallet);
+    let verify = |config| {
+        allowit_solana::owner_client::params::verify_on(
+            &f.runtime,
+            config,
+            &serde_json::Value::Null,
+        )
+        .unwrap()
+    };
+    assert!(!verify(&config).matches);
+    assert!(verify(&next_config).matches);
     // The ledger now holds the new limit: the old installation no longer matches it.
     assert!(
         f.runtime
@@ -1127,6 +1395,70 @@ fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
     );
     assert_eq!(f.balance(&owner_ata), 30 * TOKEN);
     assert_eq!(f.balance(&vault.token_account()), 0);
+}
+
+#[test]
+fn wallet_show_does_not_display_a_superseded_vault_cap() {
+    use allowit_core::{PAYMENT_LIMIT, vendor::plugin::RailPlugin as _};
+
+    let f = vault_fixture(10 * TOKEN);
+    let profile: serde_json::Value = serde_json::from_slice(&f.bundle()).unwrap();
+    let installed = &profile["config"];
+    let read = |document| {
+        allowit_solana::PLUGIN
+            .draft_params(DEVNET, document)
+            .unwrap()
+    };
+    assert_eq!(
+        read(installed).params,
+        vec![(PAYMENT_LIMIT.into(), serde_json::json!({"Int": "5000000"}))],
+    );
+    // An owner update may change the cap without re-exporting the agent's profile.
+    assert!(read(&profile).params.is_empty());
+    let (description, _) = allowit_solana::PLUGIN
+        .decode_profile(DEVNET, &f.bundle())
+        .unwrap();
+    assert!(!description.params.contains_key(PAYMENT_LIMIT));
+}
+
+#[test]
+fn vault_payment_cannot_fund_a_missing_payee_account() {
+    let f = vault_fixture(10 * TOKEN);
+    let i = f.installed();
+    let agent = address(&f.agent);
+    let agent_lamports = 1_000_000_000;
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .airdrop(&agent, agent_lamports)
+        .unwrap();
+    let (_, signed) = f.signed(&i, 1, TOKEN);
+    f.chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .set_account(f.payee, Account::default())
+        .unwrap();
+
+    f.runtime.broadcast(&signed, NOW).unwrap();
+    assert_eq!(f.runtime.status(&signed).unwrap(), Status::Failed);
+    let receipt = f.runtime.observe(&signed).unwrap().unwrap();
+    let info = receipt.0.provider().receipt_info(&receipt.0).unwrap();
+    assert!(info.debits.is_empty());
+    let state = f.chain.0.lock().unwrap();
+    assert!(
+        state
+            .svm
+            .get_account(&f.payee)
+            .is_none_or(|account| account.lamports == 0)
+    );
+    assert_eq!(state.svm.get_balance(&agent), Some(agent_lamports));
+    drop(state);
+    assert_eq!(f.balance(&f.vault.token_account()), 10 * TOKEN);
+    assert_eq!(f.state().nonce, 0);
 }
 
 #[test]
@@ -1370,8 +1702,11 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
         assert!(wire <= 1_232, "{wire} bytes");
         1_232 - (wire - stored)
     };
+    // The write carries the assertion of the creation's first write and the version that it
+    // writes at: values of the most bytes that one write takes still fit beside them.
     let second = create().unwrap();
-    assert!(room(&second, first.len()) >= 750);
+    let left = room(&second, first.len());
+    assert!(left >= vault::DIRECT_VALUES, "{left} bytes");
     // The owner's client signs only the write that it builds itself from its own installation
     // and its own endpoint's ledger: the server chooses neither a value nor the deposit.
     {
@@ -1383,16 +1718,21 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
         let refused = check_custom_values(&f.runtime, &other, &message).unwrap_err();
         assert!(refused.message.contains("differ"), "{}", refused.message);
         // A write that sends the check state more lamports than its deposit is another message.
-        let mut ixs = vec![allowit_solana::loader::transfer(
-            &address(&f.owner),
-            &f.vault.check_state(),
-            f.chain
-                .deposit(
-                    vault::check_state_len(&f.config.policy_source, first.len()).unwrap() as u64,
-                )
-                .unwrap()
-                + 1_000_000,
-        )];
+        // The creation's own write asserts first that the check state has no values yet.
+        let mut ixs = vec![
+            f.vault.first_values_guard(None),
+            allowit_solana::loader::transfer(
+                &address(&f.owner),
+                &f.vault.check_state(),
+                f.chain
+                    .deposit(
+                        vault::check_state_len(&f.config.policy_source, first.len()).unwrap()
+                            as u64,
+                    )
+                    .unwrap()
+                    + 1_000_000,
+            ),
+        ];
         ixs.push(
             f.vault
                 .set_check_values(f.state().created_slot, f.state().version, &first),
@@ -1405,8 +1745,9 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
         let more = Message::new_with_blockhash(&ixs, Some(&address(&f.owner)), &Default::default());
         let refused = check_custom_values(&f.runtime, &f.config, &more.serialize()).unwrap_err();
         assert!(refused.message.contains("differ"), "{}", refused.message);
-        // The same message with the deposit alone is the rail's own.
-        ixs[0] = allowit_solana::loader::transfer(
+        // The same message with the deposit alone is the rail's own; without the assertion it
+        // is another message.
+        ixs[1] = allowit_solana::loader::transfer(
             &address(&f.owner),
             &f.vault.check_state(),
             f.chain
@@ -1418,6 +1759,11 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
         let exact =
             Message::new_with_blockhash(&ixs, Some(&address(&f.owner)), &Default::default());
         check_custom_values(&f.runtime, &f.config, &exact.serialize()).unwrap();
+        let unguarded =
+            Message::new_with_blockhash(&ixs[1..], Some(&address(&f.owner)), &Default::default());
+        let refused =
+            check_custom_values(&f.runtime, &f.config, &unguarded.serialize()).unwrap_err();
+        assert!(refused.message.contains("differ"), "{}", refused.message);
     }
     assert_eq!(owner_step(&f, &second), Status::Confirmed);
     // The ledger holds the values now: no second write of the creation is signed.
@@ -3080,7 +3426,10 @@ fn the_owners_client_stages_values_that_do_not_fit_one_transaction() {
     let d = custom_deployment_with(8);
     let f = &d.f;
     let stored = vault::check_values(&f.config.params).unwrap();
-    assert!(stored.len() > vault::STAGED_PART && stored.len() <= 2 * vault::STAGED_PART);
+    assert!(
+        stored.len() > vault::STAGED_PART
+            && stored.len() <= vault::FIRST_STAGED_PART + vault::STAGED_PART
+    );
     d.hand_over_the_buffer();
     let server = d.server();
     let key = OwnerKey(&f.owner, Default::default());
@@ -3154,7 +3503,7 @@ fn a_stopped_staging_goes_on_and_other_values_start_it_again() {
                 d.f.state().created_slot,
                 vault::staging_id(&stored),
                 stored.len(),
-                &stored[..vault::STAGED_PART]
+                &stored[..vault::FIRST_STAGED_PART]
             ))
         );
         assert_eq!(values_on_the_ledger(&d.f), None);
@@ -3688,23 +4037,14 @@ fn a_wallet_created_again_does_not_keep_the_closed_wallets_check_state() {
         f.runtime.broadcast(&signed, NOW).unwrap();
         assert_eq!(f.runtime.status(&signed).unwrap(), Status::Confirmed);
         assert!(!vault::kept_state(&kept_bytes(f)).unwrap().is_empty());
-        // The owner closes the wallet. Its check state stays on the ledger.
-        let close = f
-            .runtime
-            .prepare_owner(
-                &server.i,
-                OwnerAction::Recover {
-                    units: None,
-                    recipient: None,
-                },
-                10_000,
-                NOW,
-            )
-            .unwrap();
+        // The owner closes both the wallet and its check state. Keep a copy to exercise
+        // what the program reads if an earlier account's data is present.
+        let left = account_on_the_ledger(f, &f.vault.check_state()).unwrap();
+        let close = f.runtime.prepare_close(&server.i, 10_000, NOW).unwrap();
         let created = f.state().created_slot;
         assert_eq!(owner_step(f, &close), Status::Confirmed);
         assert!(account_on_the_ledger(f, &f.vault.state()).is_none());
-        let left = account_on_the_ledger(f, &f.vault.check_state()).unwrap();
+        assert!(account_on_the_ledger(f, &f.vault.check_state()).is_none());
         // Without the vault the wallet is not present.
         assert!(!f.runtime.resources(&server.i).unwrap().wallet_present);
         (old, created, left)
@@ -4000,9 +4340,7 @@ fn conditional_recovery_skips_the_wallet_asset_mint() {
 /// pending values write, payments, refusals and close. The close has no recovery of shares.
 #[test]
 fn a_rules_wallet_of_the_earlier_vault_program_pays_refuses_and_closes() {
-    let Some(file) = earlier_program() else {
-        return;
-    };
+    let file = earlier_program();
     EARLIER.set(Some(file));
     let f = a_rules_wallet_is_created_pays_refuses_and_closes();
     assert_eq!(f.vault.program, vault::DEVNET_EARLIER_PROGRAM);
@@ -4014,7 +4352,7 @@ fn legacy_rules_fixture(source: &str, plan_source: &str) -> Option<VaultFixture>
         eprintln!("Set EARLIER_RULES_SO to exercise the earlier rules deployment");
         return None;
     };
-    let vault_file = earlier_program().expect("the earlier rules program needs the earlier vault");
+    let vault_file = earlier_program();
     let code = std::fs::read(rules_file).unwrap();
     let digest: [u8; 32] = Sha256::digest(&code).into();
     assert_eq!(digest, vault::RULES_DEVNET_EARLIER_SHA256);
@@ -4164,9 +4502,7 @@ fn legacy_rules_wallet_pays_with_assert_eq_in_fallback() {
 
 #[test]
 fn refuses_to_create_a_legacy_rules_wallet_before_funding() {
-    let Some(vault_file) = earlier_program() else {
-        return;
-    };
+    let vault_file = earlier_program();
     EARLIER.set(Some(vault_file));
     CHECK.set("allowit_rules.so");
     SOURCE.set(PLAN_SOURCE);
@@ -4385,7 +4721,9 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     assert_eq!(ledger_error(&f, &signed), None);
     let (_, signed) = f.signed(&installed, 2, TOKEN);
     {
+        // The ledger's own clock too: a payment with an assertion sets the bank's time from it.
         let mut state = f.chain.0.lock().unwrap();
+        state.clock = end;
         let mut clock = state.svm.get_sysvar::<solana_clock::Clock>();
         clock.unix_timestamp = end as i64;
         state.svm.set_sysvar(&clock);
@@ -4793,9 +5131,9 @@ fn a_rules_wallet_is_created_pays_refuses_and_closes() -> VaultFixture {
     assert!(size <= 1_232, "{size} bytes");
     let decoded: Message = wincode::deserialize(&message).unwrap();
     let instructions = decoded.instructions.len();
-    // The recovery of three vaults, the owner's token account, the pause, the check state's
-    // close, the vault's close and the memo.
-    assert_eq!(instructions, if recovers { 3 + 5 } else { 5 });
+    // The creation assertion, the recovery of three vaults, the owner's token account, the
+    // pause, the check state's close, the vault's close and the memo.
+    assert_eq!(instructions, if recovers { 3 + 6 } else { 6 });
     assert_eq!(owner_step(&f, &close), Status::Confirmed);
     assert_eq!(lamports(&f.vault.check_state()), 0);
     assert_eq!(lamports(&staging), 0);
@@ -5343,6 +5681,120 @@ fn the_shared_rules_program_runs_the_plans_assertion_on_chain() {
     assert_eq!(f.balance(&f.payee), TOKEN);
 }
 
+#[test]
+fn vault_receipt_omits_unverified_spending_counters() {
+    use allowit_core::{
+        DAILY_SPENDING_LIMIT,
+        policy::PolicyValue,
+        vendor::{
+            execution::{LimitReport, Limits, Quantity},
+            input::asset::AssetDisplay,
+        },
+    };
+    use allowit_solana::client::{Backend, Client, Sent};
+    use common::paid::{Kept as Journal, Server};
+    use std::time::Duration;
+
+    struct Reporting<'a>(Server<'a>, LimitReport);
+    impl Backend for Reporting<'_> {
+        fn origin(&self) -> &str {
+            self.0.origin()
+        }
+
+        fn post(&self, path: &str, body: &serde_json::Value) -> Result<Sent> {
+            let reply = self.0.post(path, body)?;
+            let Sent::Reply(200, ref bytes) = reply else {
+                return Ok(reply);
+            };
+            let mut document: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            if !document["receipt"].is_null() {
+                document[Limits::KEY] = serde_json::json!([&self.1]);
+            }
+            Ok(Sent::Reply(200, serde_json::to_vec(&document).unwrap()))
+        }
+    }
+
+    let mut f = fixture_of(Tier::Standard, 0, false);
+    f.config.policy_source = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::daily_spending_limit(ctx, &ctx.params[allowit::DAILY_SPENDING_LIMIT])?;
+    Ok(())
+}
+"
+    .into();
+    f.config.source_hash = source_hash(&f.config.policy_source);
+    f.config.rules = vec![DAILY_SPENDING_LIMIT.into()];
+    f.config.params.insert(
+        DAILY_SPENDING_LIMIT.into(),
+        PolicyValue(AllowitValue::Int(i128::from(2 * TOKEN))),
+    );
+    let create = f
+        .vault
+        .initialize(
+            f.config.kind(),
+            &address(&f.agent),
+            &address(&f.server),
+            &f.config.stored_policy().unwrap(),
+        )
+        .unwrap();
+    send(&f.chain, &[create], &f.owner);
+    mint_to_vault(&f.chain, &f.vault, &f.owner, 5 * TOKEN);
+
+    let profile = serde_json::from_slice(&f.bundle()).unwrap();
+    let amount = |units| {
+        Quantity::new(
+            i128::from(units),
+            AssetDisplay {
+                symbol: "USDC".into(),
+                name: "USDC".into(),
+                decimals: DECIMALS,
+                native: false,
+            },
+        )
+    };
+    let backend = Reporting(
+        Server::new(&f.runtime, f.installed(), &f.server),
+        LimitReport {
+            param: DAILY_SPENDING_LIMIT.into(),
+            limit: amount(10 * TOKEN),
+            spent: amount(TOKEN),
+            remaining: amount(9 * TOKEN),
+        },
+    );
+    let journal = Journal::default();
+    let client = Client {
+        backend: &backend,
+        records: &journal,
+        profile: &profile,
+        agent: &f.agent,
+        clock: &|| Ok(NOW),
+        chain: Some(&f.runtime),
+        sleep: &|_| {},
+    };
+    let executed = client
+        .execute(
+            "standard-payment",
+            &f.payee_owner.to_string(),
+            TOKEN,
+            Duration::ZERO,
+        )
+        .unwrap();
+    let readback = client.status("standard-payment", Duration::ZERO).unwrap();
+    assert_eq!(f.state().figures.day_spent, i128::from(TOKEN));
+    for outcome in [executed, readback] {
+        assert_eq!(outcome.status, Status::Confirmed);
+        assert_eq!(
+            outcome.document["settlement"]["amount"]["units"],
+            TOKEN.to_string()
+        );
+        assert!(
+            outcome.document.get(Limits::KEY).is_none(),
+            "{}",
+            outcome.document
+        );
+    }
+}
+
 /// A contract wallet pays a seller that takes the proof of a settled transfer: the server sends
 /// its transfer to the seller's wallet address, and the proof names the settled transaction. An
 /// x402 `exact` offer is not for it: the refusal names the wallet kind that pays one, before
@@ -5501,16 +5953,1590 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
             rt.sign(&i, &prepared, &f.server, NOW).unwrap(),
         ];
         let signed = rt.authorize(&i, &prepared, &signatures, NOW).unwrap();
-        {
-            let mut state = f.chain.0.lock().unwrap();
-            let mut clock = state.svm.get_sysvar::<solana_clock::Clock>();
-            clock.unix_timestamp = (NOW + 30) as i64;
-            state.svm.set_sysvar(&clock);
-        }
+        // The harness sets the Clock from its ledger time when Lighthouse runs.
+        f.chain.0.lock().unwrap().clock = NOW + 30;
         rt.broadcast(&signed, NOW).unwrap();
         assert_eq!(rt.status(&signed).unwrap(), Status::Failed);
         assert_eq!(f.balance(&f.payee), 2 * PRICE);
     }
+}
+#[test]
+fn the_local_owner_funds_pauses_resumes_returns_and_closes_each_vault_kind() {
+    use allowit_core::vendor::owner::{WalletStep, WalletStepAction::*};
+    use allowit_solana::owner_client::{
+        params::verify_on,
+        steps::{fund_on, wallet_step_on},
+    };
+    use std::cell::Cell;
+
+    for tier in [Tier::Simple, Tier::Standard, Tier::Custom] {
+        if tier == Tier::Custom {
+            CHECK.set("authored_policy.so");
+        }
+        let f = fixture(tier, 3 * TOKEN);
+        {
+            let mut state = f.chain.0.lock().unwrap();
+            let slot = state.svm.get_sysvar::<solana_clock::Clock>().slot;
+            state.svm.warp_to_slot(slot + 1);
+        }
+        let book = Book::default();
+        let confirmations = Cell::new(0);
+        let confirm = |statement: &str| {
+            assert!(statement.contains(&f.config.wallet));
+            confirmations.set(confirmations.get() + 1);
+            Ok(())
+        };
+        let step = |request_id, action| {
+            let r = || WalletStep {
+                document: b"",
+                request_id,
+                fee_limit: "5000",
+                action,
+                confirm: &confirm,
+            };
+            wallet_step_on(&f.runtime, &book, &f.owner, &f.config, r()).unwrap_err();
+            let kept = book.load(request_id).unwrap().unwrap();
+            let result = wallet_step_on(&f.runtime, &book, &f.owner, &f.config, r()).unwrap();
+            assert_eq!(
+                result["transactions"][0]["transactionHash"],
+                bs58::encode(kept.signature).into_string()
+            );
+        };
+        let read = || verify_on(&f.runtime, &f.config, &serde_json::Value::Null).unwrap();
+        assert!(read().matches);
+        let owner_ata = f.vault.owner_token_account();
+        let mut source = token_account(
+            &f.chain.0.lock().unwrap().svm,
+            &f.vault.mint,
+            &f.vault.owner,
+        );
+        source.data[64..72].copy_from_slice(&(2 * TOKEN).to_le_bytes());
+        f.chain
+            .0
+            .lock()
+            .unwrap()
+            .svm
+            .set_account(owner_ata, source)
+            .unwrap();
+        let balance = f.balance(&owner_ata);
+        let fund = || fund_on(&f.runtime, &book, &f.owner, &f.config, "fund", TOKEN);
+        fund().unwrap_err();
+        fund().unwrap();
+        assert_eq!(f.balance(&owner_ata), balance - TOKEN);
+        assert_eq!(f.balance(&f.vault.token_account()), 4 * TOKEN);
+        step("pause", Pause);
+        assert!(read().state.paused);
+        step("resume", Resume);
+        assert!(!read().state.paused);
+
+        // The engine's return prepares the same kind of withdrawal without closing the vault.
+        let packet = f
+            .runtime
+            .prepare_owner(
+                &f.installed(),
+                OwnerAction::Recover {
+                    units: None,
+                    recipient: None,
+                },
+                5_000,
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(
+            packet.0.provider().owner_info(&packet.0).unwrap().action,
+            "withdraw"
+        );
+        step("some", Withdraw { amount: Some("1") });
+        step("all", Withdraw { amount: None });
+        assert_eq!(f.balance(&owner_ata), balance + 3 * TOKEN);
+        assert!(read().matches);
+        step("close", Close);
+        assert!(!read().matches);
+        let bank = f.chain.0.lock().unwrap();
+        assert!(bank.svm.get_account(&f.vault.state()).is_none());
+        if tier == Tier::Custom {
+            assert!(bank.svm.get_account(&f.vault.check_state()).is_none());
+        }
+        assert_eq!(confirmations.get(), 5);
+    }
+}
+
+#[test]
+fn a_simple_vault_updates_its_version_and_keeps_policy_values_on_the_server() {
+    use allowit_core::vendor::runtime::ParamsUpdate;
+
+    let f = fixture(Tier::Simple, 3 * TOKEN);
+    let version = f.state().version;
+    let update = ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: Some(u64::from(version)),
+        changes: BTreeMap::from([(
+            "payment_limit".into(),
+            allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+        )]),
+    };
+    let packet = f
+        .runtime
+        .prepare_params_update(&f.installed(), &update, 5_000, NOW)
+        .unwrap();
+    assert_eq!(owner_step(&f, &packet), Status::Confirmed);
+    let state = f.state();
+    assert_eq!(state.version, version + 1);
+    assert!(state.params.is_empty());
+    assert_eq!(f.balance(&f.vault.token_account()), 3 * TOKEN);
+}
+
+#[test]
+fn legacy_layout3_custom_vault_closes() {
+    // This check fixture has no owner cleanup instruction, even when layout-3 values exist.
+    let f = custom_fixture(3 * TOKEN);
+    let created = f.state().created_slot;
+    let (before, vault_rent) = {
+        let mut bank = f.chain.0.lock().unwrap();
+        assert_eq!(
+            bank.svm.get_account(&f.vault.check_state()).unwrap().data[0],
+            vault::CHECK_STATE_LAYOUT,
+        );
+        bank.svm.warp_to_slot(created + 1);
+        let rent = bank.svm.get_balance(&f.vault.state()).unwrap()
+            + bank.svm.get_balance(&f.vault.token_account()).unwrap();
+        (bank.svm.get_balance(&f.vault.owner).unwrap(), rent)
+    };
+    let close = f.runtime.prepare_close(&f.installed(), 5_000, NOW).unwrap();
+    assert_eq!(owner_step(&f, &close), Status::Confirmed);
+    assert_eq!(f.balance(&f.vault.owner_token_account()), 3 * TOKEN);
+    let bank = f.chain.0.lock().unwrap();
+    assert!(bank.svm.get_account(&f.vault.state()).is_none());
+    assert!(bank.svm.get_account(&f.vault.token_account()).is_none());
+    assert!(bank.svm.get_account(&f.vault.check_state()).is_some());
+    let owner_accounts = 1 + allowit_solana::networks::test_vault_states(DEVNET).len();
+    let opened = owner_accounts as u64 * bank.svm.minimum_balance_for_rent_exemption(165);
+    assert_eq!(
+        bank.svm.get_balance(&f.vault.owner).unwrap() + opened + 5_000,
+        before + vault_rent
+    );
+}
+
+/// A Custom wallet of the earlier vault program that the earlier shared rules deployment
+/// serves, with its values installed (`EARLIER_RULES_SO` names that deployment's executable).
+fn legacy_shared_rules_fixture() -> VaultFixture {
+    let earlier = earlier_program();
+    let archived = PathBuf::from(
+        std::env::var_os("EARLIER_RULES_SO")
+            .expect("Set EARLIER_RULES_SO to the archived rules executable"),
+    );
+    let file_digest = |file: &PathBuf| -> [u8; 32] {
+        Sha256::digest(std::fs::read(file).unwrap_or_else(|error| {
+            panic!(
+                "Cannot read archived executable {}: {error}",
+                file.display()
+            )
+        }))
+        .into()
+    };
+    assert_eq!(file_digest(&earlier), vault::DEVNET_EARLIER_PROGRAM_SHA256);
+    EARLIER.set(Some(earlier));
+    SOURCE.set(PLAN_SOURCE);
+    VALUES.set(false);
+    let mut f = custom_fixture(3 * TOKEN);
+    let program: Address = "35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx"
+        .parse()
+        .unwrap();
+    let digest = allowit_solana::config::hex32::decode(
+        "4d2301e91688f2616ed19cdc9469af7503854650a6d85e8a95c6ec59916e20b4",
+    )
+    .unwrap();
+    assert_eq!(file_digest(&archived), digest);
+    let mut held = f.state();
+    held.check_program = program.to_bytes();
+    {
+        let mut bank = f.chain.0.lock().unwrap();
+        bank.svm.add_program_from_file(program, archived).unwrap();
+        bank.programs.insert(
+            program,
+            Some(Program {
+                immutable: true,
+                digest,
+            }),
+        );
+        let mut account = bank.svm.get_account(&f.vault.state()).unwrap();
+        account.data = borsh::to_vec(&held).unwrap();
+        bank.svm.set_account(f.vault.state(), account).unwrap();
+        bank.svm.warp_to_slot(held.created_slot + 1);
+    }
+    f.config.module_digest = digest;
+    f.config.params = plan_params(AllowitValue::Int(1), &f.payee_owner);
+    f.vault.rules = Some(program);
+    hold_values(&f.chain, &f.vault, &f.config);
+    f
+}
+
+#[test]
+#[ignore = "requires archived earlier vault and rules executables"]
+fn legacy_shared_rules_vault_closes() {
+    let f = legacy_shared_rules_fixture();
+    // Both check accounts are funded, in addition to the vault and its token account.
+    hold_partial_check_write(&f);
+    let accounts = [
+        f.vault.state(),
+        f.vault.token_account(),
+        f.vault.check_state(),
+        f.vault.check_staging(),
+    ];
+    let (before, returned, opened) = {
+        let bank = f.chain.0.lock().unwrap();
+        (
+            bank.svm.get_balance(&f.vault.owner).unwrap(),
+            accounts
+                .iter()
+                .map(|at| bank.svm.get_balance(at).unwrap())
+                .sum::<u64>(),
+            bank.svm.minimum_balance_for_rent_exemption(165),
+        )
+    };
+    let close = f.runtime.prepare_close(&f.installed(), 5_000, NOW).unwrap();
+    assert_eq!(owner_step(&f, &close), Status::Confirmed);
+    assert_eq!(f.balance(&f.vault.owner_token_account()), 3 * TOKEN);
+    let bank = f.chain.0.lock().unwrap();
+    assert!(accounts.iter().all(|at| bank.svm.get_account(at).is_none()));
+    assert_eq!(
+        bank.svm.get_balance(&f.vault.owner).unwrap() + opened + 5_000,
+        before + returned
+    );
+}
+
+/// Verify reads the values of a wallet of the earlier shared rules deployment past the plan
+/// that its check state holds before them, as it reads those of the current deployment.
+#[test]
+#[ignore = "requires archived earlier vault and rules executables"]
+fn verify_reads_earlier_shared_rules_values() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_solana::owner_client::params::verify_on;
+
+    let f = legacy_shared_rules_fixture();
+    let result = verify_on(&f.runtime, &f.config, &serde_json::Value::Null).unwrap();
+    assert_eq!(result.state.params, f.config.params);
+    assert_eq!(
+        result.state.params["payment_limit"],
+        PolicyValue(AllowitValue::Int(5_000_000))
+    );
+    assert_eq!(
+        result.state.params["deny_below"],
+        PolicyValue(AllowitValue::Int(1))
+    );
+}
+
+#[test]
+fn custom_close_refuses_wrong_executable_digest() {
+    CHECK.set("authored_policy.so");
+    let f = custom_fixture(3 * TOKEN);
+    hold_partial_check_write(&f);
+    let mut config = f.config.clone();
+    config.module_digest = [0x55; 32];
+    let installed = Installation {
+        config: serde_json::value::to_raw_value(&config).unwrap(),
+        ..f.installed()
+    };
+    let error = f.runtime.prepare_close(&installed, 5_000, NOW).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("not the code that the installation names")
+    );
+}
+
+#[test]
+fn verify_reports_observed_vault_kind_on_mismatch() {
+    use allowit_core::vendor::kinds::WalletKind;
+    use allowit_solana::owner_client::params::verify_on;
+
+    let f = vault_fixture(3 * TOKEN);
+    let mut reviewed = f.config.clone();
+    reviewed.tier = Some(Tier::Simple);
+    reviewed.rules.clear();
+    let result = verify_on(&f.runtime, &reviewed, &serde_json::Value::Null).unwrap();
+    assert!(!result.matches);
+    assert_eq!(result.state.wallet_kind, Some(WalletKind::Standard));
+    assert_eq!(result.state.params, f.config.params);
+    assert!(result.state.counters.is_some());
+}
+
+#[test]
+fn verify_reads_observed_custom_params_on_kind_mismatch() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::kinds::WalletKind;
+    use allowit_solana::owner_client::params::verify_on;
+
+    let f = custom_fixture(3 * TOKEN);
+    let mut ledger = f.config.clone();
+    ledger.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+    );
+    hold_values(&f.chain, &f.vault, &ledger);
+    let mut reviewed = f.config.clone();
+    reviewed.tier = Some(Tier::Simple);
+    reviewed.rules.clear();
+    reviewed.module_digest = vault::DEVNET_PROGRAM_SHA256;
+    let result = verify_on(&f.runtime, &reviewed, &serde_json::Value::Null).unwrap();
+    assert!(!result.matches);
+    assert_eq!(result.state.wallet_kind, Some(WalletKind::Custom));
+    assert_eq!(result.state.params, ledger.params);
+}
+
+#[test]
+fn legacy_custom_vault_closes_without_calling_check_program() {
+    let f = custom_fixture(3 * TOKEN);
+    let check = f.vault.check_state();
+    let created = f.state().created_slot;
+    let (before, vault_rent) = {
+        let mut bank = f.chain.0.lock().unwrap();
+        let mut account = bank.svm.get_account(&check).unwrap();
+        account.data[0] = 2;
+        bank.svm.set_account(check, account).unwrap();
+        bank.svm.warp_to_slot(created + 1);
+        let rent = bank.svm.get_balance(&f.vault.state()).unwrap()
+            + bank.svm.get_balance(&f.vault.token_account()).unwrap();
+        (bank.svm.get_balance(&f.vault.owner).unwrap(), rent)
+    };
+    let close = f.runtime.prepare_close(&f.installed(), 5_000, NOW).unwrap();
+    let info = close.info().unwrap();
+    let message: Message =
+        wincode::deserialize(&STANDARD.decode(info.signing_payload).unwrap()).unwrap();
+    assert!(!message.account_keys.contains(&f.vault.check_program()));
+    assert_eq!(owner_step(&f, &close), Status::Confirmed);
+    assert_eq!(f.balance(&f.vault.owner_token_account()), 3 * TOKEN);
+    let bank = f.chain.0.lock().unwrap();
+    assert!(bank.svm.get_account(&f.vault.state()).is_none());
+    assert!(bank.svm.get_account(&f.vault.token_account()).is_none());
+    let owner_accounts = 1 + allowit_solana::networks::test_vault_states(DEVNET).len();
+    let opened = owner_accounts as u64 * bank.svm.minimum_balance_for_rent_exemption(165);
+    assert_eq!(
+        bank.svm.get_balance(&f.vault.owner).unwrap() + opened + 5_000,
+        before + vault_rent
+    );
+}
+
+#[test]
+fn custom_close_recovers_staging_created_after_preparation() {
+    CHECK.set("authored_policy.so");
+    VALUES.set(false);
+    let f = custom_fixture(3 * TOKEN);
+    let staging = f.vault.check_staging();
+    assert!(f.chain.account(&staging).unwrap().is_none());
+    assert!(f.chain.account(&f.vault.check_state()).unwrap().is_none());
+    let created = f.state().created_slot;
+    f.chain.0.lock().unwrap().svm.warp_to_slot(created + 1);
+    let close = f.runtime.prepare_close(&f.installed(), 5_000, NOW).unwrap();
+    hold_partial_check_write(&f);
+    assert_eq!(owner_step(&f, &close), Status::Confirmed);
+    assert!(f.chain.account(&staging).unwrap().is_none());
+}
+
+/// The creation's own write of a Custom wallet's values is bound to the check state as it was
+/// read: values that were written for the same creation after the step was prepared stay, and
+/// the step fails. They change only by an update, which moves the version.
+#[test]
+fn custom_first_write_refuses_values_installed_after_preparation() {
+    CHECK.set("authored_policy.so");
+    VALUES.set(false);
+    SOURCE.set(include_str!("../../../programs/check/policy/policy.rs"));
+    let int = |units: u64| allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(units)));
+    let values = |cap: u64| {
+        BTreeMap::from([
+            ("daily_spending_limit".to_string(), int(5 * TOKEN)),
+            ("daily_volume_limit".to_string(), int(6 * TOKEN)),
+            ("payment_cap".to_string(), int(cap * TOKEN)),
+            ("day_payments".to_string(), int(3)),
+        ])
+    };
+    let mut f = custom_fixture(10 * TOKEN);
+    f.config.params = values(5);
+    f.config.validate().unwrap();
+    let created = f.state().created_slot;
+    f.chain.0.lock().unwrap().svm.warp_to_slot(created + 1);
+    let create = |f: &VaultFixture, now| {
+        f.runtime.prepare_owner(
+            &f.installed(),
+            OwnerAction::Create {
+                wasm: Vec::new(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            5_000,
+            now,
+        )
+    };
+    let first = create(&f, NOW).unwrap();
+    // The values with a cap of 1 token are written for the same creation before the step runs,
+    // as the check program writes them.
+    let mut other = f.config.clone();
+    other.params = values(1);
+    let one = other.check_values().unwrap();
+    hold_values(&f.chain, &f.vault, &other);
+    assert_eq!(owner_step(&f, &first), Status::Failed);
+    assert_eq!(values_on_the_ledger(&f), Some(one));
+    // The rail prepares no other write of the creation's values: the wallet has them.
+    assert!(create(&f, NOW + 1).is_err());
+}
+
+/// The first staged part of a Custom creation locks the staging account's deposit. It is bound
+/// to the check state as it was read, as the creation's own write is: values that were installed
+/// for the same creation after the step was prepared make it fail, and no staging deposit is
+/// locked. The part, its deposit, the assertion and the owner's tag fit one packet.
+#[test]
+fn custom_first_stage_refuses_values_installed_after_preparation() {
+    CHECK.set("authored_policy.so");
+    VALUES.set(false);
+    SOURCE.set(include_str!("../../../programs/check/policy/policy.rs"));
+    let int = |units: u64| allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(units)));
+    let mut f = custom_fixture(10 * TOKEN);
+    f.config.params = BTreeMap::from([
+        ("daily_spending_limit".to_string(), int(5 * TOKEN)),
+        ("daily_volume_limit".to_string(), int(6 * TOKEN)),
+        ("payment_cap".to_string(), int(3 * TOKEN)),
+        ("day_payments".to_string(), int(3)),
+    ]);
+    for at in 0..3 {
+        f.config.params.insert(
+            format!("note_{at}"),
+            allowit_core::policy::PolicyValue(AllowitValue::Str(allowit_core::String::from(
+                format!("{at}").repeat(240).as_str(),
+            ))),
+        );
+    }
+    f.config.validate().unwrap();
+    let stored = f.config.check_values().unwrap();
+    assert!(stored.len() > vault::DIRECT_VALUES);
+    let created = f.state().created_slot;
+    f.chain.0.lock().unwrap().svm.warp_to_slot(created + 1);
+    let first = f
+        .runtime
+        .prepare_owner(
+            &f.installed(),
+            OwnerAction::Create {
+                wasm: Vec::new(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            5_000,
+            NOW,
+        )
+        .unwrap();
+    let bytes = STANDARD
+        .decode(first.info().unwrap().signing_payload)
+        .unwrap();
+    assert!(1 + 64 + bytes.len() <= 1_232, "{} bytes", bytes.len());
+    let message: Message = wincode::deserialize(&bytes).unwrap();
+    // The step stages the first part, after the assertion of the check state.
+    let stage = &message.instructions[message.instructions.len() - 2];
+    assert_eq!(
+        message.account_keys[usize::from(stage.program_id_index)],
+        f.vault.check_program()
+    );
+    assert_eq!(stage.data[0], vault::STAGE_CHECK_VALUES);
+    assert_eq!(
+        message.account_keys[usize::from(message.instructions[0].program_id_index)],
+        allowit_solana::native::LIGHTHOUSE_PROGRAM
+    );
+    // The same values are installed for this creation before the step runs.
+    hold_values(&f.chain, &f.vault, &f.config);
+    assert_eq!(owner_step(&f, &first), Status::Failed);
+    assert!(account_on_the_ledger(&f, &f.vault.check_staging()).is_none());
+    assert_eq!(values_on_the_ledger(&f), Some(stored));
+}
+
+/// The creation's own write of a Custom wallet's values takes the place of the check state of
+/// a closed wallet at the address, which names an earlier creation: the data assertion holds
+/// that earlier creation, and the write runs.
+#[test]
+fn custom_first_write_replaces_the_check_state_of_an_earlier_creation() {
+    CHECK.set("authored_policy.so");
+    VALUES.set(false);
+    SOURCE.set(include_str!("../../../programs/check/policy/policy.rs"));
+    let int = |units: u64| allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(units)));
+    let mut f = custom_fixture(10 * TOKEN);
+    f.config.params = BTreeMap::from([
+        ("daily_spending_limit".to_string(), int(5 * TOKEN)),
+        ("daily_volume_limit".to_string(), int(6 * TOKEN)),
+        ("payment_cap".to_string(), int(3 * TOKEN)),
+        ("day_payments".to_string(), int(3)),
+    ]);
+    let created = f.state().created_slot;
+    // The check state of the closed wallet: its values, of the creation one slot before.
+    hold_values(&f.chain, &f.vault, &f.config);
+    {
+        let mut bank = f.chain.0.lock().unwrap();
+        let mut account = bank.svm.get_account(&f.vault.check_state()).unwrap();
+        account.data[33..41].copy_from_slice(&(created - 1).to_le_bytes());
+        bank.svm
+            .set_account(f.vault.check_state(), account)
+            .unwrap();
+        bank.svm.warp_to_slot(created + 1);
+    }
+    let first = f
+        .runtime
+        .prepare_owner(
+            &f.installed(),
+            OwnerAction::Create {
+                wasm: Vec::new(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            5_000,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(owner_step(&f, &first), Status::Confirmed);
+    let account = account_on_the_ledger(&f, &f.vault.check_state()).unwrap();
+    assert_eq!(account.data[33..41], created.to_le_bytes());
+    assert_eq!(
+        values_on_the_ledger(&f),
+        Some(f.config.check_values().unwrap())
+    );
+}
+
+fn hold_partial_check_write(f: &VaultFixture) {
+    let created = f.state().created_slot;
+    let mut bank = f.chain.0.lock().unwrap();
+    let mut data = vec![0; vault::CHECK_STAGING_HEAD + 200];
+    data[..8].copy_from_slice(&created.to_le_bytes());
+    data[8..40].fill(8);
+    data[40..42].copy_from_slice(&200u16.to_le_bytes());
+    data[42..44].copy_from_slice(&64u16.to_le_bytes());
+    data[44..108].fill(9);
+    let lamports = bank.svm.minimum_balance_for_rent_exemption(data.len());
+    bank.svm
+        .set_account(
+            f.vault.check_staging(),
+            Account {
+                lamports,
+                data,
+                owner: f.vault.check_program(),
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn custom_initial_values_refuse_out_of_range_u32() {
+    CHECK.set("allowit_rules.so");
+    VALUES.set(false);
+    SOURCE.set(PLAN_SOURCE);
+    let mut f = custom_fixture(3 * TOKEN);
+    f.config.params = plan_params(AllowitValue::Int(-1), &f.payee_owner);
+    let error = f.runtime.check_program_deployment(&f.config).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("\"deny_below\" must fit its U32 read")
+    );
+    let create = |f: &VaultFixture| {
+        f.runtime.prepare_owner(
+            &f.installed(),
+            OwnerAction::Create {
+                wasm: Vec::new(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            5_000,
+            NOW,
+        )
+    };
+    assert_eq!(create(&f).unwrap_err().message, error.message);
+    f.config.params = plan_params(AllowitValue::Int(1), &f.payee_owner);
+    create(&f).unwrap();
+}
+
+#[test]
+fn check_custom_update_refuses_out_of_range_u32() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::runtime::ParamsUpdate;
+    use allowit_solana::vault_client::check_custom_update;
+
+    CHECK.set("allowit_rules.so");
+    VALUES.set(false);
+    SOURCE.set(PLAN_SOURCE);
+    let mut f = custom_fixture(3 * TOKEN);
+    f.config.params = plan_params(AllowitValue::Int(1), &f.payee_owner);
+    hold_values(&f.chain, &f.vault, &f.config);
+    let update = |units| ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: Some(u64::from(f.state().version)),
+        changes: BTreeMap::from([("deny_below".into(), PolicyValue(AllowitValue::Int(units)))]),
+    };
+    let prepare = |update: &ParamsUpdate| {
+        f.runtime
+            .prepare_params_update(&f.installed(), update, 5_000, NOW)
+    };
+    let valid = update(2);
+    let packet = prepare(&valid).unwrap();
+    let message = STANDARD
+        .decode(packet.info().unwrap().signing_payload)
+        .unwrap();
+    let mut reviewed = f.config.clone();
+    reviewed.params = valid.apply(&f.config.params).unwrap();
+    check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap();
+    for units in [-1, i128::from(u32::MAX) + 1] {
+        let invalid = update(units);
+        reviewed.params = invalid.apply(&f.config.params).unwrap();
+        let err = check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap_err();
+        assert!(err.message.contains("\"deny_below\" must fit its"));
+        assert_eq!(prepare(&invalid).unwrap_err().message, err.message);
+    }
+}
+
+/// A custom-policy source that no rules plan expresses (an assertion with arithmetic), whose
+/// wallet takes a check program of its own: it reads the owner's `retries` as a `u32`.
+const DEDICATED_U32_SOURCE: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let retries: u32 = ctx.params[\"retries\"].ok();
+    assert!(retries + 1 > 1);
+    Ok(())
+}
+";
+
+/// A wallet with a check program of its own takes no value that the program's typed read
+/// refuses: the client refuses the update before anything is signed, as it does for a wallet
+/// of the shared rules program.
+#[test]
+fn dedicated_custom_update_refuses_out_of_range_u32() {
+    dedicated_update_refuses_out_of_range_u32(DEDICATED_U32_SOURCE, 1, 2, U32_READ);
+}
+
+/// The refusal of a value that the typed read of `retries` cannot hold.
+const U32_READ: &str = "\"retries\" must fit its U32 read";
+
+/// A source that reads the owner's `retries` as a `u32` by `allowit::param`, whose binding names
+/// the type of the read.
+const PARAM_HELPER_SOURCE: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let retries: u32 = allowit::param(ctx, \"retries\");
+    assert!(retries + 1 > 3);
+    Ok(())
+}
+";
+
+/// `allowit::param` reads the param as the type of its binding, as `ok` does: an update keeps
+/// the value of `retries` in the range of a `u32`.
+#[test]
+fn dedicated_custom_update_refuses_out_of_range_param_helper() {
+    dedicated_update_refuses_out_of_range_u32(PARAM_HELPER_SOURCE, 3, 4, U32_READ);
+}
+
+/// `allowit::param` with its key in a local binding reads the param that the binding names:
+/// an update keeps the value of `retries` in the range of a `u32`.
+#[test]
+fn dedicated_custom_update_refuses_out_of_range_locally_bound_key() {
+    const SOURCE_TEXT: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let retry_key = \"retries\";
+    let retries: u32 = allowit::param(ctx, retry_key);
+    assert!(retries + 1 > 3);
+    Ok(())
+}
+";
+    dedicated_update_refuses_out_of_range_u32(SOURCE_TEXT, 3, 4, U32_READ);
+}
+
+/// `allowit::param` with its key copied from another local binding reads the param that the
+/// first binding names: an update keeps the value of `retries` in the range of a `u32`.
+#[test]
+fn dedicated_custom_update_refuses_out_of_range_aliased_key() {
+    const SOURCE_TEXT: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let key = \"retries\";
+    let alias = key;
+    let retries: u32 = allowit::param(ctx, alias);
+    assert!(retries + 1 > 3);
+    Ok(())
+}
+";
+    dedicated_update_refuses_out_of_range_u32(SOURCE_TEXT, 3, 4, U32_READ);
+}
+
+/// A local binding of the canonical constant `allowit::PAYMENT_LIMIT`, or a constant that names
+/// it, gives a read the key `payment_limit`: an update keeps the payment limit in the range of
+/// the `u32` read that takes it, as the payment would refuse a larger one at that read.
+#[test]
+fn dedicated_custom_update_refuses_out_of_range_canonical_key_alias() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::runtime::ParamsUpdate;
+    use allowit_solana::vault_client::check_custom_update;
+
+    const BOUND: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let key = allowit::PAYMENT_LIMIT;
+    let limit = allowit::param::<u32>(ctx, key);
+    assert!(limit > 0);
+    Ok(())
+}
+";
+    const CONSTANT: &str = "use allowit::prelude::*;
+const KEY: &str = allowit::PAYMENT_LIMIT;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let limit = allowit::param::<u32>(ctx, KEY);
+    assert!(limit > 0);
+    Ok(())
+}
+";
+    for source in [BOUND, CONSTANT] {
+        CHECK.set("authored_policy.so");
+        SOURCE.set(source);
+        assert!(!allowit_solana::custom_plan::has_plan(source));
+        let mut f = custom_fixture(3 * TOKEN);
+        assert!(f.vault.rules.is_none());
+        f.config.params.insert(
+            "payment_limit".into(),
+            PolicyValue(AllowitValue::Int(3_000_000)),
+        );
+        hold_values(&f.chain, &f.vault, &f.config);
+        let update = |units| ParamsUpdate {
+            policy_id: "policy-1".into(),
+            expected_revision: Some(u64::from(f.state().version)),
+            changes: BTreeMap::from([(
+                "payment_limit".into(),
+                PolicyValue(AllowitValue::Int(units)),
+            )]),
+        };
+        let prepare = |update: &ParamsUpdate| {
+            f.runtime
+                .prepare_params_update(&f.installed(), update, 5_000, NOW)
+        };
+        let valid = update(4_000_000);
+        let packet = prepare(&valid).unwrap();
+        let message = STANDARD
+            .decode(packet.info().unwrap().signing_payload)
+            .unwrap();
+        let mut reviewed = f.config.clone();
+        reviewed.params = valid.apply(&f.config.params).unwrap();
+        check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap();
+        let invalid = update(4_294_967_296);
+        let err = prepare(&invalid).unwrap_err();
+        assert!(
+            err.message
+                .contains("\"payment_limit\" must fit its U32 read"),
+            "{}",
+            err.message
+        );
+        reviewed.params = invalid.apply(&f.config.params).unwrap();
+        let checked = check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap_err();
+        assert_eq!(checked.message, err.message);
+    }
+}
+
+/// A helper reads a `u32` param by a key that the source passes to it: the check cannot tell
+/// which key the read takes, so it refuses every update of the wallet's values, also one that
+/// the read would take, and an update to 4_294_967_296 is never written.
+#[test]
+fn dedicated_custom_update_refuses_out_of_range_key_passed_to_a_helper() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::runtime::ParamsUpdate;
+    use allowit_solana::vault_client::check_custom_update;
+
+    const HELPER: &str = "use allowit::prelude::*;
+fn limit(ctx: &AllowitContext, key: &str) -> u32 { allowit::param::<u32>(ctx, key) }
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    assert!(limit(ctx, allowit::PAYMENT_LIMIT) > 0);
+    Ok(())
+}
+";
+    CHECK.set("authored_policy.so");
+    SOURCE.set(HELPER);
+    assert!(!allowit_solana::custom_plan::has_plan(HELPER));
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    f.config.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(3_000_000)),
+    );
+    hold_values(&f.chain, &f.vault, &f.config);
+    // No update is prepared, so the check has no signed message: it refuses before reading it.
+    let message = Vec::<u8>::new();
+    for units in [4_000_000, 4_294_967_296] {
+        let update = ParamsUpdate {
+            policy_id: "policy-1".into(),
+            expected_revision: Some(u64::from(f.state().version)),
+            changes: BTreeMap::from([(
+                "payment_limit".into(),
+                PolicyValue(AllowitValue::Int(units)),
+            )]),
+        };
+        let err = f
+            .runtime
+            .prepare_params_update(&f.installed(), &update, 5_000, NOW)
+            .unwrap_err();
+        assert!(
+            err.message.contains("a key that the check cannot tell"),
+            "{}",
+            err.message
+        );
+        let mut reviewed = f.config.clone();
+        reviewed.params = update.apply(&f.config.params).unwrap();
+        let checked = check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap_err();
+        assert_eq!(checked.message, err.message);
+    }
+}
+
+/// Two blocks bind the same name to the keys of a `u32` read and a `bool` read: each read takes
+/// the key of the binding in scope, so an update of `retries` from 3 to 4 with `enabled` true is
+/// prepared and checked.
+#[test]
+fn dedicated_custom_update_resolves_keys_in_scope() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::runtime::ParamsUpdate;
+    use allowit_solana::vault_client::check_custom_update;
+
+    const SOURCE_TEXT: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    {
+        let key = \"retries\";
+        let retries: u32 = allowit::param(ctx, key);
+        assert!(retries + 1 > 3);
+    }
+    {
+        let key = \"enabled\";
+        let enabled: bool = allowit::param(ctx, key);
+        assert!(enabled);
+    }
+    Ok(())
+}
+";
+    CHECK.set("authored_policy.so");
+    SOURCE.set(SOURCE_TEXT);
+    assert!(!allowit_solana::custom_plan::has_plan(SOURCE_TEXT));
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    f.config
+        .params
+        .insert("retries".into(), PolicyValue(AllowitValue::Int(3)));
+    f.config
+        .params
+        .insert("enabled".into(), PolicyValue(AllowitValue::Bool(true)));
+    hold_values(&f.chain, &f.vault, &f.config);
+    let update = |units| ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: Some(u64::from(f.state().version)),
+        changes: BTreeMap::from([("retries".into(), PolicyValue(AllowitValue::Int(units)))]),
+    };
+    let valid = update(4);
+    let packet = f
+        .runtime
+        .prepare_params_update(&f.installed(), &valid, 5_000, NOW)
+        .unwrap();
+    let message = STANDARD
+        .decode(packet.info().unwrap().signing_payload)
+        .unwrap();
+    let mut reviewed = f.config.clone();
+    reviewed.params = valid.apply(&f.config.params).unwrap();
+    check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap();
+    let invalid = update(-1);
+    let err = f
+        .runtime
+        .prepare_params_update(&f.installed(), &invalid, 5_000, NOW)
+        .unwrap_err();
+    assert!(err.message.contains(U32_READ), "{}", err.message);
+}
+
+/// A read whose type Rust infers from a later use may be compiled as any integer type that
+/// `ok` reads: an update keeps its value in the range of all of them.
+#[test]
+fn dedicated_custom_update_refuses_out_of_range_inferred_u32() {
+    dedicated_update_refuses_out_of_range_u32(INFERRED_U32_SOURCE, 3, 4, INFERRED_READ);
+}
+
+/// The refusal of an integer value of `retries` that a read of an inferred type may not hold.
+const INFERRED_READ: &str = "\"retries\" is read with a type that the policy does not name";
+
+/// A source that reads `retries` with a type that Rust infers from a later `u32` binding.
+const INFERRED_U32_SOURCE: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let retries = ctx.params[\"retries\"].ok();
+    let checked: u32 = retries;
+    assert!(checked + 1 > 3);
+    Ok(())
+}
+";
+
+/// The first values of a wallet with a check program of its own hold no value for a read of an
+/// inferred type, whatever its range: the creation is refused before its first transaction, and
+/// the same read with its type named takes the values that fit it.
+#[test]
+fn dedicated_custom_first_write_refuses_out_of_range_inferred_u32() {
+    use allowit_core::policy::PolicyValue;
+
+    CHECK.set("authored_policy.so");
+    SOURCE.set(INFERRED_U32_SOURCE);
+    assert!(!allowit_solana::custom_plan::has_plan(INFERRED_U32_SOURCE));
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    for units in [-1, 0, 3, i128::from(u32::MAX), i128::from(u32::MAX) + 1] {
+        f.config
+            .params
+            .insert("retries".into(), PolicyValue(AllowitValue::Int(units)));
+        let error = f.runtime.check_program_deployment(&f.config).unwrap_err();
+        assert!(
+            error.message.contains(INFERRED_READ) && error.message.contains("first values"),
+            "{}",
+            error.message
+        );
+    }
+    f.config.policy_source = DEDICATED_U32_SOURCE.into();
+    for units in [0, 3, i128::from(u32::MAX)] {
+        f.config
+            .params
+            .insert("retries".into(), PolicyValue(AllowitValue::Int(units)));
+        if let Err(error) = f.runtime.check_program_deployment(&f.config) {
+            assert!(!error.message.contains("retries"), "{}", error.message);
+        }
+    }
+}
+
+/// The first values supply each param that the policy reads, one read with a type that Rust
+/// infers included: values without `retries` would stop every payment at its read, so the
+/// creation is refused before its first transaction.
+#[test]
+fn dedicated_custom_first_write_refuses_missing_inferred_param() {
+    use allowit_core::policy::PolicyValue;
+
+    CHECK.set("authored_policy.so");
+    SOURCE.set(INFERRED_U32_SOURCE);
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    f.config.params.remove("retries");
+    f.config.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(5_000_000)),
+    );
+    let error = f.runtime.check_program_deployment(&f.config).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("reads the param \"retries\": the values must hold it"),
+        "{}",
+        error.message
+    );
+    f.config
+        .params
+        .insert("retries".into(), PolicyValue(AllowitValue::Int(3)));
+    let error = f.runtime.check_program_deployment(&f.config).unwrap_err();
+    assert!(error.message.contains(INFERRED_READ), "{}", error.message);
+}
+
+/// The first values hold no value for a read whose type Rust infers: the compiled read of
+/// `retries` is a `u32`, which a flag cannot fill, so the creation is refused before its first
+/// transaction, and a number too, which the check cannot tell a `u32` read from another.
+#[test]
+fn dedicated_custom_first_write_refuses_bool_for_inferred_u32() {
+    use allowit_core::policy::PolicyValue;
+
+    CHECK.set("authored_policy.so");
+    SOURCE.set(INFERRED_U32_SOURCE);
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    f.config.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(5_000_000)),
+    );
+    f.config
+        .params
+        .insert("retries".into(), PolicyValue(AllowitValue::Bool(true)));
+    let error = f.runtime.check_program_deployment(&f.config).unwrap_err();
+    assert!(
+        error.message.contains(INFERRED_READ) && error.message.contains("first values"),
+        "{}",
+        error.message
+    );
+    f.config
+        .params
+        .insert("retries".into(), PolicyValue(AllowitValue::Int(3)));
+    let error = f.runtime.check_program_deployment(&f.config).unwrap_err();
+    assert!(
+        error.message.contains(INFERRED_READ) && error.message.contains("first values"),
+        "{}",
+        error.message
+    );
+}
+
+/// Rust infers the type of `label` from the later `String` binding: a number in any integer
+/// range is no value that the compiled read decodes, so the first values are refused.
+#[test]
+fn dedicated_custom_first_write_refuses_integer_for_inferred_string() {
+    use allowit_core::policy::PolicyValue;
+
+    const LABEL_SOURCE: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let label = allowit::param(ctx, \"label\");
+    let checked: String = label;
+    let _ = checked;
+    Ok(())
+}
+";
+    CHECK.set("authored_policy.so");
+    SOURCE.set(LABEL_SOURCE);
+    assert!(!allowit_solana::custom_plan::has_plan(LABEL_SOURCE));
+    assert_eq!(
+        allowit_solana::custom_plan::unnamed_reads(LABEL_SOURCE).unwrap(),
+        ["label".to_owned()]
+    );
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    f.config.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(5_000_000)),
+    );
+    f.config
+        .params
+        .insert("label".into(), PolicyValue(AllowitValue::Int(3)));
+    let error = f.runtime.check_program_deployment(&f.config).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("\"label\" is read with a type that the policy does not name")
+            && error.message.contains("first values"),
+        "{}",
+        error.message
+    );
+}
+
+/// A canonical rule of a plan decodes its value first: `call_limit` takes a whole number of a
+/// `u64`, so values that hold `allowed_calls` at -1 would stop every payment at the rule. The
+/// first values and an update are refused before anything is signed. A source that no plan
+/// expresses gives the same rule on its key, which a wallet of its own program holds alike.
+#[test]
+fn shared_custom_update_rejects_negative_aliased_call_limit() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::runtime::ParamsUpdate;
+    use allowit_solana::vault_client::check_custom_update;
+
+    const CALLS_SOURCE: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::call_limit(ctx, &ctx.params[\"allowed_calls\"].ok())?;
+    Ok(())
+}
+";
+    const CALL_RULE: &str = "\"allowed_calls\" must be a value that its rule call_limit takes";
+    CHECK.set("allowit_rules.so");
+    VALUES.set(false);
+    SOURCE.set(CALLS_SOURCE);
+    assert!(allowit_solana::custom_plan::has_plan(CALLS_SOURCE));
+    let mut f = custom_fixture(3 * TOKEN);
+    let calls = |units: i128| {
+        BTreeMap::from([(
+            "allowed_calls".to_owned(),
+            PolicyValue(AllowitValue::Int(units)),
+        )])
+    };
+    f.config.params = calls(-1);
+    let error = f.runtime.check_program_deployment(&f.config).unwrap_err();
+    assert!(error.message.contains(CALL_RULE), "{}", error.message);
+    f.config.params = calls(3);
+    hold_values(&f.chain, &f.vault, &f.config);
+    let update = |units| ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: Some(u64::from(f.state().version)),
+        changes: calls(units),
+    };
+    let prepare = |update: &ParamsUpdate| {
+        f.runtime
+            .prepare_params_update(&f.installed(), update, 5_000, NOW)
+    };
+    let valid = update(4);
+    let packet = prepare(&valid).unwrap();
+    let message = STANDARD
+        .decode(packet.info().unwrap().signing_payload)
+        .unwrap();
+    let mut reviewed = f.config.clone();
+    reviewed.params = valid.apply(&f.config.params).unwrap();
+    check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap();
+    for units in [-1, i128::from(u64::MAX) + 1] {
+        let invalid = update(units);
+        reviewed.params = invalid.apply(&f.config.params).unwrap();
+        let err = check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap_err();
+        assert!(err.message.contains(CALL_RULE), "{}", err.message);
+        assert_eq!(prepare(&invalid).unwrap_err().message, err.message);
+    }
+    let rules = allowit_solana::custom_plan::rule_reads(CALLS_SOURCE).unwrap();
+    assert_eq!(rules, [("call_limit", "allowed_calls".to_owned())]);
+    // The same rule in a source that no plan expresses.
+    let dedicated = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::call_limit(ctx, &ctx.params[\"allowed_calls\"].ok())?;
+    let retries: u32 = ctx.params[\"retries\"].ok();
+    assert!(retries + 1 > 1);
+    Ok(())
+}
+";
+    assert!(!allowit_solana::custom_plan::has_plan(dedicated));
+    assert_eq!(
+        allowit_solana::custom_plan::rule_reads(dedicated).unwrap(),
+        [("call_limit", "allowed_calls".to_owned())]
+    );
+}
+
+/// A read whose type the source names as an `i128` takes any integer: an update of its value
+/// from 3 to -1 is prepared and checked, and the payment limit that a canonical rule reads as
+/// the value itself keeps its amount.
+#[test]
+fn dedicated_custom_update_accepts_signed_offset() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::runtime::ParamsUpdate;
+    use allowit_solana::vault_client::check_custom_update;
+
+    const SOURCE_TEXT: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let offset: i128 = ctx.params[\"offset\"].ok();
+    assert!(offset + 1 > -5);
+    Ok(())
+}
+";
+    CHECK.set("authored_policy.so");
+    SOURCE.set(SOURCE_TEXT);
+    assert!(!allowit_solana::custom_plan::has_plan(SOURCE_TEXT));
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    f.config
+        .params
+        .insert("offset".into(), PolicyValue(AllowitValue::Int(3)));
+    f.config.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(i128::from(u32::MAX) + 1)),
+    );
+    hold_values(&f.chain, &f.vault, &f.config);
+    let update = ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: Some(u64::from(f.state().version)),
+        changes: BTreeMap::from([("offset".into(), PolicyValue(AllowitValue::Int(-1)))]),
+    };
+    let packet = f
+        .runtime
+        .prepare_params_update(&f.installed(), &update, 5_000, NOW)
+        .unwrap();
+    let message = STANDARD
+        .decode(packet.info().unwrap().signing_payload)
+        .unwrap();
+    let mut reviewed = f.config.clone();
+    reviewed.params = update.apply(&f.config.params).unwrap();
+    check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap();
+}
+
+/// The same read with its key in parentheses, as Rust compiles it: the update keeps the
+/// value in the range of the read.
+#[test]
+fn dedicated_custom_update_refuses_out_of_range_u32_for_parenthesized_key() {
+    const SOURCE_TEXT: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let retries: u32 = ctx.params[(\"retries\")].ok();
+    assert!(retries + 1 > 2);
+    Ok(())
+}
+";
+    dedicated_update_refuses_out_of_range_u32(SOURCE_TEXT, 3, 4, U32_READ);
+}
+
+/// A read whose type Rust infers from a later `Vec<Address>` binding takes a list of addresses
+/// only: an update that keeps the list but puts a flag in it is refused before anything is
+/// signed, by the preparation and by the owner's check alike.
+#[test]
+fn dedicated_custom_update_refuses_non_address_items_for_inferred_read() {
+    refuses_non_address_items_for_inferred_read(false);
+}
+
+/// A list installed empty may be read as a `Vec<Address>` as well: an update keeps it a list of
+/// addresses only.
+#[test]
+fn dedicated_custom_update_refuses_non_address_items_for_inferred_read_of_empty_list() {
+    refuses_non_address_items_for_inferred_read(true);
+}
+
+fn refuses_non_address_items_for_inferred_read(installed_empty: bool) {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::runtime::ParamsUpdate;
+    use allowit_solana::vault_client::check_custom_update;
+
+    const SOURCE_TEXT: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let suppliers = allowit::param(ctx, \"suppliers\");
+    let approved: Vec<Address> = suppliers;
+    let _ = approved;
+    Ok(())
+}
+";
+    CHECK.set("authored_policy.so");
+    SOURCE.set(SOURCE_TEXT);
+    assert!(!allowit_solana::custom_plan::has_plan(SOURCE_TEXT));
+    assert_eq!(
+        allowit_solana::custom_plan::unnamed_reads(SOURCE_TEXT).unwrap(),
+        ["suppliers".to_owned()]
+    );
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    let owner = AllowitValue::Addr(allowit_core::Address::new(f.config.owner.clone()));
+    let list = |items: Vec<AllowitValue>| PolicyValue(AllowitValue::List(items.into()));
+    let installed = if installed_empty {
+        vec![]
+    } else {
+        vec![owner.clone()]
+    };
+    f.config.params.insert("suppliers".into(), list(installed));
+    hold_values(&f.chain, &f.vault, &f.config);
+    let update = |value: PolicyValue| ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: Some(u64::from(f.state().version)),
+        changes: BTreeMap::from([("suppliers".into(), value)]),
+    };
+    let prepare = |update: &ParamsUpdate| {
+        f.runtime
+            .prepare_params_update(&f.installed(), update, 5_000, NOW)
+    };
+    let valid = update(list(vec![owner.clone(), owner.clone()]));
+    let packet = prepare(&valid).unwrap();
+    let message = STANDARD
+        .decode(packet.info().unwrap().signing_payload)
+        .unwrap();
+    let mut reviewed = f.config.clone();
+    reviewed.params = valid.apply(&f.config.params).unwrap();
+    check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap();
+    for items in [
+        vec![AllowitValue::Bool(true)],
+        vec![owner.clone(), AllowitValue::Str("x".into())],
+    ] {
+        let invalid = update(list(items));
+        let err = prepare(&invalid).unwrap_err();
+        assert!(
+            err.message
+                .contains("\"suppliers\" is read with a type that the policy does not name"),
+            "{}",
+            err.message
+        );
+        reviewed.params = invalid.apply(&f.config.params).unwrap();
+        let checked = check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap_err();
+        assert_eq!(checked.message, err.message);
+    }
+}
+
+fn dedicated_update_refuses_out_of_range_u32(
+    source: &'static str,
+    initial: i128,
+    valid: i128,
+    refusal: &str,
+) {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::runtime::ParamsUpdate;
+    use allowit_solana::vault_client::check_custom_update;
+
+    CHECK.set("authored_policy.so");
+    SOURCE.set(source);
+    assert!(!allowit_solana::custom_plan::has_plan(source));
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    f.config
+        .params
+        .insert("retries".into(), PolicyValue(AllowitValue::Int(initial)));
+    hold_values(&f.chain, &f.vault, &f.config);
+    let update = |units| ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: Some(u64::from(f.state().version)),
+        changes: BTreeMap::from([("retries".into(), PolicyValue(AllowitValue::Int(units)))]),
+    };
+    let prepare = |update: &ParamsUpdate| {
+        f.runtime
+            .prepare_params_update(&f.installed(), update, 5_000, NOW)
+    };
+    let valid = update(valid);
+    let packet = prepare(&valid).unwrap();
+    let message = STANDARD
+        .decode(packet.info().unwrap().signing_payload)
+        .unwrap();
+    let mut reviewed = f.config.clone();
+    reviewed.params = valid.apply(&f.config.params).unwrap();
+    check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap();
+    for units in [-1, i128::from(u32::MAX) + 1] {
+        let invalid = update(units);
+        let err = prepare(&invalid).unwrap_err();
+        assert!(err.message.contains(refusal), "{}", err.message);
+        reviewed.params = invalid.apply(&f.config.params).unwrap();
+        let checked = check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap_err();
+        assert_eq!(checked.message, err.message);
+    }
+}
+
+/// A source whose check program reads the owner's `suppliers` as a list of addresses.
+const ADDRESS_LIST_SOURCE: &str = "use allowit::prelude::*;
+pub fn execute(ctx: &AllowitContext) -> allowit::Result {
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT].ok())?;
+    let suppliers: Vec<Address> = allowit::param(ctx, \"suppliers\");
+    let _ = suppliers;
+    Ok(())
+}
+";
+
+/// A read of a `Vec<Address>` takes a list of addresses only: an update that keeps the list
+/// but puts a flag in it is refused before anything is signed, as a value of another type is.
+#[test]
+fn dedicated_custom_update_refuses_non_address_list_items() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_core::vendor::runtime::ParamsUpdate;
+    use allowit_solana::vault_client::check_custom_update;
+
+    CHECK.set("authored_policy.so");
+    SOURCE.set(ADDRESS_LIST_SOURCE);
+    assert!(!allowit_solana::custom_plan::has_plan(ADDRESS_LIST_SOURCE));
+    let mut f = custom_fixture(3 * TOKEN);
+    assert!(f.vault.rules.is_none());
+    let owner = AllowitValue::Addr(allowit_core::Address::new(f.payee_owner.to_string()));
+    let list = |items: Vec<AllowitValue>| PolicyValue(AllowitValue::List(items.into()));
+    f.config
+        .params
+        .insert("suppliers".into(), list(vec![owner.clone()]));
+    hold_values(&f.chain, &f.vault, &f.config);
+    let update = |value: PolicyValue| ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: Some(u64::from(f.state().version)),
+        changes: BTreeMap::from([("suppliers".into(), value)]),
+    };
+    let prepare = |update: &ParamsUpdate| {
+        f.runtime
+            .prepare_params_update(&f.installed(), update, 5_000, NOW)
+    };
+    let valid = update(list(vec![owner.clone(), owner]));
+    let packet = prepare(&valid).unwrap();
+    let message = STANDARD
+        .decode(packet.info().unwrap().signing_payload)
+        .unwrap();
+    let mut reviewed = f.config.clone();
+    reviewed.params = valid.apply(&f.config.params).unwrap();
+    check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap();
+    let invalid = update(list(vec![AllowitValue::Bool(true)]));
+    let err = prepare(&invalid).unwrap_err();
+    assert!(
+        err.message
+            .contains("\"suppliers\" must fit its Addresses read"),
+        "{}",
+        err.message
+    );
+    reviewed.params = invalid.apply(&f.config.params).unwrap();
+    let checked = check_custom_update(&f.runtime, &f.config, &reviewed, &message).unwrap_err();
+    assert_eq!(checked.message, err.message);
+}
+
+#[test]
+fn custom_update_rejects_stale_installed_values() {
+    use allowit_core::{policy::PolicyValue, vendor::runtime::ParamsUpdate};
+    use allowit_solana::vault_client::check_custom_update;
+    CHECK.set("authored_policy.so");
+    let f = custom_fixture(3 * TOKEN);
+    let mut reviewed = f.config.clone();
+    reviewed.params.insert(
+        "note".into(),
+        PolicyValue(AllowitValue::Str("before".into())),
+    );
+    hold_values(&f.chain, &f.vault, &reviewed);
+    let update = ParamsUpdate {
+        policy_id: "policy-1".into(),
+        expected_revision: None,
+        changes: BTreeMap::from([(
+            "note".into(),
+            PolicyValue(AllowitValue::Str("after".into())),
+        )]),
+    };
+    let installed = Installation {
+        config: serde_json::value::to_raw_value(&reviewed).unwrap(),
+        ..f.installed()
+    };
+    let step = f
+        .runtime
+        .prepare_params_update(&installed, &update, 5_000, NOW)
+        .unwrap();
+    let message = STANDARD
+        .decode(step.info().unwrap().signing_payload)
+        .unwrap();
+    let updated = allowit_solana::config::with_params_of(&reviewed, &update).unwrap();
+    let mut ledger = reviewed.clone();
+    ledger.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+    );
+    hold_values(&f.chain, &f.vault, &ledger);
+    let error = check_custom_update(&f.runtime, &reviewed, &updated, &message).unwrap_err();
+    assert!(
+        error.message.contains("another update changed them"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn custom_resume_refuses_stale_installed_values() {
+    use allowit_core::policy::PolicyValue;
+    let f = custom_fixture(10 * TOKEN);
+    let mut state = f.chain.0.lock().unwrap();
+    let mut paused = state.svm.get_account(&f.vault.state()).unwrap();
+    let mut decoded = vault::VaultState::decode(&paused.data).unwrap();
+    decoded.paused = true;
+    paused.data = borsh::to_vec(&decoded).unwrap();
+    state.svm.set_account(f.vault.state(), paused).unwrap();
+    drop(state);
+    let mut reviewed = f.config.clone();
+    reviewed.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+    );
+    let installed = Installation {
+        config: serde_json::value::to_raw_value(&reviewed).unwrap(),
+        ..f.installed()
+    };
+    let action = || OwnerAction::SetPause { paused: false };
+    assert!(
+        f.runtime
+            .prepare_owner(&f.installed(), action(), 5_000, NOW)
+            .is_ok()
+    );
+    let error = f
+        .runtime
+        .prepare_owner(&installed, action(), 5_000, NOW)
+        .unwrap_err();
+    assert!(error.message.contains("values on the ledger"));
+}
+
+#[test]
+fn custom_fund_refuses_stale_installed_values() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_solana::owner_client::steps::fund_on;
+
+    let f = custom_fixture(10 * TOKEN);
+    let mut reviewed = f.config.clone();
+    reviewed.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+    );
+    let book = Book::default();
+    let error = fund_on(&f.runtime, &book, &f.owner, &reviewed, "fund", 10 * TOKEN).unwrap_err();
+    assert!(
+        error.message.contains("values on the ledger"),
+        "{}",
+        error.message
+    );
+    assert!(book.load("fund").unwrap().is_none());
+    assert_eq!(f.chain.0.lock().unwrap().submissions, 0);
+}
+
+#[test]
+fn return_all_refuses_a_stale_balance() {
+    let f = vault_fixture(7 * TOKEN);
+    let prepare = |now| {
+        f.runtime
+            .prepare_owner(
+                &f.installed(),
+                OwnerAction::Recover {
+                    units: None,
+                    recipient: None,
+                },
+                5_000,
+                now,
+            )
+            .unwrap()
+    };
+    let packet = prepare(NOW);
+    let token = f.vault.token_account();
+    {
+        let mut bank = f.chain.0.lock().unwrap();
+        let mut held = bank.svm.get_account(&token).unwrap();
+        held.data[64..72].copy_from_slice(&(10 * TOKEN).to_le_bytes());
+        bank.svm.set_account(token, held).unwrap();
+    }
+    assert_eq!(owner_step(&f, &packet), Status::Failed);
+    assert_eq!(f.balance(&token), 10 * TOKEN);
+    assert!(
+        f.chain
+            .0
+            .lock()
+            .unwrap()
+            .svm
+            .get_account(&f.vault.owner_token_account())
+            .is_none()
+    );
+    assert_eq!(owner_step(&f, &prepare(NOW + 1)), Status::Confirmed);
+    assert_eq!(f.balance(&token), 0);
+    assert_eq!(f.balance(&f.vault.owner_token_account()), 10 * TOKEN);
+    assert!(!f.state().paused);
+}
+
+#[test]
+fn custom_resume_refuses_wrong_executable_digest() {
+    let f = custom_fixture(10 * TOKEN);
+    let pause = f
+        .runtime
+        .prepare_owner(
+            &f.installed(),
+            OwnerAction::SetPause { paused: true },
+            5_000,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(owner_step(&f, &pause), Status::Confirmed);
+    let resume = || OwnerAction::SetPause { paused: false };
+    assert!(
+        f.runtime
+            .prepare_owner(&f.installed(), resume(), 5_000, NOW)
+            .is_ok()
+    );
+
+    let mut reviewed = f.config.clone();
+    reviewed.module_digest = [0x55; 32];
+    let installed = Installation {
+        config: serde_json::value::to_raw_value(&reviewed).unwrap(),
+        ..f.installed()
+    };
+    let error = f
+        .runtime
+        .prepare_owner(&installed, resume(), 5_000, NOW)
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("not the code that the installation names")
+    );
+}
+
+#[test]
+fn verify_reads_custom_values_and_counters_from_ledger() {
+    use allowit_core::policy::PolicyValue;
+    use allowit_solana::owner_client::params::verify_on;
+    let f = custom_fixture(10 * TOKEN);
+    let i = f.installed();
+    for nonce in [1, 2] {
+        let (_, signed) = f.signed(&i, nonce, TOKEN);
+        f.runtime.broadcast(&signed, NOW).unwrap();
+        assert_eq!(f.runtime.status(&signed).unwrap(), Status::Confirmed);
+    }
+    let mut ledger = f.config.clone();
+    ledger.params.insert(
+        "payment_limit".into(),
+        PolicyValue(AllowitValue::Int(i128::from(TOKEN))),
+    );
+    hold_values(&f.chain, &f.vault, &ledger);
+    let verification = verify_on(&f.runtime, &f.config, &serde_json::Value::Null).unwrap();
+    assert!(!verification.matches);
+    assert_eq!(verification.state.params, ledger.params);
+    assert_eq!(verification.state.counters_from, "ledger");
+    let counters = verification.state.counters.unwrap();
+    assert_eq!((counters.calls, counters.nonce), (2, 2));
 }
 
 /// The owner stages `blob` in parts and commits it to a check state of `size` bytes; whether

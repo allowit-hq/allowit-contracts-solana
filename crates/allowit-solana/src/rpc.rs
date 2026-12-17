@@ -115,9 +115,24 @@ impl Rpc {
             .ok_or_else(bad)?;
         let accounts = values
             .iter()
-            .map(|value| account_of(value, method))
+            .map(|value| account_of(value, method, true))
             .collect::<Result<_>>()?;
         Ok((slot, accounts))
+    }
+
+    fn account_read_height(&self, slot: u64) -> Result<u64> {
+        let block = self
+            .call(
+                "getBlock",
+                json!([slot, {"commitment":"finalized","transactionDetails":"none",
+                    "rewards":false,"maxSupportedTransactionVersion":1}]),
+            )
+            .map_err(uncertain)?;
+        block["blockHeight"].as_u64().ok_or_else(|| {
+            Error::uncertain(
+                "The Solana RPC answered getBlock in a form that dates no account read; read again",
+            )
+        })
     }
 
     /// The time of the block of `slot`, when the node has it.
@@ -379,27 +394,37 @@ impl Rpc {
 }
 
 /// One account of an RPC answer; `None` for a null value.
-fn account_of(value: &Value, method: &str) -> Result<Option<Account>> {
+fn account_of(value: &Value, method: &str, include_program_data: bool) -> Result<Option<Account>> {
     let bad = || malformed(method);
     if value.is_null() {
         return Ok(None);
     }
+    let owner = value["owner"]
+        .as_str()
+        .and_then(|owner| owner.parse().ok())
+        .ok_or_else(bad)?;
+    let max_bytes = if include_program_data && owner == UPGRADEABLE_LOADER {
+        MAX_PROGRAM_BYTES
+    } else {
+        MAX_ACCOUNT_BYTES
+    };
     let data = value["data"].as_array().ok_or_else(bad)?;
     let encoded = data
         .first()
         .and_then(Value::as_str)
-        .filter(|text| text.len() <= MAX_ACCOUNT_BYTES.div_ceil(3) * 4)
+        .filter(|text| text.len() <= max_bytes.div_ceil(3) * 4)
         .ok_or_else(bad)?;
     if data.get(1).and_then(Value::as_str) != Some("base64") {
         return Err(bad());
     }
+    let bytes = STANDARD.decode(encoded).map_err(|_| bad())?;
+    if bytes.len() > max_bytes {
+        return Err(bad());
+    }
     Ok(Some(Account {
         lamports: value["lamports"].as_u64().ok_or_else(bad)?,
-        owner: value["owner"]
-            .as_str()
-            .and_then(|owner| owner.parse().ok())
-            .ok_or_else(bad)?,
-        data: STANDARD.decode(encoded).map_err(|_| bad())?,
+        owner,
+        data: bytes,
     }))
 }
 
@@ -412,7 +437,7 @@ impl Rpc {
             "getAccountInfo",
             json!([address.to_string(), {"encoding":"base64","commitment":"finalized"}]),
         )?;
-        let account = account_of(reply.get("value").ok_or_else(bad)?, "getAccountInfo")?;
+        let account = account_of(reply.get("value").ok_or_else(bad)?, "getAccountInfo", false)?;
         Ok((reply, account))
     }
 }
@@ -703,6 +728,32 @@ impl Chain for Rpc {
             .map(|(immutable, digest)| Program { immutable, digest }))
     }
 
+    fn supports_check_cleanup(&self, probe: &crate::native::Prepared) -> Result<bool> {
+        let method = "simulateTransaction";
+        let cleanup = probe
+            .message()
+            .instructions
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| Error::config("The Custom cleanup probe is empty"))?;
+        let wire = STANDARD.encode(probe.wire(&[])?);
+        let reply = self.call(
+            method,
+            json!([wire, {"encoding": "base64", "commitment": "finalized", "sigVerify": false}]),
+        )?;
+        let error = reply["value"].get("err").ok_or_else(|| malformed(method))?;
+        if error.is_null() {
+            return Ok(true);
+        }
+        if *error == json!({"InstructionError": [cleanup, "NotEnoughAccountKeys"]}) {
+            return Ok(false);
+        }
+        Err(
+            Error::uncertain("Custom check cleanup could not be verified")
+                .with_details(error.clone()),
+        )
+    }
+
     fn loader_account(&self, address: &Address) -> Result<Option<loader::Held>> {
         self.loader_held(address)
     }
@@ -736,17 +787,12 @@ impl Chain for Rpc {
         let slot = reply["context"]["slot"]
             .as_u64()
             .ok_or_else(|| undated("getAccountInfo"))?;
-        let block = self
-            .call(
-                "getBlock",
-                json!([slot, {"commitment":"finalized","transactionDetails":"none",
-                    "rewards":false,"maxSupportedTransactionVersion":1}]),
-            )
-            .map_err(uncertain)?;
-        let height = block["blockHeight"]
-            .as_u64()
-            .ok_or_else(|| undated("getBlock"))?;
-        Ok((height, account))
+        Ok((self.account_read_height(slot)?, account))
+    }
+
+    fn accounts_at(&self, addresses: &[Address]) -> Result<(u64, Vec<Option<Account>>)> {
+        let (slot, accounts) = self.accounts_of_one_bank(addresses).map_err(uncertain)?;
+        Ok((self.account_read_height(slot)?, accounts))
     }
 
     /// Pages of `getSignaturesForAddress`, newest first, from a node that has finalized the slot
@@ -1059,6 +1105,46 @@ mod tests {
             asked: Mutex::default(),
         });
         (Rpc(node.clone()), node)
+    }
+
+    #[test]
+    fn custom_cleanup_probe_requires_the_legacy_error_from_the_cleanup_instruction() {
+        let payer = Address::new_from_array([5; 32]);
+        let instruction = solana_instruction::Instruction::new_with_bytes(
+            Address::new_from_array([6; 32]),
+            &[4],
+            vec![],
+        );
+        let probe = crate::native::Prepared::new(
+            &[instruction.clone(), instruction],
+            &payer,
+            Hash::default(),
+        )
+        .unwrap();
+        for (error, supported) in [
+            (Value::Null, Some(true)),
+            (
+                json!({"InstructionError": [1, "NotEnoughAccountKeys"]}),
+                Some(false),
+            ),
+            (
+                json!({"InstructionError": [0, "NotEnoughAccountKeys"]}),
+                None,
+            ),
+            (json!({"InstructionError": [1, "InvalidAccountData"]}), None),
+            (json!("BlockhashNotFound"), None),
+        ] {
+            let (ledger, node) = rpc(vec![(
+                "simulateTransaction",
+                json!({"value": {"err": error}}),
+            )]);
+            assert_eq!(ledger.supports_check_cleanup(&probe).ok(), supported);
+            let asked = node.asked.lock().unwrap();
+            assert_eq!(asked[0].1[1]["sigVerify"], false);
+            let wire = STANDARD.decode(asked[0].1[0].as_str().unwrap()).unwrap();
+            assert_eq!(&wire[1..65], &[0; 64]);
+            assert_eq!(&wire[65..], probe.message_bytes());
+        }
     }
     fn observed(height: u64, slot: u64, context: u64, row: Value) -> Result<Observation> {
         rpc(vec![

@@ -308,6 +308,29 @@ impl Chain for Svm {
             .and_then(|data| loader::program_code(&data.data))
             .map(|(immutable, digest)| allowit_solana::runtime::Program { immutable, digest }))
     }
+    fn supports_check_cleanup(&self, probe: &allowit_solana::native::Prepared) -> Result<bool> {
+        use solana_instruction_error::InstructionError;
+        use solana_transaction::TransactionError;
+
+        let svm = self.0.lock().unwrap().svm.clone().with_sigverify(false);
+        match svm.simulate_transaction(probe.transaction(&[])?) {
+            Ok(_) => Ok(true),
+            #[allow(deprecated)]
+            Err(result)
+                if matches!(
+                    result.err,
+                    TransactionError::InstructionError(index, InstructionError::NotEnoughAccountKeys)
+                        if usize::from(index) + 1 == probe.message().instructions.len()
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(result) => Err(Error::uncertain(format!(
+                "Custom check cleanup could not be verified: {}",
+                result.err
+            ))),
+        }
+    }
     fn loader_account(&self, at: &Address) -> Result<Option<allowit_solana::loader::Held>> {
         Ok(self
             .0
@@ -453,6 +476,7 @@ pub struct Fixture {
 /// A Devnet USDC wallet that its owner set up with `allowance` and that holds `balance`.
 pub fn fixture(allowance: u64, balance: u64) -> Fixture {
     let mut svm = LiteSVM::new();
+    lighthouse::install(&mut svm);
     let (owner, agent, server) = (signer(1), signer(2), signer(3));
     for s in [&owner, &server] {
         svm.airdrop(&address(s), 10_000_000_000).unwrap();

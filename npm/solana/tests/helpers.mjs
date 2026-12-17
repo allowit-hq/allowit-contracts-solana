@@ -1,7 +1,12 @@
 // What the tests of this package share: the crate's vectors and a fake RPC node.
 import {readFileSync} from 'node:fs';
+import {keccak_256} from '@noble/hashes/sha3';
+import {hex, u64} from '../dist/bytes.js';
 
 export const v = JSON.parse(readFileSync(new URL('./vectors.json', import.meta.url), 'utf8'));
+export const creationGuard = (wallet, created = BigInt(v.rules.created)) => ({
+  account: wallet, start: 168, length: 8, digest: hex(keccak_256(u64(created))),
+});
 export const roles = {owner: v.owner, mint: v.mint, agent: v.agent, server: v.server};
 export const USDC = {symbol: 'USDC', issuer: v.mint};
 /** The installation of the wallet of the request, as the host states it: the wallet and its agent and server. */

@@ -1,7 +1,7 @@
-import { base64, unbase64 } from '../bytes.js';
+import { base64, statedUnits, unbase64 } from '../bytes.js';
 import { MAX_TRANSACTION_BYTES, address, canSign, readMessage, readWire } from '../message.js';
 import { assets, canonicalNetwork } from '../networks.js';
-import { APPROVE_POLICY, SET_UP_WALLET, approvalMessage, delegateIsTheirs, installationOf, installationOnChain, messageHash, stepsAre, walletOnChain, ownerStepsOf, plainDecimal, policyApproval, setupOf, statesInstallation, stepsHold } from '../native-wallet.js';
+import { APPROVE_POLICY, SET_UP_WALLET, approvalMessage, checkPauseAllowance, checkReturnAccount, delegateIsTheirs, installationOf, installationOnChain, messageHash, stepsAre, walletOnChain, ownerStepsOf, pausedDelegateOf, plainDecimal, policyApproval, setupOf, statesInstallation, stepsHold } from '../native-wallet.js';
 import { reviewAnswer } from '../review-answer.js';
 import { signInAccount } from '../sign-in.js';
 import { remember } from '../signatures.js';
@@ -44,9 +44,13 @@ export function describe(facts, network) {
     return [...facts.steps.map(step => {
             switch (step.kind) {
                 case 'approve': return `Let the wallet's agent and the server spend up to ${amount(step.allowance, step.decimals)} from the wallet ${facts.wallet}. This replaces the earlier allowance and moves no tokens.`;
+                case 'pause': return `Pause the wallet ${facts.wallet}. Keep the remaining allowance of ${amount(step.allowance, step.decimals)} with the owner for Resume.`;
+                case 'resume': return `Resume the wallet ${facts.wallet} with its saved allowance of ${amount(step.allowance, step.decimals)}.`;
+                case 'open_owner_token_account': return 'Open your associated token account if needed. You pay its account deposit.';
                 case 'stop': return `Stop the wallet ${facts.wallet}: the agent and the server can pay nothing until you approve an allowance again.`;
                 // The destination is the one that the request named; this page cannot tell whose account it is.
-                case 'recover': return `Move ${amount(step.amount, step.decimals)} from the wallet ${facts.wallet} to the token account ${step.to}.`;
+                case 'recover': return `Move ${amount(step.amount, step.decimals)} from the wallet ${facts.wallet} to the token account ${step.to}.`
+                    + (step.all ? ' The return fails if the wallet balance has changed.' : '');
                 case 'close': return `Close the empty wallet ${facts.wallet}. Its deposit returns to your account.`;
             }
         }), 'A note that names this request.'];
@@ -189,7 +193,8 @@ export function ownerSignElement() {
                     throw mismatch('This wallet belongs to another owner than the account that signs.');
                 if (mint !== undefined && mint !== null && held.mint !== mint)
                     throw mismatch('This wallet holds another token than the one that is named.');
-                if (held.delegated && (!held.installation || held.installation.agent !== agent || held.installation.server !== server))
+                const parked = held.delegateAddress === pausedDelegateOf({ owner: held.owner, mint: held.mint, agent, server });
+                if (held.delegated && !parked && (!held.installation || held.installation.agent !== agent || held.installation.server !== server))
                     throw mismatch('The agent or the server of this wallet on the network differs from the ones shown.');
                 await delegateFree({ owner: held.owner, mint: held.mint, agent, server });
             };
@@ -302,7 +307,22 @@ export function ownerSignElement() {
                 const custom = steps || vault || !stated ? null : customStepOf(tx.bytes, tx.parsed, id, stated.wallet, typeof expected?.mint === 'string' ? expected.mint : null);
                 // The steps must be the action of the request: a return of tokens is never signed as a refill.
                 if (steps && stepsAre(steps, step.action) && (!given || stepsHold(steps, data.expected))) {
-                    before = given ? ownedBy(steps.wallet, steps.agent, steps.server, steps.mint, false) : heldBy(steps.wallet, steps.agent, steps.server, steps.mint);
+                    if (step.action === 'return' || step.action === 'withdraw') {
+                        const amount = expected?.amount;
+                        const recipient = step.action === 'withdraw' ? expected?.recipient : undefined;
+                        if (!steps.steps.some(recover => recover.kind === 'recover'
+                            && (amount == null ? recover.all : recover.amount === statedUnits(amount))
+                            && (recipient == null || recover.to === recipient))) {
+                            invalid();
+                            return;
+                        }
+                    }
+                    const check = given ? ownedBy(steps.wallet, steps.agent, steps.server, steps.mint, false) : heldBy(steps.wallet, steps.agent, steps.server, steps.mint);
+                    before = async (signer) => {
+                        await check(signer);
+                        await checkPauseAllowance(id, steps, step.action);
+                        await checkReturnAccount(id, steps);
+                    };
                     rows.push(h('dt', {}, 'Wallet'), h('dd', {}, link(id, 'address', steps.wallet, steps.wallet)));
                     rows.push(h('dt', {}, 'Agent'), h('dd', {}, link(id, 'address', steps.agent, steps.agent)));
                     rows.push(h('dt', {}, 'Server'), h('dd', {}, link(id, 'address', steps.server, steps.server)));

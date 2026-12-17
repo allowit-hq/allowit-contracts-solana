@@ -34,6 +34,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+pub mod params;
+pub mod steps;
+
 /// The owner's key as the signer of the rail's own transactions.
 struct OwnerKey<'a>(&'a dyn allowit_core::vendor::wallet::Signer);
 impl Signer for OwnerKey<'_> {
@@ -530,9 +533,12 @@ pub fn fund(
         ));
     }
     if config.route == crate::config::Route::Vault {
-        return Err(Error::unsupported(
-            "A Simple or Standard vault is funded by the owner's deposit step, which the server prepares; this client refills Native wallets only",
-        ));
+        let mut reply = steps::fund(cx, config, request_id, amount, fee_limit)?;
+        let selected: Value = serde_json::from_slice(document).expect("the installation is JSON");
+        if let Some(id) = selected.get("policyId") {
+            reply["policyId"] = id.clone();
+        }
+        return Ok(reply);
     }
     let wallet = config.roles()?;
     if config.owner != cx.signer.address() {
@@ -668,13 +674,12 @@ fn unresolved(
     .with_details(details)
 }
 
-/// The installation of a refill's `document`: the installation itself, or the document of the
-/// setup that names it under `configuration`, as `wallet setup` prints it.
+/// The installation itself, a profile config, or an owner outcome configuration.
 fn installation_of(document: &[u8]) -> Result<WalletConfig> {
     let value: Value = serde_json::from_slice(document)
         .map_err(|_| Error::usage("The wallet document is not JSON"))?;
-    match value.get("configuration") {
-        Some(configuration) if value["action"] == SETUP => WalletConfig::decode(
+    match value.get("configuration").or_else(|| value.get("config")) {
+        Some(configuration) if value["action"] != REFILL => WalletConfig::decode(
             &serde_json::to_vec(configuration)
                 .map_err(|_| Error::usage("The setup document's configuration is not readable"))?,
         ),
@@ -712,7 +717,7 @@ pub fn question(network: &str, step: allowit_core::vendor::owner::Question<'_>) 
             amount.map_or_else(|| "0".to_owned(), shown)
         )),
         Question::Fund { amount } => Some(format!(
-            "Set the on-chain allowance of the wallet's delegate (the agent and the server sign together) on {label} to its allowance as read when this refill is prepared, plus {} of the wallet's asset. A retry with the same request ID sends the same approval while it can still land; after it lapses, the approval is prepared again from the allowance then. The owner's account pays the network fee; no wallet asset moves: the wallet spends what its token account holds",
+            "Fund the wallet on {label} by {} of its asset. A Native wallet's on-chain allowance increases by this amount, and no wallet asset moves. A vault receives a transfer from the owner's associated token account. The owner pays the network fee",
             shown(amount)
         )),
         _ => None,
@@ -927,7 +932,11 @@ pub fn activate(cx: &Context<'_>, r: crate::activation::ActivateRequest<'_>) -> 
         network,
     };
     let store = (cx.store)()?;
-    crate::activation::activate(&host, &store, &approval, r.request_id)
+    let mut active = crate::activation::activate(&host, &store, &approval, r.request_id)?;
+    active["configuration"] = json!(approval.config);
+    active["policy"] = policy;
+    active["paramsRevision"] = 1.into();
+    Ok(active)
 }
 
 /// The public profile of an approved Native wallet, as its agent imports it.
@@ -1270,18 +1279,17 @@ mod tests {
         );
     }
 
-    /// The owner confirms what the step signs: an allowance approval, never a transfer.
+    /// Before the wallet kind is selected, the owner sees how both kinds take funding.
     #[test]
-    fn the_owner_confirms_an_allowance_approval_and_no_transfer() {
+    fn the_owner_confirms_funding_for_the_selected_kind() {
         use allowit_core::vendor::owner::Question;
         let fund = question(DEVNET, Question::Fund { amount: "2.5" }).unwrap();
-        // The approval replaces the on-chain allowance read when it is prepared: no increment.
         assert!(
-            fund.contains("on-chain allowance") && fund.contains("is prepared, plus 2.5"),
+            fund.contains("on-chain allowance") && fund.contains("by 2.5"),
             "{fund}"
         );
         assert!(fund.contains("no wallet asset moves"), "{fund}");
-        assert!(!fund.to_lowercase().contains("transfer"), "{fund}");
+        assert!(fund.contains("receives a transfer"), "{fund}");
         // A typed amount that is no plain decimal never reaches the terminal.
         for typed in [
             "1\nYes",
@@ -1526,6 +1534,8 @@ mod tests {
             signer: &owner,
             clock: &clock,
         };
+        // The shared funding test needs only this preflight and no installed vault fixture.
+        assert!(fund(&cx, b"{}", "invalid-doc-001", "1", "100").is_err());
         // The installation alone and the document that the setup prints are refused alike.
         for document in [&bare, &printed] {
             let error = fund(&cx, document, "fund-001", "1", "20000").unwrap_err();

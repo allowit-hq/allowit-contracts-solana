@@ -238,17 +238,24 @@ impl Runtime {
             return Ok(());
         }
         let vault = config.vault()?.expect("a vault document");
-        match self.chain.program(&vault.check_program())? {
-            None => Err(Error::usage(
+        if !self.verified_check_program(config, &vault)? {
+            return Err(Error::usage(
                 "The wallet's check program is not deployed on the ledger",
-            )),
+            ));
+        }
+        Ok(())
+    }
+
+    fn verified_check_program(&self, config: &WalletConfig, vault: &vault::Vault) -> Result<bool> {
+        match self.chain.program(&vault.check_program())? {
+            None => Ok(false),
             Some(program) if !program.immutable => Err(Error::config(
                 "The wallet's check program can still be changed: it has an upgrade authority",
             )),
             Some(program) if program.digest != config.module_digest => Err(Error::config(
                 "The wallet's check program on the ledger is not the code that the installation names",
             )),
-            Some(_) => Ok(()),
+            Some(_) => Ok(true),
         }
     }
 
@@ -274,22 +281,38 @@ impl Runtime {
     /// [`Self::check_state_held`] for the vault that was created in the slot `created`: a
     /// caller that read the vault states the creation that it read, so what it takes from the
     /// vault and from the check state is of one creation.
-    fn check_state_of(
+    pub(crate) fn check_state_of(
         &self,
         config: &WalletConfig,
         created: u64,
         writing: bool,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let vault = config.vault()?.expect("a vault document");
-        let Some(account) = self
-            .chain
-            .account(&vault.check_state())?
-            .filter(|account| account.owner == vault.check_program())
-        else {
+        let account = self.chain.account(&vault.check_state())?;
+        Self::decode_check_state(
+            &vault.state(),
+            &vault.check_program(),
+            created,
+            account,
+            writing,
+        )
+    }
+
+    /// The check state `account` of the wallet `wallet` as [`Self::check_state_of`] reads it.
+    /// `writing`: the caller writes the values next, which a check state of the earlier layout
+    /// does not take.
+    pub(crate) fn decode_check_state(
+        wallet: &Address,
+        program: &Address,
+        created: u64,
+        account: Option<crate::owner::Account>,
+        writing: bool,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let Some(account) = account.filter(|account| account.owner == *program) else {
             return Ok(None);
         };
-        let state = vault::check_state_parts(&account.data, &vault.state())
-            .ok_or_else(Self::check_state_unread)?;
+        let state =
+            vault::check_state_parts(&account.data, wallet).ok_or_else(Self::check_state_unread)?;
         if writing && state.written_at.is_none() {
             return Err(Error::unsupported(
                 "This wallet's immutable check program uses an earlier values layout. To change its values, close the wallet and create a new one",
@@ -307,17 +330,22 @@ impl Runtime {
             return Ok(());
         }
         let vault = config.vault()?.expect("a vault document");
-        let earlier = self
-            .chain
-            .account(&vault.check_state())?
-            .filter(|account| account.owner == vault.check_program())
-            .is_some_and(|account| account.data.first() != Some(&vault::CHECK_STATE_LAYOUT));
-        if earlier {
+        if self.legacy_check_state(&vault)? {
             return Err(Error::config(
                 "A wallet of an earlier build was at this address, and its check program is not served. Create the wallet from a new policy instance",
             ));
         }
         Ok(())
+    }
+
+    fn legacy_check_state(&self, vault: &vault::Vault) -> Result<bool> {
+        Ok(self
+            .chain
+            .account(&vault.check_state())?
+            .is_some_and(|account| {
+                account.owner == vault.check_program()
+                    && account.data.first() != Some(&vault::CHECK_STATE_LAYOUT)
+            }))
     }
 
     fn check_state_unread() -> Error {
@@ -364,7 +392,11 @@ impl Runtime {
         if config.kind() != WalletKind::Custom {
             return Ok(());
         }
-        let Some(held) = self.check_values_held(config)? else {
+        Self::require_check_values(config, self.check_values_held(config)?)
+    }
+
+    fn require_check_values(config: &WalletConfig, values: Option<Vec<u8>>) -> Result<()> {
+        let Some(held) = values else {
             return Err(Error::usage(
                 "The owner has not written the wallet's values to the ledger yet: the wallet pays nothing before that",
             ));
@@ -380,6 +412,39 @@ impl Runtime {
                 "The wallet's values on the ledger are not the values that the installation names",
             ))
         }
+    }
+
+    /// For a Custom wallet, the head and the values of its check state of the creation in the slot
+    /// `created` as the ledger holds them ([`vault::check_state_prefix`]), once they are the
+    /// installation's values; `None` for another kind. A deposit or a resume asserts exactly
+    /// these bytes, in the layout that the wallet's check program wrote.
+    fn require_installed_custom_values(
+        &self,
+        config: &WalletConfig,
+        created: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        if config.kind() != WalletKind::Custom {
+            return Ok(None);
+        }
+        self.check_program_ready(config)?;
+        let vault = config.vault()?.expect("a vault document");
+        let account = self
+            .chain
+            .account(&vault.check_state())?
+            .filter(|account| account.owner == vault.check_program());
+        let values = Self::decode_check_state(
+            &vault.state(),
+            &vault.check_program(),
+            created,
+            account.clone(),
+            false,
+        )?
+        .map(|(values, _)| values);
+        Self::require_check_values(config, values)?;
+        let account = account.expect("installed values are in an account of the check program");
+        vault::check_state_prefix(&account.data, &vault.state())
+            .map(|prefix| Some(prefix.to_vec()))
+            .ok_or_else(Self::check_state_unread)
     }
 
     /// `config` is an installation of this runtime's network. The addresses of a wallet's buffer
@@ -410,6 +475,7 @@ impl Runtime {
         }
         // Values that the check state cannot hold are refused before the first transaction:
         // that one deploys the program and funds the vault, and the values come after it.
+        config.validate_custom_param_reads(true)?;
         vault::check_state_len(&config.policy_source, config.check_values()?.len())?;
         let vault = config.vault()?.expect("a vault document");
         let program = vault.check_program();
@@ -1132,6 +1198,33 @@ impl Runtime {
             }
             return self.vault_owner_packet(config, "create_wallet", ixs, now);
         }
+        let (action, ixs, _) = self.vault_owner_steps(config, a, false)?;
+        self.vault_owner_packet(config, action, ixs, now)
+    }
+
+    pub(crate) fn vault_prepare_close(
+        &self,
+        config: &WalletConfig,
+        now: u64,
+    ) -> Result<OwnerPacket> {
+        let (_, ixs, _) = self.vault_owner_steps(
+            config,
+            OwnerAction::Recover {
+                units: None,
+                recipient: None,
+            },
+            true,
+        )?;
+        self.vault_owner_packet(config, "close", ixs, now)
+    }
+
+    pub(crate) fn vault_owner_steps(
+        &self,
+        config: &WalletConfig,
+        action: OwnerAction,
+        close: bool,
+    ) -> Result<(&'static str, Vec<Instruction>, Option<u64>)> {
+        let vault = config.vault()?.expect("a vault document");
         let held = self
             .vault_held(config)?
             .ok_or_else(|| Error::usage("The wallet's vault is closed"))?;
@@ -1140,17 +1233,62 @@ impl Runtime {
             .version
             .checked_add(1)
             .ok_or_else(|| Error::usage("The vault's version is out of range"))?;
-        let recipient = |text: &str| -> Result<Address> {
-            text.parse()
-                .map_err(|_| Error::usage("The recipient is not a token account address"))
-        };
-        let (action, ixs) = match a {
-            // The deposit is a token transfer, which the vault's program does not see. The
-            // check before it fails when the vault closed after this preparation.
-            OwnerAction::Fund { units } => (
-                "fund",
-                vec![vault.holds_state(), vault.deposit(positive(units)?)],
-            ),
+        if close {
+            let close_check = if config.kind() == WalletKind::Custom {
+                if vault.rules.is_some() {
+                    self.check_program_ready(config)?;
+                    true
+                } else if self.verified_check_program(config, &vault)? {
+                    // Layout 3 predates cleanup. Older checks interpret this as a payment
+                    // check and reject its four accounts. Simulate the cleanup instructions
+                    // alone so failures opening token accounts cannot determine support.
+                    let mut instructions = Vec::new();
+                    if !held.state.paused {
+                        instructions.push(vault.set_pause(true, next));
+                    }
+                    instructions.push(vault.close_check_values(held.state.created_slot));
+                    let probe = NativePrepared::new(
+                        &instructions,
+                        &vault.owner,
+                        self.chain.recent()?.blockhash,
+                    )?;
+                    self.chain.supports_check_cleanup(&probe)?
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            // With the shared rules program of the network deployed as the rail pins it, the
+            // close recovers each listed vault's shares with its instruction `5`, which reads
+            // the share accounts at execution; else with the idempotent openings.
+            let helper = if vault::runs_vault_ops(&vault.program) {
+                let rules = &vault::rules_programs(self.network)?[0];
+                self.chain
+                    .program(&rules.program)?
+                    .filter(|program| program.immutable && program.digest == rules.sha256)
+                    .map(|_| rules.program)
+            } else {
+                None
+            };
+            let ixs = vault.close_step_with_check(
+                next,
+                held.state.created_slot,
+                held.state.paused,
+                &known_vaults(self.network),
+                helper,
+                close_check,
+            )?;
+            return Ok(("close", ixs, None));
+        }
+        match action {
+            OwnerAction::Fund { units } => {
+                let amount = positive(units)?;
+                let values =
+                    self.require_installed_custom_values(config, held.state.created_slot)?;
+                let instructions = vault.fund_step(&held.state, values.as_deref(), amount)?;
+                Ok(("fund", instructions, Some(amount)))
+            }
             OwnerAction::SetPause { paused } => {
                 if held.state.paused == paused {
                     return Err(Error::usage(if paused {
@@ -1159,65 +1297,75 @@ impl Runtime {
                         "The wallet is not paused"
                     }));
                 }
-                (
-                    if paused { "pause" } else { "resume" },
-                    vec![vault.set_pause(paused, next)],
-                )
+                if paused {
+                    // Bound to the creation that was read: a vault that was created again at
+                    // the address, even at the same version, is not paused by this step.
+                    return Ok((
+                        "pause",
+                        vec![
+                            vault.creation_guard(held.state.created_slot),
+                            vault.set_pause(true, next),
+                        ],
+                        None,
+                    ));
+                }
+                let values =
+                    self.require_installed_custom_values(config, held.state.created_slot)?;
+                Ok((
+                    "resume",
+                    vault.resume_step(&held.state, values.as_deref(), next)?,
+                    None,
+                ))
             }
-            OwnerAction::Recover {
-                units,
-                recipient: Some(to),
-            } => {
+            OwnerAction::Recover { units, recipient } => {
+                let all = units.is_none();
                 let amount = match units {
                     Some(units) => positive(units)?,
                     None if held.balance == 0 => {
-                        return Err(Error::usage("The wallet holds nothing to return"));
+                        return Err(Error::coded(
+                            "nothing_to_return",
+                            "The wallet holds nothing to return",
+                        ));
                     }
                     None => held.balance,
                 };
-                ("withdraw", vec![vault.recover(amount, &recipient(&to)?)])
-            }
-            // The close recovers the wallet's shares of every tokenized vault that the rail knows
-            // on the network first, so that no share account is left to the closed state. The
-            // step reads nothing of the share accounts: a first deposit that lands after it was
-            // prepared is recovered too. A wallet of the shared rules program closes its check
-            // state before the vault, after its pause when it is not paused
-            // (`Vault::close_step`).
-            OwnerAction::Recover {
-                units: None,
-                recipient: None,
-            } => {
-                let helper = if vault::runs_vault_ops(&vault.program) {
-                    let rules = &vault::rules_programs(self.network)?[0];
-                    self.chain
-                        .program(&rules.program)?
-                        .filter(|program| program.immutable && program.digest == rules.sha256)
-                        .map(|_| rules.program)
-                } else {
-                    None
+                if amount > held.balance {
+                    return Err(Error::usage("The withdrawal exceeds the vault's balance"));
+                }
+                let owner_ata = vault.owner_token_account();
+                let to = match recipient.as_deref() {
+                    None => owner_ata,
+                    Some(text) => text.parse().map_err(|_| {
+                        Error::usage("The recipient is not a token account address")
+                    })?,
                 };
-                (
-                    "close",
-                    vault.close_step_with_recovery(
-                        next,
-                        held.state.created_slot,
-                        held.state.paused,
-                        &known_vaults(self.network),
-                        helper,
-                    )?,
-                )
+                if all && to != owner_ata {
+                    return Err(Error::usage(
+                        "The full balance must return to the owner's associated token account",
+                    ));
+                }
+                // Bound to the creation that was read: nothing moves out of a vault that was
+                // created again at the address with the same version and balance.
+                let mut ixs = vec![vault.creation_guard(held.state.created_slot)];
+                if to == owner_ata {
+                    ixs.push(vault.open_owner_token_account());
+                }
+                if all {
+                    ixs.push(crate::native::token_balance_guard(
+                        vault.token_account(),
+                        amount,
+                    ));
+                }
+                ixs.push(vault.recover(amount, &to));
+                Ok(("withdraw", ixs, Some(amount)))
             }
-            OwnerAction::Recover { .. } => {
-                return Err(Error::usage("A withdrawal names its recipient"));
+            OwnerAction::Extend => Err(Error::unsupported(
+                "A Solana vault has no lifetime to extend: its accounts stay while they hold their deposits",
+            )),
+            OwnerAction::Create { .. } => {
+                unreachable!("handled before building installed owner steps")
             }
-            OwnerAction::Extend => {
-                return Err(Error::unsupported(
-                    "A Solana vault has no lifetime to extend: its accounts stay while they hold their deposits",
-                ));
-            }
-            OwnerAction::Create { .. } => unreachable!("handled above"),
-        };
-        self.vault_owner_packet(config, action, ixs, now)
+        }
     }
 
     /// The owner's instructions that recover every share of the wallet's share account of the
@@ -1310,7 +1458,7 @@ impl Runtime {
             .vault_held(config)?
             .ok_or_else(|| Error::usage("The wallet is not on the ledger yet"))?
             .state;
-        self.check_values_write_of(config, vault, held.created_slot, held.version)
+        self.check_values_write_of(config, vault, held.created_slot, held.version, true)
     }
 
     /// The owner's instructions of the creation's next transaction that writes the values of
@@ -1333,7 +1481,7 @@ impl Runtime {
         {
             return Ok(None);
         }
-        self.check_values_write_of(config, vault, held.created_slot, held.version)
+        self.check_values_write_of(config, vault, held.created_slot, held.version, true)
             .map(Some)
     }
 
@@ -1343,18 +1491,27 @@ impl Runtime {
     /// created again at its address, and a staging of a closed wallet is not continued. The
     /// write or the commit names the version: the check program writes the values once at a
     /// version, and only at the version that the write names.
+    ///
+    /// The creation's own write (`first`) is also bound to the check state as it is read now,
+    /// which holds no values of this creation: a data assertion first, before the write or the
+    /// commit, that the check state is no account of the check program, or that it still
+    /// names the earlier creation that it names now. Values that were written for this
+    /// creation after this read make the transaction fail: they change only by an update,
+    /// which moves the version.
     fn check_values_write_of(
         &self,
         config: &WalletConfig,
         vault: &vault::Vault,
         created: u64,
         version: u32,
+        first: bool,
     ) -> Result<Vec<Instruction>> {
         if config.rules_program().is_some_and(|rules| !rules.writes) {
             return Err(Error::unsupported(
                 "This wallet is of the earlier shared rules program, which takes no write of the values that this rail makes: the owner closes the wallet and creates a new one for other values",
             ));
         }
+        config.validate_custom_param_reads(first)?;
         let values = config.check_values()?;
         let roles = config.roles()?;
         let check_state = vault.check_state();
@@ -1380,8 +1537,22 @@ impl Runtime {
                 })
                 .map_or(0, |(_, _, _, part)| part.len());
             if written < values.len() {
-                let end = values.len().min(written + vault::STAGED_PART);
+                // The creation's first part, which locks the staging account's deposit, is
+                // bound as the creation's own write is: to a check state that holds no values
+                // of this creation. Values installed after this read make it fail, so no
+                // deposit is locked for a staging that no commit can take. The assertion takes
+                // room in the transaction, so this part is shorter.
+                let guarded = first && written == 0;
+                let room = if guarded {
+                    vault::FIRST_STAGED_PART
+                } else {
+                    vault::STAGED_PART
+                };
+                let end = values.len().min(written + room);
                 let mut ixs = Vec::new();
+                if guarded {
+                    ixs.push(self.first_values_guard(vault, created)?);
+                }
                 if written == 0 {
                     let deposit = self
                         .chain
@@ -1412,6 +1583,9 @@ impl Runtime {
             .account(&check_state)?
             .map_or(0, |account| account.lamports);
         let mut ixs = Vec::new();
+        if first {
+            ixs.push(self.first_values_guard(vault, created)?);
+        }
         if deposit > lamports {
             ixs.push(loader::transfer(
                 &roles.owner,
@@ -1425,6 +1599,34 @@ impl Runtime {
             vault.set_check_values(created, version, &values)
         });
         Ok(ixs)
+    }
+
+    /// The data assertion of the creation's own write of its values to the check state of
+    /// `vault`, created in the slot `created` ([`Self::check_values_write_of`]): the check state
+    /// is no account of the check program, as the ledger holds none now; or it names the
+    /// earlier creation that a check state of a closed vault at this address names now. A check
+    /// state that names this creation has its values already, and no write is prepared.
+    fn first_values_guard(&self, vault: &vault::Vault, created: u64) -> Result<Instruction> {
+        let program = vault.check_program();
+        let Some(account) = self
+            .chain
+            .account(&vault.check_state())?
+            .filter(|account| account.owner == program)
+        else {
+            return Ok(vault.first_values_guard(None));
+        };
+        let slot = account
+            .data
+            .get(33..41)
+            .and_then(|slot| slot.try_into().ok())
+            .map(u64::from_le_bytes)
+            .ok_or_else(Self::check_state_unread)?;
+        if slot == created {
+            return Err(Error::usage(
+                "The wallet has its values already: they change only by an update",
+            ));
+        }
+        Ok(vault.first_values_guard(Some(slot)))
     }
 
     /// The owner's step that writes `update` into the vault at its next version. The roles,
@@ -1491,9 +1693,14 @@ impl Runtime {
         let roles = updated.roles()?;
         let ix = vault.update_policy(next, &roles.agent, &roles.server, &updated.stored_policy()?);
         if config.kind() != WalletKind::Custom {
-            return Ok(vec![ix]);
+            // The update replaces every rule and value, the ones that the owner did not edit
+            // too: a data assertion binds it to the creation that was read, so it never
+            // writes the earlier values to a vault that was created again at the address at
+            // the same version.
+            return Ok(vec![vault.creation_guard(held.created_slot), ix]);
         }
         self.check_program_ready(config)?;
+        updated.validate_inferred_update(&config.params)?;
         // The one read of the vault gives the version that this update follows and the
         // creation that its write names: an update never pairs the version of a vault that its
         // owner closed with the creation of the vault that is there now.
@@ -1512,7 +1719,7 @@ impl Runtime {
                 "The wallet's values on the ledger are not the ones that this installation holds: another update changed them. Read the wallet again before this update; nothing was signed",
             ));
         }
-        let mut ixs = self.check_values_write_of(updated, &vault, created, next)?;
+        let mut ixs = self.check_values_write_of(updated, &vault, created, next, false)?;
         // Values that do not fit one transaction are staged first. A staged part changes
         // nothing that a payment reads, so its transaction leaves the vault's version. The
         // last transaction moves the version and commits the staged values together.
