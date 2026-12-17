@@ -43,3 +43,41 @@ export async function forgedRefill({account = v.tokenAccount, delegate = v.deleg
     {program: MEMO_PROGRAM, accounts: [], data: memo === undefined ? real[1].data : utf8(memo)},
   ], v.owner, v.blockhash)));
 }
+
+/** The fixture of owner steps that the package ships, as the crate writes it. */
+export const fixture = JSON.parse(readFileSync(new URL('./fixtures/owner-steps.json', import.meta.url), 'utf8'));
+/** The honest case of the fixture with `name`, and the changed case whose name starts with `name` and holds `word`. */
+export const honest = name => fixture.cases.find(c => !c.refusal && c.name === name);
+export const changed = (name, word) => fixture.cases.find(c => c.refusal && c.name.startsWith(`${name}:`) && c.name.includes(word));
+/** JSON text with the keys of each object in one order. */
+const ordered = value => JSON.stringify(value, (_key, part) =>
+  part && typeof part === 'object' && !Array.isArray(part) ? Object.fromEntries(Object.entries(part).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : part);
+/**
+ * The network of a fixture case: it answers the reads that the case states, by URL and body, and the package's own
+ * policy translator from `dist/`. Any other request is refused as a host's test refuses it, and is kept in `unknown`.
+ */
+export function ledger(reads, unknown = []) {
+  return async (url, init) => {
+    if (String(url).endsWith('/policy-translator.wasm')) {
+      const bytes = readFileSync(new URL('../dist/policy-translator.wasm', import.meta.url));
+      return {ok: true, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)};
+    }
+    const body = JSON.parse(init.body);
+    // A browser names the endpoint with the path of its root.
+    const find = wanted => reads.find(r => r.url === new URL(url).href && ordered(r.body) === ordered(wanted));
+    // Accounts of one bank are the case's reads of each account.
+    if (body.method === 'getMultipleAccounts' && Array.isArray(body.params?.[0])) {
+      const [addresses, options] = body.params;
+      const each = addresses.map(at => find({...body, method: 'getAccountInfo', params: [at, options]}));
+      if (each.some(read => !read)) {
+        unknown.push(body);
+        return {ok: false, json: async () => ({})};
+      }
+      const slot = Math.max(...each.map(read => read.reply.result.context.slot));
+      return {ok: true, json: async () => ({jsonrpc: '2.0', id: body.id, result: {context: {slot}, value: each.map(read => read.reply.result.value)}})};
+    }
+    const read = find(body);
+    if (!read) unknown.push(body);
+    return read ? {ok: true, json: async () => read.reply} : {ok: false, json: async () => ({})};
+  };
+}

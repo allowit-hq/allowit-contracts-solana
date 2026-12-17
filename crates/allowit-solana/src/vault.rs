@@ -489,7 +489,9 @@ pub(crate) fn check_state_address(state: &Address, program: &Address) -> Address
     Address::find_program_address(&[state.as_ref()], program).0
 }
 
-pub(crate) fn open_associated_token_account(owner: &Address, mint: &Address) -> Instruction {
+/// The idempotent opening of the associated token account of `owner` for `mint`, which the owner
+/// pays.
+pub fn open_associated_token_account(owner: &Address, mint: &Address) -> Instruction {
     Instruction::new_with_bytes(
         ASSOCIATED_TOKEN_PROGRAM,
         &[1],
@@ -870,7 +872,8 @@ impl Vault {
     /// to the owner's token account. The program loads the state at this owner's and
     /// instance's address, takes the owner's signature, reads the vault's token account and
     /// moves nothing. It fails when the state is closed, so a deposit in the same transaction
-    /// never lands in a token account that no vault controls.
+    /// never lands in a token account that no vault controls. [`Self::fund_step`] adds the
+    /// assertions of the reviewed creation and settings.
     pub fn holds_state(&self) -> Instruction {
         self.recover(0, &self.owner_token_account())
     }

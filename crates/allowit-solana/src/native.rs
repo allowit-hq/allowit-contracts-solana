@@ -407,6 +407,48 @@ impl Wallet {
         Prepared::new(&ixs, payer, blockhash)
     }
 
+    /// [`Wallet::payment`] that leaves the wallet its delegate: after the transfer, a
+    /// `TransferChecked` of nothing from the wallet's token account to itself, with the delegate
+    /// as authority. SPL Token checks the authority of such a transfer as of any other and moves
+    /// nothing. SPL Token clears the delegate of an account whose allowance a transfer spends
+    /// whole, so this check fails, and the payment with it, when the payment spent the last of the
+    /// allowance, also when another payment that was signed at the same time spent the rest
+    /// first. The wallet then keeps naming its server on the ledger. The x402 `exact` scheme
+    /// takes no such instruction: [`Wallet::payment`] is that scheme's payment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn payment_keeping_delegate(
+        &self,
+        destination: &Address,
+        amount: u64,
+        decimals: u8,
+        budget: Budget,
+        memo: Option<&str>,
+        payer: &Address,
+        blockhash: Hash,
+    ) -> Result<Prepared> {
+        let mut ixs = self.payment_ixs(destination, amount, decimals, budget, memo, payer)?;
+        ixs.insert(3, self.keeps_delegate(decimals));
+        Prepared::new(&ixs, payer, blockhash)
+    }
+
+    /// The `TransferChecked` of nothing from the wallet's token account to itself, by the
+    /// delegate with the agent's and the server's signatures: it fails unless the account still
+    /// names the wallet's delegate (see [`Wallet::payment_keeping_delegate`]).
+    pub fn keeps_delegate(&self, decimals: u8) -> Instruction {
+        token_ix(
+            12,
+            vec![
+                w(self.token_account()),
+                r(self.mint),
+                w(self.token_account()),
+                r(self.delegate()),
+                rs(self.agent),
+                rs(self.server),
+            ],
+            &amount_and_decimals(0, decimals),
+        )
+    }
+
     fn payment_ixs(
         &self,
         destination: &Address,
@@ -747,7 +789,7 @@ pub(crate) fn account_not_owned_guard(account: Address, owner: &Address) -> Inst
 }
 
 /// AssertTokenAccount with silent logging, Amount and IntegerOperator::Equal.
-pub(crate) fn token_balance_guard(account: Address, amount: u64) -> Instruction {
+pub fn token_balance_guard(account: Address, amount: u64) -> Instruction {
     let mut data = vec![9, 0, 2];
     data.extend_from_slice(&amount.to_le_bytes());
     data.push(0);

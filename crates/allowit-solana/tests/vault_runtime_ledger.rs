@@ -1246,13 +1246,23 @@ fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
         .unwrap();
     assert_eq!(owner_step(&f, &fund), Status::Confirmed);
     assert_eq!(f.balance(&vault.token_account()), 15 * TOKEN);
+    // The deposit asserts the settings that the owner reviewed and moves no version.
+    assert_eq!(version(&f), 0);
 
     let pause = f
         .runtime
         .prepare_owner(&i, OwnerAction::SetPause { paused: true }, 10_000, NOW)
         .unwrap();
+    // A deposit that the owner reviewed before the pause asserts the settings without it: sent
+    // after the pause, it fails on the ledger and moves nothing.
+    let overtaken = f
+        .runtime
+        .prepare_owner(&i, OwnerAction::Fund { units: 1 }, 10_000, NOW)
+        .unwrap();
     assert_eq!(owner_step(&f, &pause), Status::Confirmed);
     assert_eq!(version(&f), 1);
+    assert_eq!(owner_step(&f, &overtaken), Status::Failed);
+    assert_eq!(f.balance(&vault.token_account()), 15 * TOKEN);
     assert!(
         f.runtime
             .prepare_owner(&i, OwnerAction::SetPause { paused: true }, 10_000, NOW)
@@ -1286,8 +1296,17 @@ fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
         .runtime
         .prepare_params_update(&i, &update, 10_000, NOW)
         .unwrap();
+    // A deposit that the owner reviewed under the earlier limit asserts the settings that hold
+    // it: the update lands first, and the deposit fails on the ledger instead of landing under
+    // the new limit.
+    let under_earlier = f
+        .runtime
+        .prepare_owner(&i, OwnerAction::Fund { units: 1 }, 10_000, NOW)
+        .unwrap();
     assert_eq!(owner_step(&f, &step), Status::Confirmed);
     assert_eq!(version(&f), 3);
+    assert_eq!(owner_step(&f, &under_earlier), Status::Failed);
+    assert_eq!(f.balance(&vault.token_account()), 15 * TOKEN);
     let configuration = allowit_solana::owner_runtime::OWNER_RUNTIME
         .configuration(DEVNET, i.native_document())
         .unwrap();
@@ -4976,7 +4995,44 @@ fn a_rules_wallet_is_created_pays_refuses_and_closes() -> VaultFixture {
         .decode(String::from_utf8(info.signing_payload).unwrap())
         .unwrap();
     allowit_solana::vault_client::check_custom_values(&f.runtime, &f.config, &message).unwrap();
+    // A second review of the creation's values, with a wider report limit, which the owner also
+    // signed before either landed. The write that lands second fails: both name the vault's
+    // version, and the check program writes the values once at a version.
+    let narrow = f.config.clone();
+    f.config
+        .params
+        .insert("report_limit".to_string(), int(i128::from(30 * TOKEN)));
+    let wide = f
+        .runtime
+        .prepare_owner(
+            &f.installed(),
+            OwnerAction::Create {
+                wasm: allowit_solana::custom_build::plan_code(PLAN_SOURCE)
+                    .unwrap()
+                    .unwrap(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    let wide = owner_signs(&f, &wide);
+    f.config = narrow;
+    let before = f.state().version;
     assert_eq!(owner_step(&f, &step), Status::Confirmed);
+    assert_eq!(f.state().version, before);
+    f.runtime.broadcast_owner(&wide, None, NOW).unwrap();
+    let receipt = f.runtime.observe_owner(&wide).unwrap().unwrap();
+    assert_eq!(
+        receipt
+            .0
+            .provider()
+            .receipt_info(&receipt.0)
+            .unwrap()
+            .status,
+        Status::Failed
+    );
     let stored = {
         let state = f.chain.0.lock().unwrap();
         let account = state.svm.get_account(&f.vault.check_state()).unwrap();

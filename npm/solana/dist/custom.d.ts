@@ -14,6 +14,17 @@ export declare const checkStagingOf: (wallet: string, checkProgram: string) => s
  * form is canonical: the count, then the entries in ascending order of the keys' bytes.
  */
 export declare function storedValues(params: unknown): Uint8Array;
+/**
+ * The params of the stored form `stored` as Core states them, or null for bytes that are not exactly a stored form that
+ * `storedValues` makes: `storedValues` of the answer gives the same bytes.
+ */
+export declare function paramsOfStored(stored: Uint8Array): Record<string, unknown> | null;
+/**
+ * The params that the check state of the Custom wallet `wallet` holds on the network as Core states them, of the vault's
+ * creation in the slot `created`; for a wallet of the shared rules program, after its plan. Null when the check state
+ * holds no values of this creation that read. An unreadable node throws.
+ */
+export declare function customParamsOnChain(network: string, wallet: string, checkProgram: string, created: bigint, send?: Send): Promise<Record<string, unknown> | null>;
 /** The deployment of a check program in the transaction that creates its wallet. */
 export interface Deployment {
     /** The lamports of the program account, of the returned buffer deposit, and the bytes of the code. */
@@ -207,7 +218,10 @@ export declare function customStepHolds(facts: CustomStepFacts, action: string, 
  * only at the version that the write names). A transaction of the
  * creation that writes or stages values (`action` is `create_wallet`) is signed only while the check state holds no
  * values: with values there it would replace them without moving the vault's version, so a payment that was
- * prepared with the earlier values would run with the new ones. A part under `stage_params` and an update need those
+ * prepared with the earlier values would run with the new ones. That is the network before the wallet signs, not a
+ * lock: the lock is the version that the write names, which the network holds when the owner signs. Of two writes
+ * that the owner signs for one wallet before either lands, the second to land fails: the check program took the
+ * first at that version. A part under `stage_params` and an update need those
  * values to equal the installation's current params. Every step after the creation names the slot of the vault's
  * creation, and is signed only for the vault that the network holds now: the check state and the staging account of
  * a vault that its owner closed are not its own. A staged part starts at the end of the matching staged prefix, and
@@ -222,5 +236,18 @@ export declare function customStepRefusal(network: string, facts: CustomStepFact
     agent: string;
     server: string;
 }, expected: CustomExpected, action: string, send?: Send): Promise<string | null>;
+/**
+ * Why the check program `program` on the network does not run the code of the hash `code`, or null: a program of the
+ * upgradeable loader that the network runs, with no upgrade authority, whose code hashes to `code`. With `code` null,
+ * only that the program is there and cannot change. An unreadable node throws.
+ */
+export declare function checkCodeRefusal(network: string, program: string, code: string | null, send?: Send): Promise<string | null>;
+/**
+ * Why a Custom wallet does not hold the reviewed values, or null: its check state on the network, of the vault's
+ * creation in the slot `created`, holds exactly the values that the owner writes for the review (with the plan before
+ * them for a wallet of the shared rules program). The check state must be read at or after the slot of the vault
+ * version that the step checks. An unreadable node throws.
+ */
+export declare function customValuesRefusal(network: string, wallet: string, checkProgram: string, created: bigint, expected: CustomExpected, vaultSlot: number, send?: Send): Promise<string | null>;
 /** What a step of a Custom wallet does, in the owner's words, for a step that `customStepOf` read. */
 export declare function describeCustomStep(facts: CustomStepFacts, network: string): string[];

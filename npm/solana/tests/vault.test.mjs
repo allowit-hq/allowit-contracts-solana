@@ -590,7 +590,7 @@ test('a policy that the vault would refuse, or that names a check program, is no
 test('a step on an existing vault is signed only for the vault that the network holds', async () => {
   // The head of a state: ABI 3, bump, kind, paused, version, then owner, agent, server and mint.
   // The stored version is one below the version of the step that is asked, and a resume finds the vault paused.
-  const versions = {pause: 1, resume: 2, close: 3, update_params: 4};
+  const versions = {fund: 1, pause: 1, resume: 2, close: 3, update_params: 4};
   let asked = 'fund';
   const stored = {...standardUpdate.policy, params: [{type: 'amount', value: 7_000_000n}, standardUpdate.policy.params[1]]};
   const rulesAndParams = updateOf(standardUpdateMessage(stored)).data.subarray(133);
@@ -618,6 +618,7 @@ test('a step on an existing vault is signed only for the vault that the network 
   };
   for (const action of ['pause', 'resume', 'withdraw', 'close', 'update_params']) assert.equal(await refusal(action, () => state()), null, action);
   // A step for another version than the vault's next one, a pause of a paused vault and a resume of an active one.
+  // A deposit asserts the settings that the owner reviewed, its version among them: `fundGuards` cases below.
   for (const action of ['pause', 'resume', 'close', 'update_params']) {
     assert.match(await refusal(action, () => state({version: versions[action] + 1})), /another state of the wallet/, action);
     assert.match(await refusal(action, () => state({version: versions[action] - 1})), /another state of the wallet/, action);

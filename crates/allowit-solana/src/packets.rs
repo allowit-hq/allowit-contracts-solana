@@ -467,10 +467,20 @@ pub fn message_hash(message: &[u8]) -> [u8; 32] {
     Sha256::digest(message).into()
 }
 
-/// The compute budget of a payment of this module: its transfer and its 72-byte memo, which
+/// The compute budget of a payment of this module: its transfer, the transfer of nothing that
+/// keeps the wallet's delegate ([`Wallet::payment_keeping_delegate`]) and its 72-byte memo, which
 /// the deployed Memo program takes about 27,000 units for ([`payment::memo_units`]). The priority
 /// fee stays one lamport, so the fee of a payment is the same as with a smaller limit.
 pub const PAYMENT_BUDGET: Budget = Budget {
+    units: 46_000,
+    micro_lamports_per_unit: 1,
+};
+
+/// The compute budget of a Native payment that the rail made before its payments kept the
+/// wallet's delegate: the plain `exact` transfer and the memo. Such a payment can be on the
+/// ledger, and its retained packet still reads ([`PreparedDoc::validate`]); the rail signs none
+/// any more ([`PreparedDoc::validate_signable`]). Its fee is the same, 10,001 lamports.
+pub const PLAIN_PAYMENT_BUDGET: Budget = Budget {
     units: 40_000,
     micro_lamports_per_unit: 1,
 };
@@ -625,7 +635,9 @@ fn payment_message_with(
         ));
     }
     let Some(purchase) = &request.purchase else {
-        return wallet.payment(
+        // SPL Token clears the delegate of an account whose allowance a transfer spends whole:
+        // the payment fails instead, so the wallet keeps naming its server on the ledger.
+        return wallet.payment_keeping_delegate(
             &recipient,
             request.units,
             config.decimals,
@@ -797,17 +809,43 @@ pub fn request_hash(request: &Request) -> Result<[u8; 32]> {
 }
 
 impl PreparedDoc {
-    /// Check the document by itself and return its wallet and message bytes.
+    /// Check the document by itself and return its wallet and message bytes. The message is the
+    /// payment that the rail makes, the plain payment of a Native wallet that the rail made
+    /// before its payments kept the wallet's delegate ([`PLAIN_PAYMENT_BUDGET`]), or a vault
+    /// transfer under the earlier check of the payee: a payment signed before the upgrade can
+    /// settle after it, and its packet is read for its status, its receipt and its settlement.
     pub fn validate(&self) -> Result<(Wallet, Vec<u8>)> {
-        self.validate_with(true)
+        self.checked().map(|(wallet, message, _)| (wallet, message))
     }
 
-    /// Only the read-only ownership guard is eligible for new signatures.
-    pub(crate) fn validate_for_signing(&self) -> Result<(Wallet, Vec<u8>)> {
-        self.validate_with(false)
+    /// [`PreparedDoc::validate`] for a payment that is admitted or signed now: its message is the
+    /// payment that the rail makes now, never an earlier one: the plain Native payment, whose
+    /// last transfer could clear the wallet's delegate, or the vault transfer whose check could
+    /// open the payee's account.
+    pub fn validate_signable(&self) -> Result<(Wallet, Vec<u8>)> {
+        match self.checked()? {
+            (wallet, message, true) => Ok((wallet, message)),
+            _ => Err(bad(
+                "the payment is of the rail's earlier form, which is no longer signed",
+            )),
+        }
     }
 
-    fn validate_with(&self, allow_legacy: bool) -> Result<(Wallet, Vec<u8>)> {
+    /// [`PreparedDoc::validate`] for a payment that is sent now: the payment that the rail makes
+    /// now, or the plain Native payment that was signed before the upgrade, which moves only what
+    /// its request names. A vault transfer under the earlier check is not sent: its check could
+    /// open the payee's account.
+    fn validate_sendable(&self) -> Result<(Wallet, Vec<u8>)> {
+        match self.checked()? {
+            (wallet, message, current) if current || self.vault.is_none() => Ok((wallet, message)),
+            _ => Err(bad(
+                "the payment is of the rail's earlier form, which is no longer sent",
+            )),
+        }
+    }
+
+    /// The wallet, the message, and whether the message is the payment that the rail makes now.
+    fn checked(&self) -> Result<(Wallet, Vec<u8>, bool)> {
         let wallet = self.config.validate()?;
         if self.version != 1 || self.request.policy_instance != self.config.policy_instance {
             return Err(bad("the payment belongs to another installation"));
@@ -837,26 +875,54 @@ impl PreparedDoc {
             blockhash,
             self.vault.as_ref(),
         )?;
-        if expected.message_bytes() != message {
-            // Older signed vault transfers must still be readable for settlement and status.
-            // Never sign or broadcast an older message that could create the payee account.
-            if !allow_legacy
-                || self.vault.is_none()
-                || self.request.operation.is_some()
-                || payment_message_with(
-                    &wallet,
-                    &self.config,
-                    &self.request,
-                    blockhash,
-                    self.vault.as_ref(),
-                    true,
-                )?
-                .message_bytes()
-                    != message
-            {
+        // The payment that the rail makes now, or one that it made before and that can still
+        // be on the ledger: such a payment is read for its status, its receipt and its
+        // settlement, and never signed or sent again.
+        let current = if expected.message_bytes() == message {
+            true
+        } else if self.vault.is_some()
+            && self.request.operation.is_none()
+            // A vault transfer under the earlier check of the payee, which could open the
+            // payee's account.
+            && payment_message_with(
+                &wallet,
+                &self.config,
+                &self.request,
+                blockhash,
+                self.vault.as_ref(),
+                true,
+            )?
+            .message_bytes()
+                == message
+        {
+            false
+        } else if self.vault.is_none()
+            && self.request.operation.is_none()
+            && self.request.purchase.is_none()
+        {
+            // A Native transfer as the rail made it before: the same transfer and memo, with no
+            // transfer of nothing after it, under the earlier compute limit.
+            let recipient: Address = self
+                .request
+                .recipient
+                .parse()
+                .map_err(|_| bad("the recipient is not an address"))?;
+            let plain = wallet.payment(
+                &recipient,
+                self.request.units,
+                self.config.decimals,
+                PLAIN_PAYMENT_BUDGET,
+                Some(&memo(&self.request)),
+                &wallet.server,
+                blockhash,
+            )?;
+            if plain.message_bytes() != message {
                 return Err(bad("the message is not the requested payment"));
             }
-        }
+            false
+        } else {
+            return Err(bad("the message is not the requested payment"));
+        };
         // A payment that the seller's facilitator settles lapses within the seller's settlement
         // time, by the heights that the server read for its blockhash.
         if let Some(facilitator) = self.request.facilitator() {
@@ -870,7 +936,7 @@ impl PreparedDoc {
             )
             .map_err(|_| bad("the payment outlives the seller's settlement time"))?;
         }
-        Ok((wallet, message))
+        Ok((wallet, message, current))
     }
 }
 
@@ -884,8 +950,14 @@ impl SignedDoc {
         self.validate_with(true)
     }
 
+    /// With `allow_legacy`, every form that [`PreparedDoc::validate`] reads; without it, only a
+    /// form that is still sent ([`PreparedDoc::validate_sendable`]).
     fn validate_with(&self, allow_legacy: bool) -> Result<Option<[u8; 64]>> {
-        let (wallet, message) = self.prepared.validate_with(allow_legacy)?;
+        let (wallet, message) = if allow_legacy {
+            self.prepared.validate()?
+        } else {
+            self.prepared.validate_sendable()?
+        };
         let wire = STANDARD.decode(&self.wire).map_err(|_| bad("the wire"))?;
         if self.prepared.request.facilitator().is_none() {
             let (server, agent, signed) = payment::parts(&wire)?;
@@ -1501,7 +1573,7 @@ pub(crate) mod tests {
                 wire: STANDARD.encode(wire),
             }));
             assert!(signed.validate().unwrap().is_some());
-            assert_eq!(prepared.validate_for_signing().is_ok(), !legacy);
+            assert_eq!(prepared.validate_signable().is_ok(), !legacy);
             assert_eq!(signed.validate_for_submission().is_ok(), !legacy);
         }
     }
@@ -1534,7 +1606,8 @@ pub(crate) mod tests {
     fn the_payment_budget_covers_the_memo_that_the_deployed_program_meters() {
         let memo = memo(&request(&sample(), 1));
         assert_eq!(memo.len(), 72);
-        assert!(PAYMENT_BUDGET.units >= payment::min_units(memo.len()));
+        // The payment's transfer, the transfer of nothing that keeps the delegate, and the memo.
+        assert!(PAYMENT_BUDGET.units >= payment::min_units(memo.len()) + payment::TRANSFER_UNITS);
         // The measured costs on Devnet stay under the bound for each measured length.
         for (len, measured) in [
             (8, 4_273),

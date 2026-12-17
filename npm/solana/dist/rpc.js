@@ -40,13 +40,44 @@ export async function accounts(network, addresses, send) {
     }
     return result.value.map(value => readAccount(value, 16_384));
 }
+async function accountResult(network, at, send, minContextSlot) {
+    const options = { encoding: 'base64', ...FINALIZED, ...(minContextSlot === undefined ? {} : { minContextSlot }) };
+    const result = await call(network, 'getAccountInfo', [at, options], send);
+    if (!object(result) || !('value' in result))
+        throw new Error('The Solana RPC node gave no account answer.');
+    return result;
+}
+function accountSlot(result) {
+    const slot = object(result.context) ? result.context.slot : null;
+    if (!count(slot))
+        throw new Error('The Solana RPC node gave no account context slot.');
+    return slot;
+}
+/** An account of an RPC answer, with whether the network runs it as a program: the loader marks a program so when it deploys it. */
 function readAccount(value, maxEncodedBytes) {
     if (value === null)
         return null;
     const data = object(value) && Array.isArray(value.data) && value.data[1] === 'base64' ? unbase64(value.data[0], maxEncodedBytes) : null;
     if (!object(value) || !count(value.lamports) || !address(value.owner) || !data)
         throw new Error('The Solana RPC node gave an unreadable account.');
-    return { lamports: BigInt(value.lamports), owner: value.owner, data };
+    return { lamports: BigInt(value.lamports), owner: value.owner, data, executable: value.executable === true };
+}
+/**
+ * The finalized account at `at`, or null. With a slot `minContextSlot`, the reply itself must be of a bank at or after
+ * that slot; without one, it is `account`.
+ */
+export async function accountAt(network, at, minContextSlot, send) {
+    if (minContextSlot === undefined)
+        return account(network, at, send);
+    const result = await accountResult(network, at, send, minContextSlot);
+    if (accountSlot(result) < minContextSlot)
+        throw new Error(`The Solana RPC node read the account before the required slot ${minContextSlot}.`);
+    return readAccount(result.value, 16_384);
+}
+/** The account at `at` and the finalized bank slot that supplied it. */
+export async function accountContext(network, at, send) {
+    const result = await accountResult(network, at, send);
+    return { account: readAccount(result.value, 16_384), slot: accountSlot(result) };
 }
 /** The deposit that keeps an account of `length` bytes, in lamports. */
 export async function deposit(network, length, send) {
@@ -57,11 +88,16 @@ export async function deposit(network, length, send) {
 }
 /** A blockhash of the finalized bank. */
 export async function recentBlockhash(network, send) {
+    return (await recentBlockhashContext(network, send)).blockhash;
+}
+/** A finalized blockhash and the slot of the bank that supplied it. */
+export async function recentBlockhashContext(network, send) {
     const result = await call(network, 'getLatestBlockhash', [FINALIZED], send);
     const value = object(result) ? result.value : null;
-    if (!object(value) || !address(value.blockhash))
+    const at = object(result) && object(result.context) ? result.context.slot : null;
+    if (!object(value) || !address(value.blockhash) || !count(at))
         throw new Error('The Solana RPC node gave no blockhash.');
-    return value.blockhash;
+    return { blockhash: value.blockhash, at };
 }
 /** The status of `signature` with the node's whole history, and the slot of the bank that answered. */
 export async function status(network, signature, send) {

@@ -13,7 +13,7 @@ import {keccak_256} from '@noble/hashes/sha3';
 import {Reader, base58, base64, compact, concat, equal, hex, readU32, readU64, sha256, statedUnits, u32, u64, utf8} from './bytes.js';
 import {address, canSign, compile, instructionsOf, messageBytes, programAddress, wire, type AccountMeta, type Instruction, type Message} from './message.js';
 import {DEVNET, assets, canonicalNetwork} from './networks.js';
-import {account, call, type Send} from './rpc.js';
+import {account, call, type Account, type Send} from './rpc.js';
 import {MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER, checkProgramDigest, checkProgramOf} from './check-program.js';
 import type {CustomExpected} from './custom.js';
 import {ASSOCIATED_TOKEN_PROGRAM, LIGHTHOUSE_PROGRAM, MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM,
@@ -301,13 +301,28 @@ function readRulesAndParams(reader: Reader): Pick<StoredPolicy, 'rules' | 'param
   const params = Array.from({length: readLength(reader)}, () => readParam(reader));
   return {rules, params};
 }
+/**
+ * The policy that the state of a vault stores (`docs/vault-abi3.md`): its source hash and check program at bytes 176
+ * to 240, its rules and values after the nonce and the figures, at byte 312, to the end of the state. Null for bytes
+ * that are no ABI 3 state.
+ */
+export function storedPolicyOf(data: Uint8Array): StoredPolicy | null {
+  try {
+    if (data.length < 320 || data[0] !== 3) return null;
+    const reader = new Reader(concat(data.subarray(176, 240), data.subarray(312)));
+    const policy = readPolicy(reader);
+    return reader.done ? policy : null;
+  } catch {
+    return null;
+  }
+}
 
 /** The type of the value that the vault stores for the rule of each index. */
-const RULE_TYPES: readonly VaultParam['type'][] = ['amount', 'amount', 'amount', 'amount', 'count', 'addresses', 'addresses', 'expiry', 'operations'];
+export const RULE_TYPES: readonly VaultParam['type'][] = ['amount', 'amount', 'amount', 'amount', 'count', 'addresses', 'addresses', 'expiry', 'operations'];
 const OPERATION_NAMES = new Set(['transfer', 'swap', 'deposit', 'redeem', 'custom']);
-/** Core's operation names and custom call forms. A custom function is a 1 to 32 byte symbol. */
-const operationName = (name: string): boolean => OPERATION_NAMES.has(name)
-  || /^custom(?::[A-Za-z0-9]+)?\.[A-Za-z0-9_]{1,32}(?![\s\S])/.test(name);
+/** Core's operation names and custom call forms, within Core's `MAX_TEXT`. A custom function is a 1 to 32 byte symbol. */
+const operationName = (name: string): boolean => name.length <= 256 && (OPERATION_NAMES.has(name)
+  || /^custom(?::[A-Za-z0-9]+)?\.[A-Za-z0-9_]{1,32}(?![\s\S])/.test(name));
 /**
  * Whether the vault takes `policy` for a wallet of `kind` (null: an update, whose kind the bytes do not name). A
  * creation and an update of a Custom wallet name a check program, which the vault would call on every payment:
@@ -604,7 +619,7 @@ function sameValue(stored: VaultParam, reviewed: unknown): boolean {
  * Whether the policy that a step stores is the reviewed one: exactly the rules `rules`, by their canonical names and
  * in their order, each with its value of `params`, and no value that names no stored rule.
  */
-function policyIsReviewed(policy: StoredPolicy, rules: unknown, params: unknown): boolean {
+export function policyIsReviewed(policy: StoredPolicy, rules: unknown, params: unknown): boolean {
   if (!Array.isArray(rules) || rules.length !== policy.rules.length || !policy.rules.every((_, i) => Object.hasOwn(rules, i) && typeof rules[i] === 'string') || policy.params.length !== policy.rules.length
     || !params || typeof params !== 'object' || Array.isArray(params)) return false;
   const values = params as Record<string, unknown>;
@@ -863,14 +878,16 @@ export async function vaultInitializationRefusal(network: string, wallet: string
  * an off-chain param, as the whole installation before and after states. A deposit into or a resume of a
  * rules wallet requires a rules program on the network that serves the wallet's vault program. A creation requires an
  * unused vault address. An unreadable node throws.
+ * A caller that compares more of the state, such as the policy that it holds, passes the state that it read as `read`:
+ * every check of the step is then made on that one read, never on two states of the wallet.
  */
 export async function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {agent: string; server: string}, send?: Send, kind?: unknown,
-  review?: (VaultExpected & CustomExpected) | null): Promise<string | null> {
+  review?: (VaultExpected & CustomExpected) | null, read?: Account | null): Promise<string | null> {
   if (facts.step.kind === 'create_wallet') return vaultInitializationRefusal(network, facts.wallet, send);
   // The code that the host reviewed for a Custom wallet's own check program: a close that cleans up its check state is
   // signed only for that code.
   const codeHash = review?.codeHash;
-  const state = await account(network, facts.wallet, send);
+  const state = read === undefined ? await account(network, facts.wallet, send) : read;
   // The state's fixed head: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
   if (!state || state.owner !== facts.program || state.data.length < 136 || state.data[0] !== 3) return 'This wallet does not exist on the network.';
   const at = (offset: number) => base58(state.data.subarray(offset, offset + 32));
@@ -1152,7 +1169,8 @@ export function describeVaultStep(facts: VaultStepFacts, network: string): strin
       ...stored(step.policy),
       ...(step.deposit > 0n ? [`Move ${tokens(step.deposit)} ${symbol} from your token account ${facts.ownerTokenAccount} into the wallet.`] : []),
     ];
-    case 'fund': return [`Move ${tokens(step.amount)} ${symbol} from your token account ${facts.ownerTokenAccount} into the wallet ${facts.wallet}.`];
+    case 'fund': return [`Move ${tokens(step.amount)} ${symbol} from your token account ${facts.ownerTokenAccount} into the wallet ${facts.wallet}.`,
+      'The deposit lands only while the wallet holds the values that you reviewed: it fails if its settings changed, or if it was closed and created again.'];
     case 'pause': return [`Pause the wallet ${facts.wallet}: the agent and the server can pay nothing until you resume it.`,
       'A payment that was prepared before this step is refused by the wallet.'];
     case 'resume': return [`Resume the wallet ${facts.wallet}: the agent and the server can pay again.`,

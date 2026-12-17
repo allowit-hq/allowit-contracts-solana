@@ -1,7 +1,8 @@
 import { base58, base64, concat, equal, hex, readU64, sha256, u32, u64, unbase64, utf8 } from './bytes.js';
 import { MAX_TRANSACTION_BYTES, address, canSign, compile, instructionsOf, messageBytes, programAddress, readMessage, readWire, verify, withSeed } from './message.js';
 import { assets, canonicalNetwork } from './networks.js';
-import { account, deposit, recentBlockhash, sendRaw, status } from './rpc.js';
+import { account, accountAt, deposit, recentBlockhashContext, sendRaw, status } from './rpc.js';
+import { approvalFinalizedAt, approving } from './approvals.js';
 import { remember } from './signatures.js';
 /** The action of the owner step that sets up the agent's wallet. */
 export const SET_UP_WALLET = 'set_up_wallet';
@@ -31,6 +32,11 @@ export const TOKEN_ACCOUNT_LEN = 165;
 export const MULTISIG_LEN = 355;
 /** The most that the network takes for a payment of the wallet, in lamports: the ceiling that an approval may state. */
 export const MAX_FEE_LAMPORTS = 20_000;
+/**
+ * The least fee ceiling that an approval may state, in lamports: the network's fee of one signature. The rail takes no
+ * installation whose ceiling is lower (`MIN_FEE_LAMPORTS` of the crate's `config.rs`), since no payment fits under it.
+ */
+export const MIN_FEE_LAMPORTS = 5_000;
 /** How long a prepared setup asks to be sent again, in seconds: about the life of its blockhash. */
 const SETUP_WINDOW_SECS = 90;
 /** The most that one setup approves, in base units of the wallet's token. */
@@ -60,6 +66,15 @@ export function walletOf({ owner, mint, agent, server }) {
     // The token account's seed leaves the server out: a new server delegate keeps the account.
     const tokenSeed = seed('token', [mint, agent]), delegateSeed = seed('delegate', [agent, server]);
     return { tokenSeed, delegateSeed, tokenAccount: withSeed(owner, tokenSeed, TOKEN_PROGRAM), delegate: withSeed(owner, delegateSeed, TOKEN_PROGRAM) };
+}
+/**
+ * The wallet address of an owner, a token and an agent, or null for keys that make none: the owner's token account,
+ * whose seed leaves the server out. So the owner's account, the token and the agent's key of a request name one wallet.
+ */
+export function walletAddressOf(owner, mint, agent) {
+    if (!canSign(owner) || !canSign(agent) || owner === agent || !address(mint))
+        return null;
+    return withSeed(owner, seed('token', [mint, agent]), TOKEN_PROGRAM);
 }
 const w = (at) => ({ address: at, signer: false, writable: true });
 const r = (at) => ({ address: at, signer: false, writable: false });
@@ -154,7 +169,8 @@ export function setupOf(messageBytesIn, parsed) {
         if (!equal(messageBytes(rebuilt), messageBytesIn))
             return null;
         const lamports = (f) => f === 'ready' ? 0n : 'nothing' in f ? f.nothing : f.funded;
-        return { ...roles, wallet, delegate, allowance, decimals, deposits: lamports(tokenFound) + lamports(delegateFound), validUntil: Number(until), blockhash: parsed.blockhash };
+        return { ...roles, wallet, delegate, allowance, decimals, deposits: lamports(tokenFound) + lamports(delegateFound), opens: { token: tokenFound, delegate: delegateFound },
+            validUntil: Number(until), blockhash: parsed.blockhash };
     }
     catch {
         return null;
@@ -298,7 +314,7 @@ function listedToken(network, asset) {
     return { mint: listed.id, symbol: listed.symbol, decimals: listed.decimals };
 }
 /** Base units of a decimal amount with at most `decimals` decimals, or null. */
-function units(amount, decimals) {
+export function units(amount, decimals) {
     const match = typeof amount === 'string' ? new RegExp(`^([0-9]{1,15})(?:\\.([0-9]{1,${decimals}}))?$`).exec(amount) : null;
     return match ? BigInt(match[1]) * 10n ** BigInt(decimals) + BigInt((match[2] ?? '').padEnd(decimals, '0')) : null;
 }
@@ -307,16 +323,43 @@ export function plainDecimal(value, decimals) {
     const scale = 10n ** BigInt(decimals), fraction = (value % scale).toString().padStart(decimals, '0').replace(/0+$/, '');
     return `${value / scale}${fraction ? `.${fraction}` : ''}`;
 }
-/** What the setup finds at `at`, for an account that needs `needs` lamports and is ready when `ready` says so. */
-async function find(network, at, length, ready, what, send) {
-    const [needs, seen] = [await deposit(network, length, send), await account(network, at, send)];
+/**
+ * What a setup finds at `at`, for an account of `length` bytes that is ready when `ready` says so: the deposit that
+ * the finalized bank asks for an account that is not there, the rest of it for a System account that someone funded,
+ * or nothing for the account itself. Null for another account. An unreadable node throws.
+ */
+async function foundAt(network, at, length, ready, send, minContextSlot) {
+    const [needs, seen] = [await deposit(network, length, send), await accountAt(network, at, minContextSlot, send)];
     if (!seen || (seen.lamports === 0n && seen.data.length === 0))
         return { nothing: needs };
     if (seen.owner === SYSTEM_PROGRAM && seen.data.length === 0)
         return { funded: needs > seen.lamports ? needs - seen.lamports : 0n };
     if (seen.owner === TOKEN_PROGRAM && ready(seen.data))
         return 'ready';
-    throw new Error(`The ${what} address holds another account. Nothing was signed.`);
+    return null;
+}
+async function find(network, at, length, ready, what, send) {
+    const found = await foundAt(network, at, length, ready, send);
+    if (found === null)
+        throw new Error(`The ${what} address holds another account. Nothing was signed.`);
+    return found;
+}
+/**
+ * What a setup of `roles` must open at the wallet's address and at its delegate's, as the finalized bank holds them
+ * now (`prepareSetup` builds the setup from the same reads). Null at an address that holds another account.
+ */
+export async function setupFound(network, roles, send, minContextSlot) {
+    const own = walletOf(roles);
+    return {
+        token: await foundAt(network, own.tokenAccount, TOKEN_ACCOUNT_LEN, data => isTokenAccount(data, roles.mint, roles.owner), send, minContextSlot),
+        delegate: await foundAt(network, own.delegate, MULTISIG_LEN, data => isDelegate(data, roles.agent, roles.server), send),
+    };
+}
+/** Whether two findings ask the same of a setup: the same kind of opening with the same lamports. */
+export function sameFound(a, b) {
+    if (a === null || b === null || a === 'ready' || b === 'ready')
+        return a !== null && a === b;
+    return 'nothing' in a ? 'nothing' in b && a.nothing === b.nothing : 'funded' in b && a.funded === b.funded;
 }
 /** Whether this initialized, unfrozen account holds the mint under the owner's token authority. */
 export function ownerTokenAccount(data, mint, owner) {
@@ -354,7 +397,7 @@ export async function prepareSetup({ network, owner, agent, server, amount, asse
     const own = walletOf(roles);
     const tokenFound = await find(id, own.tokenAccount, TOKEN_ACCOUNT_LEN, data => isTokenAccount(data, held.mint, owner), 'wallet', send);
     const delegateFound = await find(id, own.delegate, MULTISIG_LEN, data => isDelegate(data, agent, server), 'delegate', send);
-    const blockhash = await recentBlockhash(id, send);
+    const { blockhash, at: validAt } = await recentBlockhashContext(id, send);
     const validUntil = Math.floor(now() / 1000) + SETUP_WINDOW_SECS;
     const message = messageBytes(setupMessage({ ...roles, allowance, decimals: held.decimals, token: tokenFound, delegate: delegateFound, tag: setupTag(agent, server, validUntil), blockhash }));
     const hash = messageHash(message);
@@ -368,6 +411,9 @@ export async function prepareSetup({ network, owner, agent, server, amount, asse
             if (!verify(owner, message, signed.signatures[0]))
                 throw new Error('The wallet signed with another account than the owner. Nothing was saved or sent; sign with the owner account.');
             remember(hash, signed.signatures[0]);
+            // A setup approves the wallet's delegate: no other approval of the wallet is signed in this browser until it is
+            // final or lapsed (`approvals.ts`).
+            approving(id, own.tokenAccount, hash, blockhash, signed.signatures[0], validAt);
             return ownerSigned;
         },
     };
@@ -428,16 +474,22 @@ export async function delegateIsTheirs(network, roles, send) {
     return !held || (held.owner === TOKEN_PROGRAM && isDelegate(held.data, roles.agent, roles.server));
 }
 /**
- * The owner steps that each action of the rail's runtime makes: one step, of one kind. A transaction under one of
- * these actions that does anything else is not that action.
+ * Whether the delegate address of `roles` holds the rail's two-of-two multisig of exactly their agent and server. The
+ * address is an account of the owner's key, so only a transaction that the owner signed opened it: the owner set this
+ * wallet up with this server before. An unreadable node throws.
  */
+export async function delegateIsSetUp(network, roles, send) {
+    const held = await account(network, walletOf(roles).delegate, send);
+    return !!held && held.owner === TOKEN_PROGRAM && isDelegate(held.data, roles.agent, roles.server);
+}
 /** Whether `facts` are the owner steps of the action `action` of the request. */
 export function stepsAre(facts, action) {
     const [first, second, third] = facts.steps;
     const toOwner = (step) => step?.kind === 'recover' && step.to === associatedTokenAccount(facts.owner, facts.mint);
     const guardedReturn = facts.steps.length >= 2 && first.kind === 'open_owner_token_account' && toOwner(second);
     switch (action) {
-        case 'fund': return facts.steps.length === 1 && first.kind === 'approve';
+        // A refill approves a positive allowance, which replaces the earlier one.
+        case 'fund': return facts.steps.length === 1 && first.kind === 'approve' && first.allowance > 0n;
         case 'pause':
         case 'resume': return facts.steps.length === 1 && first.kind === action;
         // Idempotent ATA creation also checks its existing authority and mint at execution.
@@ -486,7 +538,7 @@ export async function checkPauseAllowance(network, facts, action, send) {
 export async function walletOnChain(network, wallet, send) {
     if (!address(wallet))
         return 'foreign';
-    const held = await account(network, wallet, send);
+    const held = await accountAt(network, wallet, approvalFinalizedAt(network, wallet), send);
     if (!held)
         return 'absent';
     if (held.owner !== TOKEN_PROGRAM || held.data.length !== TOKEN_ACCOUNT_LEN)
@@ -496,7 +548,7 @@ export async function walletOnChain(network, wallet, send) {
     if (!isTokenAccount(held.data, mint, owner))
         return 'foreign';
     const delegated = equal(held.data.subarray(72, 76), Uint8Array.of(1, 0, 0, 0));
-    const none = { owner, mint, delegated, installation: null };
+    const none = { owner, mint, delegated, installation: null, allowance: delegated ? readU64(held.data, 121) : 0n, balance: readU64(held.data, 64) };
     if (!delegated)
         return none;
     const signers = await account(network, delegate, send);
@@ -597,13 +649,13 @@ export function walletConfiguration(network, wallet, owner, agent, server, asset
     if (walletOf({ owner, mint: held.mint, agent, server }).tokenAccount !== wallet)
         throw new Error('The wallet is not the token account of these roles.');
     return {
-        network: id, policyInstance: hex(policyInstance(id, wallet)), wallet, owner, agent, server, route: 'native',
+        network: id, policyInstance: nativePolicyInstance(id, wallet), wallet, owner, agent, server, route: 'native',
         mint: held.mint, assetSymbol: held.symbol, decimals: held.decimals, policySource: '', sourceHash: hex(sha256(new Uint8Array())),
         moduleDigest: hex(new Uint8Array(32)), params: {}, maxFeeLamports: MAX_FEE_LAMPORTS,
     };
 }
 /** The name of a wallet's installation: of its network and its address, so a second setup of the wallet names the same one. */
-const policyInstance = (network, wallet) => sha256(concat(utf8('allowit-solana-installation-v1\0'), utf8(network), [0], address(wallet)));
+export const nativePolicyInstance = (network, wallet) => hex(sha256(concat(utf8('allowit-solana-installation-v1\0'), utf8(network), [0], address(wallet))));
 /** Canonical text of a JSON value: object keys in code-unit order at every level. */
 export function canonical(value) {
     if (Array.isArray(value))
@@ -626,6 +678,9 @@ export function policyApproval(message, network) {
     if (at < 0 || message.slice(0, at) !== APPROVAL_TITLE)
         return null;
     const text = message.slice(at + 1);
+    // The text is its own content written once: the server's key order is kept, and nothing else is.
+    if (!plainJson(text))
+        return null;
     let value;
     try {
         value = JSON.parse(text);
@@ -633,8 +688,7 @@ export function policyApproval(message, network) {
     catch {
         return null;
     }
-    // The text is its own content written once: the server's key order is kept, and nothing else is.
-    if (!object(value) || JSON.stringify(value) !== text)
+    if (!object(value))
         return null;
     const { policyId, revision, wallet, source, sourceHash, paramsHash, params } = value;
     if (value.route !== 'native' || value.network !== id || typeof policyId !== 'string' || !policyId || policyId.length > 128
@@ -645,20 +699,74 @@ export function policyApproval(message, network) {
     return { policyId, revision: revision, network: id, wallet, source, sourceHash, paramsHash, params, fields: value };
 }
 /**
- * The fields of an approval that the server derives for its own records: its digests of the source and the name of
- * its installation. A Native wallet enforces none of them.
+ * Whether `text` is the plain form of a JSON value: no space, every string and number written as `JSON.stringify`
+ * writes it, and no key twice in an object. The keys of an object stand in any order: the rail writes them in the
+ * order of their code units, `"10"` before `"2"`, and `JSON.stringify` writes keys that are whole numbers first and
+ * by their value, so writing a parsed value again does not give the rail's own text back.
  */
-const SERVER_FIELDS = new Set(['irHash', 'moduleDigest', 'policyInstance']);
+export function plainJson(text) {
+    const string = /"(?:[^"\\]|\\.)*"/y, number = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y, word = /true|false|null/y;
+    let at = 0;
+    /** The token of `pattern` at the place of the read, if it is the plain form of its own value. */
+    const token = (pattern) => {
+        pattern.lastIndex = at;
+        const found = pattern.exec(text)?.[0];
+        if (found === undefined)
+            return null;
+        try {
+            if (JSON.stringify(JSON.parse(found)) !== found)
+                return null;
+        }
+        catch {
+            return null;
+        }
+        at += found.length;
+        return found;
+    };
+    const take = (char) => text[at] === char && (at++, true);
+    // The rail's reader takes at most 128 levels, and no approval comes near it.
+    const value = (depth) => {
+        if (depth > 128)
+            return false;
+        if (take('[')) {
+            if (take(']'))
+                return true;
+            do
+                if (!value(depth + 1))
+                    return false;
+            while (take(','));
+            return take(']');
+        }
+        if (take('{')) {
+            if (take('}'))
+                return true;
+            const keys = new Set();
+            do {
+                const key = token(string);
+                if (key === null || keys.has(key) || !take(':') || !value(depth + 1))
+                    return false;
+                keys.add(key);
+            } while (take(','));
+            return take('}');
+        }
+        return token(string) !== null || token(number) !== null || token(word) !== null;
+    };
+    return value(0) && at === text.length;
+}
+const HASH32 = /^[0-9a-f]{64}$/;
 /**
  * Whether a policy approval of `wallet` is exactly what the owner reviewed. Every field that the wallet signs is
  * checked. The policy and its revision come from the service. The source, rules, values and tier must be the reviewed
  * ones, and a Native wallet has no tier. The network, wallet and route must be the wallet's own, the token must be the
- * token of the reviewed policy, and the fee ceiling is at most the rail's. The agent and the server must be the ones of
+ * token of the reviewed policy, and the fee ceiling is within the rail's bounds. The agent and the server must be the ones of
  * `installation`, the installation of `wallet` that the host states: the wallet address binds the agent and leaves
  * the server out, so an approval's own agent and server prove nothing. Without the installation, no approval holds.
+ * An installed policy can name its own instance. For a new setup the instance defaults to the wallet-derived one;
+ * a change of the values of an installed policy states its instance (`readApproval` refuses one that states none).
+ * The rail checks the module digest against the installation when it validates the signed approval.
  * Any other field, or any other value, is refused.
  */
-export function approvalHolds(approval, wallet, reviewed, installation) {
+export function approvalHolds(approval, wallet, reviewed, installation, policyInstance) {
     let held;
     try {
         held = listedToken(approval.network, reviewed.asset);
@@ -670,18 +778,22 @@ export function approvalHolds(approval, wallet, reviewed, installation) {
     if (!stated || stated.wallet !== wallet)
         return false;
     const f = approval.fields;
+    const instance = policyInstance ?? nativePolicyInstance(approval.network, wallet);
+    if (!HASH32.test(instance) || typeof f.moduleDigest !== 'string' || !HASH32.test(f.moduleDigest))
+        return false;
     const expected = {
         policyId: approval.policyId, revision: approval.revision, network: approval.network, wallet, route: 'native', mint: held.mint,
+        policyInstance: instance, moduleDigest: f.moduleDigest,
         source: reviewed.source, sourceHash: hex(sha256(utf8(reviewed.source))), params: reviewed.params,
         paramsHash: hex(sha256(utf8(canonical(reviewed.params)))), rules: reviewed.rules === undefined ? f.rules : reviewed.rules,
         tier: null, language: f.language, agent: stated.agent, server: stated.server, maxFeeLamports: f.maxFeeLamports,
     };
-    const keys = Object.keys(f).filter(key => !SERVER_FIELDS.has(key));
+    const keys = Object.keys(f).filter(key => key !== 'irHash');
     // Only the fields of `expected` itself count: a name that every object inherits is no field of an approval.
     return keys.length === Object.keys(expected).length && keys.every(key => Object.hasOwn(expected, key) && canonical(f[key]) === canonical(expected[key]))
         && (reviewed.tier === undefined || reviewed.tier === null)
         && typeof f.language === 'string' && /^[a-z0-9-]{1,64}$/.test(f.language) && canSign(f.agent) && canSign(f.server) && f.agent !== f.server
-        && Number.isSafeInteger(f.maxFeeLamports) && f.maxFeeLamports > 0 && f.maxFeeLamports <= MAX_FEE_LAMPORTS;
+        && Number.isSafeInteger(f.maxFeeLamports) && f.maxFeeLamports >= MIN_FEE_LAMPORTS && f.maxFeeLamports <= MAX_FEE_LAMPORTS;
 }
 /** The messages of the approval steps of this page, by their hash: a signature is checked over the message itself. */
 const MESSAGES = new Map();
@@ -695,7 +807,8 @@ export function approvalStep(message, now = Date.now()) {
 export function approvalMessage(step) {
     try {
         const bytes = unbase64(step.payload, 400_000);
-        return bytes && messageHash(bytes) === step.hash ? new TextDecoder('utf-8', { fatal: true }).decode(bytes) : null;
+        // Preserve a leading BOM as text so that the exact-title check can refuse it.
+        return bytes && messageHash(bytes) === step.hash ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) : null;
     }
     catch {
         return null;

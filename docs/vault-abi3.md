@@ -72,11 +72,14 @@ Owner instructions never call the check program. Agent and server never act alon
 - A deposit is an SPL Token transfer into the vault's token account, which the program does not see. The
   rail's deposit therefore carries, before the transfer, `Recover { amount: 0 }` to the owner's token
   account: the program loads the state of this owner and instance, takes the owner's signature and moves
-  nothing. The deposit fails with it when the state is closed. The check binds the vault's address, which is
-  of the owner and the instance, and no version: a vault that its owner closed and created again, or whose
-  roles its owner changed, takes the deposit. Each of those steps is the owner's own, and the owner can take
-  the deposit back. A creation's first deposit follows Initialize
-  in the same transaction and needs no second check.
+  nothing. The deposit fails with it when the state is closed. Lighthouse assertions of the state's data follow:
+  its head with the creation slot, the version and the roles, and its policy after the nonce and the figures,
+  as the owner reviewed them (`Vault::fund_step`); for a Custom wallet also the head and the values of its check
+  state. The deposit fails when another step changed any of them first: a change of the values or the roles, a
+  pause, a close, or a vault that its owner closed and created again at the address. So the funds land only under
+  the settings that the owner reviewed for the deposit. The assertions leave out the nonce, the figures and a
+  Custom wallet's kept state, which payments change. A creation's first deposit follows Initialize in the same
+  transaction and needs no second check.
 
 ## Account order
 

@@ -1,0 +1,33 @@
+[package]
+name = "allowit-solana-policy-translator"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+description = "The Solana rail's reading of a policy source, built for the browser"
+
+# This package is no member of the repository's workspace: it builds for the browser alone, with its
+# own lock file (`scripts/build-policy-translator.sh`).
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Core as `crates/allowit-solana/src/custom_plan.rs` names it. `core/` adds the one path that the
+# browser build of Core lacks.
+allowit_core = { package = "allowit-solana-translator-core", path = "core" }
+serde_json = "1"
+# As the rail crate takes them: the rules plan reads the on-chain part that Core derived.
+proc-macro2 = { version = "1", default-features = false }
+quote = { version = "1", default-features = false }
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "visit", "visit-mut"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "z"
+overflow-checks = true
+strip = "symbols"
+panic = "abort"

@@ -34,6 +34,11 @@ export declare const TOKEN_ACCOUNT_LEN = 165;
 export declare const MULTISIG_LEN = 355;
 /** The most that the network takes for a payment of the wallet, in lamports: the ceiling that an approval may state. */
 export declare const MAX_FEE_LAMPORTS = 20000;
+/**
+ * The least fee ceiling that an approval may state, in lamports: the network's fee of one signature. The rail takes no
+ * installation whose ceiling is lower (`MIN_FEE_LAMPORTS` of the crate's `config.rs`), since no payment fits under it.
+ */
+export declare const MIN_FEE_LAMPORTS = 5000;
 /** The roles of one wallet: the owner's account of `mint` for `agent`, with the delegate of `agent` and `server`. */
 export interface Roles {
     owner: string;
@@ -55,6 +60,11 @@ export declare function pausedDelegateOf({ owner, mint, agent, server }: Roles):
  * sign: with one key as both agent and server, one signature would meet the two-of-two delegate.
  */
 export declare function walletOf({ owner, mint, agent, server }: Roles): WalletAddresses;
+/**
+ * The wallet address of an owner, a token and an agent, or null for keys that make none: the owner's token account,
+ * whose seed leaves the server out. So the owner's account, the token and the agent's key of a request name one wallet.
+ */
+export declare function walletAddressOf(owner: string, mint: string, agent: string): string | null;
 /** What a setup finds at one of the wallet's two addresses. */
 export type Found = 
 /** No account: create it with its deposit, in lamports. */
@@ -91,6 +101,11 @@ export interface SetupFacts extends Roles {
     decimals: number;
     /** The deposits that the owner pays for accounts that the setup opens, in lamports. */
     deposits: bigint;
+    /** What the setup opens at the wallet's address and at its delegate's: the step's own account of the ledger. */
+    opens: {
+        token: Found;
+        delegate: Found;
+    };
     /** Until when, as a Unix time, the same signed bytes are sent again. The blockhash decides whether they can still run. */
     validUntil: number;
     blockhash: string;
@@ -155,8 +170,20 @@ export interface OwnerStepsFacts extends Roles {
  * acts on the wallet of those roles and approves only its delegate, and the message holds nothing else.
  */
 export declare function ownerStepsOf(messageBytesIn: Uint8Array, parsed: Message, network: string): OwnerStepsFacts | null;
+/** Base units of a decimal amount with at most `decimals` decimals, or null. */
+export declare function units(amount: unknown, decimals: number): bigint | null;
 /** Decimal text of base units as a person writes it: no trailing zeros. */
 export declare function plainDecimal(value: bigint, decimals: number): string;
+/**
+ * What a setup of `roles` must open at the wallet's address and at its delegate's, as the finalized bank holds them
+ * now (`prepareSetup` builds the setup from the same reads). Null at an address that holds another account.
+ */
+export declare function setupFound(network: string, roles: Roles, send?: Send, minContextSlot?: number): Promise<{
+    token: Found | null;
+    delegate: Found | null;
+}>;
+/** Whether two findings ask the same of a setup: the same kind of opening with the same lamports. */
+export declare function sameFound(a: Found | null, b: Found | null): boolean;
 /** Whether this initialized, unfrozen account holds the mint under the owner's token authority. */
 export declare function ownerTokenAccount(data: Uint8Array, mint: string, owner: string): boolean;
 /** Whether `data` is the wallet's token account, which the owner must also be able to close. */
@@ -258,6 +285,10 @@ export type HeldWallet = 'absent' | 'foreign' | {
     delegated: boolean;
     installation: HeldInstallation | null;
     delegateAddress?: string;
+    /** What the named delegate may still spend, in base units: 0 without a delegate. */
+    allowance: bigint;
+    /** What the token account holds, in base units. */
+    balance: bigint;
 };
 /**
  * Whether the delegate address of `roles` is free for them: no account sits there, or the rail's two-of-two multisig
@@ -266,9 +297,11 @@ export type HeldWallet = 'absent' | 'foreign' | {
  */
 export declare function delegateIsTheirs(network: string, roles: Roles, send?: Send): Promise<boolean>;
 /**
- * The owner steps that each action of the rail's runtime makes: one step, of one kind. A transaction under one of
- * these actions that does anything else is not that action.
+ * Whether the delegate address of `roles` holds the rail's two-of-two multisig of exactly their agent and server. The
+ * address is an account of the owner's key, so only a transaction that the owner signed opened it: the owner set this
+ * wallet up with this server before. An unreadable node throws.
  */
+export declare function delegateIsSetUp(network: string, roles: Roles, send?: Send): Promise<boolean>;
 /** Whether `facts` are the owner steps of the action `action` of the request. */
 export declare function stepsAre(facts: OwnerStepsFacts, action: string): boolean;
 /** Check the token authority of the recovery destination. A guarded return may create the owner's ATA. */
@@ -300,6 +333,8 @@ export declare function sendSetup(network: string, signedPayload: string, hash: 
  * match.
  */
 export declare function walletConfiguration(network: string, wallet: string, owner: string, agent: string, server: string, asset?: WalletAsset | null): Record<string, unknown>;
+/** The name of a wallet's installation: of its network and its address, so a second setup of the wallet names the same one. */
+export declare const nativePolicyInstance: (network: string, wallet: string) => string;
 /** Canonical text of a JSON value: object keys in code-unit order at every level. */
 export declare function canonical(value: unknown): string;
 /** What a policy approval message approves: the policy and its revision, the wallet, the source and the values. */
@@ -322,15 +357,25 @@ export interface PolicyApproval {
  */
 export declare function policyApproval(message: unknown, network: string): PolicyApproval | null;
 /**
+ * Whether `text` is the plain form of a JSON value: no space, every string and number written as `JSON.stringify`
+ * writes it, and no key twice in an object. The keys of an object stand in any order: the rail writes them in the
+ * order of their code units, `"10"` before `"2"`, and `JSON.stringify` writes keys that are whole numbers first and
+ * by their value, so writing a parsed value again does not give the rail's own text back.
+ */
+export declare function plainJson(text: string): boolean;
+/**
  * Whether a policy approval of `wallet` is exactly what the owner reviewed. Every field that the wallet signs is
  * checked. The policy and its revision come from the service. The source, rules, values and tier must be the reviewed
  * ones, and a Native wallet has no tier. The network, wallet and route must be the wallet's own, the token must be the
- * token of the reviewed policy, and the fee ceiling is at most the rail's. The agent and the server must be the ones of
+ * token of the reviewed policy, and the fee ceiling is within the rail's bounds. The agent and the server must be the ones of
  * `installation`, the installation of `wallet` that the host states: the wallet address binds the agent and leaves
  * the server out, so an approval's own agent and server prove nothing. Without the installation, no approval holds.
+ * An installed policy can name its own instance. For a new setup the instance defaults to the wallet-derived one;
+ * a change of the values of an installed policy states its instance (`readApproval` refuses one that states none).
+ * The rail checks the module digest against the installation when it validates the signed approval.
  * Any other field, or any other value, is refused.
  */
-export declare function approvalHolds(approval: PolicyApproval, wallet: string, reviewed: ReviewedPolicy, installation?: Installation | null): boolean;
+export declare function approvalHolds(approval: PolicyApproval, wallet: string, reviewed: ReviewedPolicy, installation?: Installation | null, policyInstance?: string): boolean;
 /** The step that asks the owner's wallet to approve a policy. It signs the message and moves nothing. */
 export declare function approvalStep(message: string, now?: number): {
     action: string;

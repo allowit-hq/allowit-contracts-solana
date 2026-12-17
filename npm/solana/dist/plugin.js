@@ -61,6 +61,12 @@ const plugin = Object.freeze({
     networks: NETWORKS,
     elements: ELEMENTS,
     define: defineElements,
+    /**
+     * `owner-sign` compares every step with the owner's intent (`data.intent`, Core's `OwnerIntent`) before the wallet
+     * opens, and signs no transaction step without one (`owner-intent.ts`). A host offers the owner steps of a rail only
+     * when its plugin states this.
+     */
+    ownerSignComparesIntent: true,
     validateAddress,
     explorerUrl,
     assets,

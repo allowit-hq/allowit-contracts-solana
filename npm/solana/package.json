@@ -5,7 +5,8 @@
   "license": "MIT",
   "type": "module",
   "files": [
-    "dist"
+    "dist",
+    "tests/fixtures/owner-steps.json"
   ],
   "exports": {
     ".": {
@@ -18,12 +19,13 @@
     }
   },
   "dependencies": {
-    "@allowit/core": "github:allowit-hq/allowit-core#463c244aec5111c36d0cb09db6de312c6bd737f4",
+    "@allowit/core": "github:allowit-hq/allowit-core#6965d415347d4088a6c6f524137ff2e8ca19924a",
     "@noble/curves": "1.9.7",
     "@noble/hashes": "1.8.0"
   },
   "scripts": {
     "build:browser": "tsc -p tsconfig.json",
+    "build:policy-translator": "sh ../../scripts/build-policy-translator-image.sh",
     "test:browser": "node --test tests/*.test.mjs"
   },
   "devDependencies": {
