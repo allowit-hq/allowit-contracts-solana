@@ -391,6 +391,7 @@ fn creation_is(
     let vault = config
         .vault()?
         .ok_or_else(|| Error::usage("The installation is not a vault. Nothing was signed."))?;
+    vault.check_creation_program(&config.network)?;
     let roles = config.roles()?;
     let mut ixs = deployment;
     ixs.push(vault.initialize(

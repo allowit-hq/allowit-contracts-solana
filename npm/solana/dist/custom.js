@@ -3,7 +3,7 @@
  * the wallet's check program, the write of the owner's values to the wallet's check state, and the update of those
  * values (`crates/allowit-solana/src/vault.rs`, `loader.rs`, `docs/vault-abi3.md`, "Check state of a Custom wallet").
  * A pause, a resume, a deposit, a withdrawal and a close of a Custom wallet are the steps of every vault
- * (`vault.ts`): they never call the check program.
+ * (`vault.ts`). A close can call the shared rules program to recover shares and return check-state rent.
  *
  * The server prepares each step as one transaction that the owner signs and pays alone. This module reads such a
  * transaction back and tells what it does. Bytes are a step only when `customStepMessage` makes exactly them from
@@ -11,23 +11,30 @@
  * reads the buffer or the deployed program and compares its code with the code hash that the host reviewed, and
  * every deposit with what the network asks. `tests/vectors.json` holds what the crate makes.
  */
+import { canonicalFunctions } from '@allowit/core';
 import { Reader, base58, concat, equal, hex, readU32, readU64, sha256, statedUnits, u32, u64, utf8 } from './bytes.js';
 import { address, compile, instructionsOf, messageBytes, withSeed } from './message.js';
 import { LIGHTHOUSE_PROGRAM, MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM } from './native-wallet.js';
 import { assets } from './networks.js';
-import { deposit as rentOf } from './rpc.js';
+import { accounts, deposit as rentOf } from './rpc.js';
 import { BUFFER_HEAD, MAX_CODE, PROGRAM_LEN, UPGRADEABLE_LOADER, checkProgramDigest, checkProgramOf, wholeAccount } from './check-program.js';
 export { UPGRADEABLE_LOADER, checkProgramOf } from './check-program.js';
-import { ASSOCIATED_TOKEN_PROGRAM, VAULT_DECIMALS, associatedTokenAccount, dataGuardHolds, dataGuardInstruction, isRulesProgram, programAddress, readDataGuard, rulesServe, vaultProgram, vaultPrograms, vaultState } from './vault.js';
-export { RULES_PROGRAMS, isRulesProgram, rulesServe } from './vault.js';
+import { ASSOCIATED_TOKEN_PROGRAM, VAULT_DECIMALS, associatedTokenAccount, dataGuardHolds, dataGuardInstruction, isRulesCode, isRulesProgram, isVaultCode, programAddress, programDataOf, programRefusal, readDataGuard, rulesCodeOf, rulesServe, vaultInitializationRefusal, vaultProgram, vaultPrograms, vaultRolesCanSign, vaultState } from './vault.js';
+export { RULES_CODES, RULES_PROGRAMS, isRulesProgram, rulesCodeOf, rulesServe } from './vault.js';
 const RENT_SYSVAR = 'SysvarRent111111111111111111111111111111111';
 const CLOCK_SYSVAR = 'SysvarC1ock11111111111111111111111111111111';
+const INSTRUCTIONS_SYSVAR = 'Sysvar1nstructions1111111111111111111111111';
 /** The most bytes of a check state, and of the stored values that one instruction writes and that one part stages. */
-const MAX_CHECK_STATE = 2_048, DIRECT_VALUES = 600, STAGED_PART = 760;
-/** The layout byte of a check state, and its bytes before the values: the layout, the vault, its creation slot, the length. */
-const CHECK_STATE_LAYOUT = 3, CHECK_STATE_HEAD = 43;
+const MAX_CHECK_STATE = 2_048, DIRECT_VALUES = 600, STAGED_PART = 760, FIRST_STAGED_PART = STAGED_PART - 128;
+/**
+ * The layout byte of a check state, and its bytes before the values: the layout, the vault, its creation slot, the
+ * vault's version at the last write of the values (`u32`) and the length.
+ */
+const CHECK_STATE_LAYOUT = 4, CHECK_STATE_HEAD = 47, EARLIER_CHECK_STATE_LAYOUT = 3, EARLIER_CHECK_STATE_HEAD = 43;
 /** The fewest bytes of a check state after the values: the kept state's length and its count of keys, both `u16`. */
 const KEPT_MIN = 4;
+/** The most state keys that a check program keeps, and the most bytes of the stored form of one kept value. */
+const MAX_KEPT_KEYS = 8, MAX_STATE_VALUE = 64;
 /** The bytes of a staging account before the values: the vault's creation slot, the id, the whole length and the written length. */
 const STAGING_HEAD = 44;
 const OWNER_TAG = /^allowit:owner:[0-9a-f]{64}$/;
@@ -58,7 +65,6 @@ export const checkBufferOf = (owner, server, instance) => withSeed(server, seedO
 /** The check state of a wallet, which holds the owner's values, and its staging account. */
 export const checkStateOf = (wallet, checkProgram) => programAddress([key(wallet)], checkProgram).address;
 export const checkStagingOf = (wallet, checkProgram) => programAddress([key(wallet), utf8('staging')], checkProgram).address;
-const programDataOf = (program) => programAddress([key(program)], UPGRADEABLE_LOADER).address;
 /** A signed integer of 16 bytes, little-endian. */
 function i128(value) {
     if (value < -(1n << 127n) || value >= 1n << 127n)
@@ -144,7 +150,8 @@ function storedValue(value, depth, items) {
     items.bytes += VALUE_BYTES;
     switch (type) {
         case 'Int': {
-            if (typeof body !== 'string' || !/^-?(0|[1-9][0-9]{0,39})$/.test(body))
+            // Core takes the canonical decimal text only: no sign on zero (`-0`), no leading zero.
+            if (typeof body !== 'string' || !/^(0|-?[1-9][0-9]{0,39})$/.test(body))
                 throw new Error('A number is unreadable.');
             return concat([0], i128(BigInt(body)));
         }
@@ -153,7 +160,8 @@ function storedValue(value, depth, items) {
                 throw new Error('A flag is unreadable.');
             return Uint8Array.of(1, body ? 1 : 0);
         case 'Str': {
-            if (typeof body !== 'string')
+            // In Unicode mode a valid surrogate pair is one code point, so this only finds unmatched halves.
+            if (typeof body !== 'string' || /[\uD800-\uDFFF]/u.test(body))
                 throw new Error('A text is unreadable.');
             const text = utf8(body);
             if (text.length > MAX_TEXT)
@@ -228,9 +236,13 @@ function stepInstructions(ids, step) {
     const firstGuard = (first) => 'notOwned' in first
         ? { program: LIGHTHOUSE_PROGRAM, accounts: [r(checkState)], data: concat([5, 0, 2], key(ids.checkProgram), [1]) }
         : dataGuardInstruction({ account: checkState, start: 33, length: 8, digest: first.slot });
-    const write = (created, how) => 'values' in how
-        ? check(concat([0], u64(created), how.values), [r(ids.wallet), ws(ids.owner), w(checkState), r(SYSTEM_PROGRAM)])
-        : check(concat([2], u64(created), hash32(how.commit)), [r(ids.wallet), ws(ids.owner), w(checkState), r(SYSTEM_PROGRAM), w(staging)]);
+    const write = (created, version, how, programAccount = SYSTEM_PROGRAM) => {
+        if (!Number.isInteger(version) || version < 0 || version > 0xffff_ffff)
+            throw new Error('The version is out of range.');
+        return 'values' in how
+            ? check(concat([0], u64(created), u32(version), how.values), [r(ids.wallet), ws(ids.owner), w(checkState), r(programAccount)])
+            : check(concat([2], u64(created), u32(version), hash32(how.commit)), [r(ids.wallet), ws(ids.owner), w(checkState), r(programAccount), w(staging)]);
+    };
     switch (step.kind) {
         case 'create_wallet': {
             const instance = hash32(step.instance);
@@ -265,18 +277,18 @@ function stepInstructions(ids, step) {
             }
             return ixs;
         }
-        case 'write_values': return [firstGuard(step.first), ...funded(checkState, step.funding, [write(step.created, { values: step.values })])];
+        case 'write_values': return [firstGuard(step.first), ...funded(checkState, step.funding, [write(step.created, step.version, { values: step.values })])];
         case 'stage_values': return [...(step.first ? [firstGuard(step.first)] : []), ...funded(staging, step.funding, [
                 check(concat([1], u64(step.created), hash32(step.id), u16(step.total), u16(step.offset), step.part), [r(ids.wallet), ws(ids.owner), w(staging), r(SYSTEM_PROGRAM)])
             ])];
-        case 'commit_values': return [firstGuard(step.first), ...funded(checkState, step.funding, [write(step.created, { commit: step.id })])];
+        case 'commit_values': return [firstGuard(step.first), ...funded(checkState, step.funding, [write(step.created, step.version, { commit: step.id })])];
         case 'update_params': {
             if (!Number.isInteger(step.version) || step.version < 0 || step.version > 0xffff_ffff)
                 throw new Error('The version is out of range.');
             return funded(checkState, step.funding, [
                 { program: ids.program, accounts: [w(ids.wallet), ws(ids.owner), r(SYSTEM_PROGRAM)],
                     data: concat([5], u32(step.version), key(step.agent), key(step.server), customPolicy(step.sourceHash, ids.checkProgram)) },
-                write(step.created, step.write)
+                write(step.created, step.version, step.write, INSTRUCTIONS_SYSVAR)
             ]);
         }
     }
@@ -288,14 +300,17 @@ export function customStepMessage(ids, step, tag, blockhash) {
     return compile([...stepInstructions(ids, step), { program: MEMO_PROGRAM, accounts: [], data: utf8(tag) }], ids.owner, blockhash);
 }
 const isTransfer = (ix) => !!ix && ix.program === SYSTEM_PROGRAM && ix.data.length === 12 && readU32(ix.data, 0) === 2 && ix.accounts.length === 2;
-/** How an instruction of a check program writes the values, and the creation slot that it names, or null: the one write (0) or the commit (2). */
+/**
+ * How an instruction of a check program writes the values, with the creation slot and the version that it names, or
+ * null: the one write (0) or the commit (2).
+ */
 function writeOf(ix) {
-    if (ix.data.length < 9)
+    if (ix.data.length < 13)
         return null;
-    const created = readU64(ix.data, 1);
+    const created = readU64(ix.data, 1), version = readU32(ix.data, 9);
     if (ix.data[0] === 0)
-        return { created, write: { values: ix.data.subarray(9) } };
-    return ix.data[0] === 2 && ix.data.length === 41 ? { created, write: { commit: hex(ix.data.subarray(9)) } } : null;
+        return { created, version, write: { values: ix.data.subarray(13) } };
+    return ix.data[0] === 2 && ix.data.length === 45 ? { created, version, write: { commit: hex(ix.data.subarray(13)) } } : null;
 }
 /** The stored policy of a Custom vault at `reader`: its source hash and its check program, with no rule and no value. */
 function readCustomPolicy(reader) {
@@ -310,7 +325,9 @@ function readStep(body, program) {
     if (vaultAt >= 0 && first.data[0] === 0) {
         // A creation: the deployment's four instructions or none, the vault's creation, then its deposit or none.
         const reader = new Reader(first.data.subarray(1));
-        const instance = hex(reader.take(32));
+        const instance = reader.take(32);
+        if (instance.every(byte => byte === 0))
+            return null;
         if (reader.byte() !== CUSTOM_KIND)
             return null;
         const agent = base58(reader.take(32)), server = base58(reader.take(32)), policy = readCustomPolicy(reader);
@@ -327,7 +344,7 @@ function readStep(body, program) {
                 return null;
             deployment = { programDeposit: readU64(create.data, 76), codeLength: readU64(deploy.data, 4), bufferDeposit: readU64(back.data, 4) };
         }
-        return { step: { kind: 'create_wallet', instance, agent, server, sourceHash: policy.sourceHash, deposit: paid ? readU64(paid.data, 1) : 0n, deployment },
+        return { step: { kind: 'create_wallet', instance: hex(instance), agent, server, sourceHash: policy.sourceHash, deposit: paid ? readU64(paid.data, 1) : 0n, deployment },
             checkProgram: policy.checkProgram, mint: first.accounts[2].address };
     }
     // The creation's own write of the values: the assertion of the check state first.
@@ -353,7 +370,7 @@ function readStep(body, program) {
         const reader = new Reader(rest[0].data.subarray(1));
         const version = readU32(reader.take(4), 0), agent = base58(reader.take(32)), server = base58(reader.take(32)), policy = readCustomPolicy(reader);
         const named = writeOf(rest[1]);
-        return policy && named && rest[1].program === policy.checkProgram
+        return policy && named && rest[1].program === policy.checkProgram && named.version === version
             ? { step: { kind: 'update_params', version, agent, server, sourceHash: policy.sourceHash, funding, created: named.created, write: named.write }, checkProgram: policy.checkProgram, mint: null } : null;
     }
     if (rest.length !== 1 || rest[0].program === program)
@@ -366,8 +383,9 @@ function readStep(body, program) {
     const named = writeOf(ix);
     if (!named || firstWrite === null)
         return null;
-    const { created, write } = named;
-    return { step: 'values' in write ? { kind: 'write_values', first: firstWrite, funding, created, values: write.values } : { kind: 'commit_values', first: firstWrite, funding, created, id: write.commit }, checkProgram: ix.program, mint: null };
+    const { created, version, write } = named;
+    return { step: 'values' in write ? { kind: 'write_values', first: firstWrite, funding, created, version, values: write.values }
+            : { kind: 'commit_values', first: firstWrite, funding, created, version, id: write.commit }, checkProgram: ix.program, mint: null };
 }
 /**
  * Reads the step of the Custom wallet `wallet` on `network`. The fee payer is the owner. A step that names no mint
@@ -444,34 +462,45 @@ function planReads(plan) {
         if (integer > 2)
             throw new Error('type');
         key(integer);
+        return integer;
     };
     let conds = 64;
-    const cond = (depth) => {
+    // Numeric operands return their encoded type or the literal that must fit the other operand's type.
+    const cond = (depth, boolean) => {
         if (depth >= 8 || --conds < 0)
             throw new Error('deep');
-        switch (byte()) {
-            case 0:
-                if ((at += 16) > plan.length)
+        const tag = byte();
+        if (boolean !== (tag >= 3 && tag <= 5))
+            throw new Error('type');
+        switch (tag) {
+            case 0: {
+                if (at + 16 > plan.length)
                     throw new Error('short');
-                return;
-            case 1:
-                typedKey();
-                return;
+                const value = readU64(plan, at) | (readU64(plan, at + 8) << 64n);
+                at += 16;
+                return BigInt.asIntN(128, value);
+            }
+            case 1: return typedKey();
             case 2:
                 if (byte() > 3)
                     throw new Error('field');
-                return;
-            case 3:
+                return 0;
+            case 3: {
                 if (byte() > 5)
                     throw new Error('comparison');
-                cond(depth + 1);
-                cond(depth + 1);
-                return;
+                const left = cond(depth + 1, false), right = cond(depth + 1, false);
+                const type = typeof left === 'number' ? left : right;
+                const other = typeof left === 'number' ? right : left;
+                if (typeof type !== 'number' || other === null || (typeof other === 'number' && type !== other)
+                    || (typeof other === 'bigint' && type !== 0 && (other < 0n || other >= (1n << (type === 1 ? 64n : 32n)))))
+                    throw new Error('type');
+                return null;
+            }
             case 4:
             case 5:
-                cond(depth + 1);
-                cond(depth + 1);
-                return;
+                cond(depth + 1, true);
+                cond(depth + 1, true);
+                return null;
             default: throw new Error('condition');
         }
     };
@@ -491,7 +520,7 @@ function planReads(plan) {
                     typedKey();
                     break;
                 case 2:
-                    cond(0);
+                    cond(0, true);
                     break;
                 default: return null;
             }
@@ -655,8 +684,20 @@ function reviewedValues(expected, first = false) {
         return null;
     }
 }
+/**
+ * The bytes of a check state before its values, as its layout byte says: this build's layout, which records the
+ * vault's version at the last write, or the earlier layout without it. Null for another layout.
+ */
+function checkStateHead(data) {
+    return data[0] === CHECK_STATE_LAYOUT ? CHECK_STATE_HEAD : data[0] === EARLIER_CHECK_STATE_LAYOUT ? EARLIER_CHECK_STATE_HEAD : null;
+}
+/** The end of the stored values of a check state whose head `checkStateHead` reads. */
+function checkStateValuesEnd(data, head) {
+    return head + (data[head - 2] | data[head - 1] << 8);
+}
 function checkStateNamesVault(data, wallet, creation) {
-    return data.length >= CHECK_STATE_HEAD && data[0] === CHECK_STATE_LAYOUT
+    const head = checkStateHead(data);
+    return head !== null && data.length >= head
         && base58(data.subarray(1, 33)) === wallet && equal(data.subarray(33, 41), creation);
 }
 /** Check the reviewed executable and values before resuming or funding a Custom vault. */
@@ -683,9 +724,10 @@ export async function customInstalledPolicyRefusal(network, facts, state, expect
         return 'The wallet has no installed values for this creation.';
     }
     const { data } = held;
-    const end = CHECK_STATE_HEAD + (data[41] | data[42] << 8);
+    // A wallet of an earlier rules deployment keeps the earlier layout: its deposit and its resume assert that layout.
+    const head = checkStateHead(data), end = checkStateValuesEnd(data, head);
     if (!reviewed || shared !== (expected?.plan != null) || end + 2 > data.length
-        || end + 2 + (data[end] | data[end + 1] << 8) > data.length || !equal(data.subarray(CHECK_STATE_HEAD, end), reviewed)) {
+        || end + 2 + (data[end] | data[end + 1] << 8) > data.length || !equal(data.subarray(head, end), reviewed)) {
         return 'The installed values are not the values that were reviewed.';
     }
     if (bindsValues && !bindsValues(checkAccount, data.subarray(0, end))) {
@@ -693,6 +735,32 @@ export async function customInstalledPolicyRefusal(network, facts, state, expect
         return `This ${operation} was prepared for different Custom values. Prepare it again.`;
     }
     return null;
+}
+/** Both maps have been encoded by `reviewedValues`. An update keeps the installed keys and their storage types. */
+function keepsParamTypes(current, next) {
+    const before = Object.entries(current), after = Object.fromEntries(Object.entries(next));
+    return before.length === Object.keys(after).length && before.every(([key, value]) => {
+        if (!Object.hasOwn(after, key))
+            return false;
+        const [oldType] = Object.keys(value), [newType] = Object.keys(after[key]);
+        if (oldType === newType)
+            return true;
+        const types = canonicalFunctions.find(fn => fn.name === key)?.parameter.storageTypes;
+        return !!types && types.some(type => type === oldType) && types.some(type => type === newType);
+    });
+}
+/**
+ * The bytes of a check state after the values, for the review: the kept state's length, its count and the room of each
+ * state key at its bound, as the check program allocates them. Null when the host states no keys that this module
+ * reads: a wallet of its own program needs them, and a wallet of the shared rules program keeps none.
+ */
+function keptBytes(expected, shared) {
+    const keys = expected.stateKeys ?? (shared ? [] : null);
+    if (!Array.isArray(keys) || keys.length > MAX_KEPT_KEYS || (shared && keys.length > 0))
+        return null;
+    if (!keys.every(key => typeof key === 'string' && KEY.test(key)) || new Set(keys).size !== keys.length)
+        return null;
+    return KEPT_MIN + keys.reduce((room, key) => room + 1 + key.length + 8 + MAX_STATE_VALUE, 0);
 }
 /** Whether a write of the values writes exactly `stored`: the bytes themselves, or the commit of their id. */
 const writes = (write, stored) => 'values' in write
@@ -708,7 +776,8 @@ const writes = (write, stored) => 'values' in write
  *   them at its place, or the commit of their id;
  * - `stage_params` is a staged part of exactly the reviewed params at its place;
  * - `update_params` moves the vault's version with the same roles and source hash and writes exactly the reviewed
- *   params, by the one write or by the commit of their id.
+ *   params, by the one write or by the commit of their id. The update and its staged parts also require the
+ *   installation's current params.
  *
  * The code of the check program is not in the bytes: `customStepRefusal` compares it on the network.
  */
@@ -719,28 +788,49 @@ export function customStepHolds(facts, action, installation, expected) {
     const planned = expected.plan !== undefined && expected.plan !== null;
     if (planned !== isRulesProgram(facts.checkProgram) || (planned && !reviewedPlan(expected)))
         return false;
+    // The shared rules program is the code that the review names, of the code that this package knows at its address, and
+    // that code takes a state of the wallet's vault program and the writes of the values that this package makes. The
+    // address alone does not say it: an earlier build at the same address takes another vault program's states only.
+    if (planned) {
+        const code = rulesCodeOf(facts.checkProgram, expected.codeHash);
+        if (!code || !code.writes || !code.vaults.includes(facts.program))
+            return false;
+    }
+    else if (isRulesCode(expected.codeHash)) {
+        return false;
+    }
+    // The executable of a vault program is no check program: it cannot write the wallet's values, and the crate refuses
+    // a Custom installation that names its code.
+    if (isVaultCode(expected.codeHash))
+        return false;
     if (expected.mint !== undefined && expected.mint !== null && expected.mint !== facts.mint)
         return false;
     if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash))
         return false;
     // The creation's steps write the wallet's first values.
-    const step = facts.step, reviewed = reviewedValues(expected, action === 'create_wallet');
-    // Values that no check state of the rail holds are no review, for any step that writes or stages them.
-    const stored = reviewed && CHECK_STATE_HEAD + reviewed.length + KEPT_MIN <= MAX_CHECK_STATE ? reviewed : null;
+    const step = facts.step, reviewed = reviewedValues(expected, action === 'create_wallet'), kept = keptBytes(expected, planned);
+    if (action === 'update_params' || action === 'stage_params') {
+        const current = reviewedValues({ ...expected, params: expected.currentParams });
+        if (!reviewed || !current || equal(current, reviewed)
+            || !keepsParamTypes(expected.currentParams, expected.params))
+            return false;
+    }
+    // Values that no check state of the rail holds are no review, for any step that writes or stages them: the check
+    // state holds the head, the values and the room of the policy's kept state.
+    const stored = reviewed && kept !== null && CHECK_STATE_HEAD + reviewed.length + kept <= MAX_CHECK_STATE ? reviewed : null;
     const part = (staged) => !!stored && stored.length > DIRECT_VALUES && staged.total === stored.length
-        && staged.id === hex(sha256(stored)) && staged.part.length > 0 && staged.part.length <= STAGED_PART
+        && staged.id === hex(sha256(stored)) && staged.offset >= 0 && staged.offset < stored.length
+        // The creation's first part carries the assertion of its own write, which takes room: it is shorter.
+        && staged.part.length === Math.min(staged.first ? FIRST_STAGED_PART : STAGED_PART, stored.length - staged.offset)
         && equal(staged.part, stored.subarray(staged.offset, staged.offset + staged.part.length));
     switch (step.kind) {
         case 'create_wallet':
             // Values that no check state holds are refused before the creation pays anything: the values come after it.
-            // The check state holds the head, the values, the kept state's length and at least its count of keys; the room
-            // of the keys themselves follows from the policy source, which this element does not read, and the rail's own
-            // preparation and the owner's Rust client check the whole size.
+            // The check state holds the head, the values and the room of every state key that the policy keeps.
             // Values that this module cannot read, or that lack a param of the plan, are no review: nothing is created for them.
             if (!stored)
                 return false;
-            // The vault refuses an owner that is also its agent or its server, and one key in both roles.
-            return action === 'create_wallet' && step.agent !== facts.owner && step.server !== facts.owner && step.agent !== step.server
+            return action === 'create_wallet' && vaultRolesCanSign(facts.owner, step.agent, step.server)
                 && step.agent === installation.agent && step.server === installation.server
                 && typeof expected.sourceHash === 'string' && expected.sourceHash === step.sourceHash && statedUnits(expected.amount) === step.deposit;
         case 'write_values': return action === 'create_wallet' && !!stored && writes({ values: step.values }, stored);
@@ -757,28 +847,38 @@ export function customStepHolds(facts, action, installation, expected) {
  * Why a step of a Custom wallet must not be signed, or null: read from the finalized bank right before the wallet
  * signs. An unreadable node throws: nothing is signed then.
  *
- * A creation that deploys the check program is held to the buffer: an account of the loader that the owner holds,
+ * Initialization requires an unused vault address. A creation that deploys the check program is held to the buffer:
+ * an account of the loader that the owner holds,
  * with exactly the reviewed code, whose lamports are the ones that return to the server, and a program account with
  * the deposit that the network asks. A creation without a deployment, and every other step, is held to the program
  * on the network: at the wallet's own address, with no upgrade authority and exactly the reviewed code. A step after
  * the creation is also held to the vault's state: a Custom vault of this owner and token that pins that program,
- * with the agent and the server of the installation, at the version before an update's. A transaction of the
+ * with the agent and the server of the installation and the reviewed source, at the version before an update's and at
+ * the version now for a write or a commit of the creation (the check program writes the values once at a version, and
+ * only at the version that the write names). A transaction of the
  * creation that writes or stages values (`action` is `create_wallet`) is signed only while the check state holds no
  * values: with values there it would replace them without moving the vault's version, so a payment that was
  * prepared with the earlier values would run with the new ones. A part under `stage_params` and an update need those
- * values. Every step after the creation names the slot of the vault's creation, and is signed only for the vault that
- * the network holds now: the check state and the staging account of a vault that its owner closed are not its own. A
- * part that continues a staging, and a commit, are signed only for the staging account as the network holds it: of
- * this creation and of the step's id, written up to the part's place, or whole for a commit, with exactly the
- * reviewed values in what is written. A creation is not
- * signed where a check program of an earlier build left a check state in another layout. The
- * lamports that a step sends to the staging account are at most the deposit that the network asks for an account of
- * the staged values. The lamports that a step sends to the check state are at most the deposit of an account of
- * 2,048 bytes, the most that a check state takes: the step does not say how long the wallet's check state is.
+ * values to equal the installation's current params. Every step after the creation names the slot of the vault's
+ * creation, and is signed only for the vault that the network holds now: the check state and the staging account of
+ * a vault that its owner closed are not its own. A staged part starts at the end of the matching staged prefix, and
+ * a commit requires the complete reviewed blob. A creation is not
+ * signed where a check program of an earlier build left a check state in another layout, nor is a write, a part, a
+ * commit or an update where the check state is in another layout or of another vault, as the crate refuses them. The
+ * lamports that a step sends to the staging account or to the check state are exactly what its deposit lacks for
+ * its size: the staged values, or the head, the values and the kept-state reserve. An update checks that reserve
+ * against the live allocation.
  */
 export async function customStepRefusal(network, facts, installation, expected, action, send) {
     const step = facts.step, code = typeof expected.codeHash === 'string' ? expected.codeHash : '';
     const otherCode = 'The check program on the network is not the code that was reviewed.';
+    if (isVaultCode(code))
+        return 'The reviewed check program is a vault program, which cannot write the values of this wallet.';
+    if (step.kind === 'create_wallet') {
+        const refusal = await vaultInitializationRefusal(network, facts.wallet, send);
+        if (refusal)
+            return refusal;
+    }
     // Before any step that writes or stages the values of a wallet of its own program, a staged part included: values that
     // a read of the program cannot take would stop every payment, and the owner would pay for the steps before the last.
     if (step.kind !== 'create_wallet' && !isRulesProgram(facts.checkProgram)) {
@@ -800,17 +900,20 @@ export async function customStepRefusal(network, facts, installation, expected, 
             return otherCode;
         if (step.deployment.codeLength !== BigInt(held.length) || step.deployment.bufferDeposit !== buffer.lamports)
             return 'This step does not deploy the code as the network holds it.';
+        const destinations = await accounts(network, [facts.checkProgram, programDataOf(facts.checkProgram)], send);
+        if (destinations.some(held => held !== null))
+            return 'A destination for the check program already holds an account. Create the wallet from a new policy instance.';
         if (step.deployment.programDeposit !== await rentOf(network, PROGRAM_LEN, send))
             return 'This step pays another deposit for the check program than the network asks.';
         return null;
     }
     // The program at the wallet's own address: immutable, with exactly the reviewed code.
-    const program = await checkProgramDigest(network, facts.checkProgram, send);
-    if (program === 'absent' || program === 'unreadable')
+    const refusal = await programRefusal(network, facts.checkProgram, code, send);
+    if (refusal === 'missing')
         return 'The check program of this wallet is not on the network.';
-    if (program === 'mutable')
+    if (refusal === 'mutable')
         return 'The code of the check program can still change: it has an upgrade authority.';
-    if (program.digest !== code)
+    if (refusal === 'different')
         return otherCode;
     if (step.kind === 'create_wallet') {
         // A check state that this program left in another layout: the program is of an earlier build, which takes none
@@ -820,7 +923,11 @@ export async function customStepRefusal(network, facts, installation, expected, 
             ? 'A wallet of an earlier build was at this address, and its check program is not served. Create the wallet from a new policy instance.' : null;
     }
     // The vault's state: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
-    const state = await wholeAccount(network, facts.wallet, send);
+    const commit = step.kind === 'commit_values' ? step.id : step.kind === 'update_params' && 'commit' in step.write ? step.write.commit : null;
+    const reads = [facts.wallet, checkStateOf(facts.wallet, facts.checkProgram)];
+    if (commit !== null || step.kind === 'stage_values')
+        reads.push(checkStagingOf(facts.wallet, facts.checkProgram));
+    const [state, values, staged] = await accounts(network, reads, send);
     // An update names the vault's program, which must own the state. A write, a part and a commit name only the check
     // program and the wallet: the same bytes serve a wallet of either program of the network.
     const owners = step.kind === 'update_params' ? [facts.program] : vaultPrograms(network);
@@ -837,19 +944,37 @@ export async function customStepRefusal(network, facts, installation, expected, 
         return 'The agent or the server of this wallet on the network differs from the ones shown.';
     if (step.kind === 'update_params' && step.version !== readU32(state.data, 4) + 1)
         return 'This step was prepared for another state of the wallet than the network holds now.';
-    // An update keeps the wallet's source: the one that the vault holds is the reviewed one. Wallets of the shared rules
-    // program share their check program, so the program does not tell their policies apart.
-    if (step.kind === 'update_params' && hex(state.data.subarray(176, 208)) !== step.sourceHash)
+    // A write of the creation names the vault's version now: the check program writes the values only at that version,
+    // and once.
+    if ((step.kind === 'write_values' || step.kind === 'commit_values') && step.version !== readU32(state.data, 4)) {
+        return 'This step was prepared for another state of the wallet than the network holds now.';
+    }
+    // Every step after the creation keeps the wallet's source: the one that the vault holds is the reviewed one. Wallets
+    // of the shared rules program share their check program, so the program does not tell their policies apart, and the
+    // values and the plan of a review are those of its source.
+    const source = step.kind === 'update_params' ? step.sourceHash : expected.sourceHash;
+    if (typeof source !== 'string' || hex(state.data.subarray(176, 208)) !== source)
         return 'This wallet runs another policy than the one that was reviewed.';
     // The check program takes the step only for the vault of the creation that the step names.
     if (step.created !== readU64(state.data, 168))
         return 'This step was prepared for another creation of this wallet than the network holds now.';
+    // A check state of the program in another layout, or of another vault, holds no values that a step of this build
+    // writes over: an earlier build wrote layout 3, which records no write version, and its values change only by a new
+    // wallet. Such a state for this creation is the wallet's values already; the program takes no versioned write.
+    if (values && values.owner === facts.checkProgram) {
+        if (values.data[0] === EARLIER_CHECK_STATE_LAYOUT)
+            return "This wallet's check program uses an earlier layout of the values, which change only by a new wallet: close this wallet and create one from a new policy instance.";
+        if (values.data.length < CHECK_STATE_HEAD || values.data[0] !== CHECK_STATE_LAYOUT || base58(values.data.subarray(1, 33)) !== facts.wallet) {
+            return "The wallet's check state is unreadable: close this wallet and create one from a new policy instance.";
+        }
+    }
+    const shared = isRulesProgram(facts.checkProgram);
+    const kept = keptBytes(expected, shared);
     {
         // The check state is an account of the check program once the owner's values are written.
-        // It names the vault and the slot of the vault's creation (layout 3: the layout byte, the
+        // It names the vault and the slot of the vault's creation (layout 4: the layout byte, the
         // vault's address, the slot). The check state of a vault at this address that its owner
         // closed names another slot: it is not this wallet's, and the check program refuses it.
-        const values = await wholeAccount(network, checkStateOf(facts.wallet, facts.checkProgram), send);
         const written = !!values && values.owner === facts.checkProgram
             && checkStateNamesVault(values.data, facts.wallet, state.data.subarray(168, 176));
         // An update needs them as a part under `stage_params` does: before the creation's own write there is nothing to update.
@@ -873,7 +998,7 @@ export async function customStepRefusal(network, facts, installation, expected, 
                 return 'This write was prepared for another state of the check state of the wallet than the network holds now.';
         }
         if (written) {
-            const end = CHECK_STATE_HEAD + (values.data[41] | values.data[42] << 8);
+            const end = checkStateValuesEnd(values.data, CHECK_STATE_HEAD);
             if (end > values.data.length)
                 return 'The installed parameter keys are unreadable.';
             let at = CHECK_STATE_HEAD;
@@ -934,47 +1059,48 @@ export async function customStepRefusal(network, facts, installation, expected, 
                 return 'The installed parameter keys are unreadable.';
             }
         }
+        if (written && (step.kind === 'update_params' || action === 'stage_params')) {
+            const current = reviewedValues({ ...expected, params: expected.currentParams });
+            const end = CHECK_STATE_HEAD + (values.data[CHECK_STATE_HEAD - 2] | values.data[CHECK_STATE_HEAD - 1] << 8);
+            if (!current || end + KEPT_MIN > values.data.length || !equal(values.data.subarray(CHECK_STATE_HEAD, end), current)) {
+                return "The wallet's values on the network differ from the installation's current values. Read the wallet again before updating it.";
+            }
+            if (values.data.length - end !== kept)
+                return "The wallet's kept state reserve on the network differs from the one reviewed.";
+        }
     }
-    // A part that continues a staging, and a commit, act on the staging account as the network holds it: of this
-    // creation of the vault, of the id that the step names, written up to where the part starts, or whole for a
-    // commit. The check program refuses any other, and the owner would pay the fee of a transaction that fails.
-    const commit = step.kind === 'commit_values' ? step.id : step.kind === 'update_params' && 'commit' in step.write ? step.write.commit : null;
-    if (commit !== null || (step.kind === 'stage_values' && step.offset > 0)) {
-        const staged = await wholeAccount(network, checkStagingOf(facts.wallet, facts.checkProgram), send);
+    // Only a prefix of the reviewed blob, for this creation and id, counts as progress.
+    const reviewed = reviewedValues(expected);
+    if (commit !== null || step.kind === 'stage_values') {
         const head = staged && staged.owner === facts.checkProgram && staged.data.length >= STAGING_HEAD ? staged.data : null;
         const total = head ? head[40] | head[41] << 8 : -1, written = head ? head[42] | head[43] << 8 : -1;
-        // The bytes written so far are exactly the reviewed values up to there: the program does not compute the id.
-        const reviewed = reviewedValues(expected);
-        const holds = !!head && !!reviewed && readU64(head, 0) === step.created && head.length === STAGING_HEAD + total
-            && total === reviewed.length && equal(head.subarray(STAGING_HEAD, STAGING_HEAD + written), reviewed.subarray(0, written))
-            && (step.kind === 'stage_values'
-                ? hex(head.subarray(8, 40)) === step.id && total === step.total && written === step.offset
-                : hex(head.subarray(8, 40)) === commit && written === total);
+        const id = step.kind === 'stage_values' ? step.id : commit;
+        const matches = !!head && !!reviewed && readU64(head, 0) === step.created && head.length === STAGING_HEAD + total
+            && total === reviewed.length && written <= total && hex(head.subarray(8, 40)) === id
+            && equal(head.subarray(STAGING_HEAD, STAGING_HEAD + written), reviewed.subarray(0, written));
+        const holds = step.kind === 'stage_values'
+            ? step.offset === (matches ? written : 0) && step.offset < step.total
+            : matches && written === total;
         if (!holds)
             return 'The values that are prepared on the network are not the ones that this step goes on with.';
     }
-    // The owner's lamports stay in the account that the step writes: exactly what its deposit lacks, where its size is
-    // known (a staging, and the check state of a wallet of the shared rules program), and no more than the largest
-    // deposit otherwise, since a program of the wallet's own keeps a state whose room this module does not read.
-    const shortfall = async (at, len) => {
-        const deposit = await rentOf(network, len, send), held = (await wholeAccount(network, at, send))?.lamports ?? 0n;
+    // The owner's lamports stay in the account that the step writes: exactly what its deposit lacks, for its size. The
+    // size of a check state is the head, the values and the kept-state reserve.
+    const shortfall = async (held, len) => {
+        const deposit = await rentOf(network, len, send);
         return deposit > held ? deposit - held : 0n;
     };
-    const reviewed = reviewedValues(expected);
     if (step.kind === 'stage_values') {
-        const need = step.offset === 0 ? await shortfall(checkStagingOf(facts.wallet, facts.checkProgram), STAGING_HEAD + step.total) : 0n;
+        const need = step.offset === 0 ? await shortfall(staged?.lamports ?? 0n, STAGING_HEAD + step.total) : 0n;
         if (step.funding !== need)
             return 'This step sends other lamports to the wallet than its deposit lacks.';
     }
-    else if (isRulesProgram(facts.checkProgram)) {
-        if (!reviewed)
+    else {
+        if (!reviewed || kept === null)
             return 'The values that were reviewed are unreadable.';
-        const need = await shortfall(checkStateOf(facts.wallet, facts.checkProgram), CHECK_STATE_HEAD + reviewed.length + KEPT_MIN);
+        const need = await shortfall(values?.lamports ?? 0n, CHECK_STATE_HEAD + reviewed.length + kept);
         if (step.funding !== need)
             return 'This step sends other lamports to the wallet than its deposit lacks.';
-    }
-    else if (step.funding > await rentOf(network, MAX_CHECK_STATE, send)) {
-        return 'This step sends more lamports to the wallet than its deposit asks.';
     }
     return null;
 }

@@ -402,6 +402,7 @@ pub fn verify_on(
                     &check_program,
                     state.created_slot,
                     check_state,
+                    false,
                 )?
                 .map(|(values, _)| values);
                 if let Some(bytes) = check_values.as_deref() {
@@ -1250,6 +1251,8 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         let mut data = vec![vault::CHECK_STATE_LAYOUT];
         data.extend_from_slice(vault.state().as_ref());
         data.extend_from_slice(&state.created_slot.to_le_bytes());
+        // The version of the vault at the last write of the values.
+        data.extend_from_slice(&1_u32.to_le_bytes());
         data.extend_from_slice(&u16::try_from(values.len()).unwrap().to_le_bytes());
         data.extend_from_slice(&values);
         data.extend_from_slice(&[0, 0]);
@@ -1325,7 +1328,11 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                         &roles.server,
                         &updated.stored_policy().unwrap(),
                     ),
-                    vault.set_check_values(next.created_slot, &updated.check_values().unwrap()),
+                    vault::bind_check_values_update(vault.set_check_values(
+                        next.created_slot,
+                        version,
+                        &updated.check_values().unwrap(),
+                    )),
                     solana_instruction::Instruction::new_with_bytes(
                         crate::native::MEMO_PROGRAM,
                         format!("allowit:owner:{}", "01".repeat(32)).as_bytes(),
@@ -1376,7 +1383,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                 &roles.server,
                 &updated.stored_policy().unwrap(),
             ),
-            vault.set_check_values(state.created_slot, &updated.check_values().unwrap()),
+            vault.set_check_values(state.created_slot, 8, &updated.check_values().unwrap()),
             solana_instruction::Instruction::new_with_bytes(
                 crate::native::MEMO_PROGRAM,
                 format!("allowit:owner:{}", "01".repeat(32)).as_bytes(),

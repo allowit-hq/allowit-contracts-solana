@@ -23,12 +23,20 @@ pub mod solana {
     use alloc::rc::Rc;
     use core::cell::{RefCell, RefMut};
 
+    // A check program frees no memory: every allocation of an instruction stays until it ends,
+    // and its heap is 32 KiB. Core's rules take a copy of a value and of every item of a list
+    // that they read, on each call. The text, the address and the list of this binding hold
+    // their contents behind a shared count, so a copy of one takes no heap: a compiled source
+    // that calls a rule on a long list many times takes no more heap than one call, as the
+    // shared rules program's plan of the same source (`tests/heap.rs`).
+
     /// Portable text with the traits of a native contract string: comparison, ordering, `clone`
     /// and `{:?}`. It has no `str` dereference, `Display`, `Default`, `AsRef` or `Add`, so
     /// authored code cannot use it as a key, compare it with a literal, format it with `{}` or
-    /// extend it. Host integration builds one with `From` and reads it with `as_str`.
+    /// extend it. Host integration builds one with `From` and reads it with `as_str`. A clone
+    /// shares the bytes.
     #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-    pub struct String(alloc::string::String);
+    pub struct String(Rc<str>);
 
     impl String {
         /// The text, for the server.
@@ -40,27 +48,32 @@ pub mod solana {
     impl From<&str> for String {
         /// The portable text of `text`.
         fn from(text: &str) -> Self {
-            Self(text.into())
+            Self(Rc::from(text))
         }
     }
 
     impl From<alloc::string::String> for String {
         /// The portable text of `text`.
         fn from(text: alloc::string::String) -> Self {
-            Self(text)
+            Self(Rc::from(text))
         }
     }
 
     /// Exact account or contract identity, held as the text that its rail supplies. It compares
     /// only for equality. Rails own native address validation and ordering. Portable authored
-    /// code cannot order addresses.
+    /// code cannot order addresses. A clone shares the text.
     #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct Address(alloc::string::String);
+    pub struct Address(Rc<str>);
 
     impl Address {
         /// The address with this text. The rail supplies text that it has validated.
         pub fn new(text: impl Into<alloc::string::String>) -> Self {
-            Self(text.into())
+            Self(Rc::from(text.into()))
+        }
+
+        /// The address with the text `text`, copied once.
+        pub(crate) fn of_text(text: &str) -> Self {
+            Self(Rc::from(text))
         }
 
         /// The text of this address.
@@ -71,9 +84,10 @@ pub mod solana {
 
     /// Portable list. Iterating a borrowed list yields owned clones, including a list borrowed
     /// from `ctx.params[key]`. Authored code cannot dereference the list to a slice.
-    /// Host integration can read a slice with `as_slice`.
+    /// Host integration can read a slice with `as_slice`. A clone shares the items, and a clone
+    /// of an item of this binding takes no heap.
     #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct Vec<T>(alloc::vec::Vec<T>);
+    pub struct Vec<T>(Rc<alloc::vec::Vec<T>>);
 
     impl<T> Vec<T> {
         /// The items, for the server.
@@ -85,25 +99,26 @@ pub mod solana {
     impl<T> From<alloc::vec::Vec<T>> for Vec<T> {
         /// The list of these items.
         fn from(items: alloc::vec::Vec<T>) -> Self {
-            Self(items)
+            Self(Rc::new(items))
         }
     }
 
     impl<T> FromIterator<T> for Vec<T> {
         /// The list of the iterated items.
         fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
-            Self(items.into_iter().collect())
+            Self(Rc::new(items.into_iter().collect()))
         }
     }
 
-    impl<T> IntoIterator for Vec<T> {
+    impl<T: Clone> IntoIterator for Vec<T> {
         /// An owned item.
         type Item = T;
         /// The items in order.
         type IntoIter = alloc::vec::IntoIter<T>;
-        /// The items in order.
+        /// The items in order: the list's own when no clone shares them, and clones of them
+        /// otherwise.
         fn into_iter(self) -> Self::IntoIter {
-            self.0.into_iter()
+            Rc::unwrap_or_clone(self.0).into_iter()
         }
     }
 
@@ -246,9 +261,9 @@ pub mod solana {
         (text.0.len() <= MAX_TEXT as usize).then_some(text.0.as_bytes())
     }
 
-    /// The text of an address, as its rail supplied it.
+    /// The text of an address, as its rail supplied it: the same bytes, shared.
     fn address_text(address: &Address) -> String {
-        String::from(address.as_str())
+        String(address.0.clone())
     }
 
     /// Stop the program with a message that names `error` and `key`.
@@ -330,11 +345,18 @@ pub mod solana {
     /// `1` a flag byte (0 or 1), `2` a text (`length: u16` and UTF-8 bytes), `3` an address
     /// (`length: u8` and its text as the rail writes it), `4` a list (`count: u16` and its
     /// values). The bounds are Core's: at most `MAX_PARAMS` keys, each a valid key, and each
-    /// value within the bounds of `check_value`.
+    /// value within the bounds of `check_value`, all of them within Core's budget of the params'
+    /// encoded size (`MAX_PARAM_BYTES`), as `check_params` holds a Custom wallet's params.
+    ///
+    /// The budget bounds the heap that the decoded values take. Core counts at least
+    /// `VALUE_BYTES` (80) for each value and each item of a list, which takes 32 bytes decoded,
+    /// and each text with its bytes; the stored form counts two or three bytes for a flag or an
+    /// empty text. Without the budget, the 2,048 bytes of a check state hold values that decode
+    /// to 30 KiB of a check program's 32 KiB heap (`tests/heap.rs`).
     pub mod values {
         use super::{
-            Address, AllowitMap, AllowitValue, MAX_ITEMS, MAX_PARAMS, MAX_TEXT, String, Symbol,
-            Vec, key_ok,
+            Address, AllowitMap, AllowitValue, KEY_BYTES, MAX_ITEMS, MAX_PARAM_BYTES, MAX_PARAMS,
+            MAX_TEXT, String, Symbol, VALUE_BYTES, Vec, key_ok,
         };
         use alloc::vec::Vec as Bytes;
 
@@ -417,7 +439,9 @@ pub mod solana {
                 }
                 let end = u64::from_le_bytes(take(&mut rest, 8)?.try_into().ok()?);
                 let before = rest.len();
-                let value = get(&mut rest, 0)?;
+                // A kept value is bounded by its stored bytes: Core's budget is the params'.
+                let mut unbounded = u32::MAX;
+                let value = get(&mut rest, 0, &mut unbounded)?;
                 if before - rest.len() > MAX_STATE_VALUE || !bounded(&value, &mut 0) {
                     return None;
                 }
@@ -449,10 +473,12 @@ pub mod solana {
             }
             let mut out = Bytes::new();
             out.extend_from_slice(&u16::try_from(values.len()).ok()?.to_le_bytes());
+            let mut budget = MAX_PARAM_BYTES;
             for (key, value) in values {
                 if !key_ok(key) || !bounded(value, &mut 0) {
                     return None;
                 }
+                budget = budget.checked_sub(KEY_BYTES + size(value))?;
                 out.push(u8::try_from(key.len()).ok()?);
                 out.extend_from_slice(key.as_bytes());
                 put(&mut out, value, 0)?;
@@ -502,7 +528,8 @@ pub mod solana {
 
         /// The values of the stored form `bytes`, or `None` when the bytes are not the canonical
         /// form of values within the bounds: nothing is read from a form that is not exact. The
-        /// bounds of a value are Core's, checked in place.
+        /// bounds of a value are Core's, checked in place. Each value takes its part of Core's
+        /// budget before it takes any heap.
         pub fn decode(bytes: &[u8]) -> Option<AllowitMap> {
             let mut rest = bytes;
             let count = u16::from_le_bytes(take(&mut rest, 2)?.try_into().ok()?);
@@ -511,13 +538,15 @@ pub mod solana {
             }
             let mut values = AllowitMap::new();
             let mut last: Option<&str> = None;
+            let mut budget = MAX_PARAM_BYTES;
             for _ in 0..count {
                 let len = usize::from(take(&mut rest, 1)?[0]);
                 let key = core::str::from_utf8(take(&mut rest, len)?).ok()?;
                 if !key_ok(key) || last.is_some_and(|last| last >= key) {
                     return None;
                 }
-                let value = get(&mut rest, 0)?;
+                budget = budget.checked_sub(KEY_BYTES)?;
+                let value = get(&mut rest, 0, &mut budget)?;
                 if !bounded(&value, &mut 0) {
                     return None;
                 }
@@ -553,7 +582,23 @@ pub mod solana {
             }
         }
 
-        fn get(rest: &mut &[u8], depth: u8) -> Option<AllowitValue> {
+        /// Core's encoded-size bound of `value` (`check_value`'s answer): `VALUE_BYTES` for the
+        /// value and for each value nested in it, and the bytes of each text padded to four.
+        fn size(value: &AllowitValue) -> u32 {
+            VALUE_BYTES
+                + match value {
+                    AllowitValue::Str(text) => text.as_str().len().div_ceil(4) as u32 * 4,
+                    AllowitValue::List(items) => items.as_slice().iter().map(size).sum(),
+                    _ => 0,
+                }
+        }
+
+        /// One stored value, which takes its size (`size`) from `budget` as it is read: a text
+        /// before its bytes are copied, and a list the least that its items take before it
+        /// takes room for them. Values over the budget are not read, and the heap that a
+        /// decoding takes is bounded by the budget.
+        fn get(rest: &mut &[u8], depth: u8, budget: &mut u32) -> Option<AllowitValue> {
+            *budget = budget.checked_sub(VALUE_BYTES)?;
             Some(match take(rest, 1)?[0] {
                 INT => AllowitValue::Int(i128::from_le_bytes(take(rest, 16)?.try_into().ok()?)),
                 BOOL => AllowitValue::Bool(match take(rest, 1)?[0] {
@@ -566,6 +611,7 @@ pub mod solana {
                     if len > MAX_TEXT as usize {
                         return None;
                     }
+                    *budget = budget.checked_sub(len.div_ceil(4) as u32 * 4)?;
                     AllowitValue::Str(String::from(core::str::from_utf8(take(rest, len)?).ok()?))
                 }
                 ADDR => {
@@ -574,16 +620,19 @@ pub mod solana {
                     if !address_ok(text) {
                         return None;
                     }
-                    AllowitValue::Addr(Address::new(core::str::from_utf8(text).ok()?))
+                    AllowitValue::Addr(Address::of_text(core::str::from_utf8(text).ok()?))
                 }
                 LIST if depth < MAX_DEPTH => {
                     let count = u16::from_le_bytes(take(rest, 2)?.try_into().ok()?);
                     if u32::from(count) > MAX_ITEMS {
                         return None;
                     }
+                    if *budget < u32::from(count) * VALUE_BYTES {
+                        return None;
+                    }
                     let mut items = Bytes::with_capacity(usize::from(count));
                     for _ in 0..count {
-                        items.push(get(rest, depth + 1)?);
+                        items.push(get(rest, depth + 1, budget)?);
                     }
                     AllowitValue::List(Vec::from(items))
                 }
@@ -602,6 +651,11 @@ pub mod solana {
     /// comparisons joined by `&&` and `||`. A failed read or a false assertion stops the
     /// program, as the compiled source stops.
     ///
+    /// A run takes no heap. The rules on a list (`destinations`, `tokens`, `operations`) read
+    /// the items where the values hold them, with Core's answers: Core's own functions take a
+    /// copy of every item, and a check program frees no memory, so a plan of many such steps on
+    /// long lists would pass its 32 KiB.
+    ///
     /// The stored form is canonical and little-endian: `VERSION: u8`, `count: u8`, then the
     /// steps. A step is a tag and its body: `0` a rule (its index in [`RULES`], a key), `1` a
     /// read (a type, a key), `2` an assertion (a condition). A key is `length: u8` and the key;
@@ -612,9 +666,10 @@ pub mod solana {
     /// [`MAX_DEPTH`] deep and [`MAX_CONDS`] in all, each key a valid param key.
     pub mod plan {
         use super::{
-            AllowitContext, AllowitError, AllowitValue, Result, call_limit, daily_spending_limit,
-            daily_volume_limit, destinations, expires_at, key_ok, lifetime_spending_limit,
-            operations, payment_limit, tokens,
+            Address, AllowitContext, AllowitError, AllowitOperation, AllowitValue, MAX_TEXT,
+            Result, admits, call_limit, daily_spending_limit, daily_volume_limit, expires_at,
+            key_ok, lifetime_spending_limit, op_name_ok, operation_match, payment_limit,
+            text_bytes,
         };
         use alloc::boxed::Box;
         use alloc::string::String as Text;
@@ -654,6 +709,16 @@ pub mod solana {
             U32,
         }
 
+        impl Type {
+            fn fits(self, value: i128) -> bool {
+                match self {
+                    Self::I128 => true,
+                    Self::U64 => u64::try_from(value).is_ok(),
+                    Self::U32 => u32::try_from(value).is_ok(),
+                }
+            }
+        }
+
         /// A condition of an assertion.
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub enum Cond {
@@ -663,6 +728,23 @@ pub mod solana {
             Compare(u8, Box<Cond>, Box<Cond>),
             And(Box<Cond>, Box<Cond>),
             Or(Box<Cond>, Box<Cond>),
+        }
+
+        fn comparison_fits(left: &Cond, right: &Cond) -> bool {
+            let ty = |operand: &Cond| match operand {
+                Cond::Param(ty, _) => Some(*ty),
+                Cond::Field(_) => Some(Type::I128),
+                _ => None,
+            };
+            // A literal takes the other operand's type. Two literals are outside the plan grammar.
+            match (left, right) {
+                (Cond::Int(value), other) | (other, Cond::Int(value)) => {
+                    ty(other).is_some_and(|ty| ty.fits(*value))
+                }
+                _ => ty(left)
+                    .zip(ty(right))
+                    .is_some_and(|(left, right)| left == right),
+            }
         }
 
         /// One step of a plan.
@@ -706,7 +788,7 @@ pub mod solana {
                     }
                     Step::Assert(cond) => {
                         out.push(2);
-                        put_cond(&mut out, cond, 0, &mut conds)?;
+                        put_cond(&mut out, cond, true, 0, &mut conds)?;
                     }
                 }
             }
@@ -730,8 +812,16 @@ pub mod solana {
             Some(())
         }
 
-        fn put_cond(out: &mut Bytes<u8>, cond: &Cond, depth: u8, conds: &mut u16) -> Option<()> {
-            if depth >= MAX_DEPTH {
+        fn put_cond(
+            out: &mut Bytes<u8>,
+            cond: &Cond,
+            boolean: bool,
+            depth: u8,
+            conds: &mut u16,
+        ) -> Option<()> {
+            if depth >= MAX_DEPTH
+                || boolean != matches!(cond, Cond::Compare(..) | Cond::And(..) | Cond::Or(..))
+            {
                 return None;
             }
             *conds = conds.checked_sub(1)?;
@@ -751,17 +841,17 @@ pub mod solana {
                     out.extend_from_slice(&[2, *field]);
                 }
                 Cond::Compare(op, left, right) => {
-                    if usize::from(*op) >= COMPARISONS.len() {
+                    if usize::from(*op) >= COMPARISONS.len() || !comparison_fits(left, right) {
                         return None;
                     }
                     out.extend_from_slice(&[3, *op]);
-                    put_cond(out, left, depth + 1, conds)?;
-                    put_cond(out, right, depth + 1, conds)?;
+                    put_cond(out, left, false, depth + 1, conds)?;
+                    put_cond(out, right, false, depth + 1, conds)?;
                 }
                 Cond::And(left, right) | Cond::Or(left, right) => {
                     out.push(if matches!(cond, Cond::And(..)) { 4 } else { 5 });
-                    put_cond(out, left, depth + 1, conds)?;
-                    put_cond(out, right, depth + 1, conds)?;
+                    put_cond(out, left, true, depth + 1, conds)?;
+                    put_cond(out, right, true, depth + 1, conds)?;
                 }
             }
             Some(())
@@ -792,7 +882,7 @@ pub mod solana {
                         ty: get_type(&mut rest)?,
                         key: get_key(&mut rest)?,
                     },
-                    2 => Step::Assert(get_cond(&mut rest, 0, &mut conds)?),
+                    2 => Step::Assert(get_cond(&mut rest, true, 0, &mut conds)?),
                     _ => return None,
                 };
                 steps.push(step);
@@ -824,14 +914,18 @@ pub mod solana {
             })
         }
 
-        fn get_cond(rest: &mut &[u8], depth: u8, conds: &mut u16) -> Option<Cond> {
+        fn get_cond(rest: &mut &[u8], boolean: bool, depth: u8, conds: &mut u16) -> Option<Cond> {
             if depth >= MAX_DEPTH {
                 return None;
             }
             // The budget is spent before the condition is built: a plan over it allocates no
             // more than the budget's conditions.
             *conds = conds.checked_sub(1)?;
-            Some(match take(rest, 1)?[0] {
+            let tag = take(rest, 1)?[0];
+            if boolean != matches!(tag, 3..=5) {
+                return None;
+            }
+            Some(match tag {
                 0 => Cond::Int(i128::from_le_bytes(take(rest, 16)?.try_into().ok()?)),
                 1 => Cond::Param(get_type(rest)?, get_key(rest)?),
                 2 => {
@@ -846,15 +940,16 @@ pub mod solana {
                     if usize::from(op) >= COMPARISONS.len() {
                         return None;
                     }
-                    Cond::Compare(
-                        op,
-                        Box::new(get_cond(rest, depth + 1, conds)?),
-                        Box::new(get_cond(rest, depth + 1, conds)?),
-                    )
+                    let left = get_cond(rest, false, depth + 1, conds)?;
+                    let right = get_cond(rest, false, depth + 1, conds)?;
+                    if !comparison_fits(&left, &right) {
+                        return None;
+                    }
+                    Cond::Compare(op, Box::new(left), Box::new(right))
                 }
                 tag @ (4 | 5) => {
-                    let left = Box::new(get_cond(rest, depth + 1, conds)?);
-                    let right = Box::new(get_cond(rest, depth + 1, conds)?);
+                    let left = Box::new(get_cond(rest, true, depth + 1, conds)?);
+                    let right = Box::new(get_cond(rest, true, depth + 1, conds)?);
                     if tag == 4 {
                         Cond::And(left, right)
                     } else {
@@ -870,12 +965,7 @@ pub mod solana {
             let AllowitValue::Int(value) = ctx.params[key] else {
                 return Err(AllowitError::InvalidParam);
             };
-            let fits = match ty {
-                Type::I128 => true,
-                Type::U64 => u64::try_from(value).is_ok(),
-                Type::U32 => u32::try_from(value).is_ok(),
-            };
-            if fits {
+            if ty.fits(value) {
                 Ok(value)
             } else {
                 Err(AllowitError::InvalidParam)
@@ -930,6 +1020,82 @@ pub mod solana {
             })
         }
 
+        /// Core's `allowed` on the list `value`, read in place: every item must be an address,
+        /// and one of them `wanted`. An empty list denies.
+        fn allowed(value: &AllowitValue, wanted: &Address, denied: AllowitError) -> Result {
+            let AllowitValue::List(items) = value else {
+                return Err(AllowitError::InvalidParam);
+            };
+            let mut found = false;
+            for item in items.as_slice() {
+                let AllowitValue::Addr(address) = item else {
+                    return Err(AllowitError::InvalidParam);
+                };
+                found |= address == wanted;
+            }
+            if found { Ok(()) } else { Err(denied) }
+        }
+
+        /// Core's `destinations`, with the list read in place.
+        fn destinations(ctx: &AllowitContext, value: &AllowitValue) -> Result {
+            allowed(
+                value,
+                &ctx.request.recipient,
+                AllowitError::DestinationNotAllowed,
+            )
+        }
+
+        /// Core's `tokens`, with the list read in place: the asset and, for a swap, its other
+        /// token.
+        fn tokens(ctx: &AllowitContext, value: &AllowitValue) -> Result {
+            let r = &ctx.request;
+            let denied = AllowitError::TokenNotAllowed;
+            if r.operation == AllowitOperation::swap {
+                let other = match &r.token_out {
+                    Some(out) if r.token_in == r.asset => out,
+                    _ => &r.token_in,
+                };
+                allowed(value, other, denied)?;
+            }
+            allowed(value, &r.asset, denied)
+        }
+
+        /// Core's `operations`, with the entries read in place: `Str` `*`, or a `List` of `Str`
+        /// op names, one of which admits the request's operation.
+        fn operations(ctx: &AllowitContext, value: &AllowitValue) -> Result {
+            let mut found = false;
+            operation_match(&ctx.request, |op| {
+                let mut buf = [0; MAX_TEXT as usize];
+                let mut seen = |entry: &[u8]| found |= op.is_some_and(|op| admits(entry, op));
+                match value {
+                    AllowitValue::Str(text)
+                        if text_bytes(text, &mut buf) == Some(b"*".as_slice()) =>
+                    {
+                        seen(b"*");
+                        Ok(())
+                    }
+                    AllowitValue::List(items) => items.as_slice().iter().try_for_each(|item| {
+                        let AllowitValue::Str(text) = item else {
+                            return Err(AllowitError::InvalidParam);
+                        };
+                        match text_bytes(text, &mut buf) {
+                            Some(name) if op_name_ok(name) => {
+                                seen(name);
+                                Ok(())
+                            }
+                            _ => Err(AllowitError::InvalidParam),
+                        }
+                    }),
+                    _ => Err(AllowitError::InvalidParam),
+                }
+            })?;
+            if found {
+                Ok(())
+            } else {
+                Err(AllowitError::OperationNotAllowed)
+            }
+        }
+
         /// Whether `params` holds every key that `steps` reads: a rule's, a read's and an
         /// assertion's.
         pub fn reads_held(steps: &[Step], params: &super::AllowitMap) -> bool {
@@ -950,13 +1116,21 @@ pub mod solana {
             })
         }
 
-        /// Run `steps` in order on `ctx`. A rule that refuses is the result. A failed read and a
-        /// false assertion stop the program, as the compiled source stops: `ok` of the binding
-        /// stops on a read of another type or range, and `assert!` panics.
+        /// Run `steps` in order on `ctx`, with no allocation. A rule that refuses is the result.
+        /// A failed read and a false assertion stop the program, as the compiled source stops:
+        /// `ok` of the binding stops on a read of another type or range, and `assert!` panics.
         pub fn run(ctx: &AllowitContext, steps: &[Step]) -> Result {
-            for step in steps {
+            for (at, step) in steps.iter().enumerate() {
                 match step {
                     Step::Rule { rule, key } => {
+                        // A rule answers from the request and its value alone, and no step
+                        // changes either: a rule that an earlier step of the same rule and key
+                        // passed passes again. It runs once, so that a plan that repeats a rule
+                        // on a long list stays within the payment's compute budget.
+                        let passed = |earlier: &Step| matches!(earlier, Step::Rule { rule: r, key: k } if r == rule && k == key);
+                        if steps[..at].iter().any(passed) {
+                            continue;
+                        }
                         let value = &ctx.params[key.as_str()];
                         match rule {
                             0 => payment_limit(ctx, value).map(drop)?,
@@ -964,10 +1138,10 @@ pub mod solana {
                             2 => daily_spending_limit(ctx, value).map(drop)?,
                             3 => daily_volume_limit(ctx, value).map(drop)?,
                             4 => call_limit(ctx, value).map(drop)?,
-                            5 => destinations(ctx, value).map(drop)?,
-                            6 => tokens(ctx, value).map(drop)?,
+                            5 => destinations(ctx, value)?,
+                            6 => tokens(ctx, value)?,
                             7 => expires_at(ctx, value).map(drop)?,
-                            8 => operations(ctx, value).map(drop)?,
+                            8 => operations(ctx, value)?,
                             _ => return Err(AllowitError::InvalidParam),
                         }
                     }

@@ -11,19 +11,31 @@
 import { type CanonicalFunctionName } from '@allowit/core';
 import { programAddress, type Instruction, type Message } from './message.js';
 import { type Send } from './rpc.js';
+import { MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER } from './check-program.js';
 import type { CustomExpected } from './custom.js';
 import { ASSOCIATED_TOKEN_PROGRAM, associatedTokenAccount } from './native-wallet.js';
 export { ASSOCIATED_TOKEN_PROGRAM, associatedTokenAccount, programAddress };
+export { MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER };
+export declare const programDataOf: (program: string) => string;
+/** Verify the immutable program account and the hash of its executable bytes. */
+export declare function programRefusal(network: string, program: string, codeHash: string, send?: Send): Promise<'missing' | 'mutable' | 'different' | null>;
 /** The vault program of new wallets on a network, or null when the rail serves none there. */
 export declare const vaultProgram: (network: string) => string | null;
 /** Every vault program that the rail serves on a network, the program of new wallets first. */
 export declare const vaultPrograms: (network: string) => readonly string[];
+/**
+ * The SHA-256 of the ELF of each vault program of `PROGRAMS` (`vault::programs` of the crate; `tests/vectors.json`
+ * holds the crate's table). A Custom wallet's check program is never one of them: the crate refuses such a code.
+ */
+export declare const VAULT_CODES: Readonly<Record<string, string>>;
+/** Whether the digest identifies the executable of any vault program that the rail serves. */
+export declare const isVaultCode: (codeHash: unknown) => boolean;
 /** The tokenized vault program that the vault program calls for a deposit and a redeem: the Devnet test vault. */
 export declare const TEST_VAULT_PROGRAM = "EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H";
 /** Whether a wallet of `program` deposits, redeems and recovers shares. */
 export declare const runsVaultOps: (program: string) => boolean;
 /** The tokenized vaults whose shares the close of a wallet of `program` recovers. */
-export declare const closeRecovers: (program: string) => readonly string[];
+export declare const closeRecovers: (program: string, asset?: string) => readonly string[];
 /** The share mint of the tokenized vault at `state`: `["shares", state]` under the test vault program. */
 export declare function shareMint(state: string): string;
 /**
@@ -31,19 +43,35 @@ export declare function shareMint(state: string): string;
  * `rules`, `vault::RULES_DEVNET` of the crate): one immutable program for every wallet whose policy has a rules plan.
  * The owner writes the plan before the values; the program runs it on every payment (`custom.ts`).
  *
- * PLACEHOLDER UNTIL THE DEPLOYMENT OF THIS REVISION, as `vault::RULES_DEVNET` of the crate says: the address is the
- * one of an earlier build. The deployment's address replaces it here and there; `tests/vectors.json` is written from
- * the crate's, and a test holds this one to it.
+ * Deployed on Devnet, immutable, with the code `610db86c…1ae6` of `RULES_CODES`. `tests/vectors.json` is written from
+ * the crate's address, and a test holds this one to it.
  */
 export declare const RULES_PROGRAMS: Readonly<Record<string, string>>;
-/** Whether `program` is the shared rules program of a network. */
-export declare const isRulesProgram: (program: string) => boolean;
 /**
- * Whether the shared rules program `rules` takes a Custom wallet of the vault program `program`: its code names the
- * vault programs whose states it reads, which are the vault programs of its network (`vault::rules_vault_programs` of
- * the crate). It refuses every instruction for a state of another program, so such a wallet would never get its values.
+ * A shared rules program as its code names it: its address, the SHA-256 of its code, the vault programs whose states
+ * it takes, and whether it takes the writes of the values that this package makes (`vault::RulesProgram` of the crate).
  */
+export interface RulesCode {
+    program: string;
+    codeHash: string;
+    vaults: readonly string[];
+    writes: boolean;
+}
+/**
+ * The shared rules programs of each network that this package knows by their code: the program of new wallets, whose
+ * code is this revision's, an earlier build and the interim deployment of an earlier commit, whose wallets keep working
+ * and take no write of the values that this package makes. Each has an address of its own; the code, not the address,
+ * decides what a review authorizes. `tests/vectors.json` holds the crate's table.
+ */
+export declare const RULES_CODES: Readonly<Record<string, readonly RulesCode[]>>;
+/** Whether `program` is a known shared rules program, including a deployment for existing wallets. */
+export declare const isRulesProgram: (program: string) => boolean;
+/** Whether the digest identifies any registered shared rules executable. */
+export declare const isRulesCode: (codeHash: unknown) => boolean;
+/** Whether a known shared rules deployment at `rules` supports wallets of the vault program `program`. */
 export declare const rulesServe: (rules: string, program: string) => boolean;
+/** The shared rules program at `program` whose code is `codeHash` (hexadecimal SHA-256), or null for any other code. */
+export declare const rulesCodeOf: (program: string, codeHash: unknown) => RulesCode | null;
 /** The decimals of every mint that a vault holds. */
 export declare const VAULT_DECIMALS = 6;
 /**
@@ -137,7 +165,8 @@ export type VaultStep =
 /**
  * Open the owner's token account when it is not open, move the balance there and close the vault. A wallet of a
  * program with vault operations first moves every share of each vault of `closeRecovers` to the owner's share
- * account, opening both share accounts at the owner's cost; the wallet's emptied share account returns its deposit.
+ * account. With conditional recovery, only a transfer of held shares opens an owner share account. The legacy
+ * instructions open both share accounts at the owner's cost. The wallet's emptied share account returns its deposit.
  * A Custom wallet with cleanup closes its check state and staging before the vault and returns their deposits.
  * Cleanup requires a paused wallet. The transaction pauses an active wallet first, one version before Close.
  * A data assertion binds the creation slot before any of these instructions run.
@@ -146,6 +175,7 @@ export type VaultStep =
     kind: 'close';
     version: number;
     creation: DataGuard;
+    conditionalRecovery?: true;
     check?: CheckCleanup;
 }
 /**
@@ -196,6 +226,15 @@ export interface VaultStepFacts extends VaultIds {
  * makes exactly them from what was read: every account is then the vault's own, its token account or the owner's.
  */
 export declare function vaultStepOf(messageBytesIn: Uint8Array, parsed: Message, network: string, wallet: string, mint?: string | null): VaultStepFacts | null;
+/** The most params that one update changes: Core refuses an update of more (`ParamsUpdate::MAX_CHANGES`). */
+export declare const MAX_PARAM_CHANGES = 32;
+/**
+ * How many params of `before` the installed params `after` give another value, as Core decodes them (a value that Core
+ * does not take is compared as stated). No change is counted where either is no map.
+ */
+export declare function changedParams(before: unknown, after: unknown): number;
+/** A new vault needs a different signing key for each role, as the crate requires. */
+export declare function vaultRolesCanSign(owner: string, agent: string, server: string): boolean;
 /** What the host states of the request beside the installation: the review that the step is held to. */
 export interface VaultExpected {
     sourceHash?: unknown;
@@ -205,6 +244,17 @@ export interface VaultExpected {
     rules?: unknown;
     /** The reviewed value of each rule, by its name: base units and counts as decimal text, lists as arrays. */
     params?: unknown;
+    /** The installed rules and values before a Standard params update, in the same form as `rules` and `params`. */
+    currentRules?: unknown;
+    currentParams?: unknown;
+    /**
+     * Every installed param of the installation after and before a Simple or Standard params update, on-chain and
+     * off-chain, by name, in one form for both (`{Int: "10"}`). Core takes only an update that changes an installed param
+     * and keeps its type: an update whose stored values stay the same is signed only when these state that an off-chain
+     * param changes, and no update is signed when they give a param another type than Core takes.
+     */
+    installedParams?: unknown;
+    currentInstalledParams?: unknown;
     /** The reviewed amount in base units: a creation's first deposit (0 for none), a deposit, a withdrawal. */
     amount?: unknown;
     recipient?: unknown;
@@ -231,18 +281,25 @@ export declare function vaultStepHolds(facts: VaultStepFacts, action: string, in
     agent: string;
     server: string;
 } | null, expected?: VaultExpected | null): boolean;
+/** Initialization requires an unused vault address. An empty System account may already hold lamports. */
+export declare function vaultInitializationRefusal(network: string, wallet: string, send?: Send): Promise<string | null>;
 /**
- * Why a step on an existing vault must not be signed, or null: read from the vault's state in the finalized bank right
+ * Why a vault step must not be signed, or null: read from the vault's state in the finalized bank right
  * before the wallet signs. The state must be an ABI 3 state that the vault program holds, of the step's owner and
  * token; a deposit names only the vault's token account, which anyone can open while no vault exists, and a deposit
  * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
- * installation's, which the owner reads, unless the step is the update that writes them. A Simple vault takes no
- * rules, and the vault is of the reviewed `kind` when the host states one. A creation needs no state and is not checked. An unreadable node throws: nothing is signed then.
+ * installation's, which the owner reads. A Simple vault takes no
+ * rules, and the vault is of the reviewed `kind` when the host states one. An update on a Standard vault requires
+ * the current rules and values of the installation, preserves the rule list in its stored order and changes a stored
+ * value or, as the whole installation before and after states, an off-chain param. An update on a Simple vault changes
+ * an off-chain param, as the whole installation before and after states. A deposit into or a resume of a
+ * rules wallet requires a rules program on the network that serves the wallet's vault program. A creation requires an
+ * unused vault address. An unreadable node throws.
  */
 export declare function vaultStepRefusal(network: string, facts: VaultStepFacts, installation: {
     agent: string;
     server: string;
-}, send?: Send, kind?: unknown, codeHash?: unknown, review?: (VaultExpected & CustomExpected) | null): Promise<string | null>;
+}, send?: Send, kind?: unknown, review?: (VaultExpected & CustomExpected) | null): Promise<string | null>;
 /** The rules that a policy stores, one line each: the standard param and its value as the vault will read it. */
 export declare function policyLines(policy: StoredPolicy, symbol: string): string[];
 /**

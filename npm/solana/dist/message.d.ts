@@ -1,3 +1,5 @@
+/** The largest serialized Solana transaction, including signatures. */
+export declare const MAX_TRANSACTION_BYTES = 1232;
 /** The 32 bytes of an address, or null. */
 export declare const address: (text: unknown) => Uint8Array | null;
 /** The 64 bytes of a transaction signature, or null. */

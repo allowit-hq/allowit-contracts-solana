@@ -165,13 +165,34 @@ normal use. The whole deposit fails if the vault closes or its reviewed settings
 
 Right before the wallet signs a step on an existing vault, the element reads the vault's state from the finalized bank
 (`vaultStepRefusal`). It refuses with `wallet_mismatch` unless the vault program holds an ABI 3 state there of the
-step's owner and token, of a supported kind, whose agent and server are the ones shown (an update writes
-them and is not held to the stored ones). A step that names a version must be for the vault's next version, a pause
+step's owner and token, of a supported kind, with the agent and server shown. A step that names a version must be for
+the vault's next version, a pause
 finds the vault active and a resume finds it paused, a Simple vault takes no rules, and the vault is of the kind
 `data.expected.kind` when the host states one. A node that cannot be read is an error, and nothing is signed.
+A funding step needs this most: it names only the vault's token account, which anyone can open while no vault exists.
 Funding or resuming a Standard wallet compares its installed source hash, rules and values with the review.
 Funding or resuming a Custom wallet compares its installed executable and values with the review. Both actions
-check that every signed assertion covers the installed creation and settings, including any Custom values.
+check that every signed assertion covers the installed creation and settings, including any Custom values (in the
+layout that the wallet's check program wrote).
+For a Custom wallet that pins shared rules, funding and a resume also check that the immutable rules executable on
+the network supports the installed vault program: either step makes the wallet able to pay again.
+For a Standard params update, `data.expected.currentRules` and `data.expected.currentParams` give the installed
+on-chain rules and values before the change, in the same format as `rules` and `params`. The element checks these
+against the finalized vault state before signing. The update keeps the rule list in its stored order. Core takes only
+an update that changes an installed param. An off-chain parameter change can advance the vault version with the same
+on-chain rules and values: such an update is signed only when `data.expected.currentInstalledParams` and
+`data.expected.installedParams`, every installed param before and after (on-chain and off-chain, by name, in one
+form), have the same names and differ in the value of a param that the vault does not store. Each param that the
+vault stores keeps one value in both maps, the stored one for a number (`{Int: "1000000"}`): a map that differs only
+there states a change that the update does not make. A Simple params update stores no values, so it is signed only
+when those two maps state such a change. Core also keeps each param's type: where both maps are stated, no update is
+signed whose map after gives a param another type than before (`{Int: "10"}` to `{Bool: true}`), except a text and
+a list for `operations`, which Core declares with both types. A stated map holds each value in a form that Core
+takes (`Int` as canonical decimal text in the `i128` range: no `-0`, `+1` or `01`), and values are compared as Core
+decodes them. On a Standard wallet a stated map before holds the values that the vault stores now, and a stated map
+after holds the step's stored values (lists as `{List: [{Addr: "..."}]}`, `operations` as `{Str: "*"}` or a list of
+`{Str: name}`): the crate builds the update from the installation's new values, so a step that stores other values
+than the installation after it is not signed.
 
 The owner reads what the step does: the wallet, each rule that the vault will enforce on chain with its value, and
 each amount with the account that it leaves or reaches. `walletKind` reads a vault's document as `simple`,
@@ -194,13 +215,16 @@ action `stage_params` where the values are staged first.
 
 `customStepHolds` holds each step to what the host states in `data.expected`:
 
-- `kind` is `custom`, and `codeHash` is the SHA-256 of the check program that the owner's build gave, as
-  hexadecimal text;
+- `kind` is `custom`, and `codeHash` is the SHA-256 of the check program executable, as hexadecimal text;
 - a creation writes the agent and the server of the installation and the source hash `sourceHash`, and deposits
   `amount`;
 - a step that writes values writes exactly `params`, the policy's params as Core states them (`{Int}`, `{Bool}`,
   `{Str}`, `{Addr}`, `{List}`), in the rail's stored form (`storedValues`): the one write holds those bytes, a staged
-  part is those bytes at its offset under the id of the whole values, and a commit names that id.
+  part is those bytes at its offset under the id of the whole values, and a commit names that id;
+- an update and each `stage_params` step require `currentParams`, the values from the wallet installation before
+  the change, in the same format as `params`;
+- an authored check program's `stateKeys` lists the keys that its policy keeps on chain, including an empty list
+  for a policy with no kept state. The browser reserves space for each key when checking the account size and rent;
 - for a wallet of its own check program, `reads` lists the reads of the reviewed source as `{key, type}`
   (`custom_plan::typed_reads`, `custom_plan::shaped_reads` and `custom_plan::unnamed_reads` of the crate): `type` is
   `i128`, `u64` or `u32` where the source names the type, and the value must be a whole number of that range; `unnamed`
@@ -211,18 +235,23 @@ action `stage_params` where the values are staged first.
   for it. Without `reads`, an update and each of its staged parts keep each whole number in the narrowest of the three
   ranges that holds the installed one, and a list that holds addresses only a list of addresses only.
 
+The creation's own write of the values, its commit and its first staged part start with an assertion of the check
+state as the network holds it when the step is prepared: no account of the check program, or one that names an
+earlier creation. Values written for this creation after that make the step fail.
+
 The code of a check program and the lamports of a step are not in what the bytes prove. Right before the wallet
 signs, `customStepRefusal` reads the finalized bank and refuses with `wallet_mismatch` unless: a creation that
 deploys finds the buffer in the owner's hands with exactly the reviewed code, returns exactly the buffer's lamports
 and pays the program account's deposit as the network asks; every other step finds the program at the wallet's own
-address, without an upgrade authority and with exactly the reviewed code; a step after the creation finds a Custom
-vault of this owner and token that pins that program, with the agent and the server shown, at the version before
-an update's; a transaction of the creation that writes or stages values finds no values in the check state (with
-values there it would replace them without moving the vault's version), and a part under `stage_params` finds
-them; the lamports that a step sends to the staging account are at most the deposit of an account of the staged
-values; and the lamports that a step sends to the check state are at most the deposit of an account of 2,048 bytes,
-the most that a check state takes (the step does not say how long the wallet's check state is). The read of a buffer
-or a program is the whole account, up to 390,000 bytes of code.
+address, without an upgrade authority and with exactly the reviewed code. After creation, each step checks the
+live vault's owner, token, agent, server, check program, reviewed source hash and creation slot. The first write or
+commit names the current vault version. An update advances that version by one and writes the values at the new
+version. Creation writes and stages require an empty check state for that creation. No write, part, commit or
+update is signed over a check state of the program in an earlier layout (layout 3, which records no write version)
+or one that names another vault. An update or `stage_params` requires existing values that match `currentParams`. A staged part resumes at the end of a matching prefix, or
+starts at zero when there is no matching prefix. A complete matching staging is ready to commit. A step that funds
+the check state or starts staging pays the exact rent shortfall of the account it writes. The read of a buffer or a
+program is the whole account, up to 390,000 bytes of code.
 
 ### Custom wallet of the shared rules program
 
@@ -233,25 +262,30 @@ its values writes the plan's length and the plan before them. The host states th
 plan must be a whole plan (`planKeys`; each key 1 to 32 ASCII letters, digits or underscores, as the program reads
 it), and the reviewed values must hold every param that it reads among their own enumerable keys, which are the ones
 written: without one, every payment would stop at that step, and neither the creation nor the write is signed. The
-shared program takes a wallet of the vault programs of its network only (`rulesServe`): a step of a rules wallet under
-another vault program is no step. An installed wallet of the earlier shared deployment still uses it for recovery.
-Before signing an update or its staging steps, the element checks that each typed integer read can use the reviewed value.
+package checks the reviewed code digest against the known rules deployments and the vault programs each digest
+supports (`RULES_CODES`). Creation and updates require a deployment that accepts the versioned writes. Before signing
+an update or its staging steps, the element checks that each typed integer read can use the reviewed value. Its close
+is the close of every wallet of its vault program, including recovery of the listed vaults' shares. The browser
+checks the immutable helper's digest before signing a conditional recovery that opens share accounts only when
+needed. The shared-rules close also closes the check state right before the vault's own close, in the same
+transaction; the page signs that
+instruction only for the shared rules program and only for the vault's creation that the network holds, and it signs no
+close of a wallet that pins the shared program without it, whose check state would keep its deposit. The shared program
+closes the check state only of a paused wallet: the close of a wallet that is not paused pauses it first, one version
+before the vault's own close, and the page signs that pause only in such a close and only for a wallet that is not
+paused on the network.
 
-Closing a Custom wallet recovers the listed vaults' shares and returns the check-state and staging deposits when the
-pinned program supports cleanup. The cleanup names the vault's creation slot and runs before the vault's own Close
-in the same transaction. An active wallet pauses one version before Close. For a wallet with its own check program,
-the host supplies the installed `codeHash` in `expected` to authorize the cleanup instruction. The page checks the
-immutable executable and simulates the cleanup instructions separately to identify older programs. A supported
-cleanup is required even when the server supplies a Close without it.
+Closing a Custom wallet of its own check program returns the check-state and staging deposits when the pinned program
+supports cleanup, in the same way. For such a wallet the host supplies the installed `codeHash` in `expected` to
+authorize the cleanup instruction. The page checks the immutable executable and simulates the cleanup instructions
+separately to identify older programs. A supported cleanup is required even when the server supplies a Close without
+it. Every close starts with an assertion of the vault's creation slot.
 
 The page holds the owner's values to the bounds of Core and of the check program (`storedValues`): keys of 1 to 32
 ASCII letters, digits or underscores, at most 32 params, texts of at most 256 bytes, at most 64 list items in one value,
 Core's size of all the params (at most 16,384 bytes, of 40 a key and 80 a value or list item beside its text),
-and a check state of at most 2,048 bytes for every step that writes or stages them. A step funds the account that it
-writes with exactly what its deposit lacks on the network where the size is known (a staging, and the check state of a
-wallet of the shared program), and with no more than the largest deposit otherwise. An update is signed only for the
-wallet whose source on the network is the reviewed one, and a write to a wallet of the shared program only with the plan
-that its check state holds: the program keeps a wallet's plan for its life.
+and a check state of at most 2,048 bytes for every step that writes or stages them. For a shared rules wallet with
+existing values, writes also require the plan already in the check state.
 
 ## Agreement with the rail crate
 

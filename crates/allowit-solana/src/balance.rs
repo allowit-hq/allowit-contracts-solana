@@ -2141,6 +2141,8 @@ mod tests {
         let mut data = vec![vault::CHECK_STATE_LAYOUT];
         data.extend_from_slice(state.as_ref());
         data.extend_from_slice(&created.to_le_bytes());
+        // The version of the vault at the last write of the values.
+        data.extend_from_slice(&1_u32.to_le_bytes());
         data.extend_from_slice(&0_u16.to_le_bytes());
         data.extend_from_slice(&0_u16.to_le_bytes());
         data
@@ -2231,6 +2233,8 @@ mod tests {
             let mut data = vec![vault::CHECK_STATE_LAYOUT];
             data.extend_from_slice(holder.as_ref());
             data.extend_from_slice(&1_u64.to_le_bytes());
+            // The version of the vault at the last write of the values.
+            data.extend_from_slice(&1_u32.to_le_bytes());
             data.extend_from_slice(&u16::try_from(blob.len()).unwrap().to_le_bytes());
             data.extend_from_slice(&blob);
             data.extend_from_slice(&0_u16.to_le_bytes());
@@ -2292,6 +2296,8 @@ mod tests {
             let mut data = vec![vault::CHECK_STATE_LAYOUT];
             data.extend_from_slice(holder.as_ref());
             data.extend_from_slice(&1_u64.to_le_bytes());
+            // The version of the vault at the last write of the values.
+            data.extend_from_slice(&1_u32.to_le_bytes());
             data.extend_from_slice(&u16::try_from(blob.len()).unwrap().to_le_bytes());
             data.extend_from_slice(&blob);
             data.extend_from_slice(&0_u16.to_le_bytes());
@@ -2353,6 +2359,8 @@ mod tests {
             let mut data = vec![vault::CHECK_STATE_LAYOUT];
             data.extend_from_slice(holder.as_ref());
             data.extend_from_slice(&1_u64.to_le_bytes());
+            // The version of the vault at the last write of the values.
+            data.extend_from_slice(&1_u32.to_le_bytes());
             data.extend_from_slice(&u16::try_from(blob.len()).unwrap().to_le_bytes());
             data.extend_from_slice(&blob);
             data.extend_from_slice(&0_u16.to_le_bytes());
@@ -2426,6 +2434,8 @@ mod tests {
             let mut data = vec![vault::CHECK_STATE_LAYOUT];
             data.extend_from_slice(holder.as_ref());
             data.extend_from_slice(&1_u64.to_le_bytes());
+            // The version of the vault at the last write of the values.
+            data.extend_from_slice(&1_u32.to_le_bytes());
             data.extend_from_slice(&u16::try_from(blob.len()).unwrap().to_le_bytes());
             data.extend_from_slice(&blob);
             data.extend_from_slice(&0_u16.to_le_bytes());
@@ -2698,6 +2708,8 @@ mod tests {
         let mut data = vec![vault::CHECK_STATE_LAYOUT];
         data.extend_from_slice(holder.as_ref());
         data.extend_from_slice(&1_u64.to_le_bytes());
+        // The version of the vault at the last write of the values.
+        data.extend_from_slice(&1_u32.to_le_bytes());
         data.extend_from_slice(&u16::try_from(blob.len()).unwrap().to_le_bytes());
         data.extend_from_slice(&blob);
         data.extend_from_slice(&0_u16.to_le_bytes());
