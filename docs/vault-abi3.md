@@ -327,7 +327,8 @@ their dereference, a binding with `@` (`let key @ _ = "key";`), a part of a tupl
 `["key"; N]` too, whatever constant fixes `N`), a tuple struct or a struct that a pattern destructures (`let (key,) = ("key",);`, also in `if let`, `let ... else` and `match`, and
 in any alternative of a `|` pattern), a
 field of such a value (`("key",).0`), an item of such an array at an index that literals and their arithmetic fix
-(`["key"; 1][0 + 0]`) or, at any other index, each item, a constant of such a value, the value that ends a block (with the block's own
+(`["key"; 1][0 + 0]`) or, at any other index, each item (Core's portable gate already refuses an index other than
+`ctx.params[key]`, as it refuses a `let` of `Some`, `Ok` or `Err`; the rail's own checks refuse them as well), a constant of such a value, the value that ends a block (with the block's own
 bindings and constants, `{ let inner = "key"; inner }`, also a `const` block), either branch of an `if ... else`
 (with the bindings of its `if let`, whose initializers see the names outside the `then` block, not its constants;
 branches of different shapes, such as `Ok("key")` and `Err("key")`, are each followed), any arm of a `match` (with the arm's pattern bound to the matched value), the

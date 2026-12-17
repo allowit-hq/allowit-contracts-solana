@@ -5030,9 +5030,12 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     fn rejects_none_as_integer_binding() {
         let source = "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    let None: i128 = ctx.params[\"cap\"].ok();\n    Ok(())\n}\n";
         assert!(plan(source).unwrap().is_err());
+        // Core's portable gate already refuses a `let` of a tuple variant, as a use of its
+        // constructor as a value; the translator refuses it too, for any part it reads.
         for variant in ["Some", "Ok", "Err"] {
             let variant = source.replace("let None", &format!("let {variant}"));
-            assert!(plan(&variant).unwrap().is_err(), "{variant}");
+            assert!(!matches!(plan(&variant), Ok(Ok(_))), "{variant}");
+            assert!(plan_of_part(&variant).is_err(), "{variant}");
         }
         let bound = source.replace("let None", "let none");
         assert_eq!(
@@ -5047,8 +5050,10 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
     #[test]
     fn refuses_unreadable_key_at_constant_array_index() {
         let source = "use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    let key = [\"a-cap\"; 1][0 + 0];\n    let cap: i128 = ctx.params[key].ok();\n    assert!(ctx.request.amount <= cap);\n    Ok(())\n}\n";
-        let refusal = plan(source).unwrap_err().message;
-        assert!(refusal.contains("\"a-cap\""), "{refusal}");
+        // Core's portable gate already refuses an index other than `ctx.params[key]`; the check
+        // of named keys follows one for any part it reads.
+        assert!(plan(source).is_err());
+        assert_eq!(unreadable_named_param_key(source).as_deref(), Some("a-cap"));
         // An index that literals do not fix may select any item.
         for bound in [
             "let key = [\"cap\", \"a-cap\"][(2 - 1) * 1];",
