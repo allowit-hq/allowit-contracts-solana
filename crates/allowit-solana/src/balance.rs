@@ -267,7 +267,65 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
             }
             slot = bank;
             (state, total, frozen) = (latest, latest_total, latest_frozen);
-            tokenized = Some(tokenized_prices(&addresses[2..], &again[2..], &mint));
+            let listed = tokenized_vaults(&addresses[2..], &again[2..], &mint);
+            // A deposit mints shares, and SPL Token refuses a mint past 64 bits of supply: read
+            // the share mints with the listed tokenized vaults, the vault and its holding, in
+            // one bank.
+            let mut found: Vec<((u64, u64), u64)> = Vec::new();
+            if !listed.is_empty() {
+                if listed.len() > MAX_LISTED / 2 {
+                    return Err("The vault lists more tokenized vaults than one read holds".into());
+                }
+                let mut addresses = vec![holder, ata];
+                addresses.extend(listed.iter().map(|(state, _)| *state));
+                addresses.extend(listed.iter().map(|(_, share_mint)| *share_mint));
+                let (bank, again) = rpc
+                    .accounts_of_one_bank(&addresses)
+                    .map_err(|e| e.to_string())?;
+                let (latest, latest_total, latest_frozen) = vault_parts(&again[..2])?;
+                if bank < slot
+                    || latest.kind != state.kind
+                    || latest.created_slot != state.created_slot
+                    || listed_destinations(&latest) != Some(&keys)
+                {
+                    return Err("The vault changed during the balance read. Read again.".into());
+                }
+                slot = bank;
+                (state, total, frozen) = (latest, latest_total, latest_frozen);
+                let count = listed.len();
+                let states = &addresses[2..2 + count];
+                for (at, (address, account)) in states.iter().zip(&again[2..2 + count]).enumerate()
+                {
+                    let Some(account) = account
+                        .as_ref()
+                        .filter(|account| account.owner == vault::TOKENIZED_VAULT_PROGRAM)
+                    else {
+                        continue;
+                    };
+                    let Ok(tokenized) =
+                        crate::price::TestVault::decode(address, &account.owner, &account.data)
+                    else {
+                        continue;
+                    };
+                    // A vault whose share mint reads no supply mints nothing: no deposit goes.
+                    let Some(supply) =
+                        crate::price::share_supply(again[2 + count + at].as_ref(), address).filter(
+                            |_| {
+                                tokenized.asset_mint == mint && tokenized.share_mint == listed[at].1
+                            },
+                        )
+                    else {
+                        continue;
+                    };
+                    let price = (tokenized.share_price, tokenized.one_share());
+                    let most = supply_cap(price, supply);
+                    match found.iter_mut().find(|(known, _)| *known == price) {
+                        Some((_, was)) => *was = (*was).max(most),
+                        None => found.push((price, most)),
+                    }
+                }
+            }
+            tokenized = Some(found);
         }
         let available = if state.paused || frozen || !values_held {
             0
@@ -296,16 +354,17 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
         {
             transfers = false;
         }
-        // The tokenized vaults that a deposit may go to, each with its share price and the
-        // share units of one share: those that its destinations list, read with the vault, or
-        // without a list any vault of the mint, and anyone may open one at par, whose deposits
-        // lose nothing (one share for one unit). An empty list refuses every operation, which
-        // the rules below count.
+        // The tokenized vaults that a deposit may go to, each with its share price, the share
+        // units of one share and the most that its share mint lets deposits move
+        // ([`supply_cap`]): those that its destinations list, read with the vault, or without
+        // a list any vault of the mint, and anyone may open one at par, with no shares yet,
+        // whose deposits lose nothing (one share for one unit). An empty list refuses every
+        // operation, which the rules below count.
         let deposit_vaults = if deposits
             && vault::runs_vault_ops(&account.owner)
             && lossless_deposit_fits(&state, observed_at)
         {
-            tokenized.unwrap_or_else(|| vec![(1, 1)])
+            tokenized.unwrap_or_else(|| vec![((1, 1), u64::MAX)])
         } else {
             Vec::new()
         };
@@ -364,7 +423,7 @@ fn observe(rpc: &Rpc, network: &str, holder: &str, asset: &str) -> Result<Observ
         }
         if deposits {
             // A deposit charges its conversion loss to the spending limits, as ABI 3 runs it.
-            balance = deposit_reach(
+            balance = supply_reach(
                 &deposit_vaults,
                 transfers,
                 largest,
@@ -480,14 +539,14 @@ fn listed_destinations(state: &VaultState) -> Option<&Vec<[u8; 32]>> {
 const MAX_LISTED: usize = 98;
 
 /// The tokenized vaults among the listed destinations `keys`, whose `accounts` one bank holds,
-/// that a deposit of the mint `mint` may go to, each as its share price and the share units of
-/// one share: a deposit names the state of the tokenized vault as its recipient, so a list
-/// admits the states that it lists of tokenized vaults of the approved program for that mint.
-fn tokenized_prices(
+/// that a deposit of the mint `mint` may go to, each as its state and its share mint: a
+/// deposit names the state of the tokenized vault as its recipient, so a list admits the
+/// states that it lists of tokenized vaults of the approved program for that mint.
+fn tokenized_vaults(
     keys: &[Address],
     accounts: &[Option<Account>],
     mint: &Address,
-) -> Vec<(u64, u64)> {
+) -> Vec<(Address, Address)> {
     let mut found = Vec::new();
     for (address, account) in keys.iter().zip(accounts) {
         let Some(account) = account
@@ -499,9 +558,9 @@ fn tokenized_prices(
         if let Ok(tokenized) =
             crate::price::TestVault::decode(address, &account.owner, &account.data)
             && tokenized.asset_mint == *mint
-            && !found.contains(&(tokenized.share_price, tokenized.one_share()))
+            && !found.contains(&(*address, tokenized.share_mint))
         {
-            found.push((tokenized.share_price, tokenized.one_share()));
+            found.push((*address, tokenized.share_mint));
         }
     }
     found
@@ -534,9 +593,57 @@ fn least_deposit((price, share): (u64, u64)) -> u64 {
 /// The largest amount whose deposit into the tokenized vault `vault` the approved vault
 /// converts: it mints `floor(amount share / price)` shares and refuses a count that does not fit
 /// 64 bits, so the amount is below `2^64 price / share`.
-fn most_deposit((price, share): (u64, u64)) -> u64 {
-    let bound = (u128::from(u64::MAX) + 1) * u128::from(price);
+fn most_deposit(vault: (u64, u64)) -> u64 {
+    supply_cap(vault, 0)
+}
+
+/// The most that deposits into the tokenized vault `vault`, whose share mint holds `supply`
+/// share units, move together: SPL Token refuses a mint that takes the supply past 64 bits, so
+/// the deposits mint at most `2^64 - 1 - supply` shares. Deposits of `amount` in all mint at
+/// most `floor(amount share / price)` of them, each rounded down, so the amount is below
+/// `(2^64 - supply) price / share`.
+fn supply_cap((price, share): (u64, u64), supply: u64) -> u64 {
+    let bound = (u128::from(u64::MAX - supply) + 1) * u128::from(price);
     u64::try_from((bound - 1) / u128::from(share)).unwrap_or(u64::MAX)
+}
+
+/// The most that a Standard vault moves of `cap` as [`deposit_reach`] counts it, where each of
+/// the tokenized vaults `vaults` takes deposits of at most its [`supply_cap`] in all. For each
+/// level of the holding, from the least cap of a vault below `cap` up to `cap`, the vaults
+/// whose caps reach the level take deposits of at most the level in all, which no vault's cap
+/// stops: the figure is the most of these, less than the vault may move where deposits into
+/// vaults of different caps mix, never more.
+fn supply_reach(
+    vaults: &[((u64, u64), u64)],
+    transfers: bool,
+    largest: Option<u64>,
+    calls: Option<u64>,
+    cap: u64,
+    room: u64,
+) -> u64 {
+    let mut levels: Vec<u64> = vaults
+        .iter()
+        .map(|&(_, most)| most.min(cap))
+        .chain([cap])
+        .collect();
+    levels.sort_unstable();
+    levels.dedup();
+    levels
+        .into_iter()
+        .map(|level| {
+            let open: Vec<(u64, u64)> = vaults
+                .iter()
+                .filter(|&&(_, most)| most >= level)
+                .map(|&(vault, _)| vault)
+                .collect();
+            if open.is_empty() && !transfers {
+                0
+            } else {
+                deposit_reach(&open, transfers, largest, calls, level, room)
+            }
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// The least amount whose deposit into the tokenized vault `vault` loses nothing: every
@@ -2820,6 +2927,43 @@ mod tests {
         (address, data)
     }
 
+    /// The read of the tokenized vaults `vaults` (each its state's address and bytes) with
+    /// their share mints, each of `supply` share units, in the bank of `slot`: the balance reads
+    /// it after the listed destinations, with the vault and its token account first.
+    fn shares_bank(slot: u64, vaults: &[(Address, &[u8])], supply: u64) -> Exchange {
+        let program = vault::TOKENIZED_VAULT_PROGRAM;
+        let mints: Vec<Address> = vaults
+            .iter()
+            .map(|(state, _)| {
+                Address::find_program_address(
+                    &[crate::price::SHARES_SEED, state.as_ref()],
+                    &program,
+                )
+                .0
+            })
+            .collect();
+        let mut named: Vec<String> = vaults.iter().map(|(state, _)| state.to_string()).collect();
+        named.extend(mints.iter().map(Address::to_string));
+        let mut values: Vec<Value> = vaults
+            .iter()
+            .map(|(_, data)| account(program, data))
+            .collect();
+        values.extend(vaults.iter().map(|(state, _)| {
+            let mut mint = vec![0; 82];
+            mint[..4].copy_from_slice(&[1, 0, 0, 0]);
+            mint[4..36].copy_from_slice(state.as_ref());
+            mint[36..44].copy_from_slice(&supply.to_le_bytes());
+            mint[44] = 6;
+            mint[45] = 1;
+            account(TOKEN_PROGRAM, &mint)
+        }));
+        (
+            "getMultipleAccounts",
+            json!([named, {"encoding": "base64", "commitment": "finalized"}]),
+            json!({"context": {"slot": slot}, "value": values}),
+        )
+    }
+
     /// A deposit names the tokenized vault's state as its recipient: a destinations list admits
     /// it only where it lists the state of a tokenized vault of the approved program for the
     /// vault's mint.
@@ -2861,11 +3005,16 @@ mod tests {
             ),
         ] {
             let named: Vec<String> = keys.iter().map(Address::to_string).collect();
-            AFTER.set(vec![(
+            let mut banks = vec![(
                 "getMultipleAccounts",
                 json!([named, {"encoding": "base64", "commitment": "finalized"}]),
                 json!({"context": {"slot": 12}, "value": accounts}),
-            )]);
+            )];
+            // A listed tokenized vault of the mint is read again with its share mint.
+            if available != "0" {
+                banks.push(shares_bank(12, &[(tokenized, &data)], 0));
+            }
+            AFTER.set(banks);
             let observed = vault_holding_on(
                 vault::DEVNET_PROGRAM,
                 &[
@@ -2907,11 +3056,14 @@ mod tests {
             (None, 2, "5000000"),
             (None, 1, "0"),
         ] {
-            AFTER.set(vec![(
-                "getMultipleAccounts",
-                json!([[tokenized.to_string()], {"encoding": "base64", "commitment": "finalized"}]),
-                json!({"context": {"slot": 12}, "value": [account(vault::TOKENIZED_VAULT_PROGRAM, &data)]}),
-            )]);
+            AFTER.set(vec![
+                (
+                    "getMultipleAccounts",
+                    json!([[tokenized.to_string()], {"encoding": "base64", "commitment": "finalized"}]),
+                    json!({"context": {"slot": 12}, "value": [account(vault::TOKENIZED_VAULT_PROGRAM, &data)]}),
+                ),
+                shares_bank(12, &[(tokenized, &data)], 0),
+            ]);
             let mut policy = vec![
                 (OPERATIONS, op_names(&["deposit"])),
                 (DESTINATIONS, listing.clone()),
@@ -2960,11 +3112,14 @@ mod tests {
                 ))]
                 .into(),
             );
-            AFTER.set(vec![(
-                "getMultipleAccounts",
-                json!([[tokenized.to_string()], {"encoding": "base64", "commitment": "finalized"}]),
-                json!({"context": {"slot": 13}, "value": [account(vault::TOKENIZED_VAULT_PROGRAM, &data)]}),
-            )]);
+            AFTER.set(vec![
+                (
+                    "getMultipleAccounts",
+                    json!([[tokenized.to_string()], {"encoding": "base64", "commitment": "finalized"}]),
+                    json!({"context": {"slot": 12}, "value": [account(vault::TOKENIZED_VAULT_PROGRAM, &data)]}),
+                ),
+                shares_bank(13, &[(tokenized, &data)], 0),
+            ]);
             PAUSED_AFTER.set(paused);
             let observed = vault_holding_in(
                 vault::DEVNET_PROGRAM,
@@ -3108,13 +3263,77 @@ mod tests {
                 "room {room}"
             );
         }
-        // Two calls move the whole holding.
+        // The shares of every deposit stay in the share mint's supply: two calls move no more.
         assert_eq!(
-            deposit_reach(&[vault], false, None, Some(2), 20_000_000_000_000, 0),
-            20_000_000_000_000
+            supply_reach(
+                &[(vault, most_deposit(vault))],
+                false,
+                None,
+                Some(2),
+                20_000_000_000_000,
+                0
+            ),
+            18_446_744_073_709
         );
         // At par every amount of 64 bits converts.
         assert_eq!(most_deposit((1, 1)), u64::MAX);
+    }
+
+    /// SPL Token refuses a mint that takes the share supply past 64 bits: a deposit-only vault
+    /// that holds 5000000 units with one call left and no spending limit, listing one test vault
+    /// of one unit a million share units whose share mint holds `u64::MAX - 1000000` units,
+    /// deposits 1 unit at most, which mints the million shares left. With an empty share mint it
+    /// deposits the whole holding.
+    #[test]
+    fn standard_balance_caps_deposit_at_share_supply() {
+        let mint: Address = USDC_DEVNET.parse().unwrap();
+        let (tokenized, data) = tokenized_state_at(&mint, 1);
+        let listing = AllowitValue::List(
+            vec![AllowitValue::Addr(allowit_core::Address::new(
+                tokenized.to_string(),
+            ))]
+            .into(),
+        );
+        for (supply, available) in [
+            (u64::MAX - 1_000_000, "1"),
+            (u64::MAX - 999_999, "0"),
+            (u64::MAX, "0"),
+            (0, "5000000"),
+        ] {
+            AFTER.set(vec![
+                (
+                    "getMultipleAccounts",
+                    json!([[tokenized.to_string()], {"encoding": "base64", "commitment": "finalized"}]),
+                    json!({"context": {"slot": 12}, "value": [account(vault::TOKENIZED_VAULT_PROGRAM, &data)]}),
+                ),
+                shares_bank(12, &[(tokenized, &data)], supply),
+            ]);
+            let observed = vault_holding_in(
+                vault::DEVNET_PROGRAM,
+                vault::STANDARD,
+                false,
+                1,
+                &[
+                    (OPERATIONS, op_names(&["deposit"])),
+                    (DESTINATIONS, listing.clone()),
+                    (CALL_LIMIT, AllowitValue::Int(1)),
+                ],
+                vault::Figures::default(),
+                None,
+            );
+            assert_eq!(observed["balance"], available, "supply {supply}");
+            assert_eq!(observed["total"], "5000000");
+        }
+        assert_eq!(supply_cap((1, 1_000_000), u64::MAX - 1_000_000), 1);
+        assert_eq!(supply_cap((1, 1_000_000), u64::MAX), 0);
+        // Deposits into vaults of different caps: each level of the holding takes the vaults
+        // whose caps reach it. A vault capped at 2 units and one at 4 at par move 4 of 10 units
+        // with any calls; with transfers the whole holding moves.
+        let vaults = [((1, 1), 2), ((1, 1), 4)];
+        assert_eq!(supply_reach(&vaults, false, None, None, 10, u64::MAX), 4);
+        assert_eq!(supply_reach(&vaults, false, None, Some(1), 3, u64::MAX), 3);
+        assert_eq!(supply_reach(&vaults, true, None, None, 10, u64::MAX), 10);
+        assert_eq!(supply_reach(&vaults[..1], false, None, Some(3), 10, 0), 2);
     }
 
     /// ABI 3 takes a mix of lossless and lossy deposits while their losses fit the room: with 11
