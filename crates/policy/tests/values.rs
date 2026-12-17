@@ -201,3 +201,66 @@ fn kept_state_values_come_back_and_only_from_their_canonical_form() {
         .collect();
     assert!(values::encode_kept(&many).is_none());
 }
+
+/// The values of a wallet are within Core's budget of the params' encoded size, as Core's
+/// `check_params` holds a Custom wallet's params: 40 bytes a key, 80 a value and each item of a
+/// list, and the bytes of a text padded to four. The encoding and the decoding give Core's
+/// answer at the budget's last byte.
+#[test]
+fn the_values_are_within_cores_budget_of_the_params() {
+    let flags = |count: usize| AllowitValue::List(Vec::from(vec![AllowitValue::Bool(true); count]));
+    let text = |len: usize| AllowitValue::Str(String::from("n".repeat(len).as_str()));
+    // Three lists of 64 flags are 3 * (40 + 80 + 64 * 80) = 15,720 of the 16,384 bytes; four
+    // numbers are 480 more, and a text of 64 bytes beside them 40 + 80 + 64, the last of the
+    // budget. A text of 65 bytes counts 68; a number 120, and a list of one flag 200.
+    let mut map = AllowitMap::new();
+    for key in ["a", "b", "c"] {
+        map.insert(key.into(), flags(64));
+    }
+    for at in 0..4 {
+        map.insert(format!("n{at}"), AllowitValue::Int(1));
+    }
+    let cases = [
+        (text(64), true),
+        (text(65), false),
+        (AllowitValue::Int(1), true),
+        (flags(1), false),
+    ];
+    for (last, within) in cases {
+        let mut values = map.clone();
+        values.insert("note".into(), last.clone());
+        let core = allowit::check_params(&values, allowit::AllowitTier::Custom).is_ok();
+        assert_eq!(core, within, "{last:?}");
+        assert_eq!(values::encode(&values).is_some(), within, "{last:?}");
+        // The same bytes by hand: the encoding of the values within the budget, then the
+        // last value changed.
+        let mut lighter = values.clone();
+        lighter.insert("note".into(), AllowitValue::Bool(true));
+        let mut stored = values::encode(&lighter).unwrap();
+        let at = stored
+            .windows(5)
+            .position(|w| w == [4, b'n', b'o', b't', b'e'])
+            .unwrap()
+            + 5;
+        let mut last_stored = std::vec::Vec::new();
+        match &last {
+            AllowitValue::Str(text) => {
+                last_stored.push(2);
+                last_stored.extend_from_slice(&(text.as_str().len() as u16).to_le_bytes());
+                last_stored.extend_from_slice(text.as_str().as_bytes());
+            }
+            AllowitValue::Int(value) => {
+                last_stored.push(0);
+                last_stored.extend_from_slice(&value.to_le_bytes());
+            }
+            AllowitValue::List(_) => last_stored.extend_from_slice(&[4, 1, 0, 1, 1]),
+            _ => unreachable!("texts, numbers and a list of a flag"),
+        }
+        stored.splice(at..at + 2, last_stored);
+        let decoded = values::decode(&stored);
+        assert_eq!(decoded.is_some(), within, "{last:?}");
+        if let Some(decoded) = decoded {
+            assert_eq!(decoded, values);
+        }
+    }
+}

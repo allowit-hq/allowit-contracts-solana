@@ -108,33 +108,109 @@ pub fn program_digest(network: &str) -> Result<[u8; 32]> {
 /// with the feature `rules`, `scripts/build-sbf.sh`): one immutable program for every
 /// custom-policy wallet whose policy has a rules plan.
 ///
-/// PLACEHOLDER UNTIL THE DEPLOYMENT OF THIS REVISION. The address is the one of the build of an
-/// earlier revision of `programs/check`, which takes a vault state of the earlier vault program
-/// only and holds no write to this revision's bounds. This revision's code is not deployed
-/// yet. The deployment puts it at an address of its own: that address replaces this one, here
-/// and in `RULES_PROGRAMS` of the browser package (`npm/solana/src/vault.ts`), and the test
-/// vectors are written again (`ALLOWIT_WRITE_VECTORS=1`, `tests/npm_vectors.rs`). Until then the
-/// rail prepares no creation, no write of the values and no payment of a rules wallet on
-/// Devnet: the code at this address is not the code of [`RULES_DEVNET_SHA256`], which an
-/// installation names, and the rail compares the two before each of them.
-pub const RULES_DEVNET: Address = address!("35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx");
+/// Deployed on Devnet at this address, immutable (no upgrade authority), with the code of
+/// [`RULES_DEVNET_SHA256`] (136,600 bytes), in the transaction
+/// `3ohp4gX6F1qBiHmMPGHcihqRNX3qPpgTsVki2VTX9Vg81GHjBDHnS64WsngURqz13XbSBK975iB6bTFqKNAoAbEb`
+/// (slot 533,693,697). The rail still compares the code on the ledger with the installation's
+/// module digest before it prepares a creation, a write of the values or a payment.
+pub const RULES_DEVNET: Address = address!("D13ekNBrmZGGUg6aSccmEamdfxCHbpL2wVXkshumSLZ6");
 
 /// The SHA-256 of the shared rules program's code on Solana Devnet: an installation that names
 /// it as its module digest is a wallet of the shared rules program ([`Vault::rules`]).
 ///
 /// It is the hash of `target/deploy/allowit_rules.so` as `scripts/build-sbf.sh` builds this
-/// revision (`6537723e…e6b5`, 122,512 bytes), the code that the deployment puts on the ledger
-/// (`.github/workflows/vault.yml` keeps the build equal to it). A change to `programs/check` or
-/// `crates/policy` before the deployment is another code: this hash changes with it.
+/// revision (`610db86c…1ae6`, 136,600 bytes), the code that the deployment at [`RULES_DEVNET`]
+/// holds (`.github/workflows/vault.yml` keeps the build equal to it). A change to
+/// `programs/check` or `crates/policy` is another code and a new deployment: this hash and
+/// [`RULES_DEVNET`] change with it.
 pub const RULES_DEVNET_SHA256: [u8; 32] = [
-    0x65, 0x37, 0x72, 0x3e, 0x74, 0x10, 0x6a, 0x88, 0xfa, 0x74, 0x67, 0xfe, 0xc1, 0x2f, 0x44, 0x71,
-    0x1f, 0x2a, 0x62, 0xa3, 0xf8, 0xb0, 0xb0, 0xc8, 0x0a, 0x5d, 0xe5, 0x4d, 0x92, 0xc1, 0xe6, 0xb5,
+    0x61, 0x0d, 0xb8, 0x6c, 0x01, 0xbd, 0xbd, 0xb9, 0x9c, 0xf2, 0xa1, 0xfa, 0x85, 0xf7, 0xf0, 0x39,
+    0x6b, 0xb7, 0x34, 0xfe, 0x82, 0x8d, 0xd3, 0xc1, 0x8a, 0xd8, 0x44, 0xdb, 0x93, 0x17, 0x1a, 0xe6,
 ];
 
 /// The vault programs whose Custom states the shared rules program of Solana Devnet takes: the
 /// list in `programs/check` (`VAULT_PROGRAMS` without the test id). The program refuses every
 /// instruction for a vault state that another program owns.
 static RULES_DEVNET_VAULTS: [Address; 2] = [DEVNET_PROGRAM, DEVNET_EARLIER_PROGRAM];
+
+/// The shared rules program of an earlier revision on Solana Devnet: immutable at this address,
+/// with the code [`RULES_DEVNET_EARLIER_SHA256`]. It takes a Custom state of the earlier vault
+/// program only, writes a check state of the earlier layout ([`EARLIER_CHECK_STATE_LAYOUT`])
+/// and takes no write of the values that this rail makes, which names the vault's version. The
+/// rail creates no wallet of it and serves the wallets that exist, as installations that name
+/// its code: their payments, their pause and resume, their withdrawals and their close. An
+/// update of their values is refused: the owner closes such a wallet and creates a new one.
+pub const RULES_DEVNET_EARLIER: Address = address!("35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx");
+/// The SHA-256 of the code of [`RULES_DEVNET_EARLIER`].
+pub const RULES_DEVNET_EARLIER_SHA256: [u8; 32] = [
+    0x4d, 0x23, 0x01, 0xe9, 0x16, 0x88, 0xf2, 0x61, 0x6e, 0xd1, 0x9c, 0xdc, 0x94, 0x69, 0xaf, 0x75,
+    0x03, 0x85, 0x46, 0x50, 0xa6, 0xd8, 0x5e, 0x8a, 0x95, 0xc6, 0xec, 0x59, 0x91, 0x6e, 0x20, 0xb4,
+];
+static RULES_DEVNET_EARLIER_VAULTS: [Address; 1] = [DEVNET_EARLIER_PROGRAM];
+
+/// The interim deployment of the shared rules program on Solana Devnet: immutable at this
+/// address, with the code [`RULES_DEVNET_INTERIM_SHA256`], the build of an earlier commit of
+/// this revision. Its share recovery refuses a close whose asset is a listed share mint, so it
+/// is not the program of new wallets. It takes the Custom states of both vault programs and
+/// reads the plan and the values as this revision does. The rail creates no wallet of it and
+/// writes no values to it; a wallet that pins it is served like one of the earlier build, and
+/// its close closes the check state with the program's instruction `4`.
+pub const RULES_DEVNET_INTERIM: Address = address!("9hCQb3sFXYyQUijNVgDFSwoQtYs7QVMSzjmDdVciWtDy");
+/// The SHA-256 of the code of [`RULES_DEVNET_INTERIM`] (135,840 bytes).
+pub const RULES_DEVNET_INTERIM_SHA256: [u8; 32] = [
+    0x98, 0xaf, 0x0a, 0xe5, 0xe4, 0x0e, 0x14, 0x25, 0x24, 0x77, 0xca, 0xbd, 0x8f, 0x9a, 0xb2, 0xf9,
+    0x52, 0x68, 0x88, 0x15, 0xe4, 0x28, 0x04, 0xe2, 0x41, 0x97, 0x05, 0x42, 0xc1, 0xf8, 0x82, 0x26,
+];
+
+/// A shared rules program of a network, as an installation names it by its code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RulesProgram {
+    /// The program's address.
+    pub program: Address,
+    /// The SHA-256 of its code: the module digest of its wallets' installations.
+    pub sha256: [u8; 32],
+    /// The vault programs whose Custom states it takes.
+    pub vaults: &'static [Address],
+    /// Whether it takes this rail's writes of the values: the program of new wallets does; an
+    /// earlier one serves its wallets' payments and owner steps, and no update of their values.
+    pub writes: bool,
+}
+
+static DEVNET_RULES: [RulesProgram; 3] = [
+    RulesProgram {
+        program: RULES_DEVNET,
+        sha256: RULES_DEVNET_SHA256,
+        vaults: &RULES_DEVNET_VAULTS,
+        writes: true,
+    },
+    RulesProgram {
+        program: RULES_DEVNET_EARLIER,
+        sha256: RULES_DEVNET_EARLIER_SHA256,
+        vaults: &RULES_DEVNET_EARLIER_VAULTS,
+        writes: false,
+    },
+    RulesProgram {
+        program: RULES_DEVNET_INTERIM,
+        sha256: RULES_DEVNET_INTERIM_SHA256,
+        vaults: &RULES_DEVNET_VAULTS,
+        writes: false,
+    },
+];
+
+/// The shared rules programs of `network`: the program of new wallets first, then the earlier
+/// ones, whose wallets keep working.
+pub fn rules_programs(network: &str) -> Result<&'static [RulesProgram]> {
+    rules_program(network).map(|_| DEVNET_RULES.as_slice())
+}
+
+/// The shared rules program whose code is `digest` on `network`, for an installation that names
+/// that digest as its module digest; `None` for any other code.
+pub fn rules_of_code(network: &str, digest: &[u8; 32]) -> Option<&'static RulesProgram> {
+    rules_programs(network)
+        .ok()?
+        .iter()
+        .find(|rules| rules.sha256 == *digest)
+}
 
 /// The SHA-256 of the shared rules program's code on `network`.
 pub fn rules_program_sha256(network: &str) -> Result<[u8; 32]> {
@@ -160,7 +236,13 @@ pub fn rules_vault_programs(network: &str) -> Result<&'static [Address]> {
 /// rules program of `network` does not take that program's states: the vault would be created,
 /// and the rules program would take neither its values nor a check of its payments.
 pub fn rules_serve(network: &str, program: &Address) -> Result<()> {
-    if rules_vault_programs(network)?.contains(program) {
+    rules_serve_of(&rules_programs(network)?[0], program)
+}
+
+/// Refuse a wallet of the shared rules program `rules` under the vault program `program`, when
+/// `rules` does not take that program's states.
+pub fn rules_serve_of(rules: &RulesProgram, program: &Address) -> Result<()> {
+    if rules.vaults.contains(program) {
         return Ok(());
     }
     Err(Error::unsupported(
@@ -397,6 +479,16 @@ pub fn associated_token_account(holder: &Address, mint: &Address) -> Address {
 }
 
 impl Vault {
+    /// First creation is available only on the current vault program of the network.
+    pub(crate) fn check_creation_program(&self, network: &str) -> Result<()> {
+        if self.program != programs(network)?[0].0 {
+            return Err(Error::unsupported(
+                "A new wallet needs the current vault program",
+            ));
+        }
+        Ok(())
+    }
+
     /// The state PDA and its bump.
     pub fn state_and_bump(&self) -> (Address, u8) {
         Address::find_program_address(
@@ -469,11 +561,16 @@ impl Vault {
     /// before this instruction in the same transaction. `created` is the slot of the vault's
     /// creation: the check program refuses the instruction for a vault of another creation,
     /// so what the owner signed for a wallet never writes to one that was created again at
-    /// its address.
-    pub fn set_check_values(&self, created: u64, values: &[u8]) -> Instruction {
-        let mut data = Vec::with_capacity(9 + values.len());
+    /// its address. `version` is the vault's version when the write runs: the program writes
+    /// the values of a wallet once at each version, and only at the version that the write
+    /// names, so a write that lands after an update or after another write of its version
+    /// changes nothing. The creation's write names the vault's version then; an update's,
+    /// the version that the update moves the vault to, in the same transaction before it.
+    pub fn set_check_values(&self, created: u64, version: u32, values: &[u8]) -> Instruction {
+        let mut data = Vec::with_capacity(13 + values.len());
         data.push(SET_CHECK_VALUES);
         data.extend_from_slice(&created.to_le_bytes());
+        data.extend_from_slice(&version.to_le_bytes());
         data.extend_from_slice(values);
         Instruction::new_with_bytes(
             self.check_program(),
@@ -527,12 +624,6 @@ impl Vault {
             ],
         )
     }
-    /// The owner commits the staged values of the id `id`: the check program writes them to
-    /// the check state as [`Self::set_check_values`] writes its data, closes the staging
-    /// account and gives its lamports to the owner. It takes only a staging of that id, so
-    /// the owner's signature of the commit is for exactly the values of the id. The owner
-    /// funds the check state for its size before this instruction in the same transaction.
-    /// `created` is the slot of the vault's creation: only a staging of that creation commits.
     /// The owner closes the check state and the staging account of a Custom wallet: their
     /// deposits return to the owner. The program reads the owner from the vault's state, so the
     /// close comes before the vault's own close, in the same transaction. A wallet's check is
@@ -555,9 +646,17 @@ impl Vault {
             ],
         )
     }
-    pub fn commit_check_values(&self, created: u64, id: &[u8; 32]) -> Instruction {
+    /// The owner commits the staged values of the id `id`: the check program writes them to
+    /// the check state as [`Self::set_check_values`] writes its data, at the version `version`,
+    /// closes the staging account and gives its lamports to the owner. It takes only a staging
+    /// of that id, so the owner's signature of the commit is for exactly the values of the id.
+    /// The owner funds the check state for its size before this instruction in the same
+    /// transaction. `created` is the slot of the vault's creation: only a staging of that
+    /// creation commits.
+    pub fn commit_check_values(&self, created: u64, version: u32, id: &[u8; 32]) -> Instruction {
         let mut data = vec![COMMIT_CHECK_VALUES];
         data.extend_from_slice(&created.to_le_bytes());
+        data.extend_from_slice(&version.to_le_bytes());
         data.extend_from_slice(id);
         Instruction::new_with_bytes(
             self.check_program(),
@@ -896,10 +995,21 @@ impl Vault {
         ixs
     }
 
+    /// Conditionally recover a listed vault's shares using the immutable shared rules program.
+    fn recover_shares_if_present(&self, helper: Address, share_mint: &Address) -> Instruction {
+        let mut accounts = self.recover_shares(share_mint, u64::MAX).accounts;
+        accounts.extend([
+            r(ASSOCIATED_TOKEN_PROGRAM),
+            r(SYSTEM_PROGRAM),
+            r(self.program),
+        ]);
+        Instruction::new_with_bytes(helper, &[5], accounts)
+    }
+
     /// The owner's close of the vault whose next version is `version`, as one transaction carries
     /// it before its memo. A vault of a program that runs vault operations first recovers every
-    /// share of each tokenized vault of `known`, in order, whatever the ledger holds when the step
-    /// is prepared: the idempotent creation of the wallet's share account and of the owner's, both
+    /// share of each tokenized vault of `known` except for the wallet's asset mint, in order,
+    /// whatever the ledger holds when the step is prepared: the idempotent creation of the wallet's share account and of the owner's, both
     /// at the owner's cost, then `RecoverShares` of the whole balance at execution. An empty share
     /// account closes and its deposit returns to the owner; the owner's share account stays, as
     /// the owner's own. A vault of an earlier program has no shares, and its close has no
@@ -918,13 +1028,32 @@ impl Vault {
         paused: bool,
         known: &[Address],
     ) -> Result<Vec<Instruction>> {
+        self.close_step_with_recovery(version, created, paused, known, None)
+    }
+
+    /// The close with conditional recovery when the network has the immutable helper.
+    pub fn close_step_with_recovery(
+        &self,
+        version: u32,
+        created: u64,
+        paused: bool,
+        known: &[Address],
+        helper: Option<Address>,
+    ) -> Result<Vec<Instruction>> {
         let mut ixs = Vec::new();
         if runs_vault_ops(&self.program) {
             for state in known {
                 let share_mint = Tokenized::of(state, &self.mint).share_mint;
-                ixs.push(self.open_share_account(&self.owner, &share_mint));
-                ixs.push(self.open_owner_share_account(&share_mint));
-                ixs.push(self.recover_shares(&share_mint, u64::MAX));
+                if share_mint == self.mint {
+                    continue;
+                }
+                if let Some(helper) = helper {
+                    ixs.push(self.recover_shares_if_present(helper, &share_mint));
+                } else {
+                    ixs.push(self.open_share_account(&self.owner, &share_mint));
+                    ixs.push(self.open_owner_share_account(&share_mint));
+                    ixs.push(self.recover_shares(&share_mint, u64::MAX));
+                }
             }
         }
         ixs.push(self.open_owner_token_account());
@@ -976,6 +1105,14 @@ pub const SET_CHECK_VALUES: u8 = 0;
 pub const STAGE_CHECK_VALUES: u8 = 1;
 /// The first byte of the owner's instruction that commits the staged values.
 pub const COMMIT_CHECK_VALUES: u8 = 2;
+
+/// Bind a values write or commit to the UpdatePolicy immediately before it. Updating an
+/// existing check state needs the Instructions sysvar in place of System, which allocates
+/// the account on its first write.
+pub fn bind_check_values_update(mut write: Instruction) -> Instruction {
+    write.accounts[3] = r(address!("Sysvar1nstructions1111111111111111111111111"));
+    write
+}
 /// The first byte of the owner's instruction that closes a check state and its staging account.
 /// Not 3: a check starts with the vault's ABI byte, 3.
 pub const CLOSE_CHECK_VALUES: u8 = 4;
@@ -1020,19 +1157,26 @@ pub fn staged(data: &[u8]) -> Option<(u64, [u8; 32], usize, &[u8])> {
         &data[CHECK_STAGING_HEAD..CHECK_STAGING_HEAD + written],
     ))
 }
-/// The first byte of a check state that a check program wrote.
-pub const CHECK_STATE_LAYOUT: u8 = 3;
+/// The first byte of a check state that a check program of this revision wrote.
+pub const CHECK_STATE_LAYOUT: u8 = 4;
 /// The bytes of a check state before the stored values: its layout byte, the vault state's
-/// address, the slot of that vault's creation as `u64` and the length of the stored values as
-/// `u16`. After the values comes the policy's kept state, its length as `u16` first, in a room
-/// for every state key at its bound.
-pub const CHECK_STATE_HEAD: usize = 43;
+/// address, the slot of that vault's creation as `u64`, the vault's version at the last write
+/// of the values as `u32` and the length of the stored values as `u16`. After the values comes
+/// the policy's kept state, its length as `u16` first, in a room for every state key at its
+/// bound.
+pub const CHECK_STATE_HEAD: usize = 47;
+/// The first byte of a check state that the earlier shared rules program and earlier authored
+/// check programs write: the head of this layout has no version, and is
+/// [`EARLIER_CHECK_STATE_HEAD`] bytes.
+pub const EARLIER_CHECK_STATE_LAYOUT: u8 = 3;
+/// The bytes of the head of a check state of the earlier layout.
+pub const EARLIER_CHECK_STATE_HEAD: usize = 43;
 /// The most bytes of the stored form of one state value that a check program keeps.
 pub const MAX_STATE_VALUE: usize = 64;
 /// The most state keys that a check program keeps.
 pub const MAX_KEPT_KEYS: usize = 8;
 /// The most bytes of a check state that the rail writes and reads. The head, the kept state's
-/// two lengths and the room of eight keys of 32 bytes are 887 bytes, so the values of one
+/// two lengths and the room of eight keys of 32 bytes are 893 bytes, so the values of one
 /// transaction fit beside them; [`check_state_len`] refuses what does not.
 pub const MAX_CHECK_STATE: usize = 2_048;
 
@@ -1088,6 +1232,9 @@ pub struct CheckState<'a> {
     /// check state of the closed one is not its own: the check program refuses it, and the
     /// owner's next write starts it again.
     pub created_slot: u64,
+    /// The vault's version at the last write of the values; `None` in the earlier layout,
+    /// which does not record it.
+    pub written_at: Option<u32>,
     /// The owner's values in their stored form.
     pub values: &'a [u8],
     /// The policy's kept state in its stored form.
@@ -1097,19 +1244,30 @@ pub struct CheckState<'a> {
 /// The check state bytes `data` of the vault at `state`, or `None` when the bytes are not what
 /// a check program writes for a vault at that address. The caller compares
 /// [`CheckState::created_slot`] with the vault's own.
+/// A check state of the earlier layout is read without a write version.
 pub fn check_state_parts<'a>(data: &'a [u8], state: &Address) -> Option<CheckState<'a>> {
-    let head = data.get(..CHECK_STATE_HEAD)?;
-    if head[0] != CHECK_STATE_LAYOUT || head[1..33] != *state.as_ref() {
+    let (head_len, written_at) = match *data.first()? {
+        CHECK_STATE_LAYOUT => (
+            CHECK_STATE_HEAD,
+            Some(u32::from_le_bytes(data.get(41..45)?.try_into().ok()?)),
+        ),
+        EARLIER_CHECK_STATE_LAYOUT => (EARLIER_CHECK_STATE_HEAD, None),
+        _ => return None,
+    };
+    let head = data.get(..head_len)?;
+    if head[1..33] != *state.as_ref() {
         return None;
     }
     let created_slot = u64::from_le_bytes(head[33..41].try_into().ok()?);
-    let values_end = CHECK_STATE_HEAD + usize::from(u16::from_le_bytes([head[41], head[42]]));
-    let values = data.get(CHECK_STATE_HEAD..values_end)?;
+    let values_end =
+        head_len + usize::from(u16::from_le_bytes([head[head_len - 2], head[head_len - 1]]));
+    let values = data.get(head_len..values_end)?;
     let len = data.get(values_end..values_end + 2)?;
     let kept_at = values_end + 2;
     let kept = data.get(kept_at..kept_at + usize::from(u16::from_le_bytes([len[0], len[1]])))?;
     Some(CheckState {
         created_slot,
+        written_at,
         values,
         kept,
     })
@@ -1686,6 +1844,70 @@ mod tests {
         assert!(digest_of(crate::networks::DEVNET, &TOKENIZED_VAULT_PROGRAM).is_err());
     }
 
+    /// The rail knows each shared rules program of a network by its code: the program of new
+    /// wallets, and the earlier build, which takes a state of the earlier vault program only and
+    /// no write of this rail.
+    #[test]
+    fn the_shared_rules_programs_are_known_by_their_code() {
+        let devnet = crate::networks::DEVNET;
+        let current = rules_of_code(devnet, &RULES_DEVNET_SHA256).unwrap();
+        assert_eq!((current.program, current.writes), (RULES_DEVNET, true));
+        assert_eq!(current.vaults, [DEVNET_PROGRAM, DEVNET_EARLIER_PROGRAM]);
+        let earlier = rules_of_code(devnet, &RULES_DEVNET_EARLIER_SHA256).unwrap();
+        assert_eq!(
+            (earlier.program, earlier.writes),
+            (RULES_DEVNET_EARLIER, false)
+        );
+        assert_eq!(earlier.vaults, [DEVNET_EARLIER_PROGRAM]);
+        assert!(rules_serve_of(earlier, &DEVNET_PROGRAM).is_err());
+        let interim = rules_of_code(devnet, &RULES_DEVNET_INTERIM_SHA256).unwrap();
+        assert_eq!(
+            (interim.program, interim.writes),
+            (RULES_DEVNET_INTERIM, false)
+        );
+        assert_eq!(interim.vaults, [DEVNET_PROGRAM, DEVNET_EARLIER_PROGRAM]);
+        assert!(rules_of_code(devnet, &[7; 32]).is_none());
+        assert!(rules_of_code("solana:unknown", &RULES_DEVNET_SHA256).is_none());
+        assert_eq!(rules_programs(devnet).unwrap()[0], *current);
+    }
+
+    /// A check state of this revision records the vault's version at the last write of the
+    /// values; one of the earlier layout, which the earlier shared rules program writes, has no
+    /// version and a shorter head. Both are read.
+    #[test]
+    fn a_check_state_is_read_in_its_layout() {
+        let state = key(5);
+        let blob = [1u8, 0, 7];
+        let mut data = vec![CHECK_STATE_LAYOUT];
+        data.extend_from_slice(state.as_ref());
+        data.extend_from_slice(&9u64.to_le_bytes());
+        data.extend_from_slice(&3u32.to_le_bytes());
+        data.extend_from_slice(&(blob.len() as u16).to_le_bytes());
+        data.extend_from_slice(&blob);
+        data.extend_from_slice(&[0, 0]);
+        assert_eq!(data.len(), CHECK_STATE_HEAD + blob.len() + 2);
+        let read = check_state_parts(&data, &state).unwrap();
+        assert_eq!(
+            (read.created_slot, read.written_at, read.values, read.kept),
+            (9, Some(3), &blob[..], &[][..])
+        );
+        let mut earlier = vec![EARLIER_CHECK_STATE_LAYOUT];
+        earlier.extend_from_slice(state.as_ref());
+        earlier.extend_from_slice(&9u64.to_le_bytes());
+        earlier.extend_from_slice(&(blob.len() as u16).to_le_bytes());
+        earlier.extend_from_slice(&blob);
+        earlier.extend_from_slice(&[0, 0]);
+        let read = check_state_parts(&earlier, &state).unwrap();
+        assert_eq!(
+            (read.created_slot, read.written_at, read.values),
+            (9, None, &blob[..])
+        );
+        // Another layout, and a check state of another vault.
+        data[0] = 2;
+        assert!(check_state_parts(&data, &state).is_none());
+        assert!(check_state_parts(&earlier, &key(6)).is_none());
+    }
+
     /// The shared rules program takes a Custom state of the vault programs that its code names,
     /// which are the vault programs that the rail serves on the network, and of no other. The
     /// rail refuses a rules wallet under another program before anyone signs for it. The list
@@ -1742,6 +1964,63 @@ mod tests {
         for program in [DEVNET_PROGRAM, DEVNET_EARLIER_PROGRAM, RULES_DEVNET] {
             assert!(document.contains(&program.to_string()), "{program}");
         }
+    }
+
+    /// The program of new rules wallets on Devnet is the deployment of the code that the rail
+    /// names: its address is none of the earlier deployments', whose code is another, and the
+    /// ABI document's deployment state names the address with that code.
+    #[test]
+    fn current_devnet_rules_pin_matches_deployed_code() {
+        let hex: String = RULES_DEVNET_SHA256
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "610db86c01bdbdb99cf2a1fa85f7f0396bb734fe828dd3c18ad844db93171ae6"
+        );
+        assert_eq!(
+            RULES_DEVNET.to_string(),
+            "D13ekNBrmZGGUg6aSccmEamdfxCHbpL2wVXkshumSLZ6"
+        );
+        for earlier in [RULES_DEVNET_EARLIER, RULES_DEVNET_INTERIM] {
+            assert_ne!(earlier, RULES_DEVNET);
+        }
+        let devnet = crate::networks::DEVNET;
+        assert_eq!(rules_program(devnet).unwrap(), RULES_DEVNET);
+        assert_eq!(rules_program_sha256(devnet).unwrap(), RULES_DEVNET_SHA256);
+        // Each address of the table is one code.
+        let table = rules_programs(devnet).unwrap();
+        for rules in table {
+            let mut same = table.iter().filter(|other| other.program == rules.program);
+            assert!(same.all(|other| other.sha256 == rules.sha256));
+        }
+        let document = include_str!("../../../docs/vault-abi3.md");
+        let state = document
+            .split("Deployment state:")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n").next())
+            .unwrap();
+        assert!(state.contains(&format!("`{RULES_DEVNET}`")), "{state}");
+        assert!(state.contains(&hex), "{state}");
+        assert!(state.contains("136,600"), "{state}");
+        let workflow = include_str!("../../../.github/workflows/vault.yml");
+        assert!(workflow.contains(&RULES_DEVNET.to_string()));
+    }
+
+    /// The saved dump of the program at [`RULES_DEVNET`] is the code that the rail names. The
+    /// dump is not kept in the repository: `ALLOWIT_RULES_DEVNET_DUMP` names the file
+    /// (`solana program dump D13ekNBrmZGGUg6aSccmEamdfxCHbpL2wVXkshumSLZ6 <file>`).
+    #[test]
+    #[ignore = "reads a dump of the Devnet program named by ALLOWIT_RULES_DEVNET_DUMP"]
+    fn current_devnet_rules_dump_is_the_pinned_code() {
+        use sha2::{Digest as _, Sha256};
+        let path = std::env::var("ALLOWIT_RULES_DEVNET_DUMP")
+            .expect("ALLOWIT_RULES_DEVNET_DUMP names the dump of the Devnet rules program");
+        let dump = std::fs::read(&path).unwrap();
+        assert_eq!(dump.len(), 136_600);
+        let digest: [u8; 32] = Sha256::digest(&dump).into();
+        assert_eq!(digest, RULES_DEVNET_SHA256);
     }
 
     #[test]

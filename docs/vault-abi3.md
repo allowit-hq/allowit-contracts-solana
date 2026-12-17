@@ -132,15 +132,26 @@ Custom wallet. The rail names the check state in every payment of a Custom walle
 
 Only the check program writes the check state, by the owner's instructions: the write below, or the commit of
 staged values (first data byte 2, further below). The write has first data byte 0, then the slot of the vault's
-creation as `u64`, then the stored values.
-Accounts: state PDA (read-only), owner (signer), check state (writable), System. The program takes it
+creation as `u64`, the vault's version as `u32`, then the stored values.
+Accounts: state PDA (read-only), owner (signer), check state (writable), System for creation or the
+Instructions sysvar for an update. The program takes it
 only from the owner that the vault's state names, for a Custom vault that pins this program. The owner funds the
 account for its size in the same transaction, before the instruction. A later write replaces the values and
 keeps the policy's kept state.
 
-A check state is one layout byte (3), the 32 bytes of the state PDA, the slot of the vault's creation as `u64`
-(the vault state's bytes 168 to 176), the length of the stored values as `u16`, the stored values, and the policy's
-kept state.
+A write (and a commit) takes effect only at the version that it names, which must be the vault's version then, and
+once at each version: the check state keeps the version of its last write, and a write at that version or an
+earlier one is refused (`AccountAlreadyInitialized`). The creation's write names the vault's version at that time; an
+update moves the vault to its next version (UpdatePolicy) immediately before its write, in the same transaction.
+The program verifies this instruction through the Instructions sysvar before replacing the values. So a write that
+the owner signed and that lands late, such as a second attempt of the creation's write after an update lowered a
+limit, names a version that is gone and changes nothing, and the values that a payment runs with change only with
+the vault's version, which the payment names. A pause and a resume move the version too, and a late write still
+names the earlier one.
+
+A check state is one layout byte (4), the 32 bytes of the state PDA, the slot of the vault's creation as `u64`
+(the vault state's bytes 168 to 176), the vault's version at the last write of the values as `u32`, the length of the
+stored values as `u16`, the stored values, and the policy's kept state.
 
 The slot ties a check state to one life of the wallet. Close does not touch the check state, and a vault that its
 owner creates again is at the same address, as are its check program and its check state. That vault has another
@@ -155,11 +166,11 @@ account names that slot too: the staging of a closed wallet is not continued and
 package signs a step after the creation only when the slot that the step names is the slot of the vault on the
 network.
 
-This holds for a check program that is built from this revision on (check state layout 3). A check program is
-immutable, and an earlier build writes a check state without the slot (layout 2) and takes instructions without
-it. The rail and the browser package do not serve a wallet of such a build: the rail refuses its check state as
-unreadable, and the browser package signs no step of it. Its owner withdraws and closes it with the vault's own
-steps, which call no check program. The address of a check program follows from the owner and the policy
+This holds for a check program that is built from this revision on (check state layout 4). A check program is
+immutable. Layout 3 keeps the vault's creation slot and has no write version. The rail reads its values and kept
+state for payments after checking the creation slot and the installed program. Owner writes require layout 4.
+Layout 2 lacks the creation slot, so the rail cannot use it for payments. An owner can withdraw and close an
+earlier wallet with an authored check program using the vault's own steps. The address of a check program follows from the owner and the policy
 instance, and the program there cannot change: a wallet of a new build needs a new policy instance. The rail and
 the browser package refuse the creation of a vault at an address where a check state of another layout is left.
 Where an earlier build left its program and no check state, the creation is held to the code hash of the
@@ -188,8 +199,9 @@ the room of every key at that bound from the owner's first write on, since a pay
 check program keeps at most 8 state keys, and the rail writes a check state of at most 2,048 bytes. A value of
 more than 64 stored bytes has no room: the check program refuses the payment that would write it. So a policy
 whose own value grows past that bound stops its wallet's payments, a lasting key for good and a daily key until
-its window ends. The owner can still pause the wallet, withdraw from it and close it; no owner step resets the
-kept state.
+its window ends. The owner can pause and withdraw from the wallet. The check program accepts an explicit check
+state close while the vault is paused. Recreating that state starts with empty kept values, and resuming the vault
+advances its version.
 
 A program is not called in the slot of its deployment. So the creation of a Custom wallet is two or more
 transactions of the owner: the first deploys the check program and creates the vault with its first deposit, and
@@ -216,8 +228,10 @@ or continues a staging of another id, which the commit of the approved values re
   name the slot and the id of the staging and start where its last part ended. The owner funds the staging account for the whole
   values before the first part, in the same transaction. The rail stages at most 760 bytes a transaction. The program
   stages no values that would make a check state of more than 2,048 bytes: no commit would take them.
-- Commit, first data byte 2, then the slot of the vault's creation and the id. Accounts: state PDA (read-only),
-  owner (signer, writable), check state (writable), System, staging account (writable). The staging account must
+- Commit, first data byte 2, then the slot of the vault's creation, the vault's version (`u32`, as a write names it)
+  and the id. Accounts: state PDA (read-only),
+  owner (signer, writable), check state (writable), System for creation or the Instructions sysvar for
+  an update, staging account (writable). The staging account must
   be of that slot and id and hold the whole values. The program writes them to the check state as the one instruction above writes its data, closes
   the staging account and gives its lamports to the owner. The owner funds the check state before the commit, in
   the same transaction.
@@ -251,32 +265,94 @@ package hold the same list (`vault::rules_vault_programs`, `rulesServe`) and mak
 another vault program: such a vault would be created and never get its values. Ledger tests run a rules wallet under
 each vault program: the write of the plan and the values, payments, refusals by the plan, and the close.
 
-Deployment state: the code of this revision is not deployed yet. `scripts/build-sbf.sh` gives
-`target/deploy/allowit_rules.so` of 122,512 bytes, SHA-256
-`6537723e74106a88fa7467fec12f44711f2a62a3f8b0b0c80a5de54d92c1e6b5`, which is `vault::RULES_DEVNET_SHA256` and the
-line of the `Vault program` workflow. `vault::RULES_DEVNET` and `RULES_PROGRAMS` of the browser package still name
-`35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx`, the immutable build of an earlier revision (SHA-256
-`4d2301e9…20b4`), as a placeholder: that program takes a state of the earlier vault program only and holds no write
-to the bounds below. The rail compares the code on the ledger with the installation's module digest before it
-prepares a creation, a write of the values or a payment, so it makes none of them for a rules wallet on Devnet until
-this revision is deployed, once and immutable, at an address of its own, and that address replaces the placeholder
-in both places and in the test vectors.
+Deployment state: the code of this revision is deployed on Devnet at
+`D13ekNBrmZGGUg6aSccmEamdfxCHbpL2wVXkshumSLZ6`, immutable (no upgrade authority), in the transaction
+`3ohp4gX6F1qBiHmMPGHcihqRNX3qPpgTsVki2VTX9Vg81GHjBDHnS64WsngURqz13XbSBK975iB6bTFqKNAoAbEb` (slot 533,693,697). The
+program's code on the ledger is the build of `scripts/build-sbf.sh`: `target/deploy/allowit_rules.so` of 136,600
+bytes, SHA-256 `610db86c01bdbdb99cf2a1fa85f7f0396bb734fe828dd3c18ad844db93171ae6`, which is `vault::RULES_DEVNET_SHA256`
+and the line of the `Vault program` workflow. `vault::RULES_DEVNET` and `RULES_PROGRAMS` of the browser package name
+that address, and the test vectors are written from it. The rail still compares the code on the ledger with the
+installation's module digest before it prepares a creation, a write of the values or a payment. A change to
+`programs/check` or `crates/policy` is another code and a new deployment: the address, the hash, the workflow line and
+this section change together.
+
+The earlier build at `35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx` (SHA-256 `4d2301e9…20b4`,
+`vault::RULES_DEVNET_EARLIER`) has wallets of its own: installations that name its code, under the earlier vault
+program. The rail knows every shared rules program by its code (`vault::rules_programs`), so such an installation
+calls that program at that address: its payments, pause, resume, withdrawals and close run as before. That build
+writes a check state of layout 3 and takes writes without the vault's version, so the rail refuses both a new
+wallet and an update of an existing wallet's values with that code. The owner can close the wallet and create a
+new one with the current build. The browser package holds the same table (`RULES_CODES`,
+`rulesCodeOf`): it signs a step that writes the values of a rules wallet only for the code that the review names, of
+a program that takes the wallet's vault program and the writes of this revision, so a review that names the earlier
+build's code authorizes no creation under the vault program of new wallets.
+
+An interim deployment at `9hCQb3sFXYyQUijNVgDFSwoQtYs7QVMSzjmDdVciWtDy` (SHA-256 `98af0ae5…8226`, 135,840 bytes,
+`vault::RULES_DEVNET_INTERIM`) holds the build of an earlier commit of this revision. Its share recovery refuses a
+close whose asset is a listed share mint, so it is not the program of new wallets. Both tables hold it as a program
+that takes the states of both vault programs and no write of the values: the rail and the browser package create
+no wallet of it, nor of a program of the wallet's own with its code, and a close of a wallet that pins it closes
+the check state with its instruction `4`.
 
 The rules plan (`custom_plan` of the rail crate, `allowit::plan` of the on-chain binding) is a pure function of the
 source: Core derives the on-chain part, and the rail reads it. A plan expresses canonical rules on the owner's params,
 typed reads of params (`i128`, `u64`, `u32`), assertions of comparisons joined by `&&` and `||` over such reads, integer
-literals and the request's `amount`, `amount_in`, `min_out` and `spent_units` (each an `i128`; both sides of a
-comparison have one type, as Rust requires), and a `match` on the operation, whose
-arm for a transfer is the arm that Rust takes (the vault executes transfers only). `execute` ends with `Ok(())`. Any
-other statement, a guard, an attribute, an item inside `execute`, a suffixed literal, more than 64 conditions in all or
-a plan over 768 bytes has no plan: the wallet then takes a program of its own. A read of a param by a text key that no
-values can hold (not 1 to 32 ASCII letters, digits or underscores) makes no wallet at all.
+literals and the request's `amount`, `amount_in`, `min_out` and `spent_units` (each an `i128`). Both sides of a
+comparison have one type, as Rust requires. A literal needs a typed operand on the other side and must fit that
+operand's type. A plan can also express a `match` on the operation, whose
+arm for a transfer is the arm that Rust takes (the vault executes transfers only). The other arms add no step, but
+they must still compile: a name that they use for the binding's error or `Address` type must be one that the
+source's `use` of `allowit` brings into scope, or the path `allowit::...` itself. `Some(name)` takes a local address by
+value (`Address` is not `Copy`): a field of the borrowed request cannot move into it, and a moved binding is not used
+again. A move is kept by binding: a new `let` of the name binds a new address, but a `let` of the name inside an inner
+arm ends with that arm, so the outer binding stays moved after it, and the inner binding's move does not reach the
+outer one. A move in an arm that returns from `execute` on every path (a `return`, or a `match` whose every arm
+returns) does not reach the code after the `match`, as Rust takes it. `execute` is declared as `fn execute(ctx: &AllowitContext) -> allowit::Result` (or `Result<()>`), with both types
+brought into scope by an import of the binding (a name, a rename, or a glob of `allowit` or `allowit::prelude` that
+no other import or glob may shadow) or named by their path in the binding; a type that no import resolves does not
+compile and has no plan. `execute` ends with `Ok(())`. Any
+other statement, a guard, an attribute, an item inside `execute`, a suffixed text, byte or character literal
+(`"cap"u32`, which Rust refuses; also in a macro's tokens), more than 64 conditions in all or
+a plan over 768 bytes has no plan: the wallet then takes a program of its own. Duplicate constant declarations,
+two imports or items that bind one name in one namespace (which Rust refuses) and `let` patterns that name a source
+or imported constant, or a value that an import of something outside the binding brings, also have no plan, as has a `let` of a variant of the prelude (`None`, `Some`, `Ok`, `Err`), which Rust resolves as
+a pattern; so has a
+part where a constant or an imported value is named `ctx`, which Rust would resolve as the pattern of `execute`'s
+parameter. A type and a value of one name compile, so an imported type of the binding
+(`use allowit::AllowitContext;`) beside a constant of that name keeps the plan; an import of something outside the
+binding counts in both namespaces. A read of a param by a text key
+that no values can hold (not 1 to 32 ASCII letters, digits or underscores) makes no wallet at all, including
+when a constant alias or an immutable local binding names the key, directly or through borrows (`&"key"`) and
+their dereference, a binding with `@` (`let key @ _ = "key";`), a part of a tuple, an array (a repeat
+`["key"; N]` too, whatever constant fixes `N`), a tuple struct or a struct that a pattern destructures (`let (key,) = ("key",);`, also in `if let`, `let ... else` and `match`, and
+in any alternative of a `|` pattern), a
+field of such a value (`("key",).0`), an item of such an array at an index that literals and their arithmetic fix
+(`["key"; 1][0 + 0]`) or, at any other index, each item (Core's portable gate already refuses an index other than
+`ctx.params[key]`, as it refuses a `let` of `Some`, `Ok` or `Err`; the rail's own checks refuse them as well), a constant of such a value, the value that ends a block (with the block's own
+bindings and constants, `{ let inner = "key"; inner }`, also a `const` block), either branch of an `if ... else`
+(with the bindings of its `if let`, whose initializers see the names outside the `then` block, not its constants;
+branches of different shapes, such as `Ok("key")` and `Err("key")`, are each followed), any arm of a `match` (with the arm's pattern bound to the matched value), the
+guard of a `matches!` (with its pattern bound to the matched value), any assignment that initializes an immutable
+binding declared without a value (`let key; key = "key";`, also by destructuring and in either branch; where a block's
+own such binding is its value, an assignment whose value names a binding of a scope inside the block is not followed,
+and a read by it makes no wallet, as one past the bound below), and the
+items of an array that a `for` loop binds, however many (past 32 kinds of
+items the loop body is checked once with the items merged part by part). One resolution of a key follows at most 512
+parts: a read by a key past them (an item after the 511th of a long array that a loop binds, a cycle of constants)
+makes no wallet either, since the check cannot tell what it holds. A value that a `break` gives a block or a loop,
+and the result of a function or a closure, fix no key. Brackets after a block that ends its
+statement (`if c { ... } ["key"];`) are an array of a statement of their own, as Rust parses them, and no read. A call is a tuple struct or a variant, whose
+arguments are its parts, when the source declares that name as one, or when it starts with an upper-case letter and
+the source declares no function of that name; any other call is a function, whose result fixes no part, so a key
+that a helper only takes as an argument is not read as that key.
 
-The translator is part of every wallet that it made a plan for: the rail derives the plan again from the source before
-each payment and compares the bytes with the check state (`check_values_ready`). Once a wallet of the shared program
-exists on a network, a change of the translator must give the same plan for every source that had one, and must not take
-the plan away from such a source; a change that cannot keep this needs a new plan version, under which the rail reads the
-plan of an existing wallet from its check state.
+The translator is part of every wallet that it made a plan for. Before each payment the rail derives the plan with
+the translator for the installation's rules deployment and compares the plan and values with the check state
+(`check_values_ready`, `WalletConfig::payment_check_values_hold`). Wallets on the earlier Devnet rules deployment use
+its original translator. The interim Devnet deployment had no release of its own, so a wallet of it pays with the
+plan of the current translator or of the earlier one, also where the current translator now refuses its source.
+New wallets use the current translator and its source admission checks. When a deployed translator changes,
+preserve its plan bytes for existing wallets or keep that deployment's translator for payments.
 
 Stored form of a plan, little-endian: `version u8 = 1`, `count u8`, then the steps. A step is `0` a rule (its index in
 `payment_limit, lifetime_spending_limit, daily_spending_limit, daily_volume_limit, call_limit, destinations, tokens,
@@ -286,18 +362,35 @@ index), `3` a comparison (`<`, `<=`, `>`, `>=`, `==`, `!=` by index, then two co
 conditions); at most 64 conditions in all, so that the decoded plan and the values fit the program's 32 KiB heap. The
 owner writes `plan length u16`, the plan and the stored values where a wallet of its own program writes the values
 alone, by the same instructions. The shared program takes a write only when the plan is at most 768 bytes, the values
-hold every key that the plan reads, and the check state is at most 2,048 bytes (a wallet's own program takes the last
-bound too). Within one life of the wallet (one creation slot) a write does not change the plan: a later write with
-another plan is refused, and only the values change, as they do in a wallet of its own program. The plan changes only
-when the owner closes the check state (instruction `4`) and writes it again, and the program closes the check state
-only of a paused wallet. A paused wallet pays nothing, and its resume moves its version, so a payment that the agent
-and the server signed runs under the plan that they signed it under, or not at all. A typed read of another type or
-range and a false assertion stop the program, as `ok` and `assert!` of the compiled source stop it: the ledger gives
-the same error for both forms, and a rule's refusal is error 3001 in both.
+hold every key that the plan reads and are within Core's budget of a Custom wallet's params, and the check state is at
+most 2,048 bytes (a wallet's own program takes the last two bounds too). Within one life of the wallet (one creation
+slot) a write does not change the plan: a later write with another plan is refused, and only the values change, as they
+do in a wallet of its own program. The plan changes only when the owner closes the check state (instruction `4`) and
+writes it again, and the program closes the check state only of a paused wallet. A paused wallet pays nothing, and its
+resume moves its version, so a payment that the agent and the server signed runs under the plan that they signed it
+under, or not at all. A typed read of another type or range and a false assertion stop the program, as `ok` and
+`assert!` of the compiled source stop it: the ledger gives the same error for both forms, and a rule's refusal is error
+3001 in both. A rule answers from the request and its value alone, and no step changes either, so the program runs a
+rule that an earlier step of the same rule and key passed only once: the answer is the same, and a plan that repeats
+a rule on a long list (32 `operations` steps on one list of 23 custom calls with 32-character function names and
+`transfer`) pays within the payment's 200,000 compute units. The steps that still run read lists under different
+keys or by different rules, and all of them lie in one check state of at most 2,048 bytes.
 
 The program frees no memory, and its heap is 32 KiB. It decodes the plan and the values once for an instruction and
 checks Core's bounds of a value where the value is (`allowit::values` of `crates/policy`): Core's own `check_value`
-takes every item of a list by value, which copies all that the item holds.
+takes every item of a list by value, which copies all that the item holds. Both forms of the program take values only
+within Core's budget of a Custom wallet's params (`check_params`: at most 16,384 bytes, of 40 a key and 80 a value or
+list item beside its text), which the rail (`vault::check_values`) and the browser package (`storedValues`) hold before
+an owner signs; each value takes its part of the budget before it takes any heap. The budget bounds the decoded values:
+an item takes 32 bytes decoded however short it is stored, and without the budget the 2,048 bytes of a check state hold
+values that decode to about 30 KiB (14 lists of 64 flags, `crates/policy/tests/heap.rs`). A run of the plan takes no
+heap: the rules on a list (`destinations`, `tokens`, `operations`) read the list where it is, with Core's answers. So the heaviest wallets that the heap test of
+`programs/check/src/heap.rs` builds, a plan of 32 steps and 63 conditions with values filled by keys, flags, addresses
+and texts in each of the 24 orders to the budget, to Core's 32 params or to a check state of 2,048 bytes, take at most
+11,282 bytes of the heap at the write and 12,678 at a payment (flags first), counted on the host as the program's bump
+allocator counts them; a commit of staged values copies them once more (at most 2 KiB). A ledger test pays through a
+plan of 32 steps, 31 of them the rule on a list of 35 sellers that fills the check state (the program runs that rule
+once), and the program refuses a plan of 33 steps at the write.
 
 The build hook builds nothing for such a source: the wallet code is `allowit-rules-plan-v1\0` and the plan
 (`custom_build::PLAN_CODE`), and its identity is the shared program's code hash. The creation deploys nothing.
@@ -333,6 +426,15 @@ included.
 
 The file in the repository is a sample policy. `scripts/build-sbf.sh` builds the crate with it as
 `target/deploy/authored_policy.so` for the tests.
+
+The program decodes the values within Core's budget, as the shared program does (section "Shared rules program of
+custom-policy wallets"), and then runs the compiled source, whose allocations nothing frees within the 32 KiB. The
+on-chain binding's text, address and list hold their contents behind a shared count: a copy of one, which Core's
+`destinations`, `tokens` and `operations` take of every item of a list, and `ok` of a whole list, takes no heap. So a
+compiled source that calls such rules many times on a long list takes the heap of one call, as the rules plan of the
+same source does: 31 calls of `destinations` on a list of 35 addresses of 44 characters take none, with `ok` or
+without (`crates/policy/tests/heap.rs`). The heap of a source's own work beyond the canonical rules, such as a list
+that it builds, is the owner's to bound.
 
 ## Params
 Each value follows the type of its rule in Core: amounts and counts as i128 or u64, `expires_at` as i64,
@@ -423,26 +525,28 @@ redeem for now, down to zero; a redeem's value now less its least assets, down t
 of shares that the vault cannot value. The wallet counts the conversion bound as spent and no gas, since the
 server's key pays the fee.
 
-The owner's close of a wallet of the new program is the same transaction whatever the ledger holds when it is
-prepared. For each vault that the rail knows on the network (`networks::test_vault_states`), in order: the Associated
-Token Account program's idempotent creation of the wallet's share account and of the owner's share account, both
-paid by the owner, then RecoverShares of the whole balance at execution (`shares` = u64::MAX). Then the idempotent
-creation of the owner's token account, Close and the memo. A first deposit that lands after the close was prepared
-is recovered too. An empty share account of the wallet is closed by RecoverShares and its deposit returns to the
-owner; the owner's share account stays, as the owner's own. On Devnet the rail lists the three test vaults of the
+The owner's close of a wallet of the vault program with deposit and redeem is the same transaction whatever the
+ledger holds when it is prepared. For each listed vault (`networks::test_vault_states`) whose share mint differs
+from the wallet's asset mint, instruction 5 of the shared rules program checks the wallet's share account at
+execution. It skips a missing account or the wallet's asset account, opens the owner's share account only when
+shares move, and calls RecoverShares with `shares = u64::MAX` for an existing share account. This
+returns the share account's rent and recovers deposits that landed after preparation. The rail uses this
+instruction after verifying the immutable program's digest. Before that deployment, it uses the existing close
+with idempotent creation of both share accounts per listed vault whose share mint differs from the asset mint.
+Both forms then open the owner's asset account if needed, return the wallet's asset balance through Close and
+include the memo. On Devnet the rail lists the three test vaults of the
 admin `FEEfPYaQ31HwrcAdoDtXg9SUVpMTbT7JotQDSkYivwuA`, in this order: `devnet-usdc`
 `523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM`, `devnet-usdc-b` `6F2a6aqKjhDdDCwxqHdvsxz3gm1DDBF7EnGGRZqt7RJS` and
-`devnet-usdc-c` `FffGEDRw6kdT4WZbWR2nDcmr7yiZPFUCK52868UwfMPD`. The close with all three is 929 bytes signed, within
-the 1,232 bytes of a packet; a ledger test builds, signs and runs it.
+`devnet-usdc-c` `FffGEDRw6kdT4WZbWR2nDcmr7yiZPFUCK52868UwfMPD`. A ledger test closes with all three in one packet.
 
-The close is one step for every kind (`Vault::close_step`; `vault.ts` of the browser package builds and reads exactly
+The close is one step for every kind (`Vault::close_step_with_recovery`; `vault.ts` of the browser package builds and reads exactly
 it). A Custom wallet of the new program recovers the shares too: RecoverShares has no kind, and anyone can send
 shares to the wallet's share account. A wallet of the shared rules program adds, between the owner's token account
 and Close, the pause of a wallet that is not paused (`SetPause` at the next version) and the rules program's
 instruction `4`, which closes the check state and the staging account of the creation slot; Close is then at the
-version after the pause. With the three listed vaults and the pause that close is 14 instructions with the memo and
-1,052 bytes signed, within the 1,232 bytes of a packet; a rules wallet of the earlier program has no recovery, and
-its close is 5 instructions and 650 bytes. A ledger test builds, signs and runs each.
+version after the pause. With the three listed vaults and the pause, the conditional close is eight instructions
+including the memo. A rules wallet of the earlier vault program has no recovery and its close is five
+instructions. Ledger tests build, sign and run both.
 
 The owner recovers the shares of another vault of the same program with a step of its own (`recover_shares`) before
 the close. A share account that a close leaves behind stays the associated account of the state's address, which the
@@ -450,14 +554,27 @@ owner's key and instance id fix: the owner who creates the wallet again with the
 again and recovers its shares.
 
 Limits, before Mainnet:
+- The immutable ABI 3 vault passes the ledger time to Custom checks. The signed `expires_at` stays in the vault,
+  where it bounds execution. The check program supplies the earliest still-live deadline (`now + 1`) to Core, which enforces the
+  owner's expiry as a ledger-time cutoff. A request whose signed deadline exceeds the owner's policy expiry can
+  therefore pass on chain before that cutoff. Off-chain Core policy evaluation can compare the signed deadline
+  to the policy expiry and refuse that request.
+  A new vault ABI needs to pass the signed deadline to enforce that comparison on chain. For example, at ledger
+  time 1,000 with a policy expiry of 1,010, a payment signed with deadline 1,030 can execute before 1,010.
 - The loss bound reads the tokenized vault's own preview. The Devnet test vault prices a share at what its admin
   sets and does not hold reserves for every share, so a share that it values can still fail to redeem. A product
   vault needs a program whose preview a redeem honors, and a new deployment of this program that pins it.
-- An agent that reads no ledger itself takes the server's receipt after it checks it against the signed
-  transaction, as for a transfer: the receipt's credit is the server's word until the agent reads the ledger.
-- A deposit is admitted into any vault state of the pinned test vault program, while a close recovers the shares
-  of the vaults that the rail lists (`networks::test_vault_states`). The owner recovers the shares of another
-  vault with its standalone step (`recover_shares`) before the close; shares of that vault that land after that
-  step stay in the wallet's share account, which the owner holds again by creating the wallet again with the same
-  instance id, and then recovers. A complete close reads every token account of the state
-  (`getTokenAccountsByOwner`) and stops deposits while a close is pending.
+- An agent needs its own RPC to confirm a deposit or redeem and report what the wallet received. A server receipt
+  can match the signed minimum without proving the transaction landed or showing the actual credit.
+- The vault program admits a deposit into any vault state of the pinned test vault program, while a close
+  recovers the shares of the vaults that the rail lists (`networks::test_vault_states`). The rail prepares and
+  signs a deposit only into a listed vault, so a wallet that only the rail serves holds no shares that its close
+  leaves. A deposit that another client builds and the agent and the server sign is not held to the list on chain:
+  the owner recovers the shares of another vault with its standalone step (`recover_shares`) before the close;
+  shares of that vault that land after that step stay in the wallet's share account, which the owner holds again
+  by creating the wallet again with the same instance id, and then recovers. A complete close reads every token
+  account of the state (`getTokenAccountsByOwner`) and stops deposits while a close is pending.
+- The vault program takes a deposit at the tokenized vault's posted price, whatever the vault holds of its asset:
+  a vault with 100 USDC of shares and 10 USDC of reserves admits a deposit of 20 USDC at par, with no recorded
+  conversion loss. The rail refuses to prepare and to sign a deposit into a vault whose reserves are less than its
+  shares are worth at that price; a deposit that another client builds is not held to it on chain.

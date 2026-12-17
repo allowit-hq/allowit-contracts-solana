@@ -185,33 +185,31 @@ fn the_stored_form_holds_a_plan_within_its_bounds() {
     assert!(plan::decode(&longer).is_none());
     assert!(plan::decode(&stored[..stored.len() - 1]).is_none());
 
-    // An assertion of one comparison is three conditions: 21 of them are 63, and one more
-    // condition is the last that a plan holds.
-    let compared = || {
-        Step::Assert(Cond::Compare(
-            2,
-            Box::new(Cond::Field(0)),
-            Box::new(Cond::Int(0)),
-        ))
-    };
-    let mut most: Vec<Step> = (0..21).map(|_| compared()).collect();
-    most.push(Step::Assert(Cond::Field(0)));
+    // A comparison uses three conditions, and a conjunction of two comparisons uses seven.
+    let compare = || Cond::Compare(2, Box::new(Cond::Field(0)), Box::new(Cond::Int(0)));
+    let mut most: Vec<Step> = (0..19).map(|_| Step::Assert(compare())).collect();
+    most.push(Step::Assert(Cond::And(
+        Box::new(compare()),
+        Box::new(compare()),
+    )));
     let stored = plan::encode(&most).unwrap();
     assert_eq!(plan::decode(&stored).unwrap(), most);
     let mut over = most.clone();
-    over.push(Step::Assert(Cond::Field(0)));
+    let extra = Step::Assert(compare());
+    let extra_bytes = plan::encode(std::slice::from_ref(&extra)).unwrap();
+    over.push(extra);
     assert!(plan::encode(&over).is_none());
-    // The same bytes by hand: one step more, of one condition.
+    // The same bytes by hand with one comparison more.
     let mut by_hand = stored.clone();
     by_hand[1] += 1;
-    by_hand.extend_from_slice(&[2, 2, 0]);
+    by_hand.extend_from_slice(&extra_bytes[2..]);
     assert!(plan::decode(&by_hand).is_none());
 
     // Eight conditions deep, and no deeper.
     let nested = |depth: usize| {
-        let mut cond = Cond::Field(0);
-        for _ in 1..depth {
-            cond = Cond::And(Box::new(cond), Box::new(Cond::Field(0)));
+        let mut cond = compare();
+        for _ in 2..depth {
+            cond = Cond::And(Box::new(cond), Box::new(compare()));
         }
         [Step::Assert(cond)]
     };
@@ -229,4 +227,126 @@ fn the_stored_form_holds_a_plan_within_its_bounds() {
     assert!(plan::encode(&steps).is_none());
     assert!(plan::encode(&[rule("a-cap")]).is_none());
     assert!(plan::decode(&[plan::VERSION, 1, 0, 0, 5, b'a', b'-', b'c', b'a', b'p']).is_none());
+}
+
+/// The rules on a list read it where the values hold it, and answer as Core's rules answer: for
+/// every operation, entries of each kind and of other types, empty and nested lists, and a
+/// value that is no list.
+#[test]
+fn the_rules_on_a_list_answer_as_cores_rules() {
+    let addr = |text: &str| AllowitValue::Addr(Address::new(text));
+    let text = |text: &str| AllowitValue::Str(text.into());
+    let list = |items: Vec<AllowitValue>| AllowitValue::List(allowit::Vec::from(items));
+    let values = [
+        list(vec![addr("payee")]),
+        list(vec![addr("other"), addr("payee")]),
+        list(vec![addr("other")]),
+        list(vec![addr("mint")]),
+        list(vec![addr("mint"), addr("out")]),
+        list(vec![addr("out"), addr("mint"), addr("in")]),
+        list(vec![addr("in"), addr("mint")]),
+        list(vec![]),
+        list(vec![addr("payee"), text("payee")]),
+        list(vec![text("payee"), addr("payee")]),
+        list(vec![list(vec![addr("payee")])]),
+        list(vec![text("transfer")]),
+        list(vec![text("swap"), text("deposit")]),
+        list(vec![text("redeem"), text("custom")]),
+        list(vec![text("custom.pay")]),
+        list(vec![text("custom.other")]),
+        list(vec![text("custom:program.pay")]),
+        list(vec![text("custom:other.pay"), text("transfer")]),
+        list(vec![text("*")]),
+        list(vec![text("transfer"), text("no op")]),
+        list(vec![text("no op"), text("transfer")]),
+        list(vec![text("transfer"), addr("payee")]),
+        list(vec![text(&"t".repeat(300))]),
+        text("*"),
+        text("transfer"),
+        AllowitValue::Int(5),
+        AllowitValue::Bool(true),
+        addr("payee"),
+    ];
+    let operations = [
+        AllowitOperation::transfer,
+        AllowitOperation::swap,
+        AllowitOperation::deposit,
+        AllowitOperation::redeem,
+        AllowitOperation::custom(Address::new("program"), "pay".into()),
+        AllowitOperation::custom(Address::new("program"), "no name".into()),
+        AllowitOperation::custom(Address::new("pro.gram"), "pay".into()),
+    ];
+    // A swap pays the asset (`token_in`) or receives it (`token_out`), and its other token is
+    // `out` or `in`.
+    let ends = [
+        (Address::new("mint"), Some(Address::new("out"))),
+        (Address::new("in"), Some(Address::new("mint"))),
+        (Address::new("in"), None),
+    ];
+    let mut compared = 0;
+    for value in &values {
+        for operation in &operations {
+            for (token_in, token_out) in &ends {
+                let mut params = AllowitMap::new();
+                params.insert("v".into(), value.clone());
+                let mut ctx = context(params, USDC);
+                ctx.request.operation = operation.clone();
+                ctx.request.token_in = token_in.clone();
+                ctx.request.token_out = token_out.clone();
+                let core: [fn(&AllowitContext, &AllowitValue) -> allowit::Result; 3] = [
+                    |ctx, value| allowit::destinations(ctx, value).map(drop),
+                    |ctx, value| allowit::tokens(ctx, value).map(drop),
+                    |ctx, value| allowit::operations(ctx, value).map(drop),
+                ];
+                for (name, by_core) in ["destinations", "tokens", "operations"].iter().zip(core) {
+                    let step = Step::Rule {
+                        rule: plan::rule_index(name).unwrap(),
+                        key: "v".into(),
+                    };
+                    let by_plan = plan::run(&ctx, std::slice::from_ref(&step));
+                    assert_eq!(
+                        by_plan,
+                        by_core(&ctx, &ctx.params["v"]),
+                        "{name} of {value:?} for {operation:?} {token_in:?} {token_out:?}"
+                    );
+                    // The program runs a repeated rule once: the plan that repeats it answers
+                    // as the compiled source that calls it twice.
+                    let twice = by_core(&ctx, &ctx.params["v"])
+                        .and_then(|()| by_core(&ctx, &ctx.params["v"]));
+                    assert_eq!(plan::run(&ctx, &[step.clone(), step]), twice);
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(compared, values.len() * operations.len() * ends.len() * 3);
+}
+
+/// A rule that an earlier step passed passes again, so the program runs it once; the same rule on
+/// another key, and another rule on the same key, still run and still refuse.
+#[test]
+fn a_repeated_rule_runs_once_and_other_rules_still_run() {
+    let text = |text: &str| AllowitValue::Str(text.into());
+    let list = |items: Vec<AllowitValue>| AllowitValue::List(allowit::Vec::from(items));
+    let mut params = AllowitMap::new();
+    params.insert("ops".into(), list(vec![text("transfer")]));
+    params.insert("none".into(), list(vec![text("swap")]));
+    let ctx = context(params, USDC);
+    let rule = |name: &str, key: &str| Step::Rule {
+        rule: plan::rule_index(name).unwrap(),
+        key: key.into(),
+    };
+    let ops = rule("operations", "ops");
+    assert_eq!(plan::run(&ctx, &vec![ops.clone(); plan::MAX_STEPS]), Ok(()));
+    assert_eq!(
+        plan::run(
+            &ctx,
+            &[ops.clone(), ops.clone(), rule("operations", "none")]
+        ),
+        Err(allowit::AllowitError::OperationNotAllowed)
+    );
+    assert_eq!(
+        plan::run(&ctx, &[ops.clone(), rule("destinations", "ops")]),
+        Err(allowit::AllowitError::InvalidParam)
+    );
 }

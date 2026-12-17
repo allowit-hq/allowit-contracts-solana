@@ -10,12 +10,35 @@
  */
 import { canonicalFunctions } from '@allowit/core';
 import { ed25519 } from '@noble/curves/ed25519';
-import { Reader, base58, concat, equal, hex, sha256, u32, u64, utf8 } from './bytes.js';
-import { address, compile, instructionsOf, messageBytes } from './message.js';
+import { Reader, base58, concat, equal, hex, readU32, readU64, sha256, u32, u64, utf8 } from './bytes.js';
+import { address, canSign, compile, instructionsOf, messageBytes } from './message.js';
 import { DEVNET, assets, canonicalNetwork } from './networks.js';
 import { account } from './rpc.js';
-import { MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM } from './native-wallet.js';
+import { MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM } from './native-wallet.js';
 export const ASSOCIATED_TOKEN_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
+export const UPGRADEABLE_LOADER = 'BPFLoaderUpgradeab1e11111111111111111111111';
+export const PROGRAM_LEN = 36;
+export const PROGRAM_DATA_HEAD = 45;
+export const MAX_CODE = 390_000;
+export const programDataOf = (program) => programAddress([key(program)], UPGRADEABLE_LOADER).address;
+/** Verify the immutable program account and the hash of its executable bytes. */
+export async function programRefusal(network, program, codeHash, send) {
+    const code = await immutableProgram(network, program, send);
+    return typeof code === 'string' ? code : code.hash === codeHash ? null : 'different';
+}
+async function immutableProgram(network, program, send) {
+    const held = await account(network, program, send, 16_384, 30_000);
+    const dataAt = programDataOf(program);
+    if (!held || held.owner !== UPGRADEABLE_LOADER || held.data.length !== PROGRAM_LEN || readU32(held.data, 0) !== 2
+        || base58(held.data.subarray(4)) !== dataAt)
+        return 'missing';
+    const data = await account(network, dataAt, send, 4 * (PROGRAM_DATA_HEAD + MAX_CODE), 30_000);
+    if (!data || data.owner !== UPGRADEABLE_LOADER || data.data.length <= PROGRAM_DATA_HEAD || readU32(data.data, 0) !== 3)
+        return 'missing';
+    if (data.data[12] !== 0)
+        return 'mutable';
+    return { hash: hex(sha256(data.data.subarray(PROGRAM_DATA_HEAD))) };
+}
 /**
  * The immutable vault programs of each network that serves one (`docs/vault-abi3.md`, "Devnet deployment"): the
  * program of new wallets first, then the earlier one, which runs transfers only and whose wallets keep working.
@@ -27,6 +50,16 @@ const PROGRAMS = {
 export const vaultProgram = (network) => PROGRAMS[canonicalNetwork(network) ?? '']?.[0] ?? null;
 /** Every vault program that the rail serves on a network, the program of new wallets first. */
 export const vaultPrograms = (network) => PROGRAMS[canonicalNetwork(network) ?? ''] ?? [];
+/**
+ * The SHA-256 of the ELF of each vault program of `PROGRAMS` (`vault::programs` of the crate; `tests/vectors.json`
+ * holds the crate's table). A Custom wallet's check program is never one of them: the crate refuses such a code.
+ */
+export const VAULT_CODES = Object.freeze({
+    '49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC': '23e538ce9cb13da0aadadc3cfe920196bd8f742a0349d0d566a84186791b57e1',
+    '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc': '4d3dd61dad875131f39329c94e7e3165ac487be5c2322a40e82a4f1461eeea7b',
+});
+/** Whether the digest identifies the executable of any vault program that the rail serves. */
+export const isVaultCode = (codeHash) => Object.values(VAULT_CODES).some(code => code === codeHash);
 /** The tokenized vault program that the vault program calls for a deposit and a redeem: the Devnet test vault. */
 export const TEST_VAULT_PROGRAM = 'EStHV2iCsSeajcHiXcb6Pt93VuJc93Jy183FHcKVkb4H';
 /**
@@ -45,7 +78,10 @@ const VAULT_OP_PROGRAMS = new Set(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC
 /** Whether a wallet of `program` deposits, redeems and recovers shares. */
 export const runsVaultOps = (program) => VAULT_OP_PROGRAMS.has(program);
 /** The tokenized vaults whose shares the close of a wallet of `program` recovers. */
-export const closeRecovers = (program) => SHARE_RECOVERY[program] ?? [];
+export const closeRecovers = (program, asset) => {
+    const states = SHARE_RECOVERY[program] ?? [];
+    return asset === undefined ? states : states.filter(state => shareMint(state) !== asset);
+};
 /** The share mint of the tokenized vault at `state`: `["shares", state]` under the test vault program. */
 export function shareMint(state) {
     return programAddress([utf8('shares'), key(state)], TEST_VAULT_PROGRAM).address;
@@ -60,21 +96,37 @@ const MAX_BODY = 4 + 3 * Math.max(0, ...Object.values(SHARE_RECOVERY).map(states
  * `rules`, `vault::RULES_DEVNET` of the crate): one immutable program for every wallet whose policy has a rules plan.
  * The owner writes the plan before the values; the program runs it on every payment (`custom.ts`).
  *
- * PLACEHOLDER UNTIL THE DEPLOYMENT OF THIS REVISION, as `vault::RULES_DEVNET` of the crate says: the address is the
- * one of an earlier build. The deployment's address replaces it here and there; `tests/vectors.json` is written from
- * the crate's, and a test holds this one to it.
+ * Deployed on Devnet, immutable, with the code `610db86c…1ae6` of `RULES_CODES`. `tests/vectors.json` is written from
+ * the crate's address, and a test holds this one to it.
  */
 export const RULES_PROGRAMS = Object.freeze({
-    [DEVNET]: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx',
+    [DEVNET]: 'D13ekNBrmZGGUg6aSccmEamdfxCHbpL2wVXkshumSLZ6',
 });
-/** Whether `program` is the shared rules program of a network. */
-export const isRulesProgram = (program) => Object.values(RULES_PROGRAMS).includes(program);
 /**
- * Whether the shared rules program `rules` takes a Custom wallet of the vault program `program`: its code names the
- * vault programs whose states it reads, which are the vault programs of its network (`vault::rules_vault_programs` of
- * the crate). It refuses every instruction for a state of another program, so such a wallet would never get its values.
+ * The shared rules programs of each network that this package knows by their code: the program of new wallets, whose
+ * code is this revision's, an earlier build and the interim deployment of an earlier commit, whose wallets keep working
+ * and take no write of the values that this package makes. Each has an address of its own; the code, not the address,
+ * decides what a review authorizes. `tests/vectors.json` holds the crate's table.
  */
-export const rulesServe = (rules, program) => Object.entries(RULES_PROGRAMS).some(([network, named]) => named === rules && vaultPrograms(network).includes(program));
+export const RULES_CODES = Object.freeze({
+    [DEVNET]: Object.freeze([
+        Object.freeze({ program: 'D13ekNBrmZGGUg6aSccmEamdfxCHbpL2wVXkshumSLZ6', codeHash: '610db86c01bdbdb99cf2a1fa85f7f0396bb734fe828dd3c18ad844db93171ae6',
+            vaults: Object.freeze(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC', '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: true }),
+        Object.freeze({ program: '35sfAzdJE4nxHBL3Ev4aHX9Nxf3s61GNbrXHvq4mLZBx', codeHash: '4d2301e91688f2616ed19cdc9469af7503854650a6d85e8a95c6ec59916e20b4',
+            vaults: Object.freeze(['4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: false }),
+        // The interim deployment of an earlier commit of this revision: no new wallet, and its close closes the check state.
+        Object.freeze({ program: '9hCQb3sFXYyQUijNVgDFSwoQtYs7QVMSzjmDdVciWtDy', codeHash: '98af0ae5e40e14252477cabd8f9ab2f952688815e42804e241970542c1f88226',
+            vaults: Object.freeze(['49tfwU2SvbZcskXW1mvqHdqaAcRwXguc5Cxhtsz7oPxC', '4DndpzM9r5svGVEUzBWEgVVu6mvn9hb7L4woy48Q98qc']), writes: false }),
+    ]),
+});
+/** Whether `program` is a known shared rules program, including a deployment for existing wallets. */
+export const isRulesProgram = (program) => Object.values(RULES_CODES).some(codes => codes.some(code => code.program === program));
+/** Whether the digest identifies any registered shared rules executable. */
+export const isRulesCode = (codeHash) => Object.values(RULES_CODES).some(codes => codes.some(code => code.codeHash === codeHash));
+/** Whether a known shared rules deployment at `rules` supports wallets of the vault program `program`. */
+export const rulesServe = (rules, program) => Object.values(RULES_CODES).some(codes => codes.some(code => code.program === rules && code.vaults.includes(program)));
+/** The shared rules program at `program` whose code is `codeHash` (hexadecimal SHA-256), or null for any other code. */
+export const rulesCodeOf = (program, codeHash) => Object.values(RULES_CODES).flatMap(codes => codes).find(code => code.program === program && code.codeHash === codeHash) ?? null;
 /** The first seed of a state address. */
 const VAULT_SEED = utf8('allowit-vault-v3');
 /** The decimals of every mint that a vault holds. */
@@ -205,19 +257,26 @@ function readParam(reader) {
                 return { type: 'operations', value: '*' };
             if (all !== 1)
                 throw new Error('The operations are unreadable.');
-            return { type: 'operations', value: Array.from({ length: readLength(reader) }, () => new TextDecoder('utf-8', { fatal: true }).decode(reader.take(readLength(reader, MAX_NAME_BYTES)))) };
+            return { type: 'operations', value: Array.from({ length: readLength(reader) }, () => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(reader.take(readLength(reader, MAX_NAME_BYTES)))) };
         }
         default: throw new Error('The value has an unknown type.');
     }
 }
 function readPolicy(reader) {
     const sourceHash = hex(reader.take(32)), checkProgram = base58(reader.take(32));
+    return { sourceHash, checkProgram, ...readRulesAndParams(reader) };
+}
+function readRulesAndParams(reader) {
     const rules = Array.from(reader.take(readLength(reader)));
     const params = Array.from({ length: readLength(reader) }, () => readParam(reader));
-    return { sourceHash, checkProgram, rules, params };
+    return { rules, params };
 }
 /** The type of the value that the vault stores for the rule of each index. */
 const RULE_TYPES = ['amount', 'amount', 'amount', 'amount', 'count', 'addresses', 'addresses', 'expiry', 'operations'];
+const OPERATION_NAMES = new Set(['transfer', 'swap', 'deposit', 'redeem', 'custom']);
+/** Core's operation names and custom call forms. A custom function is a 1 to 32 byte symbol. */
+const operationName = (name) => OPERATION_NAMES.has(name)
+    || /^custom(?::[A-Za-z0-9]+)?\.[A-Za-z0-9_]{1,32}(?![\s\S])/.test(name);
 /**
  * Whether the vault takes `policy` for a wallet of `kind` (null: an update, whose kind the bytes do not name). A
  * creation and an update of a Custom wallet name a check program, which the vault would call on every payment:
@@ -227,11 +286,11 @@ const RULE_TYPES = ['amount', 'amount', 'amount', 'amount', 'count', 'addresses'
 function policyFits(kind, policy) {
     if (kind === 'custom' || policy.checkProgram !== NO_CHECK_PROGRAM || policy.rules.length !== policy.params.length)
         return false;
-    if (kind === 'simple' && policy.rules.length !== 0)
+    if ((kind === 'simple' && policy.rules.length !== 0) || (kind === 'standard' && policy.rules.length === 0))
         return false;
-    // A negative limit or time is one that the vault refuses after the fee is paid, as is an operation without a name.
+    // The vault refuses negative limits and times and names outside Core's operations grammar.
     const sane = (param) => param.type === 'amount' || param.type === 'expiry' ? param.value >= 0n
-        : param.type !== 'operations' || param.value === '*' || param.value.every(name => name.length > 0);
+        : param.type !== 'operations' || param.value === '*' || param.value.every(operationName);
     return new Set(policy.rules).size === policy.rules.length
         && policy.rules.every((rule, i) => RULE_TYPES[rule] === policy.params[i].type && sane(policy.params[i]));
 }
@@ -268,18 +327,24 @@ function stepInstructions(ids, step) {
             key(step.to);
             return [vault(concat([4], u64(step.amount)), ownerTransfer(step.to))];
         case 'close': {
-            // The recovery of the shares of each known tokenized vault, whatever the ledger holds: the idempotent creation
-            // of the wallet's share account and of the owner's, both paid by the owner, then `RecoverShares` of the whole
-            // balance at execution (`u64::MAX`).
-            const recovery = closeRecovers(ids.program).flatMap(state => {
+            const known = closeRecovers(ids.program, ids.mint);
+            if (step.conditionalRecovery && known.length === 0)
+                throw new Error('This vault program has no share recovery.');
+            const recovery = known.flatMap(state => {
                 const mint = shareMint(state);
                 const walletShares = associatedTokenAccount(ids.wallet, mint), ownerShares = associatedTokenAccount(ids.owner, mint);
+                const accounts = [w(ids.wallet), ws(ids.owner), r(mint), w(walletShares), w(ownerShares), r(TOKEN_PROGRAM)];
+                if (step.conditionalRecovery)
+                    return [{
+                            program: RULES_PROGRAMS[DEVNET], data: Uint8Array.of(5),
+                            accounts: [...accounts, r(ASSOCIATED_TOKEN_PROGRAM), r(SYSTEM_PROGRAM), r(ids.program)],
+                        }];
                 return [
                     { program: ASSOCIATED_TOKEN_PROGRAM, data: Uint8Array.of(1),
                         accounts: [ws(ids.owner), w(walletShares), r(ids.wallet), r(mint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)] },
                     { program: ASSOCIATED_TOKEN_PROGRAM, data: Uint8Array.of(1),
                         accounts: [ws(ids.owner), w(ownerShares), r(ids.owner), r(mint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)] },
-                    vault(concat([8], u64(0xffffffffffffffffn)), [w(ids.wallet), ws(ids.owner), r(mint), w(walletShares), w(ownerShares), r(TOKEN_PROGRAM)]),
+                    vault(concat([8], u64(0xffffffffffffffffn)), accounts),
                 ];
             });
             // Open the owner's associated token account when it is not open: the idempotent creation.
@@ -361,7 +426,9 @@ function readStep(body, program) {
         const open = body.at(check ? (check.pause ? -4 : -3) : -2);
         if (!open || open.program !== ASSOCIATED_TOKEN_PROGRAM || open.accounts.length !== 6)
             return null;
-        return { step: { kind: 'close', version: Number(BigInt.asUintN(32, at)), ...(check ? { check } : {}) }, mint: open.accounts[3].address };
+        const conditionalRecovery = first.program === RULES_PROGRAMS[DEVNET] && first.data[0] === 5;
+        return { step: { kind: 'close', version: Number(BigInt.asUintN(32, at)),
+                ...(conditionalRecovery ? { conditionalRecovery: true } : {}), ...(check ? { check } : {}) }, mint: open.accounts[3].address };
     }
     if (first.program !== program || body.length > 2)
         return null;
@@ -371,11 +438,11 @@ function readStep(body, program) {
     let read;
     switch (variant) {
         case 0: {
-            const instance = hex(reader.take(32)), walletKind = kindOf(reader.byte());
+            const instance = reader.take(32), walletKind = kindOf(reader.byte());
             const agent = base58(reader.take(32)), server = base58(reader.take(32)), policy = readPolicy(reader);
-            if (!walletKind || !policyFits(walletKind, policy) || first.accounts.length !== 7 || (body.length === 2 && !isDeposit(second)))
+            if (instance.every(byte => byte === 0) || !walletKind || !policyFits(walletKind, policy) || first.accounts.length !== 7 || (body.length === 2 && !isDeposit(second)))
                 return null;
-            read = { step: { kind: 'create_wallet', walletKind, instance, agent, server, policy, deposit: body.length === 2 ? amountOf(second) : 0n },
+            read = { step: { kind: 'create_wallet', walletKind, instance: hex(instance), agent, server, policy, deposit: body.length === 2 ? amountOf(second) : 0n },
                 mint: first.accounts[2].address };
             break;
         }
@@ -477,6 +544,193 @@ function policyIsReviewed(policy, rules, params) {
     return Object.keys(values).length === rules.length
         && policy.rules.every((rule, i) => rules[i] === STANDARD_PARAMS[rule] && Object.hasOwn(values, rules[i]) && sameValue(policy.params[i], values[rules[i]]));
 }
+/** JSON text of `value` with the keys of every object in their sorted order, or null for a value that JSON lacks. */
+function canonicalJson(value) {
+    if (value === null || typeof value === 'string' || typeof value === 'boolean')
+        return JSON.stringify(value);
+    if (typeof value === 'number')
+        return Number.isFinite(value) ? JSON.stringify(value) : null;
+    if (Array.isArray(value)) {
+        const items = [];
+        for (let i = 0; i < value.length; i++) {
+            const item = Object.hasOwn(value, i) ? canonicalJson(value[i]) : null;
+            if (item === null)
+                return null;
+            items.push(item);
+        }
+        return `[${items.join(',')}]`;
+    }
+    if (typeof value !== 'object' || Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
+        return null;
+    const entries = [];
+    for (const name of Object.keys(value).sort()) {
+        const item = canonicalJson(value[name]);
+        if (item === null)
+            return null;
+        entries.push(`${JSON.stringify(name)}:${item}`);
+    }
+    return `{${entries.join(',')}}`;
+}
+const I128_MAX = (1n << 127n) - 1n, I128_MIN = -(1n << 127n);
+/**
+ * The canonical JSON text of an installed param value in its stated form, as Core takes it, or null for another form:
+ * `{Int: "10"}` with canonical decimal text in the `i128` range (no sign on zero, no leading zero, no `+`), `{Bool:
+ * true}`, `{Str: "text"}`, `{Addr: "text"}` and `{List: [...]}` of such values. Two values are one value exactly when
+ * their texts are equal.
+ */
+function installedValue(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)
+        || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null))
+        return null;
+    const names = Object.keys(value);
+    if (names.length !== 1)
+        return null;
+    const [name] = names, item = value[name];
+    switch (name) {
+        case 'Int': {
+            if (typeof item !== 'string' || !/^(0|-?[1-9][0-9]{0,38})$/.test(item))
+                return null;
+            const int = BigInt(item);
+            return int >= I128_MIN && int <= I128_MAX ? canonicalJson({ Int: item }) : null;
+        }
+        case 'Bool': return typeof item === 'boolean' ? canonicalJson({ Bool: item }) : null;
+        case 'Str':
+        case 'Addr': return typeof item === 'string' && wellFormed(item) ? canonicalJson({ [name]: item }) : null;
+        case 'List': {
+            if (!Array.isArray(item))
+                return null;
+            const items = [];
+            for (let i = 0; i < item.length; i++) {
+                const entry = Object.hasOwn(item, i) ? installedValue(item[i]) : null;
+                if (entry === null)
+                    return null;
+                items.push(entry);
+            }
+            return `{"List":[${items.join(',')}]}`;
+        }
+        default: return null;
+    }
+}
+/** Whether `text` is text that UTF-8 encodes, as Core takes a text: no UTF-16 surrogate without its pair. */
+function wellFormed(text) {
+    return !/\p{Surrogate}/u.test(text);
+}
+/** The installed form of a value that the vault stores, as the crate reads it (`vault::param`), in canonical JSON. */
+function storedAsInstalled(param) {
+    switch (param.type) {
+        case 'amount':
+        case 'count':
+        case 'expiry': return canonicalJson({ Int: param.value.toString() });
+        case 'addresses': return canonicalJson({ List: param.value.map(address => ({ Addr: address })) });
+        case 'operations': return canonicalJson(param.value === '*' ? { Str: '*' } : { List: param.value.map(name => ({ Str: name })) });
+    }
+}
+/** Whether `value` is a map of installed params whose every value is in a form that Core takes. */
+function installedMap(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value)
+        && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
+        && Object.keys(value).every(wellFormed)
+        && Object.values(value).every(item => installedValue(item) !== null);
+}
+/**
+ * Whether the installed params `installed` hold, for each rule that `policy` stores, the value that it stores, under
+ * the rule's canonical name. The crate builds an update's stored values from the installation's own.
+ */
+function installedHoldsStored(installed, policy) {
+    if (!installedMap(installed))
+        return false;
+    return policy.rules.every((rule, i) => {
+        const name = STANDARD_PARAMS[rule], param = policy.params[i];
+        return name !== undefined && param !== undefined && Object.hasOwn(installed, name)
+            && installedValue(installed[name]) === storedAsInstalled(param);
+    });
+}
+/**
+ * Whether the installed params `after` change an off-chain param of `before` while the wallet stores `policy` before
+ * and after: both are maps of the same names, as Core's update keeps the installation's names; each stored rule's
+ * param keeps one value in both, the stored one for a number; and a param that no stored rule holds differs. A map
+ * that differs only in a stored rule's param states a change that the update does not make.
+ */
+function installedParamsChange(before, after, policy) {
+    // Values are compared as Core decodes them: `{Int: "-0"}` is no value that Core takes, and no change of `{Int: "0"}`.
+    if (!installedMap(before) || !installedMap(after))
+        return false;
+    const was = before, now = after;
+    const names = Object.keys(was).sort(), next = Object.keys(now).sort();
+    if (names.length !== next.length || names.some((name, i) => name !== next[i]))
+        return false;
+    const stored = new Set();
+    for (const [i, rule] of policy.rules.entries()) {
+        const name = STANDARD_PARAMS[rule], param = policy.params[i];
+        if (name === undefined || param === undefined || !Object.hasOwn(was, name))
+            return false;
+        stored.add(name);
+        const value = installedValue(was[name]);
+        if (value !== installedValue(now[name]))
+            return false;
+        if ((param.type === 'amount' || param.type === 'count' || param.type === 'expiry')
+            && value !== storedAsInstalled(param))
+            return false;
+    }
+    return names.some(name => !stored.has(name) && installedValue(was[name]) !== installedValue(now[name]));
+}
+/** The most params that one update changes: Core refuses an update of more (`ParamsUpdate::MAX_CHANGES`). */
+export const MAX_PARAM_CHANGES = 32;
+/**
+ * How many params of `before` the installed params `after` give another value, as Core decodes them (a value that Core
+ * does not take is compared as stated). No change is counted where either is no map.
+ */
+export function changedParams(before, after) {
+    const map = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+    if (!map(before) || !map(after))
+        return 0;
+    const form = (value) => installedValue(value) ?? JSON.stringify(value);
+    return Object.keys(before).filter(name => Object.hasOwn(after, name) && form(before[name]) !== form(after[name])).length;
+}
+/** The storage types that Core declares for a canonical param of more than one type. Every other param keeps its type. */
+const DECLARED_TYPES = { operations: ['Str', 'List'] };
+/** The storage type of an installed param value in its stated form, `{Int: "10"}`, or null for another form. */
+function storageType(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        return null;
+    const names = Object.keys(value);
+    return names.length === 1 && ['Int', 'Bool', 'Str', 'Addr', 'List'].includes(names[0]) ? names[0] : null;
+}
+/**
+ * Whether the installation `after` gives a param of `before` another type than Core's update takes: each value keeps
+ * its storage type, or both types are ones that Core declares for that canonical param (`operations`: a text or a
+ * list). Core refuses the whole update otherwise, so the crate builds no step for it. Maps that are not both stated
+ * change no type here; a value of no stated type is another type.
+ */
+function installedParamRetyped(before, after) {
+    const map = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+    if (!map(before) || !map(after))
+        return false;
+    return Object.keys(after).some(name => {
+        if (!Object.hasOwn(before, name))
+            return false;
+        const was = storageType(before[name]), now = storageType(after[name]);
+        if (was === null || now === null)
+            return true;
+        const declared = Object.hasOwn(DECLARED_TYPES, name) ? DECLARED_TYPES[name] : [];
+        return was !== now && !(declared.includes(was) && declared.includes(now));
+    });
+}
+/**
+ * Whether the installations `before` and `after` a params update hold other param names: Core applies an update's
+ * changes to the installed params, so a name is never dropped or added. Maps that are not both stated hold no names here.
+ */
+function installedNamesDiffer(before, after) {
+    const map = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+    if (!map(before) || !map(after))
+        return false;
+    const names = Object.keys(before);
+    return names.length !== Object.keys(after).length || names.some(name => !Object.hasOwn(after, name));
+}
+/** A new vault needs a different signing key for each role, as the crate requires. */
+export function vaultRolesCanSign(owner, agent, server) {
+    return owner !== agent && owner !== server && agent !== server && [owner, agent, server].every(canSign);
+}
 /**
  * Whether the step is the one that the request asked for: its action, and what the host states of the request in
  * `expected`. Nothing here is optional for a step that writes a policy or moves the owner's tokens in:
@@ -500,9 +754,13 @@ export function vaultStepHolds(facts, action, installation, expected) {
     const step = facts.step;
     const stated = (value) => value !== undefined && value !== null;
     if (step.kind === 'create_wallet' || step.kind === 'update_params') {
-        // The vault refuses an owner that is also its agent or its server, and one key in both roles.
-        if (step.agent === facts.owner || step.server === facts.owner || step.agent === step.server)
+        if (step.kind === 'create_wallet') {
+            if (!vaultRolesCanSign(facts.owner, step.agent, step.server))
+                return false;
+        }
+        else if (step.agent === facts.owner || step.server === facts.owner || step.agent === step.server) {
             return false;
+        }
         // The source hash names the reviewed source, not what the vault stores of it. The stored rules and values are
         // therefore held to the reviewed ones too, and a creation to the reviewed kind and first deposit.
         if (step.kind === 'create_wallet' && (expected?.kind !== step.walletKind || statedUnits(expected?.amount) !== step.deposit))
@@ -521,24 +779,35 @@ export function vaultStepHolds(facts, action, installation, expected) {
             && (!stated(expected?.amount) || statedUnits(expected?.amount) === step.amount);
     return true;
 }
+/** Initialization requires an unused vault address. An empty System account may already hold lamports. */
+export async function vaultInitializationRefusal(network, wallet, send) {
+    const state = await account(network, wallet, send);
+    return state && (state.owner !== SYSTEM_PROGRAM || state.data.length !== 0)
+        ? 'This wallet address already holds an account.' : null;
+}
 /**
- * Why a step on an existing vault must not be signed, or null: read from the vault's state in the finalized bank right
+ * Why a vault step must not be signed, or null: read from the vault's state in the finalized bank right
  * before the wallet signs. The state must be an ABI 3 state that the vault program holds, of the step's owner and
  * token; a deposit names only the vault's token account, which anyone can open while no vault exists, and a deposit
  * into another owner's vault or of another token could not be returned. The vault's agent and server must be the
- * installation's, which the owner reads, unless the step is the update that writes them. A Simple vault takes no
- * rules, and the vault is of the reviewed `kind` when the host states one. A creation needs no state and is not checked. An unreadable node throws: nothing is signed then.
+ * installation's, which the owner reads. A Simple vault takes no
+ * rules, and the vault is of the reviewed `kind` when the host states one. An update on a Standard vault requires
+ * the current rules and values of the installation, preserves the rule list in its stored order and changes a stored
+ * value or, as the whole installation before and after states, an off-chain param. An update on a Simple vault changes
+ * an off-chain param, as the whole installation before and after states. A deposit into or a resume of a
+ * rules wallet requires a rules program on the network that serves the wallet's vault program. A creation requires an
+ * unused vault address. An unreadable node throws.
  */
-export async function vaultStepRefusal(network, facts, installation, send, kind) {
+export async function vaultStepRefusal(network, facts, installation, send, kind, expected) {
     if (facts.step.kind === 'create_wallet')
-        return null;
+        return vaultInitializationRefusal(network, facts.wallet, send);
     const state = await account(network, facts.wallet, send);
     // The state's fixed head: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
     if (!state || state.owner !== facts.program || state.data.length < 136 || state.data[0] !== 3)
         return 'This wallet does not exist on the network.';
     const at = (offset) => base58(state.data.subarray(offset, offset + 32));
-    // A Custom vault takes the steps of every vault that write no policy: they never call its check program. Its
-    // creation, the write of its values and their update are other transactions, which `custom.ts` reads.
+    // A Custom vault takes the steps of every vault that write no policy. Its creation and value writes are
+    // separate transactions, which `custom.ts` reads.
     if (kindOf(state.data[2]) === null || (state.data[2] === KIND_BYTES.custom && facts.step.kind === 'update_params'))
         return 'This wallet is of a kind that this step does not fit.';
     // The kind that the host reviewed is the kind of the vault: an update names none, the state does.
@@ -548,10 +817,15 @@ export async function vaultStepRefusal(network, facts, installation, send, kind)
         return 'This wallet belongs to another owner.';
     if (at(104) !== facts.mint)
         return 'This wallet holds another token than this step names.';
-    if (facts.step.kind !== 'update_params' && (at(40) !== installation.agent || at(72) !== installation.server))
+    if (at(40) !== installation.agent || at(72) !== installation.server)
         return 'The agent or the server of this wallet on the network differs from the ones shown.';
     if (facts.step.kind === 'update_params' && state.data[2] === KIND_BYTES.simple && facts.step.policy.rules.length !== 0)
         return 'A Simple wallet stores no rules.';
+    // An update keeps the wallet's source: the vault holds the reviewed one. An update that was reviewed for another
+    // policy would replace that policy's source hash and rules at the expected version.
+    if (facts.step.kind === 'update_params' && (state.data.length < 240 || hex(state.data.subarray(176, 208)) !== facts.step.policy.sourceHash)) {
+        return 'This wallet runs another policy than the one that was reviewed.';
+    }
     // A step that names a version is for the vault as it is now: the vault takes it at its next version only, and a
     // step for a later version could run after other steps changed the wallet's agent, server or rules.
     const step = facts.step;
@@ -561,6 +835,72 @@ export async function vaultStepRefusal(network, facts, installation, send, kind)
         const moves = step.kind === 'close' && step.check?.pause ? 2 : 1;
         if (step.version !== stored + moves)
             return 'This step was prepared for another state of the wallet than the network holds now.';
+    }
+    if (step.kind === 'update_params') {
+        const liveKind = kindOf(state.data[2]);
+        const reader = new Reader(state.data);
+        let live;
+        try {
+            // The stored source hash and check program precede the nonce and 64 bytes of figures.
+            reader.take(176);
+            const sourceHash = hex(reader.take(32)), checkProgram = base58(reader.take(32));
+            reader.take(8 + 64);
+            live = { sourceHash, checkProgram, ...readRulesAndParams(reader) };
+            if (!reader.done || !policyFits(liveKind, live))
+                return "The wallet's current policy is unreadable.";
+        }
+        catch {
+            return "The wallet's current policy is unreadable.";
+        }
+        // Core keeps the type of every installed param: a review whose installation after the update gives one another type
+        // states an update that Core refuses, whatever the vault stores.
+        if (installedParamRetyped(expected?.currentInstalledParams, expected?.installedParams)) {
+            return 'This update gives an installed param another type than the installed value.';
+        }
+        // Core's update changes installed params only: the installation after it holds the same names as before, with no
+        // param dropped and none added, whatever the vault stores.
+        if (installedNamesDiffer(expected?.currentInstalledParams, expected?.installedParams)) {
+            return 'This update drops or adds an installed param: Core keeps the names of the installed params.';
+        }
+        // Core changes at most 32 params in one update: an installation after it that differs in more is no update it takes.
+        if (changedParams(expected?.currentInstalledParams, expected?.installedParams) > MAX_PARAM_CHANGES) {
+            return `This update changes more than ${MAX_PARAM_CHANGES} installed params: Core takes at most ${MAX_PARAM_CHANGES} changes in one update.`;
+        }
+        // A stated installation holds each value in the form that Core takes, and the values that the vault stores before
+        // and after the update: the crate builds the update's stored values from the installation's new ones.
+        for (const [installed, policy, when] of [[expected?.currentInstalledParams, live, 'before'], [expected?.installedParams, step.policy, 'after']]) {
+            if (installed === undefined || installed === null || Array.isArray(installed) || typeof installed !== 'object')
+                continue;
+            if (!installedMap(installed))
+                return 'This update states an installed param in a form that Core does not take.';
+            if (liveKind === 'standard' && !installedHoldsStored(installed, policy)) {
+                return `The installation ${when} this update differs from the values that the wallet stores ${when} it.`;
+            }
+        }
+        if (liveKind === 'standard') {
+            if (expected?.currentRules == null || expected.currentParams == null) {
+                return "This update requires the installation's current rules and values.";
+            }
+            if (!policyIsReviewed(live, expected.currentRules, expected.currentParams)) {
+                return "The wallet's rules or values on the network differ from the installation. Read the wallet again before updating.";
+            }
+            const nextRules = step.policy.rules;
+            if (nextRules.length !== live.rules.length || live.rules.some((rule, i) => rule !== nextRules[i])) {
+                return "A params update must keep the wallet's current rules in the same order.";
+            }
+            // An installed off-chain parameter can change while the reviewed on-chain values stay the same. Core takes no
+            // update that changes no installed param, so such an update needs the whole installation before and after, and
+            // the change it states is of a param that the vault does not store.
+            if (step.policy.params.every((param, i) => sameValue(param, live.params[i].value))
+                && !installedParamsChange(expected.currentInstalledParams, expected.installedParams, live)) {
+                return 'This update changes no installed param.';
+            }
+        }
+        // Core takes no update that changes no installed param on a Simple wallet either. Such a vault stores no values,
+        // so only the whole installation before and after can state the change.
+        if (liveKind === 'simple' && !installedParamsChange(expected?.currentInstalledParams, expected?.installedParams, live)) {
+            return 'This update changes no installed param.';
+        }
     }
     // A wallet that pins the shared rules program closes its check state in the same transaction: the shared program
     // reads the vault's owner, so after the vault's close the deposits of the check state and its staging stay behind.
@@ -579,6 +919,47 @@ export async function vaultStepRefusal(network, facts, installation, send, kind)
         return 'This close does not pause the wallet first: the rules state of a wallet that is not paused does not close.';
     if (step.kind === 'close' && step.check?.pause && paused)
         return 'This wallet is paused already.';
+    const codes = RULES_CODES[canonicalNetwork(network) ?? ''] ?? [];
+    let rules = step.kind === 'close' ? step.check?.program : undefined;
+    // A deposit or a resume makes a rules wallet able to pay again: its pinned rules program must serve its vault program.
+    if ((step.kind === 'fund' || step.kind === 'resume') && state.data[2] === KIND_BYTES.custom) {
+        if (state.data.length < 240)
+            return "The wallet's check program is unreadable.";
+        const pinned = at(208);
+        if (isRulesProgram(pinned))
+            rules = pinned;
+    }
+    const deployed = rules ? await immutableProgram(network, rules, send) : null;
+    if (rules && (deployed === null || typeof deployed === 'string'
+        || !codes.some(code => code.program === rules && code.codeHash === deployed.hash && code.vaults.includes(facts.program)))) {
+        return 'The immutable rules program on the network does not support this vault program.';
+    }
+    if (step.kind === 'close') {
+        if (closeRecovers(facts.program, facts.mint).length === 0)
+            return null;
+        const helper = codes[0];
+        const available = !!helper && (rules === helper.program
+            ? deployed !== null && typeof deployed !== 'string' && deployed.hash === helper.codeHash
+            : await programRefusal(network, helper.program, helper.codeHash, send) === null);
+        if (step.conditionalRecovery && !available) {
+            return 'The immutable share recovery program is unavailable on this network.';
+        }
+        if (!step.conditionalRecovery && available) {
+            return 'This close must use conditional share recovery: the immutable share recovery program is available.';
+        }
+    }
+    if (step.kind === 'recover_shares') {
+        const shares = await account(network, associatedTokenAccount(facts.wallet, step.shareMint), send);
+        if (!shares || shares.owner !== TOKEN_PROGRAM || shares.data.length !== TOKEN_ACCOUNT_LEN
+            || base58(shares.data.subarray(0, 32)) !== step.shareMint || base58(shares.data.subarray(32, 64)) !== facts.wallet) {
+            return 'The wallet has no valid share account for this recovery.';
+        }
+        const positive = readU64(shares.data, 64) > 0n;
+        if (step.opens && !positive)
+            return 'The wallet holds no shares: this recovery would open an empty account at your cost.';
+        if (!step.opens && positive)
+            return 'The wallet holds shares: prepare the recovery again with the owner share account opening.';
+    }
     if (step.kind === 'pause' && paused)
         return 'This wallet is paused already.';
     if (step.kind === 'resume' && !paused)
@@ -636,7 +1017,12 @@ export function describeVaultStep(facts, network) {
         // The vault moves tokens only to a token account that its owner owns; this page cannot read whose account it is.
         case 'withdraw': return [`Move ${tokens(step.amount)} ${symbol} from the wallet ${facts.wallet} to the token account ${step.to}. The wallet refuses an account that you do not own.`];
         case 'close': return [
-            ...closeRecovers(facts.program).map(state => `First every share that the wallet holds of the vault ${state} moves to your share account ${associatedTokenAccount(facts.owner, shareMint(state))}. This step opens that account and the wallet's share account if they are not open, and you pay their deposits; the wallet's emptied share account returns its deposit to you.`),
+            ...closeRecovers(facts.program, facts.mint).map(state => {
+                const accounts = step.conditionalRecovery
+                    ? "If shares move and your share account is missing, you pay its deposit."
+                    : "This step opens both share accounts if needed, and you pay their deposits.";
+                return `First every share that the wallet holds of the vault ${state} moves to your share account ${associatedTokenAccount(facts.owner, shareMint(state))}. ${accounts} The wallet's emptied share account returns its deposit to you.`;
+            }),
             `Close the wallet ${facts.wallet}: its whole balance moves to your token account ${facts.ownerTokenAccount}, and the deposits of its accounts${step.check ? ', its check state among them,' : ''} return to you.`,
             ...(step.check?.pause ? ['The step pauses the wallet before it closes the check state, which closes only while the wallet is paused.'] : []),
             'If your token account is not open, this step opens it first and you pay its deposit.'

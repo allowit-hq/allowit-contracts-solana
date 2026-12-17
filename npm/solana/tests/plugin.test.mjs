@@ -7,7 +7,7 @@ import {compile, messageBytes, readWire, verify, wire} from '../dist/message.js'
 import {approvalStep, canonical, installationOnChain, messageHash, ownerStepsMessage, ownerStepsOf, prepareSetup, walletOf} from '../dist/native-wallet.js';
 import {address} from '../dist/message.js';
 import {signatureOf} from '../dist/signatures.js';
-import {USDC, forgedRefill, installation, node, roles, v} from './helpers.mjs';
+import {USDC, forgedRefill, installation, node, roles, snapshot, v} from './helpers.mjs';
 
 class FakeNode extends EventTarget {
   constructor(tag) {
@@ -772,6 +772,36 @@ test('a vault step is shown in the words of its owner, only as the action and fo
   assert.equal(element('owner-sign', {network, step: {action: 'pause', payload: pause.message, hash: pause.hash, expiresAt: later}, summary: [], owner: v.agent, expected: stated}).textContent, invalid);
 });
 
+test('refuses_oversize_standard_update_before_signing', async () => {
+  const {vaultStepMessage} = await import('../dist/vault.js');
+  const {program, wallet, sourceHash, tag} = v.vault;
+  const shown = count => {
+    const destinations = Array.from({length: count}, (_, i) => base58(Uint8Array.from({length: 32}, () => i + 1)));
+    const policy = {sourceHash, checkProgram: '11111111111111111111111111111111', rules: [5],
+      params: [{type: 'addresses', value: destinations}]};
+    const step = {kind: 'update_params', version: 5, agent: v.agent, server: v.server, policy};
+    const bytes = messageBytes(vaultStepMessage({program, wallet, owner: v.owner, mint: v.mint}, step, tag, v.blockhash));
+    const size = wire([new Uint8Array(64)], bytes).length;
+    const expected = {wallet, agent: v.agent, server: v.server, kind: 'standard', sourceHash,
+      rules: ['destinations'], params: {destinations}};
+    const page = element('owner-sign', {network, owner: v.owner, expected, step: {
+      action: step.kind, payload: base64(bytes), hash: messageHash(bytes), expiresAt: Math.floor(Date.now() / 1000) + 60,
+    }});
+    return {page, size, messageSize: bytes.length};
+  };
+  const valid = shown(22);
+  assert.ok(valid.size <= 1_232);
+  assert.ok(valid.page.all('button').some(button => button.textContent === 'Sign in wallet'));
+  const over = shown(23);
+  assert.ok(over.messageSize <= 1_232 && over.size > 1_232);
+  const large = shown(30);
+  assert.equal(large.size, 1_457);
+  for (const {page} of [over, large]) {
+    assert.equal(page.textContent, 'This owner step is invalid.');
+    assert.ok(!page.all('button').some(button => button.textContent === 'Sign in wallet'));
+  }
+});
+
 test('a step of a Custom wallet is shown, and signed only for the code and the wallet that the network holds', async () => {
   const {UPGRADEABLE_LOADER, checkProgramOf, checkStateOf, customStepMessage, storedValues} = await import('../dist/custom.js');
   const {programAddress, vaultState} = await import('../dist/vault.js');
@@ -782,8 +812,8 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
   const params = {daily_spending_limit: {Int: '5000000'}, note: {Str: 'a note'}};
   const code = Uint8Array.from({length: 300}, (_, i) => i % 251);
   const payload = base64(messageBytes(customStepMessage({program, wallet: held, owner, mint: v.mint, checkProgram},
-    {kind: 'write_values', funding: 1_000_000n, created: 7n, values: storedValues(params)}, v.vault.tag, v.blockhash)));
-  const stated = {wallet: held, agent: v.agent, server: v.server, kind: 'custom', sourceHash: v.vault.sourceHash, codeHash: hex(sha256(code)), params};
+    {kind: 'write_values', funding: 1_000_000n, created: 7n, version: 1, values: storedValues(params)}, v.vault.tag, v.blockhash)));
+  const stated = {wallet: held, agent: v.agent, server: v.server, kind: 'custom', sourceHash: v.vault.sourceHash, codeHash: hex(sha256(code)), params, stateKeys: []};
   const later = Math.floor(Date.now() / 1000) + 60;
   const shown = (expected = stated, action = 'create_wallet') =>
     element('owner-sign', {network, step: {action, payload, hash: messageHash(unbase64(payload)), expiresAt: later}, summary: [], owner, expected});
@@ -797,6 +827,8 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
   assert.equal(shown({...stated, kind: 'standard'}).textContent, invalid);
   assert.equal(shown({...stated, wallet: v.vault.wallet}).textContent, invalid);
   assert.equal(shown({...stated, codeHash: undefined}).textContent, invalid);
+  // A wallet of its own program is reviewed with the state keys that its policy keeps.
+  assert.equal(shown({...stated, stateKeys: undefined}).textContent, invalid);
 
   // The network: the program at the wallet's own address without an upgrade authority, and the Custom vault.
   const account = (of, data, lamports = 2_000_000) => ({value: {lamports, owner: of, data: [base64(data), 'base64']}});
@@ -805,8 +837,9 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
   state.set([3, 255, 3, 0, 1, 0, 0, 0]);
   [owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));
   state.set(address(checkProgram), 208);
-  // The slot of the vault's creation, which the step names.
+  // The slot of the vault's creation, which the step names, and the source that it runs.
   state[168] = 7;
+  state.set(Uint8Array.from(v.vault.sourceHash.match(/../g), byte => parseInt(byte, 16)), 176);
   const whole = (deployed = code) => ({
     [checkProgram]: account(UPGRADEABLE_LOADER, concat(u32(2), address(dataAt))),
     [dataAt]: account(UPGRADEABLE_LOADER, concat(u32(3), new Uint8Array(8), [0], new Uint8Array(32), deployed)),
@@ -815,7 +848,9 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
   const run = async accounts => {
     const page = wallet();
     const before = globalThis.fetch;
-    globalThis.fetch = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}, getMinimumBalanceForRentExemption: 20_000_000});
+    // The deposit of the check state is the 1,000,000 lamports that the write sends.
+    const read = ([at]) => accounts[at] ?? {value: null};
+    globalThis.fetch = node({getAccountInfo: read, getMultipleAccounts: snapshot(read), getMinimumBalanceForRentExemption: 1_000_000});
     try {
       const made = shown();
       const seen = events(made, 'allowit-signed', 'allowit-error');
@@ -839,7 +874,7 @@ test('a step of a Custom wallet is shown, and signed only for the code and the w
   await refused(whole(code.subarray(1)), /not the code that was reviewed/);
   await refused({...whole(), [held]: undefined}, /does not exist/);
   const written = new Uint8Array(300);
-  written[0] = 3;
+  written[0] = 4;
   written.set(address(held), 1);
   written[33] = 7;
   await refused({...whole(), [checkStateOf(held, checkProgram)]: account(checkProgram, written)}, /has its values already/);
@@ -853,12 +888,14 @@ test('every step of a Custom wallet is signed through the element, only for the 
   // The Custom wallet of the page's own account, with values that take more than one transaction.
   const instance = Uint8Array.from(v.vault.instance.match(/../g), byte => parseInt(byte, 16));
   const program = v.vault.program, held = vaultState(program, owner, instance), checkProgram = checkProgramOf(owner, instance);
-  const params = {daily_spending_limit: {Int: '5000000'}, ...Object.fromEntries([0, 1, 2, 3].map(i => [`note_${i}`, {Str: 'n'.repeat(225)}]))};
+  const notes = length => Object.fromEntries([0, 1, 2, 3].map(i => [`note_${i}`, {Str: 'n'.repeat(length)}]));
+  const params = {daily_spending_limit: {Int: '5000000'}, ...notes(225)};
   const stored = storedValues(params), id = hex(sha256(stored)), half = 760;
   assert.ok(stored.length > half && stored.length < 2 * half);
   const code = Uint8Array.from({length: 300}, (_, i) => i % 251);
   const ids = {program, wallet: held, owner, mint: v.mint, checkProgram};
-  const stated = {wallet: held, agent: v.agent, server: v.server, kind: 'custom', sourceHash: v.vault.sourceHash, codeHash: hex(sha256(code)), params, amount: '1000000'};
+  const currentParams = {...params, daily_spending_limit: {Int: '4000000'}};
+  const stated = {wallet: held, agent: v.agent, server: v.server, kind: 'custom', sourceHash: v.vault.sourceHash, codeHash: hex(sha256(code)), params, currentParams, stateKeys: [], amount: '1000000'};
   const later = Math.floor(Date.now() / 1000) + 60;
   const RENT = 20_000_000;
 
@@ -880,11 +917,13 @@ test('every step of a Custom wallet is signed through the element, only for the 
     state.set(Uint8Array.from(v.vault.sourceHash.match(/../g), byte => parseInt(byte, 16)), 176);
     return {[held]: account(program, state)};
   };
-  const valuesWritten = () => {
-    const values = new Uint8Array(43 + stored.length + 4);
-    values[0] = 3;
+  const valuesWritten = (params = currentParams) => {
+    const bytes = storedValues(params);
+    const values = new Uint8Array(47 + bytes.length + 4);
+    values[0] = 4;
     values.set(address(held), 1);
     values[33] = 7;
+    values.set(concat([bytes.length & 0xff, bytes.length >> 8], bytes, [2, 0]), 45);
     return {[checkStateOf(held, checkProgram)]: account(checkProgram, values)};
   };
   const staged = (written, of = id) => {
@@ -900,7 +939,10 @@ test('every step of a Custom wallet is signed through the element, only for the 
     const payload = base64(messageBytes(customStepMessage(ids, step, v.vault.tag, v.blockhash)));
     const page = wallet();
     const before = globalThis.fetch;
-    globalThis.fetch = node({getAccountInfo: ([at]) => accounts[at] ?? {value: null}, getMinimumBalanceForRentExemption: ([length]) => length === 44 + stored.length ? 3_000_000 : RENT});
+    // The deposits: of the staging, of the program account, and of a check state, which the wallet's accounts hold.
+    const read = ([at]) => accounts[at] ?? {value: null};
+    globalThis.fetch = node({getAccountInfo: read, getMultipleAccounts: snapshot(read),
+      getMinimumBalanceForRentExemption: ([length]) => length === 44 + stored.length ? 3_000_000 : length === 36 ? RENT : 1_000_000});
     try {
       const made = element('owner-sign', {network, step: {action, payload, hash: messageHash(unbase64(payload)), expiresAt: later}, summary: [], owner, expected});
       const text = made.textContent;
@@ -956,19 +998,21 @@ test('every step of a Custom wallet is signed through the element, only for the 
   await refused(part(half, stored.length), 'create_wallet', {...created, ...staged(half - 1)}, /not the ones that this step goes on with/);
   await refused(part(half, stored.length), 'create_wallet', {...created, ...staged(half, 'cd'.repeat(32))}, /not the ones that this step goes on with/);
   await refused(part(0, half, BigInt(RENT + 1)), 'create_wallet', created, /deposit lacks/);
-  const commit = {kind: 'commit_values', funding: 1_000_000n, created: 7n, id};
+  const commit = {kind: 'commit_values', funding: 1_000_000n, created: 7n, version: 1, id};
   await signs(commit, 'create_wallet', {...created, ...staged(stored.length)});
   await refused(commit, 'create_wallet', {...created, ...staged(half)}, /not the ones that this step goes on with/);
   // Values there already: the creation's own write is over.
   await refused(commit, 'create_wallet', {...created, ...staged(stored.length), ...valuesWritten()}, /has its values already/);
-  // A step of another creation of the wallet at this address.
+  // A step of another creation of the wallet at this address, and a commit for another version of the vault.
   await refused({...commit, created: 8n}, 'create_wallet', {...created, ...staged(stored.length)}, /another creation/);
+  await refused({...commit, version: 2}, 'create_wallet', {...created, ...staged(stored.length)}, /another state of the wallet/);
 
   // 3. An update of values that take parts: `stage_params` steps, then `update_params` that commits.
   const live = {...created, ...valuesWritten()};
   await signs(part(0, half), 'stage_params', live);
   await signs(part(half, stored.length), 'stage_params', {...live, ...staged(half)});
   await refused(part(0, half), 'stage_params', created, /no values to update yet/);
+  await refused(part(0, half), 'stage_params', {...created, ...valuesWritten(params)}, /values on the network differ/);
   const update = {kind: 'update_params', version: 2, agent: v.agent, server: v.server, sourceHash: v.vault.sourceHash, funding: 0n, created: 7n, write: {commit: id}};
   await signs(update, 'update_params', {...live, ...staged(stored.length)});
   await refused(update, 'update_params', {...live, ...vaultAt(2), ...staged(stored.length)}, /another state of the wallet/);
@@ -977,7 +1021,7 @@ test('every step of a Custom wallet is signed through the element, only for the 
   await invalid(update, 'stage_params');
   await invalid(update, 'update_params', {...stated, agent: v.recipient});
   // An update of values that fit one instruction writes them directly.
-  const small = {daily_spending_limit: {Int: '6000000'}};
+  const small = {daily_spending_limit: {Int: '6000000'}, ...notes(20)};
   const direct = {...update, write: {values: storedValues(small)}};
   const smallReview = {...stated, params: small};
   const {seen, signed} = await run(direct, 'update_params', live, smallReview);

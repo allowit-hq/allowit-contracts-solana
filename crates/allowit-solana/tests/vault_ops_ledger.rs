@@ -12,12 +12,15 @@ use allowit_core::{
         runtime::{Expense, ExpenseBound, FeeCeiling, OwnerPacket, Prepared, Signed, Tier, Usage},
     },
 };
+use allowit_solana::client::{Backend, Client, Record, Records, STATUS_PATH, Sent};
 use allowit_solana::networks::{TEST_VAULT_DEVNET, TEST_VAULT_STATE_DEVNET};
-use allowit_solana::packets::{self, ReceiptDoc, SignedDoc, VAULT_OP_BUDGET};
+use allowit_solana::packets::{self, OpKind, ReceiptDoc, SignedDoc, VAULT_OP_BUDGET, VaultOp};
 use allowit_solana::vault::{self, TOKENIZED_VAULT_PROGRAM, Tokenized, Vault, VaultState};
 use common::*;
+use serde_json::{Value, json};
 use sha2::Digest as _;
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// A program that `scripts/build-sbf.sh` built, or the test vault program that its README builds.
 fn deployed(name: &str) -> PathBuf {
@@ -178,6 +181,10 @@ fn fixture_of(
     let mut svm = LiteSVM::new();
     svm.add_program_from_file(vault::DEVNET_PROGRAM, deployed("allowit_vault.so"))
         .unwrap();
+    let recovery = std::fs::read(deployed("allowit_rules.so")).unwrap();
+    let digest: [u8; 32] = sha2::Sha256::digest(&recovery).into();
+    assert_eq!(digest, vault::RULES_DEVNET_SHA256);
+    svm.add_program(vault::RULES_DEVNET, &recovery).unwrap();
     if let Some(file) = &earlier {
         assert_eq!(
             <[u8; 32]>::from(sha2::Sha256::digest(std::fs::read(file).unwrap())),
@@ -274,7 +281,13 @@ fn fixture_of(
         token_balances: BTreeMap::new(),
         settled_proofs: BTreeMap::new(),
         named: BTreeMap::new(),
-        programs: BTreeMap::new(),
+        programs: BTreeMap::from([(
+            vault::RULES_DEVNET,
+            Some(allowit_solana::runtime::Program {
+                immutable: true,
+                digest,
+            }),
+        )]),
         heights: BTreeMap::new(),
         issued: BTreeMap::new(),
         recent_lag: 0,
@@ -573,6 +586,118 @@ impl Ops {
 
 fn receipt_doc(receipt: &allowit_core::vendor::runtime::Receipt) -> ReceiptDoc {
     serde_json::from_str(receipt.0.document().get()).unwrap()
+}
+
+#[test]
+fn the_agent_reports_redeem_proceeds_only_from_its_own_ledger_read() {
+    struct StatusReply {
+        record: Value,
+        reply: Vec<u8>,
+    }
+    impl Backend for StatusReply {
+        fn origin(&self) -> &str {
+            "https://allowit.example"
+        }
+        fn post(&self, path: &str, _: &Value) -> Result<Sent> {
+            assert_eq!(path, STATUS_PATH);
+            Ok(Sent::Reply(200, self.reply.clone()))
+        }
+    }
+    impl Records for StatusReply {
+        fn load(&self, _: &str) -> Result<Option<Value>> {
+            Ok(Some(self.record.clone()))
+        }
+        fn save(&self, _: &str, _: &Value) -> Result<()> {
+            unreachable!("a status read does not change the request")
+        }
+    }
+
+    let f = simple(2 * TOKEN);
+    let i = f.installed();
+    let (deposit_step, _) = f.prepare(&i, 1, deposit(&f.tv, TOKEN, TOKEN)).unwrap();
+    assert_eq!(f.run(&f.sign(&i, &deposit_step)).0, Status::Confirmed);
+
+    let profile = serde_json::from_slice(&f.bundle()).unwrap();
+    let id = "redeem-1";
+    let request = allowit_solana::agent::operation(
+        &profile,
+        id,
+        &f.tv.state.to_string(),
+        TOKEN,
+        Some(VaultOp {
+            kind: OpKind::Redeem,
+            min_out: TOKEN,
+        }),
+    )
+    .unwrap();
+    let read = f
+        .runtime
+        .read_request(&i, &serde_json::to_vec(&request).unwrap())
+        .unwrap();
+    let prepared = f
+        .runtime
+        .prepare(
+            &i,
+            &read,
+            &terms_with(0),
+            Some(&Accounting::default()),
+            f.validity(),
+        )
+        .unwrap();
+    let agent_signature = f.runtime.sign(&i, &prepared, &f.agent, NOW).unwrap();
+    let signed = f.sign(&i, &prepared);
+    let (status, receipt) = f.run(&signed);
+    assert_eq!(status, Status::Confirmed);
+    let signed_doc: SignedDoc = serde_json::from_str(signed.0.document().get()).unwrap();
+    let backend = StatusReply {
+        record: serde_json::to_value(Record {
+            version: 1,
+            origin: "https://allowit.example".into(),
+            request_id: id.into(),
+            profile: profile.clone(),
+            request,
+            prepared: Some(signed_doc.prepared.clone()),
+            agent_signature: Some(bs58::encode(agent_signature.bytes).into_string()),
+            paid_service: None,
+            server_paid_service: None,
+            offer_expires_at: None,
+            settlement: None,
+            valid_at: None,
+            signed_at: None,
+            legacy_read_at: None,
+        })
+        .unwrap(),
+        reply: serde_json::to_vec(&json!({
+            "prepared": prepared, "signedOperation": signed, "receipt": receipt,
+            "operation": {"status": status},
+        }))
+        .unwrap(),
+    };
+    // Even a well-formed receipt matching all the signed bytes is only a backend claim.
+    for (chain, status) in [
+        (None, Status::SubmissionUnknown),
+        (Some(&f.runtime), Status::Confirmed),
+    ] {
+        let client = Client {
+            backend: &backend,
+            records: &backend,
+            profile: &profile,
+            agent: &f.agent,
+            clock: &|| Ok(NOW),
+            chain,
+            sleep: &|_| {},
+        };
+        let outcome = client.status(id, Duration::ZERO).unwrap();
+        assert_eq!(outcome.status, status);
+        if chain.is_some() {
+            assert_eq!(
+                outcome.document["settlement"]["amount"]["units"],
+                TOKEN.to_string()
+            );
+        } else {
+            assert!(outcome.document.get("settlement").is_none());
+        }
+    }
 }
 
 #[test]
@@ -951,7 +1076,10 @@ fn a_standard_destinations_rule_denies_another_vault() {
     );
     assert_eq!(f.config.rules, ["destinations"]);
     let i = f.installed();
-    let (prepared, _) = f.prepare(&i, 1, deposit(&f.other, TOKEN, TOKEN)).unwrap();
+    // Another vault that the rail knows, which the owner did not list.
+    let (prepared, _) = f
+        .prepare(&i, 1, deposit(&f.listed[1], TOKEN, TOKEN))
+        .unwrap();
     let signed = f.sign(&i, &prepared);
     assert_eq!(f.refusal(&signed), Some(POLICY_DENIED));
     let (status, _) = f.run(&signed);
@@ -1041,23 +1169,32 @@ fn only_a_simple_or_standard_wallet_converts_and_only_with_a_vault_of_its_progra
 }
 
 /// The owner's close recovers the wallet's shares of the vault that the rail knows first; the
-/// shares of another vault come back with a step of their own.
+/// shares of another vault, which the rail deposits nothing into, come back with a step of their
+/// own.
 #[test]
 fn the_owner_recovers_the_shares_and_closes_the_wallet() {
     let f = simple(10 * TOKEN);
     let i = f.installed();
-    for (id, tv) in [(1, f.tv), (2, f.other)] {
-        let (prepared, _) = f
-            .prepare(&i, id, deposit(&tv, 2 * TOKEN, 2 * TOKEN))
-            .unwrap();
-        assert_eq!(f.run(&f.sign(&i, &prepared)).0, Status::Confirmed);
-    }
-    // Every share of one vault redeemed: its empty share account stays open.
     let (prepared, _) = f
-        .prepare(&i, 3, redeem(&f.other, 2 * TOKEN, 2 * TOKEN))
+        .prepare(&i, 1, deposit(&f.tv, 2 * TOKEN, 2 * TOKEN))
         .unwrap();
     assert_eq!(f.run(&f.sign(&i, &prepared)).0, Status::Confirmed);
+    // The rail deposits into no other vault: a close would leave its shares.
+    let refused = f
+        .prepare(&i, 2, deposit(&f.other, 2 * TOKEN, 2 * TOKEN))
+        .unwrap_err();
+    assert!(
+        refused.message.contains("close of a wallet recovers"),
+        "{}",
+        refused.message
+    );
+    // A share account of the other vault that another client opened for the wallet, empty.
     let other_shares = f.vault.share_account(&f.other.share_mint);
+    {
+        let mut state = f.chain.0.lock().unwrap();
+        let account = token_account(&state.svm, &f.other.share_mint, &f.vault.state(), 0);
+        state.svm.set_account(other_shares, account).unwrap();
+    }
     assert!(f.exists(&other_shares));
     assert_eq!(f.balance(&other_shares), 0);
 
@@ -1113,6 +1250,39 @@ fn the_owner_recovers_the_shares_and_closes_the_wallet() {
     assert!(f.runtime.wallet_closed(&i, 0).unwrap().is_some());
 }
 
+/// The rail prepares a deposit only into a vault whose shares the close of a wallet recovers, and
+/// only while the vault holds what its shares are worth at its price: at a price that its
+/// reserves do not cover, a deposit could not be paid back.
+#[test]
+fn a_deposit_goes_only_into_a_listed_vault_that_holds_what_its_shares_are_worth() {
+    let f = simple(10 * TOKEN);
+    let i = f.installed();
+    let refused = f
+        .prepare(&i, 1, deposit(&f.other, TOKEN, TOKEN))
+        .unwrap_err();
+    assert!(
+        refused.message.contains("close of a wallet recovers"),
+        "{}",
+        refused.message
+    );
+    let (prepared, _) = f
+        .prepare(&i, 2, deposit(&f.tv, 2 * TOKEN, 2 * TOKEN))
+        .unwrap();
+    assert_eq!(f.run(&f.sign(&i, &prepared)).0, Status::Confirmed);
+    // The admin doubles the price: two shares are worth four tokens, and the vault holds two.
+    f.price(&f.tv, 2 * PAR);
+    let refused = f.prepare(&i, 3, deposit(&f.tv, TOKEN, 1)).unwrap_err();
+    assert!(
+        refused.message.contains("could not be paid back"),
+        "{}",
+        refused.message
+    );
+    // At par again its reserves cover its shares.
+    f.price(&f.tv, PAR);
+    let (prepared, _) = f.prepare(&i, 4, deposit(&f.tv, TOKEN, TOKEN)).unwrap();
+    assert_eq!(f.run(&f.sign(&i, &prepared)).0, Status::Confirmed);
+}
+
 /// The close step reads no share account: prepared while the wallet has none, it still
 /// recovers the shares of a first deposit that lands before it runs.
 #[test]
@@ -1149,16 +1319,35 @@ fn a_close_prepared_before_the_first_deposit_recovers_its_shares() {
     assert!(!f.exists(&share_account));
     assert!(!f.exists(&f.vault.state()));
     assert_eq!(f.balance(&f.vault.owner_token_account()), 8 * TOKEN);
+}
 
-    // A wallet that never deposited closes too: its empty share account is opened and closed in
-    // the step, and its deposit returns to the owner.
+#[test]
+fn a_close_without_shares_needs_only_the_signature_fee_with_an_existing_asset_account() {
     let g = standard(TOKEN);
     let i = g.installed();
-    g.chain.0.lock().unwrap().svm.warp_to_slot(600);
+    send(
+        &g.chain,
+        &[
+            g.vault.open_owner_token_account(),
+            g.vault
+                .open_share_account(&address(&g.owner), &g.tv.share_mint),
+        ],
+        &g.owner,
+    );
+    {
+        let owner = address(&g.owner);
+        let mut ledger = g.chain.0.lock().unwrap();
+        let mut account = ledger.svm.get_account(&owner).unwrap();
+        account.lamports = 5_000;
+        ledger.svm.set_account(owner, account).unwrap();
+        ledger.svm.warp_to_slot(600);
+    }
     let close = g.runtime.prepare_close(&i, 10_000, NOW).unwrap();
     assert_eq!(g.owner_step(&close), Status::Confirmed);
-    assert!(!g.exists(&g.vault.share_account(&g.tv.share_mint)));
-    assert!(g.exists(&g.vault.owner_share_account(&g.tv.share_mint)));
+    for tv in g.listed {
+        assert!(!g.exists(&g.vault.share_account(&tv.share_mint)));
+        assert!(!g.exists(&g.vault.owner_share_account(&tv.share_mint)));
+    }
     assert_eq!(g.balance(&g.vault.owner_token_account()), TOKEN);
     assert!(g.runtime.wallet_closed(&i, 0).unwrap().is_some());
 }

@@ -1,5 +1,5 @@
 import { base58, base64, concat, equal, hex, readU64, sha256, u32, u64, unbase64, utf8 } from './bytes.js';
-import { address, canSign, compile, instructionsOf, messageBytes, readMessage, readWire, verify, withSeed } from './message.js';
+import { MAX_TRANSACTION_BYTES, address, canSign, compile, instructionsOf, messageBytes, readMessage, readWire, verify, withSeed } from './message.js';
 import { assets, canonicalNetwork } from './networks.js';
 import { account, deposit, recentBlockhash, sendRaw, status } from './rpc.js';
 import { remember } from './signatures.js';
@@ -91,7 +91,7 @@ export function setupMessage(terms) {
     ixs.push(token(13, [w(own.tokenAccount), r(mint), r(own.delegate), rs(owner)], concat(u64(allowance), [decimals])));
     ixs.push({ program: MEMO_PROGRAM, accounts: [], data: memo });
     const message = compile(ixs, owner, terms.blockhash);
-    if (1 + 64 * message.signers + messageBytes(message).length > 1_232)
+    if (1 + 64 * message.signers + messageBytes(message).length > MAX_TRANSACTION_BYTES)
         throw new Error('The setup transaction is too large.');
     return message;
 }

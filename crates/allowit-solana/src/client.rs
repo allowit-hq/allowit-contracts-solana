@@ -7,6 +7,7 @@
 //! payment cannot change after the signature, a signed payment must carry the agent's own
 //! signature, and a receipt must be the receipt of those signed bytes and of the amount that
 //! moved. With the agent's own RPC ([`Client::chain`]) the ledger decides, not the backend.
+//! A deposit or redeem needs that ledger read to establish what the wallet received.
 //!
 //! The record of a request is written before each step that leaves the machine: the intent
 //! before the prepare call, the agent's signature before the submit call. A repeat of a request
@@ -413,7 +414,11 @@ impl Client<'_> {
                 if seller_settles {
                     self.keep(record, Some(claimed.signature.clone()), None)?;
                 }
-                receipt = Some(claimed.clone());
+                // Signed vault operations bind the minimum output. The actual credit and
+                // finality need the agent's own observation of the ledger.
+                if prepared.request.operation.is_none() {
+                    receipt = Some(claimed.clone());
+                }
             }
         } else if reply.receipt.is_some() {
             return Err(uncertain(
