@@ -278,6 +278,8 @@ fn fixture_of(
         genesis: DEVNET_GENESIS.into(),
         submissions: 0,
         finalized: BTreeMap::new(),
+        token_balances: BTreeMap::new(),
+        settled_proofs: BTreeMap::new(),
         named: BTreeMap::new(),
         programs: BTreeMap::from([(
             vault::RULES_DEVNET,
@@ -287,6 +289,14 @@ fn fixture_of(
             }),
         )]),
         heights: BTreeMap::new(),
+        issued: BTreeMap::new(),
+        recent_lag: 0,
+        history_bound: None,
+        stale_histories: 0,
+        clock: NOW,
+        history_reads: 0,
+        transaction_reads: 0,
+        refuse_blockhash_reads: false,
     })));
     let create = vault
         .initialize(
@@ -648,6 +658,13 @@ fn the_agent_reports_redeem_proceeds_only_from_its_own_ledger_read() {
             request,
             prepared: Some(signed_doc.prepared.clone()),
             agent_signature: Some(bs58::encode(agent_signature.bytes).into_string()),
+            paid_service: None,
+            server_paid_service: None,
+            offer_expires_at: None,
+            settlement: None,
+            valid_at: None,
+            signed_at: None,
+            legacy_read_at: None,
         })
         .unwrap(),
         reply: serde_json::to_vec(&json!({
@@ -1122,6 +1139,7 @@ fn only_a_simple_or_standard_wallet_converts_and_only_with_a_vault_of_its_progra
             kind: packets::OpKind::Deposit,
             min_out: 1,
         }),
+        purchase: None,
     };
     let refused = packets::check_request(&custom.roles().unwrap(), &custom, &request).unwrap_err();
     assert!(refused.message.contains("Custom"), "{}", refused.message);

@@ -34,6 +34,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
+use solana_hash::Hash;
 use std::sync::Arc;
 
 mod owner_pass;
@@ -87,10 +88,154 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     /// block height of that bank. A read whose height cannot be established is an uncertain
     /// error.
     fn account_at(&self, address: &Address) -> Result<(u64, Option<Account>)>;
-    /// The signatures of every finalized transaction that names `address` and whose block time
-    /// is `since` or later, or unknown, read from a node at the finalized bank or past it. An
-    /// answer that may be incomplete is an error: the caller proves an absence with it.
-    fn history(&self, address: &Address, since: u64) -> Result<Vec<[u8; 64]>>;
+    /// The signatures of the finalized transactions that name `address` starting at
+    /// `start`, newest first, from a node at slot `min_slot` or later.
+    /// A read can stop at its own bound before reaching `start`: it then
+    /// keeps what it read and says that the history is not complete, which proves no absence.
+    fn history(&self, address: &Address, start: HistoryStart, min_slot: u64) -> Result<History>;
+    /// [`Self::history`], read a page at a time: after each page the read passes `page` the
+    /// signatures that the page added, and it stops when `page` returns `true`. A read that
+    /// stops early is not complete. A ledger that reads its history at once passes nothing, and
+    /// the caller searches the signatures that it returns.
+    fn history_pages(
+        &self,
+        address: &Address,
+        start: HistoryStart,
+        min_slot: u64,
+        _page: &mut dyn FnMut(&[[u8; 64]]) -> bool,
+    ) -> Result<History> {
+        self.history(address, start, min_slot)
+    }
+    /// Read a blockhash's validity window. The prepared height is an optional search hint for
+    /// the ledger's implementation. A complete read covers all finalized blocks where the
+    /// hash could be used and is taken from a bank past that window. `message` is the message
+    /// that a carrier holds: a read that sees the account keys and signatures of each
+    /// transaction lists first those with exactly its keys whose fee payer signed `message`,
+    /// since only they carry it; the rest stay newest first.
+    fn authorization_history(
+        &self,
+        address: &Address,
+        _message: &[u8],
+        hash: Hash,
+        _last_valid_hint: u64,
+        min_slot: u64,
+    ) -> Result<History> {
+        self.history(address, HistoryStart::Blockhash(hash), min_slot)
+    }
+    /// Whether the finalized bank of a node at the slot `min_slot` or past it still takes a
+    /// transaction with `blockhash`, and the slot of that bank.
+    fn blockhash_valid(&self, blockhash: &Hash, min_slot: u64) -> Result<BlockhashRead>;
+    /// The block time in Unix seconds of the finalized bank at `slot`, if available.
+    fn block_time(&self, _slot: u64) -> Option<u64> {
+        None
+    }
+}
+
+/// What one read of a blockhash gave ([`Chain::blockhash_valid`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockhashRead {
+    /// The slot of the finalized bank that answered.
+    pub slot: u64,
+    /// Whether that bank takes a transaction with the blockhash. A bank that does not know the
+    /// blockhash, since it is behind the bank that gave it, says no too.
+    pub valid: bool,
+}
+
+/// The oldest point a finalized address history needs to include.
+#[derive(Clone, Copy, Debug)]
+pub enum HistoryStart {
+    /// Only for searches that do not prove a payment's absence.
+    Time(u64),
+    /// A proof covering the full validity window of the signed recent blockhash.
+    Blockhash(Hash),
+}
+
+/// What one read of an account's history gave ([`Chain::history`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct History {
+    /// The signatures that the read listed, newest first.
+    pub signatures: Vec<[u8; 64]>,
+    /// Whether they are every transaction since the point asked for.
+    pub complete: bool,
+    /// The finalized bank that the read is of: its slot and its block height. A transaction
+    /// that this bank or a bank before it finalized is listed.
+    pub slot: u64,
+    pub height: u64,
+}
+
+/// The transaction that carried a payment's message, if the history held one, and that
+/// history ([`Runtime::carried_at`]).
+struct Carried {
+    finalized: Option<Finalized>,
+    history: History,
+    lapsed: bool,
+}
+
+/// What a read of a payment's blockhash at a finalized bank said ([`Runtime::carried_at`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HashState {
+    /// The bank still takes a transaction with it.
+    Live,
+    /// The bank takes none with it: it expired, or the bank is behind the one that gave it.
+    Expired,
+    /// No bank answered.
+    Unknown,
+}
+
+impl HashState {
+    fn of(read: Option<BlockhashRead>) -> Self {
+        match read {
+            Some(bank) if bank.valid => Self::Live,
+            Some(_) => Self::Expired,
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// The absence of a transaction in a history that the read did not reach to the end.
+fn incomplete() -> Error {
+    Error::uncertain(
+        "The wallet's finalized history could not be read completely; it does not prove the absence of the payment",
+    )
+}
+
+/// The agent's own read of a payment authorization ([`Runtime::read_authorization`]).
+#[derive(Clone, Debug, Default)]
+pub struct AuthorizationRead {
+    /// The receipt of the transaction that carried it, a failed one too.
+    pub receipt: Option<Receipt>,
+    /// That transaction's signature: a later read asks for it by this signature.
+    pub carrier: Option<[u8; 64]>,
+    /// The slot of a finalized bank that still takes the authorization's blockhash.
+    pub valid_at: Option<u64>,
+    /// The authorization ended and moved nothing: nobody can settle it any more.
+    pub lapsed: bool,
+}
+
+/// What the agent's journal knows of a payment authorization, for its own read of it
+/// ([`Runtime::read_authorization`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AuthorizationKnown<'a> {
+    /// The signature of the transaction that an earlier read or the server named as its carrier.
+    pub carrier: Option<&'a [u8; 64]>,
+    /// The slot of a finalized bank at which the agent's earlier read found its blockhash valid.
+    pub valid_at: Option<u64>,
+    /// The Unix time at which the agent signed it, by the agent's clock.
+    pub signed_at: Option<u64>,
+    /// For an older record without a signing time, the agent's time of its first status read.
+    pub legacy_read_at: Option<u64>,
+}
+
+/// What a receipt is checked against ([`Runtime::receipt_of`]).
+#[derive(Clone, Copy)]
+enum Against<'a> {
+    /// The retained signed bytes: the ledger's transaction is exactly them.
+    Wire(&'a [u8]),
+    /// The retained message of a payment authorization: the ledger's transaction carries it,
+    /// with the signature of the fee payer that settled it.
+    Message(&'a [u8]),
+    /// Nothing: the receipt is the ledger's answer as it is.
+    Nothing,
 }
 
 /// The refusal code of a payment that the rail does not prepare or sign: Core's catalogue entry
@@ -101,14 +246,53 @@ pub const OPERATION_REFUSED: &str = "operation_refused";
 /// 7). The daily limits count by UTC day, and a payment signed then can settle on the next day.
 pub const DAY_END_MARGIN_SECS: u64 = 120;
 
+/// A payment authorization that the seller's facilitator settles is not prepared, admitted or
+/// signed in the last twelve minutes of a UTC day, unless its own deadline assertion ends it
+/// with that day. The server counts a payment in the UTC day in which it is signed, and the
+/// facilitator can settle the authorization for as long as its blockhash lives: 150 blocks,
+/// about 75 seconds, and longer on a ledger that runs late. The margin is the two minutes of
+/// every payment and ten more for such a ledger. A ledger that needs longer than that for 150
+/// blocks is outside this bound.
+pub const AUTHORIZATION_DAY_END_MARGIN_SECS: u64 = 720;
+
 /// Refuse at `now`, in Unix seconds, when the UTC day ends within [`DAY_END_MARGIN_SECS`].
 pub fn day_end(now: u64) -> Result<()> {
+    day_end_within(now, DAY_END_MARGIN_SECS)
+}
+
+/// [`day_end`] for the payment of `request`: a payment authorization without a deadline
+/// assertion that ends by the end of the UTC day of `now` takes
+/// [`AUTHORIZATION_DAY_END_MARGIN_SECS`]. With such an assertion the ledger fails its
+/// transaction on the next day, so it moves nothing there, and it takes the margin of every
+/// payment.
+pub(crate) fn payment_day_end(request: &Request, now: u64) -> Result<()> {
+    let day_ends = now - now % 86_400 + 86_400;
+    let settles_later = request.facilitator().is_some()
+        && request
+            .purchase_deadline()
+            .is_none_or(|deadline| deadline > day_ends);
+    day_end_within(
+        now,
+        if settles_later {
+            AUTHORIZATION_DAY_END_MARGIN_SECS
+        } else {
+            DAY_END_MARGIN_SECS
+        },
+    )
+}
+
+fn day_end_within(now: u64, margin: u64) -> Result<()> {
     let left = 86_400 - now % 86_400;
-    if left <= DAY_END_MARGIN_SECS {
+    if left <= margin {
         return Err(Error::coded(
             OPERATION_REFUSED,
             format!(
-                "The Solana rail signs no payment in the last {DAY_END_MARGIN_SECS} seconds of a UTC day, because the daily limits count by UTC day. Nothing was signed. Ask again in {left} seconds."
+                "The Solana rail signs no {what} in the last {margin} seconds of a UTC day, because the daily limits count by UTC day. Nothing was signed. Ask again in {left} seconds.",
+                what = if margin == DAY_END_MARGIN_SECS {
+                    "payment"
+                } else {
+                    "payment that a seller can settle on the next day"
+                }
             ),
         )
         .with_details(json!({"reason": "utc_day_end", "retryAfterSecs": left})));
@@ -116,7 +300,7 @@ pub fn day_end(now: u64) -> Result<()> {
     Ok(())
 }
 
-/// Allowance for a host clock ahead of the ledger's block time, in seconds.
+/// Allowance for a host clock ahead of or behind the ledger's block time, in seconds.
 const HISTORY_CLOCK_MARGIN_SECS: u64 = 600;
 
 fn route_custody(route: Route) -> allowit_core::vendor::runtime::owner::Custody {
@@ -377,6 +561,402 @@ impl Runtime {
         }
     }
 
+    /// The account that the Native payment of `request` credits can receive it: the token
+    /// account that a transfer names, or, for the payment of a seller's challenge, the
+    /// associated token account of the seller's wallet address, which that address owns.
+    pub(crate) fn payee_ready(&self, wallet: &Wallet, request: &Request) -> Result<()> {
+        if request.purchase.is_none() {
+            return self.recipient_ready(wallet, &request.recipient).map(drop);
+        }
+        let seller = &request.recipient;
+        let payee: Address = seller
+            .parse()
+            .map_err(|_| Error::usage("The seller's pay-to address is not a Solana address"))?;
+        let at = crate::x402::associated_token_account(&payee, &wallet.mint);
+        let owner = self
+            .recipient_ready(wallet, &at.to_string())
+            .map_err(|mut refused| {
+                refused.message = format!(
+                    "The seller {seller} is paid at its associated token account. {}",
+                    refused.message
+                );
+                refused
+            })?;
+        // The seller can still hand the account to another owner before the payment runs. The
+        // payment checks the owner again on the ledger and
+        // fails then, so it never credits an account that the seller no longer owns.
+        if owner != payee {
+            return Err(Error::coded(
+                OPERATION_REFUSED,
+                format!(
+                    "The associated token account {at} of the seller {seller} belongs to another owner. Nothing was signed."
+                ),
+            )
+            .with_details(json!({"reason": "recipient_token_account", "recipient": seller})));
+        }
+        Ok(())
+    }
+
+    /// The finalized transaction that carried the message of the prepared payment `doc`,
+    /// whoever paid its fee. A payment moves the wallet's token account, so its transaction
+    /// names it. An incomplete search returns an uncertain error unless it finds the carrier.
+    fn carried(&self, doc: &PreparedDoc) -> Result<Option<Finalized>> {
+        let read = self.carried_at(doc, 0, None)?;
+        if read.finalized.is_none() && !read.history.complete {
+            return Err(incomplete());
+        }
+        Ok(read.finalized)
+    }
+
+    /// The carrier of the prepared payment `doc`, or the proof that it lapsed. `hash` is what a
+    /// read of its blockhash said; without one the blockhash is read here, at `min_slot`.
+    ///
+    /// A blockhash that a finalized bank no longer takes: the finalized blocks of its validity
+    /// window are read first. They hold every transaction that could carry the payment, so a
+    /// complete read of them finds the carrier or proves the lapse, however long the wallet's
+    /// history before that window is. Only when those blocks do not answer is the address
+    /// index searched for a carrier.
+    ///
+    /// A blockhash that is still valid, or that no bank answered for: the address index is
+    /// searched first, and a complete search without a carrier under a valid blockhash is the
+    /// answer. Otherwise the blocks of the window are read. The prepared height only helps
+    /// locate archived blocks.
+    fn carried_at(
+        &self,
+        doc: &PreparedDoc,
+        min_slot: u64,
+        hash: Option<HashState>,
+    ) -> Result<Carried> {
+        let message = STANDARD
+            .decode(&doc.message)
+            .map_err(|_| Error::config("Invalid prepared payment"))?;
+        let account = doc.config.token_account()?;
+        let blockhash = payment::blockhash(&message)?;
+        let hash = hash.unwrap_or_else(|| {
+            HashState::of(self.chain.blockhash_valid(&blockhash, min_slot).ok())
+        });
+        let window = |from: u64| -> Result<Carried> {
+            let mut window = self.chain.authorization_history(
+                &account,
+                &message,
+                blockhash,
+                doc.last_valid_block_height,
+                from,
+            )?;
+            let (finalized, readable) = self.find_carrier(&message, &window.signatures);
+            window.complete &= readable;
+            let lapsed = finalized.is_none() && window.complete;
+            Ok(Carried {
+                finalized,
+                history: window,
+                lapsed,
+            })
+        };
+        let expired = (hash == HashState::Expired).then(|| window(min_slot));
+        if let Some(Ok(read)) = &expired
+            && (read.finalized.is_some() || read.lapsed)
+        {
+            return expired.expect("read above");
+        }
+        // Each page of the address index is searched as it arrives: a carrier on the first page
+        // is found without reading the wallet's older activity.
+        let (mut finalized, mut readable, mut checked) = (None, true, 0);
+        let index = self
+            .chain
+            .history_pages(&account, HistoryStart::Time(0), min_slot, &mut |page| {
+                checked += page.len();
+                let (found, all_read) = self.find_carrier(&message, page);
+                readable &= all_read;
+                finalized = found;
+                finalized.is_some()
+            })
+            .map(|mut history| {
+                if finalized.is_none() {
+                    let rest = history.signatures.get(checked..).unwrap_or_default();
+                    let (found, all_read) = self.find_carrier(&message, rest);
+                    readable &= all_read;
+                    finalized = found;
+                }
+                history.complete &= readable;
+                Carried {
+                    finalized,
+                    history,
+                    lapsed: false,
+                }
+            });
+        if index.as_ref().is_ok_and(|read| read.finalized.is_some()) {
+            return index;
+        }
+        // The blocks of the window were read and gave neither a carrier nor a proof: the index
+        // held no carrier either, so their answer stands.
+        if let Some(read) = expired {
+            return read;
+        }
+        if hash == HashState::Live && index.as_ref().is_ok_and(|read| read.history.complete) {
+            return index;
+        }
+        window(index.as_ref().map_or(min_slot, |read| read.history.slot))
+    }
+
+    /// The finalized transaction among `signatures` that carried `message`, and whether every
+    /// transaction before it could be read. An unreadable transaction might have been the
+    /// carrier: a search that met one proves no absence.
+    fn find_carrier(&self, message: &[u8], signatures: &[[u8; 64]]) -> (Option<Finalized>, bool) {
+        let mut readable = true;
+        for signature in signatures {
+            let finalized = match self.chain.transaction(signature) {
+                Ok(Some(finalized)) => finalized,
+                Ok(None) | Err(_) => {
+                    readable = false;
+                    continue;
+                }
+            };
+            // Version 1 starts with a version byte and places signatures at the end. A
+            // payment authorization signs a legacy message, so a v1 transaction cannot carry
+            // it. The answer must be that transaction: its fee payer signed it with the listed
+            // signature. A reply that only starts as one, such as a truncated one, could
+            // stand in the place of the carrier and shows nothing.
+            if finalized.wire.first() == Some(&payment::V1_PREFIX) {
+                readable &= payment::v1_fee_payer_signed(&finalized.wire, signature);
+                continue;
+            }
+            let Some(carried_message) = finalized
+                .wire
+                .first()
+                .filter(|count| (1..128).contains(*count))
+                .and_then(|count| finalized.wire.get(1 + 64 * usize::from(*count)..))
+                .filter(|message| !message.is_empty())
+            else {
+                readable = false;
+                continue;
+            };
+            // The answer must be the transaction of that signature as the ledger holds it: a
+            // message that its fee payer did not sign, such as a truncated one, could be the
+            // carrier's and shows nothing.
+            if finalized.wire.get(1..65) != Some(&signature[..])
+                || !payment::fee_payer_signed(&finalized.wire)
+            {
+                readable = false;
+                continue;
+            }
+            if carried_message == message {
+                let message_at = finalized.wire.len() - message.len();
+                let (signatures, _) = finalized.wire[1..message_at].as_chunks::<64>();
+                let verified = signatures.len() == usize::from(message[0])
+                    && payment::account_keys(message).is_ok_and(|keys| {
+                        keys.len() >= signatures.len()
+                            && keys.iter().zip(signatures).all(|(key, signature)| {
+                                payment::verify(key, message, signature).is_ok()
+                            })
+                    });
+                if !verified {
+                    // This answer can prove neither settlement nor absence.
+                    readable = false;
+                    continue;
+                }
+                return (Some(finalized), readable);
+            }
+        }
+        (None, readable)
+    }
+
+    /// The receipt of the transaction `signature` when it carried the message of the payment
+    /// authorization `p`, read by that signature. Later activity of the wallet's token account
+    /// can make its history longer than [`Self::carried`] reads; a read by the signature does
+    /// not depend on it. `None` when the ledger holds no finalized transaction of that
+    /// signature, or one that carried another message.
+    pub fn observe_carrier(&self, p: &Signed, signature: &[u8; 64]) -> Result<Option<Receipt>> {
+        let not_carried = || Error::config("Only a payment authorization is carried");
+        let SignedPacket::Payment(doc) = SignedPacket::read(&p.0)? else {
+            return Err(not_carried());
+        };
+        if doc.validate()?.is_some() {
+            return Err(not_carried());
+        }
+        self.observe_prepared_carrier(&doc.prepared, signature, &doc.agent_signature()?)
+    }
+
+    /// Verify a finalized carrier against the prepared payment and the agent's retained
+    /// signature. The carrier supplies the server's and the facilitator's signatures.
+    pub(crate) fn observe_prepared_carrier(
+        &self,
+        prepared: &PreparedDoc,
+        signature: &[u8; 64],
+        agent_signature: &[u8; 64],
+    ) -> Result<Option<Receipt>> {
+        if prepared.request.facilitator().is_none() {
+            return Err(Error::config("Only a payment authorization is carried"));
+        }
+        if prepared.config.network != self.network {
+            return Err(Error::config("The payment belongs to another network"));
+        }
+        let (wallet, message) = prepared.validate()?;
+        let Some(finalized) = self.chain.transaction(signature)? else {
+            return Ok(None);
+        };
+        let places = crate::x402::MAX_SIGNATURES;
+        let message_at = 1 + 64 * places;
+        if finalized.wire.first().copied().map(usize::from) != Some(places)
+            || finalized.wire.get(1..65) != Some(&signature[..])
+            || finalized.wire.get(message_at..) != Some(message.as_slice())
+        {
+            return Ok(None);
+        }
+        let keys = payment::account_keys(&message)?;
+        let (signatures, _) = finalized.wire[1..message_at].as_chunks::<64>();
+        for (key, signed) in keys.iter().zip(signatures) {
+            if *key == wallet.agent && signed != agent_signature {
+                return Ok(None);
+            }
+            payment::verify(key, &message, signed)?;
+        }
+        self.receipt_of(
+            &finalized,
+            Against::Message(&message),
+            Some((&wallet, &prepared.config, &prepared.request)),
+        )
+        .map(Some)
+    }
+
+    /// Where a payment authorization stands: the seller's facilitator settles it, so the
+    /// ledger is asked for the transaction that carried it. Without one it stays handed over
+    /// while its blockhash lives. Past the blockhash's last valid height, with no transaction
+    /// of it in the history, it lapsed: it ended and moved nothing. The height is that of the
+    /// bank that the history is of: a node that did not finalize the transaction yet is also
+    /// before that height, and proves no lapse.
+    ///
+    /// `Failed` states the lapse and nothing else. A carrier that the ledger failed ends the
+    /// authorization by its receipt, which names the facilitator's signature and the fee that
+    /// it paid: a status has no place for them, and a caller that took `Failed` without a
+    /// receipt for the lapse would lose both. So the authorization of a failed carrier stays
+    /// `Submitted` here, and [`RuntimeProvider::observe`] gives the receipt that ends it.
+    fn authorization_status(&self, doc: &PreparedDoc) -> Result<Status> {
+        let read = self.carried_at(doc, 0, None)?;
+        Ok(match read.finalized {
+            Some(finalized) if finalized.failed => Status::Submitted,
+            Some(_) => Status::Confirmed,
+            None if !read.history.complete => return Err(incomplete()),
+            None if read.lapsed => {
+                // The heights and the history of another network's endpoint prove no lapse.
+                self.endpoint_network()?;
+                Status::Failed
+            }
+            None => Status::Submitted,
+        })
+    }
+
+    /// The agent's own read of the payment authorization `p`, which proves the authorization's
+    /// validity window from finalized ledger blocks. The carrier is read by its signature when
+    /// the agent's journal names one (`known.carrier`, as [`Self::observe_carrier`]). Then the
+    /// blockhash is read, and, when `search` is set, the wallet's history since the ledger
+    /// issued that hash. The history checks the issuing block's hash before using it as a
+    /// cutoff, including for older records without a signing time. A read
+    /// without `search` hands over the authorization without reading the history.
+    ///
+    /// Without a transaction that carried it, the authorization lapsed when a finalized bank
+    /// no longer takes its blockhash, that bank is past the bank that gave the blockhash, and
+    /// the finalized history of its validity window holds no transaction of it:
+    /// the blockhash then expired, and every transaction that could carry the payment is in
+    /// that history. The bank must be later than the slot where the agent found the
+    /// blockhash valid. Without that observation, it needs a block time at least
+    /// [`HISTORY_CLOCK_MARGIN_SECS`] after the latest time it could have been signed. This
+    /// allows for clock skew when ruling out a bank behind the one that issued the blockhash.
+    /// A read that finds the blockhash valid returns its bank's slot for the next read.
+    pub fn read_authorization(
+        &self,
+        p: &Signed,
+        known: AuthorizationKnown<'_>,
+        search: bool,
+    ) -> Result<AuthorizationRead> {
+        if let Some(named) = known.carrier
+            && let Ok(Some(receipt)) = self.observe_carrier(p, named)
+        {
+            return Ok(AuthorizationRead {
+                receipt: Some(receipt),
+                carrier: Some(*named),
+                ..Default::default()
+            });
+        }
+        let SignedPacket::Payment(doc) = SignedPacket::read(&p.0)? else {
+            return Err(Error::config("Only a payment authorization is carried"));
+        };
+        if doc.validate()?.is_some() {
+            return Err(Error::config("Only a payment authorization is carried"));
+        }
+        if doc.prepared.config.network != self.network {
+            return Err(Error::config("The payment belongs to another network"));
+        }
+        let wire = STANDARD
+            .decode(&doc.wire)
+            .map_err(|_| Error::config("Invalid signed payment"))?;
+        let message = wire
+            .get(193..)
+            .ok_or_else(|| Error::config("Invalid signed payment"))?;
+        let blockhash = payment::blockhash(message)?;
+        let bank = self
+            .chain
+            .blockhash_valid(&blockhash, known.valid_at.unwrap_or(0))
+            .ok();
+        let valid_at = bank.filter(|bank| bank.valid).map(|bank| bank.slot);
+        if !search {
+            return Ok(AuthorizationRead {
+                valid_at,
+                ..Default::default()
+            });
+        }
+        let min_slot = bank.map_or(known.valid_at.unwrap_or(0), |bank| bank.slot);
+        let read = match self.carried_at(&doc.prepared, min_slot, Some(HashState::of(bank))) {
+            Ok(read) => read,
+            Err(_) if valid_at.is_some() => {
+                return Ok(AuthorizationRead {
+                    valid_at,
+                    ..Default::default()
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(finalized) = read.finalized {
+            let carrier: [u8; 64] = finalized
+                .wire
+                .get(1..65)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| Error::config("Invalid transaction of the ledger"))?;
+            let wallet = doc.prepared.config.roles()?;
+            let receipt = self.receipt_of(
+                &finalized,
+                Against::Message(message),
+                Some((&wallet, &doc.prepared.config, &doc.prepared.request)),
+            )?;
+            return Ok(AuthorizationRead {
+                receipt: Some(receipt),
+                carrier: Some(carrier),
+                ..Default::default()
+            });
+        }
+        let Some(bank) = bank.filter(|bank| !bank.valid) else {
+            return Ok(AuthorizationRead {
+                valid_at,
+                ..Default::default()
+            });
+        };
+        let lapsed = read.lapsed
+            && match (known.valid_at, known.signed_at.or(known.legacy_read_at)) {
+                (Some(valid_at), _) => bank.slot > valid_at,
+                (None, Some(signed_by)) => self.chain.block_time(bank.slot).is_some_and(|time| {
+                    time >= signed_by.saturating_add(HISTORY_CLOCK_MARGIN_SECS)
+                }),
+                (None, None) => false,
+            };
+        if lapsed {
+            // The banks and the history of another network's endpoint prove no lapse.
+            self.endpoint_network()?;
+        }
+        Ok(AuthorizationRead {
+            lapsed,
+            ..Default::default()
+        })
+    }
+
     fn observed(
         &self,
         config: &WalletConfig,
@@ -432,11 +1012,15 @@ impl Runtime {
         Ok((doc, wallet, message))
     }
 
-    /// The receipt of the finalized transaction `finalized` whose signed bytes are `wire`.
+    /// The receipt of the finalized transaction `finalized`. Against retained bytes the
+    /// receipt is checked: the ledger's transaction is those bytes, and a payment that
+    /// succeeded moved exactly what its request asks. Against nothing the receipt is the
+    /// ledger's answer as it is: it states what the token balances show, or no transfer where
+    /// they show none, and the caller verifies it against its own packet.
     fn receipt_of(
         &self,
         finalized: &Finalized,
-        wire: &[u8],
+        against: Against<'_>,
         transfer: Option<(&Wallet, &WalletConfig, &Request)>,
     ) -> Result<Receipt> {
         let differs = |what: &str| {
@@ -444,58 +1028,39 @@ impl Runtime {
                 "The ledger's transaction differs from the retained one: {what}"
             ))
         };
-        if finalized.wire != wire {
+        let checked = !matches!(against, Against::Nothing);
+        let wire = &finalized.wire[..];
+        let signatures = usize::from(*wire.first().unwrap_or(&0));
+        let message = wire
+            .get(1 + 64 * signatures..)
+            .filter(|message| signatures > 0 && !message.is_empty())
+            .ok_or_else(|| differs("its form"))?;
+        let same = match against {
+            Against::Wire(retained) => wire == retained,
+            Against::Message(retained) => message == retained,
+            Against::Nothing => true,
+        };
+        if !same {
             return Err(differs("its bytes"));
         }
-        let signatures = usize::from(wire[0]);
-        let message = &wire[1 + 64 * signatures..];
         let mut received = None;
         let moved = match transfer {
             Some((wallet, config, request)) if !finalized.failed => {
-                let keys = payment::account_keys(message)?;
-                let change_of = |account: &Address, mint: &Address| {
-                    let index = keys.iter().position(|key| key == account)?;
-                    finalized
-                        .balances
-                        .iter()
-                        .find(|balance| balance.index == index && balance.mint == *mint)
-                        .map(|balance| (balance.before, balance.after))
-                };
-                if let Some(operation) = &request.operation {
-                    let (moved, back) =
-                        Self::vault_op_effects(config, request, operation, &change_of)
-                            .map_err(differs)?;
-                    received = Some(back);
-                    Some(moved)
-                } else {
-                    // A vault payment credits the associated token account of the payee it names.
-                    let recipient: Address = match config.route {
-                        Route::Native => request
-                            .recipient
-                            .parse()
-                            .map_err(|_| differs("the recipient"))?,
-                        Route::Vault => Self::vault_destination(config, &request.recipient)
-                            .map_err(|_| differs("the recipient"))?,
-                    };
-                    let change = |account: &Address| change_of(account, &wallet.mint);
-                    let (before, after) = change(&config.token_account()?)
-                        .ok_or_else(|| differs("the wallet's balance"))?;
-                    let debit = before
-                        .checked_sub(after)
-                        .ok_or_else(|| differs("the wallet's balance"))?;
-                    let (before, after) =
-                        change(&recipient).ok_or_else(|| differs("the recipient's balance"))?;
-                    let credit = after
-                        .checked_sub(before)
-                        .ok_or_else(|| differs("the recipient's balance"))?;
-                    if debit != request.units || credit != request.units {
-                        return Err(differs("the amount that moved"));
+                match Self::effects(finalized, message, wallet, config, request) {
+                    Ok((moved, back)) => {
+                        let short = match (&request.operation, &back) {
+                            (Some(operation), Some(back)) => back.units < operation.min_out,
+                            (None, None) => false,
+                            _ => true,
+                        };
+                        if checked && (moved.units != request.units || short) {
+                            return Err(differs("the amount that moved"));
+                        }
+                        received = back;
+                        Some(moved)
                     }
-                    Some(Transfer {
-                        mint: config.mint.clone(),
-                        recipient: request.recipient.clone(),
-                        units: debit,
-                    })
+                    Err(what) if checked => return Err(differs(what)),
+                    Err(_) => None,
                 }
             }
             _ => None,
@@ -515,10 +1080,67 @@ impl Runtime {
         })
     }
 
+    /// What the payment of `request` moved in the finalized transaction whose message is
+    /// `message`, as the ledger's token balances show it: what left the wallet, and what a vault
+    /// operation gave back. A transfer's debit is its recipient's credit. Balances that show no
+    /// such movement are an error that names what is missing.
+    fn effects(
+        finalized: &Finalized,
+        message: &[u8],
+        wallet: &Wallet,
+        config: &WalletConfig,
+        request: &Request,
+    ) -> std::result::Result<(Transfer, Option<Received>), &'static str> {
+        let keys = payment::account_keys(message).map_err(|_| "its form")?;
+        let change_of = |account: &Address, mint: &Address| {
+            let index = keys.iter().position(|key| key == account)?;
+            finalized
+                .balances
+                .iter()
+                .find(|balance| balance.index == index && balance.mint == *mint)
+                .map(|balance| (balance.before, balance.after))
+        };
+        if let Some(operation) = &request.operation {
+            let (moved, back) = Self::vault_op_effects(config, request, operation, &change_of)?;
+            return Ok((moved, Some(back)));
+        }
+        // A vault payment credits the associated token account of the payee it names, and so
+        // does a Native wallet's payment of a seller's challenge.
+        let recipient: Address = match config.route {
+            Route::Native => {
+                let named: Address = request.recipient.parse().map_err(|_| "the recipient")?;
+                match request.purchase {
+                    Some(_) => crate::x402::associated_token_account(&named, &wallet.mint),
+                    None => named,
+                }
+            }
+            Route::Vault => {
+                Self::vault_destination(config, &request.recipient).map_err(|_| "the recipient")?
+            }
+        };
+        let change = |account: &Address| change_of(account, &wallet.mint);
+        let source = config.token_account().map_err(|_| "the wallet's balance")?;
+        let (before, after) = change(&source).ok_or("the wallet's balance")?;
+        let debit = before.checked_sub(after).ok_or("the wallet's balance")?;
+        let (before, after) = change(&recipient).ok_or("the recipient's balance")?;
+        let credit = after.checked_sub(before).ok_or("the recipient's balance")?;
+        if debit != credit {
+            return Err("the amount that moved");
+        }
+        Ok((
+            Transfer {
+                mint: config.mint.clone(),
+                recipient: request.recipient.clone(),
+                units: debit,
+            },
+            None,
+        ))
+    }
+
     /// What a vault operation that succeeded moved, from the change of each token account of
-    /// the wallet (`change` gives an account's balance before and after for a mint): exactly
-    /// `units` out of the wallet, the assets of a deposit or the shares of a redeem, and at
-    /// least the minimum back. Anything else is a ledger that differs from the operation.
+    /// the wallet (`change` gives an account's balance before and after for a mint): what left
+    /// the wallet, the assets of a deposit or the shares of a redeem, and what came back. The
+    /// caller compares them with the operation's amount and minimum.
     fn vault_op_effects(
         config: &WalletConfig,
         request: &Request,
@@ -547,9 +1169,6 @@ impl Runtime {
         let credit = after
             .checked_sub(before)
             .ok_or("what the vault gave back")?;
-        if debit != request.units || credit < operation.min_out {
-            return Err("the amount that moved");
-        }
         Ok((
             Transfer {
                 mint: out.to_string(),
@@ -768,11 +1387,52 @@ impl RuntimeProvider for Runtime {
     }
 
     /// A Solana transaction is looked up by its signature, which a 32-byte name does not hold:
-    /// the caller observes the signed packet instead.
+    /// the caller observes the signed packet instead ([`Self::observe_transaction`]).
     fn observe_hash(&self, _: &[u8; 32]) -> Result<Option<Receipt>> {
         Err(Error::unsupported(
             "The Solana rail looks a transaction up by its signed packet, not by a 32-byte hash",
         ))
+    }
+
+    /// The receipt of the transaction of the signed packet `p`, found by the packet's own
+    /// signature, or `None` while the finalized ledger holds none. The receipt is the ledger's
+    /// answer and is not checked against `p`: it states the transaction that the ledger holds
+    /// under that signature and what its token balances show, and the caller verifies it. An
+    /// endpoint of another network answers nothing of the transaction, so it is refused before
+    /// the read.
+    fn observe_transaction(&self, p: &Signed) -> Result<Option<Receipt>> {
+        let doc = SignedPacket::read(&p.0)?;
+        let signature = doc.validate()?;
+        if doc.network() != self.network {
+            return Err(Error::config("The payment belongs to another network"));
+        }
+        self.endpoint_network()?;
+        let finalized = match (signature, &doc) {
+            (Some(signature), _) => self.chain.transaction(&signature)?,
+            // A payment authorization has no signature of its transaction: the ledger is asked
+            // for the transaction that carried its message.
+            (None, SignedPacket::Payment(doc)) => self.carried(&doc.prepared)?,
+            (None, SignedPacket::Code(_)) => None,
+        };
+        let Some(finalized) = finalized else {
+            return Ok(None);
+        };
+        let doc = match doc {
+            SignedPacket::Payment(doc) => doc,
+            // A code transaction moves no tokens: its receipt is its status and its fee.
+            SignedPacket::Code(_) => {
+                return self
+                    .receipt_of(&finalized, Against::Nothing, None)
+                    .map(Some);
+            }
+        };
+        let wallet = doc.prepared.config.roles()?;
+        self.receipt_of(
+            &finalized,
+            Against::Nothing,
+            Some((&wallet, &doc.prepared.config, &doc.prepared.request)),
+        )
+        .map(Some)
     }
 
     /// Import a wallet's public profile for the server `authority`: the installation is valid,
@@ -830,6 +1490,7 @@ impl RuntimeProvider for Runtime {
                 recipient: vault,
                 units: amount,
                 operation: Some(operation),
+                purchase: None,
             },
             None => {
                 let Action::Transfer {
@@ -845,6 +1506,7 @@ impl RuntimeProvider for Runtime {
                     recipient,
                     units: units(amount)?,
                     operation: None,
+                    purchase: None,
                 }
             }
         };
@@ -976,7 +1638,7 @@ impl RuntimeProvider for Runtime {
         if v.expires_at <= v.now {
             return Err(Error::usage("The payment's validity is already over"));
         }
-        day_end(v.now)?;
+        payment_day_end(&request, v.now)?;
         if config.route == Route::Vault {
             return self.vault_prepare(&config, request, t, a, v);
         }
@@ -989,8 +1651,47 @@ impl RuntimeProvider for Runtime {
                 "The owner stopped this wallet: its delegate is not approved",
             ));
         }
-        self.recipient_ready(&wallet, &request.recipient)?;
+        self.payee_ready(&wallet, &request)?;
         let recent = self.chain.recent()?;
+        // A payment that the seller's facilitator settles lapses within the seller's settlement
+        // time. The seller must allow the whole life of the blockhash: the blocks from the
+        // height of the bank that gave it to its last valid height. The time of the bank read
+        // decides nothing, so the same offer is taken or refused whenever it comes. The height
+        // that the payment records is read after the blockhash, and the blockhash must still
+        // be valid at it.
+        let observed_height = match request.facilitator() {
+            None => snapshot.observed_height,
+            Some(facilitator) => {
+                let born = recent
+                    .last_valid_height
+                    .saturating_sub(crate::x402::MAX_VALID_BLOCKS);
+                let height = self.chain.bank()?.height.max(born);
+                [born, height]
+                    .into_iter()
+                    .try_for_each(|block_height| {
+                        crate::x402::check_expiry(
+                            facilitator.settle_within,
+                            &crate::x402::Recent {
+                                blockhash: recent.blockhash,
+                                last_valid_block_height: recent.last_valid_height,
+                                block_height,
+                            },
+                        )
+                        .map(drop)
+                    })
+                    .map_err(|bound| {
+                    Error::coded(
+                        OPERATION_REFUSED,
+                        format!(
+                            "{} The server signs a payment on the newest finalized blockhash and takes no older one, so it pays no seller that allows less time. Nothing was signed.",
+                            bound.message
+                        ),
+                    )
+                    .with_details(json!({"reason": "settlement_time"}))
+                })?;
+                height
+            }
+        };
         let message = payment_message(&wallet, &config, &request, recent.blockhash, None)?;
         packets::prepared(&PreparedDoc {
             version: 1,
@@ -998,7 +1699,7 @@ impl RuntimeProvider for Runtime {
             message: STANDARD.encode(message.message_bytes()),
             transaction_hash: message_hash(message.message_bytes()),
             last_valid_block_height: recent.last_valid_height,
-            observed_height: snapshot.observed_height,
+            observed_height,
             created_at: v.now,
             expires_at: v.expires_at.min(v.now + MAX_VALIDITY_SECS),
             config,
@@ -1025,7 +1726,7 @@ impl RuntimeProvider for Runtime {
         if now >= doc.expires_at {
             return Err(Error::usage("The prepared payment expired"));
         }
-        day_end(now)?;
+        payment_day_end(&doc.request, now)?;
         if evaluator.is_some() {
             return Err(unsupported(
                 "is admitted by the server's own evaluation; the rail evaluates no policy",
@@ -1057,8 +1758,8 @@ impl RuntimeProvider for Runtime {
         if now >= doc.expires_at || self.chain.bank()?.height > doc.last_valid_block_height {
             return Err(Error::usage("The prepared payment expired"));
         }
-        day_end(now)?;
-        self.recipient_ready(&wallet, &doc.request.recipient)?;
+        payment_day_end(&doc.request, now)?;
+        self.payee_ready(&wallet, &doc.request)?;
         let held = self
             .held(&wallet)?
             .ok_or_else(|| Error::uncertain("The wallet closed before signing"))?;
@@ -1083,7 +1784,7 @@ impl RuntimeProvider for Runtime {
         if doc.vault.is_some() {
             self.vault_revalidate(&doc, now)?;
         }
-        day_end(now)?;
+        payment_day_end(&doc.request, now)?;
         let key = if s.identity() == doc.config.agent {
             wallet.agent
         } else if s.identity() == doc.config.server {
@@ -1101,7 +1802,8 @@ impl RuntimeProvider for Runtime {
         })
     }
 
-    /// The signed payment: exactly the agent's and the server's signatures of the message.
+    /// The signed payment: exactly the agent's and the server's signatures of the message. A
+    /// payment that the seller's facilitator settles keeps the fee payer's place empty.
     fn authorize(
         &self,
         i: &Installation,
@@ -1128,10 +1830,27 @@ impl RuntimeProvider for Runtime {
                 "A payment needs one signature of the agent and one of the server",
             ));
         }
-        let mut wire = Vec::with_capacity(129 + message.len());
-        wire.push(2);
-        wire.extend_from_slice(&of(&doc.config.server, &wallet.server)?);
-        wire.extend_from_slice(&of(&doc.config.agent, &wallet.agent)?);
+        let by_server = of(&doc.config.server, &wallet.server)?;
+        let by_agent = of(&doc.config.agent, &wallet.agent)?;
+        let mut wire = Vec::with_capacity(193 + message.len());
+        if doc.request.facilitator().is_none() {
+            wire.push(2);
+            wire.extend_from_slice(&by_server);
+            wire.extend_from_slice(&by_agent);
+        } else {
+            // The facilitator's place is the first; the agent and the server follow in the
+            // order of their keys in the message.
+            let keys = payment::account_keys(&message)?;
+            wire.push(3);
+            wire.extend_from_slice(&[0u8; 64]);
+            for key in keys.iter().skip(1).take(2) {
+                wire.extend_from_slice(if *key == wallet.agent {
+                    &by_agent
+                } else {
+                    &by_server
+                });
+            }
+        }
         wire.extend_from_slice(&message);
         packets::signed(&SignedDoc {
             prepared: doc,
@@ -1151,10 +1870,15 @@ impl RuntimeProvider for Runtime {
         Ok(())
     }
 
+    /// Send the signed bytes once. A payment authorization is not sent: the seller's
+    /// facilitator signs it as fee payer and sends it, and `Submitted` says that the server
+    /// handed it over.
     fn broadcast(&self, p: &Signed, now: u64) -> Result<Status> {
         self.validate_signed(p, now)?;
         let doc = SignedPacket::read(&p.0)?;
-        let signature = doc.validate()?;
+        let Some(signature) = doc.validate()? else {
+            return Ok(Status::Submitted);
+        };
         // A code transaction is the server's alone: like an owner step, it goes to no endpoint
         // of another network.
         if matches!(doc, SignedPacket::Code(_)) {
@@ -1168,7 +1892,15 @@ impl RuntimeProvider for Runtime {
 
     fn status(&self, p: &Signed) -> Result<Status> {
         let doc = SignedPacket::read(&p.0)?;
-        let signature = doc.validate()?;
+        let signature = match (doc.validate()?, &doc) {
+            (Some(signature), _) => signature,
+            (None, SignedPacket::Payment(doc)) => {
+                return self.authorization_status(&doc.prepared);
+            }
+            (None, SignedPacket::Code(_)) => {
+                return Err(Error::config("Invalid signed payment"));
+            }
+        };
         let seen = self.chain.observe(&signature)?;
         Ok(match seen.status {
             Seen::Finalized { failed: false } => Status::Confirmed,
@@ -1187,24 +1919,39 @@ impl RuntimeProvider for Runtime {
     fn observe(&self, p: &Signed) -> Result<Option<Receipt>> {
         let doc = SignedPacket::read(&p.0)?;
         let signature = doc.validate()?;
-        let Some(finalized) = self.chain.transaction(&signature)? else {
-            return Ok(None);
-        };
         let wire = STANDARD
             .decode(doc.wire())
             .map_err(|_| Error::config("Invalid signed payment"))?;
         let doc = match doc {
             SignedPacket::Payment(doc) => doc,
             // A code transaction moves no tokens: its receipt is its status and its fee.
-            SignedPacket::Code(_) => return self.receipt_of(&finalized, &wire, None).map(Some),
+            SignedPacket::Code(_) => {
+                let signature = signature.ok_or_else(|| Error::config("Invalid signed payment"))?;
+                let Some(finalized) = self.chain.transaction(&signature)? else {
+                    return Ok(None);
+                };
+                return self
+                    .receipt_of(&finalized, Against::Wire(&wire), None)
+                    .map(Some);
+            }
         };
         let wallet = doc.prepared.config.roles()?;
-        self.receipt_of(
-            &finalized,
-            &wire,
-            Some((&wallet, &doc.prepared.config, &doc.prepared.request)),
-        )
-        .map(Some)
+        let payment = Some((&wallet, &doc.prepared.config, &doc.prepared.request));
+        let Some(signature) = signature else {
+            // A payment authorization: the receipt of the transaction that carried its message.
+            // The facilitator's signature is the ledger's; the message is the retained one.
+            let Some(finalized) = self.carried(&doc.prepared)? else {
+                return Ok(None);
+            };
+            return self
+                .receipt_of(&finalized, Against::Message(&wire[193..]), payment)
+                .map(Some);
+        };
+        let Some(finalized) = self.chain.transaction(&signature)? else {
+            return Ok(None);
+        };
+        self.receipt_of(&finalized, Against::Wire(&wire), payment)
+            .map(Some)
     }
 
     /// The lapse of a prepared payment, signed or not: its blockhash expired at the finalized
@@ -1214,35 +1961,65 @@ impl RuntimeProvider for Runtime {
     /// that the ledger holds, a failed one too, is no lapse: its receipt settles the operation.
     fn lapsed(&self, p: &Prepared) -> Result<bool> {
         let doc: PreparedDoc = decode(&p.0)?;
-        let (wallet, _) = doc.validate()?;
+        doc.validate()?;
         if doc.config.network != self.network {
             return Err(Error::config("The payment belongs to another network"));
         }
-        if self.chain.bank()?.height <= doc.last_valid_block_height {
+        let read = self.carried_at(&doc, 0, None)?;
+        if read.finalized.is_some() {
             return Ok(false);
         }
-        // The heights and the history of another network's endpoint prove no lapse.
-        self.endpoint_network()?;
-        let since = doc.created_at.saturating_sub(HISTORY_CLOCK_MARGIN_SECS);
-        let _ = wallet;
-        for signature in self.chain.history(&doc.config.token_account()?, since)? {
-            let finalized = self.chain.transaction(&signature)?.ok_or_else(|| {
-                Error::uncertain(
-                    "The ledger lists a transaction of the wallet that it does not return; the lapse is not proven",
-                )
-            })?;
-            let signatures = usize::from(*finalized.wire.first().unwrap_or(&0));
-            let message = finalized.wire.get(1 + 64 * signatures..).unwrap_or(&[]);
-            if message_hash(message) == doc.transaction_hash {
-                return Ok(false);
-            }
+        if !read.history.complete {
+            return Err(incomplete());
         }
-        Ok(true)
+        if read.lapsed {
+            // The heights and the history of another network's endpoint prove no lapse.
+            self.endpoint_network()?;
+        }
+        Ok(read.lapsed)
     }
 
-    /// Nobody else settles a Native payment of this rail: the server sends it itself.
-    fn observe_authorizations(&self, _: &[Prepared]) -> Result<Vec<ObservedAuthorization>> {
-        Ok(Vec::new())
+    /// The settlements of the payment authorizations among `prepared`: for each one that the
+    /// seller's facilitator settled, the authorization as the ledger carried it, with the fee
+    /// payer's place empty, and the receipt of that transaction. Nobody else settles a payment
+    /// that the server sends itself, so such a payment gives none.
+    fn observe_authorizations(&self, prepared: &[Prepared]) -> Result<Vec<ObservedAuthorization>> {
+        let mut observed = Vec::new();
+        for p in prepared {
+            let doc: PreparedDoc = decode(&p.0)?;
+            let (wallet, message) = doc.validate()?;
+            if doc.config.network != self.network {
+                return Err(Error::config("The payment belongs to another network"));
+            }
+            if doc.request.facilitator().is_none() {
+                continue;
+            }
+            let Some(finalized) = self.carried(&doc)? else {
+                continue;
+            };
+            let receipt = self.receipt_of(
+                &finalized,
+                Against::Message(&message),
+                Some((&wallet, &doc.config, &doc.request)),
+            )?;
+            let mut wire = finalized.wire.clone();
+            if let Some(place) = wire.get_mut(1..65) {
+                place.fill(0);
+            }
+            observed.push(ObservedAuthorization {
+                signed: packets::signed(&SignedDoc {
+                    prepared: doc,
+                    wire: STANDARD.encode(wire),
+                })?,
+                receipt,
+                status: if finalized.failed {
+                    Status::Failed
+                } else {
+                    Status::Confirmed
+                },
+            });
+        }
+        Ok(observed)
     }
 
     fn settle_receipt(
@@ -1273,11 +2050,14 @@ impl RuntimeProvider for Runtime {
         let receipt: ReceiptDoc = decode(&r.0)?;
         let executed = !receipt.failed;
         let next_nonce = next_nonce.map(|nonce| nonce + u64::from(executed));
+        // The transaction that the receipt shows: the signed packet's own, or, for a payment
+        // authorization, the one that the seller's facilitator signed and sent.
+        let transaction = receipt.validate()?.to_vec();
         // A vault operation counts its conversion as spent, not its debit, and no gas: the
         // server's key pays its fee, which the rail states as the host's own.
         if let Some(usage) = Self::vault_op_usage(&doc.prepared) {
             return Ok(Settlement {
-                transaction: doc.validate()?.to_vec(),
+                transaction,
                 outcome: if executed {
                     OperationOutcome::Executed
                 } else {
@@ -1292,7 +2072,7 @@ impl RuntimeProvider for Runtime {
             });
         }
         Ok(Settlement {
-            transaction: doc.validate()?.to_vec(),
+            transaction,
             outcome: if executed {
                 OperationOutcome::Executed
             } else {
@@ -1306,8 +2086,14 @@ impl RuntimeProvider for Runtime {
             next_nonce,
             gas_carry: carry,
             // The fee that the ledger debited from the server's key, also for a failed payment:
-            // the caller charges it to the request, apart from the wallet's limits.
-            host_fee_units: Some(u128::from(receipt.fee_lamports)),
+            // the caller charges it to the request, apart from the wallet's limits. The seller's
+            // facilitator paid the fee of a payment that it settled: the rail states none.
+            host_fee_units: doc
+                .prepared
+                .request
+                .facilitator()
+                .is_none()
+                .then_some(u128::from(receipt.fee_lamports)),
         })
     }
 
@@ -1514,7 +2300,8 @@ impl RuntimeProvider for Runtime {
         let Some(finalized) = self.chain.transaction(&signature)? else {
             return Ok(None);
         };
-        self.receipt_of(&finalized, &wire, None).map(Some)
+        self.receipt_of(&finalized, Against::Wire(&wire), None)
+            .map(Some)
     }
 
     fn validate_owner_signed(

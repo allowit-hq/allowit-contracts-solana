@@ -13,10 +13,17 @@
 //! before the prepare call, the agent's signature before the submit call. A repeat of a request
 //! id continues that record and never signs a second payment. An unanswered call is unknown, not
 //! failed: the same request id reads its status.
+//!
+//! A payment of a seller's challenge ([`Client::pay_seller`]) carries what it buys to the
+//! server with its preparation and states it in its outcome, where the proof for the seller
+//! reads it. When the seller's facilitator settles (x402 `exact`), the outcome holds the
+//! payment authorization once the agent and the server signed it, and its status is
+//! `submitted`: the client presents it to the seller and does not wait. The status of the same
+//! request id later reads the settlement.
 use crate::agent;
 use crate::config::hex32;
 use crate::networks;
-use crate::packets::{self, PACKETS, PreparedDoc, ReceiptDoc, Request, SignedDoc};
+use crate::packets::{self, Facilitator, PACKETS, PreparedDoc, ReceiptDoc, Request, SignedDoc};
 use crate::runtime::{Bundle, Runtime};
 use allowit_core::{
     client::store::Store,
@@ -29,6 +36,7 @@ use allowit_core::{
         error::{Error, Result},
         execution::{EXPLORER_KEY, Outcome, Quantity, Settlement},
         input::asset::AssetDisplay,
+        paid_service::{PaidService, SettledBy},
         plugin::LinkKind,
         request_proof,
         runtime::{PacketProvider as _, Signer, Status},
@@ -44,6 +52,9 @@ use std::time::{Duration, Instant};
 pub const EXECUTE_PATH: &str = "/api/native/execute";
 /// The backend route that reads an operation.
 pub const STATUS_PATH: &str = "/api/native/execute/status";
+/// The key of what a payment buys, in the preparation that the client sends and in an outcome
+/// document.
+pub const PAID_SERVICE_KEY: &str = "paidService";
 /// How long the client waits between two reads of a pending operation.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// The longest wait that a caller may ask for.
@@ -93,6 +104,34 @@ pub struct Record {
     pub prepared: Option<PreparedDoc>,
     /// The agent's signature of that payment's message, base58.
     pub agent_signature: Option<String>,
+    /// What the payment buys, when it pays a seller's challenge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_service: Option<PaidService>,
+    /// The purchase context sent to the server, when its challenge id differs from the local
+    /// context that binds the offer's terms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_paid_service: Option<PaidService>,
+    /// The Unix time at which the seller's offer ends, when the challenge states one: no
+    /// payment that could settle at it or later is signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_expires_at: Option<u64>,
+    /// The signature of the transaction that settled a payment authorization, base58, once the
+    /// agent's own ledger read showed it: a later read asks the ledger for that transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<String>,
+    /// The slot of a finalized bank at which the agent's own ledger read found the blockhash of
+    /// a payment authorization valid: only a later bank that no longer takes it proves a lapse
+    /// ([`Runtime::read_authorization`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_at: Option<u64>,
+    /// The Unix time at which the agent signed the payment, by the agent's clock: its own read
+    /// of a payment authorization searches the history from it and dates a lapse after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_at: Option<u64>,
+    /// The first status read of an older authorization whose signing time was not recorded.
+    /// This bounds the signing time from above, so it can date a lapse but cannot cut off history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_read_at: Option<u64>,
 }
 
 /// The backend's answer to an execute or status call. Fields that the client does not read are
@@ -106,6 +145,9 @@ struct Reply {
     signed_operation: Option<SignedDoc>,
     #[serde(default)]
     receipt: Option<ReceiptDoc>,
+    /// What the server recorded that the operation pays for.
+    #[serde(default)]
+    paid_service: Option<Value>,
 }
 #[derive(Deserialize)]
 struct Operation {
@@ -262,8 +304,12 @@ impl Client<'_> {
     }
 
     /// The record of `request_id`, checked against this client: the same backend and profile,
-    /// and the same request when the caller states one, or a refusal.
-    fn retained(&self, request: Option<&Request>, request_id: &str) -> Result<Option<Record>> {
+    /// and the same request and purchase when the caller states them, or a refusal.
+    fn retained(
+        &self,
+        request: Option<(&Request, Option<&PaidService>)>,
+        request_id: &str,
+    ) -> Result<Option<Record>> {
         let name = hex32::encode(&operation_nonce(&self.profile.policy_id, request_id));
         let Some(record) = self.load(&name)? else {
             return Ok(None);
@@ -273,7 +319,9 @@ impl Client<'_> {
             || record.request_id != request_id
             || record.profile != *self.profile
             || record_name(&record.request) != name
-            || request.is_some_and(|request| record.request != *request)
+            || request.is_some_and(|(request, paid)| {
+                record.request != *request || record.paid_service.as_ref() != paid
+            })
         {
             return Err(Error::config(
                 "The original request ID already binds different input",
@@ -282,8 +330,10 @@ impl Client<'_> {
         Ok(Some(record))
     }
 
-    /// Read the backend's `reply` against `record` and say where the payment stands.
-    fn outcome(&self, record: &Record, reply: &Reply) -> Result<Outcome> {
+    /// Read the backend's `reply` against `record` and say where the payment stands. `search`
+    /// lets the agent's own read of a payment authorization search the wallet's history; a
+    /// read that hands the authorization over does not.
+    fn outcome(&self, record: &Record, reply: &Reply, search: bool) -> Result<Outcome> {
         // The prepared payment is the agent's request, whatever the backend says about it.
         let (prepared, _) = agent::check_prepared(
             self.profile,
@@ -300,35 +350,70 @@ impl Client<'_> {
                 "The Allowit server returned another prepared payment than the agent signed.",
             ));
         }
-        let network = prepared.config.network.clone();
+        // What the payment buys is the agent's own record of it. A server that states its
+        // record, which the owner reads, must state the same purchase; an answer without it
+        // states nothing.
+        if let Some(stated) = reply
+            .paid_service
+            .as_ref()
+            .filter(|stated| !stated.is_null())
+            && serde_json::from_value::<PaidService>(stated.clone())
+                .ok()
+                .as_ref()
+                != record
+                    .server_paid_service
+                    .as_ref()
+                    .or(record.paid_service.as_ref())
+        {
+            return Err(uncertain(
+                "The Allowit server recorded another purchase than the agent's payment buys.",
+            ));
+        }
+        // The seller's facilitator settles the payment: the signed payment is an authorization.
+        let seller_settles = prepared.request.facilitator().is_some();
         let mut signature = None;
+        let mut authorization = None;
         let mut receipt = None;
         let mut lapsed = false;
         if let Some(signed) = &reply.signed_operation {
             let transaction = signed.validate()?;
-            let wire = STANDARD
-                .decode(&signed.wire)
-                .map_err(|_| uncertain("The signed payment is not readable."))?;
             let ours = record
                 .agent_signature
                 .as_deref()
                 .and_then(|text| bs58::decode(text).into_vec().ok());
-            if signed.prepared != prepared || ours.as_deref() != Some(&wire[65..129]) {
+            if signed.prepared != prepared
+                || ours.as_deref() != Some(&signed.agent_signature()?[..])
+            {
                 return Err(uncertain(
                     "The Allowit server returned a signed payment that the agent did not sign.",
                 ));
             }
-            signature = Some(transaction);
+            signature = transaction.map(|signature| bs58::encode(signature).into_string());
+            if transaction.is_none() {
+                authorization = Some(signed.wire.as_str());
+            }
             let packet = packets::signed(signed)?;
             if let Some(chain) = self.chain {
                 // The agent's own ledger read decides.
-                receipt = chain
-                    .observe(&packet)?
-                    .map(|receipt| packets::decode::<ReceiptDoc>(&receipt.0))
-                    .transpose()?;
-                lapsed = receipt.is_none() && chain.status(&packet)? == Status::Prepared;
+                if seller_settles {
+                    (receipt, lapsed) =
+                        self.read_authorization(chain, record, reply, &packet, search)?;
+                } else {
+                    receipt = chain
+                        .observe(&packet)?
+                        .map(|receipt| packets::decode::<ReceiptDoc>(&receipt.0))
+                        .transpose()?;
+                    // The lapse: a payment that the server sends is `prepared` again.
+                    lapsed = receipt.is_none() && chain.status(&packet)? == Status::Prepared;
+                }
             } else if let Some(claimed) = &reply.receipt {
                 PACKETS.verify_receipt(&packets::receipt(claimed)?.0, &packet.0)?;
+                // The journal keeps the carrier that the verified receipt names: a later read
+                // with the agent's own RPC recovers the payment from it while the backend is
+                // unavailable.
+                if seller_settles {
+                    self.keep(record, Some(claimed.signature.clone()), None)?;
+                }
                 // Signed vault operations bind the minimum output. The actual credit and
                 // finality need the agent's own observation of the ledger.
                 if prepared.request.operation.is_none() {
@@ -340,10 +425,38 @@ impl Client<'_> {
                 "The Allowit server returned a receipt without the signed payment.",
             ));
         }
-        let status = match (&receipt, reply.operation.status.clone()) {
+        Self::payment_outcome(
+            record,
+            &prepared,
+            reply.operation.status.clone(),
+            signature,
+            authorization,
+            receipt,
+            lapsed,
+        )
+    }
+
+    /// Format the payment and its ledger evidence for both online and offline status reads.
+    fn payment_outcome(
+        record: &Record,
+        prepared: &PreparedDoc,
+        backend_status: Status,
+        mut signature: Option<String>,
+        authorization: Option<&str>,
+        receipt: Option<ReceiptDoc>,
+        lapsed: bool,
+    ) -> Result<Outcome> {
+        let network = &prepared.config.network;
+        let seller_settles = prepared.request.facilitator().is_some();
+        // The transaction of a settled authorization is the facilitator's: its receipt names it.
+        if let Some(receipt) = receipt.as_ref().filter(|_| signature.is_none()) {
+            signature = Some(receipt.signature.clone());
+        }
+        let status = match (&receipt, backend_status) {
             (Some(receipt), _) if receipt.failed => Status::Failed,
             (Some(_), _) => Status::Confirmed,
             // The lapse that the agent's own RPC proved: the bytes never ran and cannot run.
+            (None, _) if lapsed && seller_settles => Status::Failed,
             (None, _) if lapsed => Status::Prepared,
             // A final status needs its receipt. Without one the outcome is still open.
             (None, Status::Confirmed | Status::Failed) => Status::SubmissionUnknown,
@@ -359,15 +472,25 @@ impl Client<'_> {
             "network": network,
             "transactionHash": hex32::encode(&prepared.transaction_hash),
         });
-        if let Some(signature) = signature {
-            let text = bs58::encode(signature).into_string();
-            if let Some(link) = networks::explorer(&network, LinkKind::Transaction, &text) {
+        if let Some(text) = signature {
+            if let Some(link) = networks::explorer(network, LinkKind::Transaction, &text) {
                 document[EXPLORER_KEY] = link.into();
             }
             document["signature"] = text.into();
         }
         if lapsed {
             document["lapsed"] = true.into();
+        }
+        if let Some(context) = &record.paid_service {
+            document[PAID_SERVICE_KEY] = serde_json::to_value(context)
+                .map_err(|_| Error::config("Cannot encode the purchase"))?;
+        }
+        if let Some(transaction) = authorization {
+            document[crate::x402::AUTHORIZATION_KEY] = json!({
+                "transaction": transaction,
+                "lastValidBlockHeight": prepared.last_valid_block_height,
+                "blockHeight": prepared.observed_height,
+            });
         }
         if let Some(receipt) = &receipt {
             let asset = AssetDisplay {
@@ -397,12 +520,149 @@ impl Client<'_> {
         Ok(Outcome { document, status })
     }
 
-    fn read(&self, record: &Record) -> Result<Outcome> {
-        let reply = self.call(
+    /// Read the carrier already recorded by this client when the backend cannot answer.
+    fn read_retained_carrier(&self, record: &Record) -> Result<Option<Outcome>> {
+        let (Some(chain), Some(prepared), Some(carrier), Some(agent)) = (
+            self.chain,
+            record.prepared.as_ref(),
+            record.settlement.as_deref(),
+            record.agent_signature.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        if prepared.config != self.profile.config || prepared.request != record.request {
+            return Ok(None);
+        }
+        let (Some(carrier), Some(agent)) = (decode_signature(carrier), decode_signature(agent))
+        else {
+            return Ok(None);
+        };
+        let Some(receipt) = chain.observe_prepared_carrier(prepared, &carrier, &agent)? else {
+            return Ok(None);
+        };
+        let receipt: ReceiptDoc = packets::decode(&receipt.0)?;
+        let mut wire = STANDARD
+            .decode(&receipt.wire)
+            .map_err(|_| Error::config("Invalid transaction of the ledger"))?;
+        // The verified carrier adds the fee payer's signature to the seller's authorization.
+        wire[1..65].fill(0);
+        let authorization = STANDARD.encode(wire);
+        Self::payment_outcome(
+            record,
+            prepared,
+            Status::SubmissionUnknown,
+            None,
+            Some(&authorization),
+            Some(receipt),
+            false,
+        )
+        .map(Some)
+    }
+
+    /// The agent's own ledger read of the payment authorization `packet` of `record`: the
+    /// receipt of the transaction that carried it, or whether it lapsed. A settled
+    /// authorization is read by the signature of that transaction when the journal or the
+    /// server names one: the ledger shows whether that transaction carried it, and later
+    /// activity of the wallet's account does not hide it. Else, with `search`, the wallet's
+    /// history is searched for it ([`Runtime::read_authorization`]). The journal keeps what the
+    /// read showed: the transaction that carried it, a failed one too, and the bank at which
+    /// its blockhash was valid, which a later proof of its lapse needs. The bank observation
+    /// can be retained even when neither history read answers. The read is the agent's own
+    /// check of the server's word, and no failure of it keeps the authorization from the
+    /// caller, since only the seller can settle it. A read without `search` hands over a fresh
+    /// authorization after checking its blockhash.
+    fn read_authorization(
+        &self,
+        chain: &Runtime,
+        record: &Record,
+        reply: &Reply,
+        packet: &allowit_core::vendor::runtime::Signed,
+        search: bool,
+    ) -> Result<(Option<ReceiptDoc>, bool)> {
+        let named = record
+            .settlement
+            .as_deref()
+            .or(reply
+                .receipt
+                .as_ref()
+                .map(|claimed| claimed.signature.as_str()))
+            .and_then(decode_signature);
+        let known = crate::runtime::AuthorizationKnown {
+            carrier: named.as_ref(),
+            valid_at: record.valid_at,
+            signed_at: record.signed_at,
+            legacy_read_at: record.legacy_read_at,
+        };
+        let Ok(read) = chain.read_authorization(packet, known, search) else {
+            return Ok((None, false));
+        };
+        let receipt = read
+            .receipt
+            .map(|receipt| packets::decode::<ReceiptDoc>(&receipt.0))
+            .transpose()?;
+        let carrier = read
+            .carrier
+            .map(|carrier| bs58::encode(carrier).into_string());
+        self.keep(record, carrier, read.valid_at)?;
+        Ok((receipt, read.lapsed))
+    }
+
+    /// Add to the journal of `record` the carrier and the bank observation that a read showed.
+    /// A carrier replaces the one kept; a bank observation already kept stays.
+    fn keep(&self, record: &Record, carrier: Option<String>, valid_at: Option<u64>) -> Result<()> {
+        // The journal as it stands: a read of an earlier round may have added to it.
+        let kept = self
+            .load(&record_name(&record.request))?
+            .filter(|kept| kept.request_id == record.request_id && kept.prepared == record.prepared)
+            .unwrap_or_else(|| record.clone());
+        let next = Record {
+            settlement: carrier.or_else(|| kept.settlement.clone()),
+            valid_at: kept.valid_at.or(valid_at),
+            ..kept.clone()
+        };
+        if next != kept {
+            self.save(&next)?;
+        }
+        Ok(())
+    }
+
+    fn read(&self, record: &Record, search: bool) -> Result<Outcome> {
+        // Save the first status-read time before contacting either endpoint.
+        let mut updated;
+        let record = if search
+            && record.request.facilitator().is_some()
+            && record.agent_signature.is_some()
+            && record.signed_at.is_none()
+            && record.valid_at.is_none()
+            && record.legacy_read_at.is_none()
+            && let Ok(now) = (self.clock)()
+        {
+            updated = record.clone();
+            updated.legacy_read_at = Some(now);
+            self.save(&updated)?;
+            &updated
+        } else {
+            record
+        };
+        match self.call(
             STATUS_PATH,
             json!({"policyId": self.profile.policy_id, "requestId": record.request_id}),
-        )?;
-        self.outcome(record, &reply)
+        ) {
+            // A reply without the signed payment says nothing of a carrier that the journal
+            // names: the agent's own read of that carrier decides.
+            Ok(reply) if reply.signed_operation.is_none() => {
+                match self.read_retained_carrier(record).ok().flatten() {
+                    Some(outcome) => Ok(outcome),
+                    None => self.outcome(record, &reply, search),
+                }
+            }
+            Ok(reply) => self.outcome(record, &reply, search),
+            Err(error) => self
+                .read_retained_carrier(record)
+                .ok()
+                .flatten()
+                .ok_or(error),
+        }
     }
 
     /// Read until the payment is final or `wait` is over.
@@ -414,7 +674,9 @@ impl Client<'_> {
         ) && Instant::now() + POLL_INTERVAL <= end
         {
             (self.sleep)(POLL_INTERVAL);
-            outcome = self.read(record)?;
+            // An earlier poll may have recorded a carrier or a blockhash observation.
+            let kept = self.retained(None, &record.request_id)?;
+            outcome = self.read(kept.as_ref().unwrap_or(record), true)?;
         }
         Ok(outcome)
     }
@@ -450,13 +712,164 @@ impl Client<'_> {
     ) -> Result<Outcome> {
         self.check()?;
         let request = agent::operation(self.profile, request_id, recipient, units, op)?;
-        let mut record = match self.retained(Some(&request), request_id)? {
-            // The agent signed already: this call reads, and signs nothing more.
+        self.run(request_id, request, None, None, wait)
+    }
+
+    /// Pay the seller's challenge whose operation context is `context`, under `request_id`:
+    /// its amount to its recipient, the seller's wallet address. When the payer settles, the
+    /// wallet's server sends the payment, and the outcome is the settled transaction that the
+    /// proof presents; a wallet of every kind pays so. When the seller settles (x402 `exact`),
+    /// a Native wallet signs a payment authorization with `facilitator`, the seller's
+    /// facilitator as the challenge names it; the outcome is `submitted` with that
+    /// authorization, and this call does not wait for the settlement. A contract wallet is
+    /// refused such an offer before anything is signed. A new payment needs the cached offer.
+    /// If supplied, `offer_expires_at` must agree with the offer's Unix deadline. A retained
+    /// payment uses the offer terms, the facilitator and the deadline in its journal; a
+    /// facilitator or a deadline that the caller names must be the journaled one.
+    pub fn pay_seller(
+        &self,
+        request_id: &str,
+        context: &PaidService,
+        facilitator: Option<Facilitator>,
+        offer_expires_at: Option<u64>,
+        wait: Duration,
+    ) -> Result<Outcome> {
+        self.check()?;
+        let retained = self.retained_purchase(request_id, context)?;
+        let offer = if retained.is_none()
+            && (context.settled_by == SettledBy::Payer
+                || self.profile.config.route == crate::config::Route::Native)
+        {
+            let now = (self.clock)()?;
+            let remembered = crate::x402::remembered_at(context, now)?;
+            Some(remembered.ok_or_else(|| {
+                Error::usage(
+                    "The seller's offer is no longer at hand. Read the seller's offer again.",
+                )
+            })?)
+        } else {
+            None
+        };
+        let offer_expires_at = if let Some(offer) = &offer {
+            if offer_expires_at.is_some() && offer_expires_at != offer.expires_at {
+                return Err(Error::usage(
+                    "The payment names another deadline than the seller's offer.",
+                ));
+            }
+            offer.expires_at
+        } else {
+            // A retained payment keeps the deadline that its journal holds: a caller that
+            // names another one asks for another payment than the retained one.
+            let kept = retained.as_ref().and_then(|record| record.offer_expires_at);
+            if retained.is_some() && offer_expires_at.is_some() && offer_expires_at != kept {
+                return Err(Error::usage(
+                    "The payment names another deadline than its retained request. Nothing was signed.",
+                ));
+            }
+            kept
+        };
+        let guard = match &retained {
+            Some(record) => record
+                .request
+                .purchase
+                .as_ref()
+                .and_then(|purchase| purchase.guard),
+            None => Some(packets::PurchaseGuard {
+                expires_at: offer_expires_at,
+            }),
+        };
+        // A retained purchase continues with its journaled request: its facilitator too, when
+        // the caller names none. A facilitator that the caller names must be that one.
+        let request = match (&retained, facilitator) {
+            (Some(record), None) => record.request.clone(),
+            (_, facilitator) => {
+                agent::purchase_with_guard(self.profile, request_id, context, facilitator, guard)?
+            }
+        };
+        let server_context = match retained {
+            Some(record) => record.server_paid_service,
+            None => offer
+                .as_ref()
+                .map(|offer| {
+                    if context.settled_by == SettledBy::Seller {
+                        let (fee_payer, memo, settle_within) =
+                            crate::x402::facilitated_at(offer, request_id, (self.clock)()?)?;
+                        if request.facilitator().is_none_or(|named| {
+                            named.fee_payer != fee_payer.to_string()
+                                || named.memo != memo
+                                || named.settle_within != settle_within
+                        }) {
+                            return Err(Error::usage(
+                                "The payment names different settlement terms than the seller's offer.",
+                            ));
+                        }
+                    }
+                    crate::x402::server_context(offer)
+                })
+                .transpose()?,
+        };
+        self.run(
+            request_id,
+            request,
+            Some((context, server_context)),
+            offer_expires_at,
+            wait,
+        )
+    }
+
+    /// The facilitator that the retained request of `request_id` names, when that request pays
+    /// the challenge of `context`: what a later run of the request continues with.
+    pub fn retained_facilitator(
+        &self,
+        request_id: &str,
+        context: &PaidService,
+    ) -> Result<Option<Facilitator>> {
+        Ok(self
+            .retained_purchase(request_id, context)?
+            .and_then(|record| record.request.facilitator().cloned()))
+    }
+
+    /// The retained request of `request_id`, when it pays the challenge of `context`: its
+    /// facilitator and the end of its offer are what a later run of the request continues with.
+    pub fn retained_purchase(
+        &self,
+        request_id: &str,
+        context: &PaidService,
+    ) -> Result<Option<Record>> {
+        Ok(self
+            .retained(None, request_id)?
+            .filter(|record| record.paid_service.as_ref() == Some(context)))
+    }
+
+    /// Take `request` from the agent's intent to its outcome. `paid` is what it buys, when it
+    /// pays a seller's challenge, and `offer_expires_at` when the seller's offer ends.
+    fn run(
+        &self,
+        request_id: &str,
+        request: Request,
+        paid: Option<(&PaidService, Option<PaidService>)>,
+        offer_expires_at: Option<u64>,
+        wait: Duration,
+    ) -> Result<Outcome> {
+        // A payment authorization waits for the seller, not for this call: its outcome is read
+        // once, and waiting would only spend its validity.
+        let seller_settles = request.facilitator().is_some();
+        let paid_service = paid.as_ref().map(|(context, _)| *context);
+        let mut record = match self.retained(Some((&request, paid_service)), request_id)? {
+            // The agent signed already: this call reads, and signs nothing more. A payment
+            // authorization is handed over again at once; [`Self::status`] searches for it.
             Some(record) if record.agent_signature.is_some() => {
-                let outcome = self.read(&record)?;
+                let outcome = self.read(&record, !seller_settles)?;
+                if seller_settles {
+                    return Ok(outcome);
+                }
                 return self.poll(&record, outcome, wait);
             }
-            Some(record) => record,
+            // The end of the offer that the intent was retained under stays its end.
+            Some(mut record) => {
+                record.offer_expires_at = record.offer_expires_at.or(offer_expires_at);
+                record
+            }
             None => Record {
                 version: 1,
                 origin: self.backend.origin().into(),
@@ -465,15 +878,29 @@ impl Client<'_> {
                 request: request.clone(),
                 prepared: None,
                 agent_signature: None,
+                paid_service: paid_service.cloned(),
+                server_paid_service: paid.and_then(|(_, server)| server),
+                offer_expires_at,
+                settlement: None,
+                valid_at: None,
+                signed_at: None,
+                legacy_read_at: None,
             },
         };
         // The intent is retained before the backend hears of it.
         self.save(&record)?;
-        let reply = self.call(
-            EXECUTE_PATH,
-            json!({"policyId": self.profile.policy_id, "requestId": request_id,
-                "phase": "prepare", "request": request}),
-        )?;
+        let mut body = json!({"policyId": self.profile.policy_id, "requestId": request_id,
+            "phase": "prepare", "request": request});
+        // Only the payment of a seller's challenge names what it buys.
+        if let Some(context) = record
+            .server_paid_service
+            .as_ref()
+            .or(record.paid_service.as_ref())
+        {
+            body[PAID_SERVICE_KEY] = serde_json::to_value(context)
+                .map_err(|_| Error::config("Cannot encode the purchase"))?;
+        }
+        let reply = self.call(EXECUTE_PATH, body)?;
         if reply.operation.status != Status::Prepared || reply.signed_operation.is_some() {
             return Err(uncertain(
                 "The Allowit server answered a prepare call with another state than prepared.",
@@ -482,9 +909,13 @@ impl Client<'_> {
         let prepared = reply.prepared.get().as_bytes();
         let now = (self.clock)()?;
         let (doc, _) = agent::check_prepared(self.profile, &request, prepared, now)?;
+        if let Some(expires_at) = record.offer_expires_at {
+            within_offer(&doc, expires_at, now)?;
+        }
         let signature = agent::sign(self.profile, &request, prepared, self.agent, now)?;
         record.prepared = Some(doc);
         record.agent_signature = Some(bs58::encode(&signature.bytes).into_string());
+        record.signed_at = Some(now);
         // The signature is retained before it leaves: from here the id only reads.
         self.save(&record)?;
         let reply = self.call(
@@ -492,7 +923,11 @@ impl Client<'_> {
             json!({"policyId": self.profile.policy_id, "requestId": request_id,
                 "phase": "submit", "agentSignature": signature}),
         )?;
-        let outcome = self.outcome(&record, &reply)?;
+        // A fresh authorization goes to the caller at once: its read searches no history.
+        let outcome = self.outcome(&record, &reply, !seller_settles)?;
+        if seller_settles {
+            return Ok(outcome);
+        }
         self.poll(&record, outcome, wait)
     }
 
@@ -502,9 +937,39 @@ impl Client<'_> {
         let record = self
             .retained(None, request_id)?
             .ok_or_else(|| Error::usage("This request ID has no retained payment"))?;
-        let outcome = self.read(&record)?;
+        let outcome = self.read(&record, true)?;
         self.poll(&record, outcome, wait)
     }
+}
+
+fn decode_signature(text: &str) -> Option<[u8; 64]> {
+    bs58::decode(text).into_vec().ok()?.try_into().ok()
+}
+
+/// Check the expiry that the signed instructions enforce against the ledger's clock.
+fn within_offer(doc: &PreparedDoc, expires_at: u64, now: u64) -> Result<()> {
+    if now >= expires_at {
+        return Err(Error::usage(
+            "The seller's offer has expired. Request the resource again for a new offer.",
+        ));
+    }
+    let deadline = doc
+        .vault
+        .as_ref()
+        .map(|binding| binding.expires_at)
+        .or_else(|| doc.request.purchase_deadline());
+    let Some(deadline) = deadline else {
+        return Err(Error::usage(
+            "The payment does not enforce the seller's offer expiry. Request the resource again for a new offer.",
+        ));
+    };
+    if deadline > expires_at {
+        let lands_by = deadline - 1;
+        return Err(Error::usage(format!(
+            "The seller's offer ends at {expires_at}, and this payment could still settle until {lands_by}: the seller could refuse it after the money moved. Nothing was signed. Request the resource again for a new offer."
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

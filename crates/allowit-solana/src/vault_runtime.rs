@@ -895,6 +895,11 @@ impl Runtime {
         if let Some(operation) = request.operation {
             return self.vault_op_prepare(config, request, operation, terms, accounting, v);
         }
+        let expires_at = v.expires_at.min(v.now.saturating_add(MAX_VALIDITY_SECS));
+        let expires_at = expires_at.min(request.purchase_deadline().unwrap_or(u64::MAX));
+        if expires_at <= v.now {
+            return Err(Error::usage("The seller's offer already expired"));
+        }
         let wallet = config.roles()?;
         self.check_program_ready(config)?;
         self.check_values_ready(config)?;
@@ -918,7 +923,6 @@ impl Runtime {
         }
         let recipient_owner = request.recipient.clone();
         let recent = self.chain.recent()?;
-        let expires_at = v.expires_at.min(v.now + MAX_VALIDITY_SECS);
         let binding = VaultBinding {
             nonce: held.state.nonce,
             version: held.state.version,

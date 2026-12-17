@@ -5,10 +5,12 @@
 //! prepared payment is signed only when it is that request from that installation: the message is
 //! built again from both and compared byte for byte, so a server cannot put another recipient,
 //! amount, wallet or instruction under the agent's signature.
-use crate::packets::{PreparedDoc, Request, VaultOp};
+use crate::config::Route;
+use crate::packets::{EXACT_NEEDS_NATIVE, Facilitator, PreparedDoc, Purchase, Request, VaultOp};
 use crate::runtime::Bundle;
 use allowit_core::vendor::{
     error::{Error, Result},
+    paid_service::{PaidService, SettledBy},
     runtime::{Signature, Signer},
     typed_request::operation_nonce,
 };
@@ -30,6 +32,91 @@ pub fn operation(
     units: u64,
     op: Option<VaultOp>,
 ) -> Result<Request> {
+    build(profile, request_id, recipient, units, op, None)
+}
+
+/// The agent's request under `request_id` for the payment of the seller's challenge whose
+/// operation context is `context`: the challenge's amount of the wallet's own token to the
+/// seller's wallet address, as the challenge names it.
+///
+/// When the payer settles, a contract wallet's request is a transfer to that address, and a
+/// Native wallet's request states the purchase: its payment credits the address's associated
+/// token account. When the seller settles (x402 `exact`), a Native wallet's request also names
+/// `facilitator`, the seller's facilitator with the purchase memo; a contract wallet is
+/// refused, since the facilitator settles such an offer from the payer's own token account.
+pub fn purchase(
+    profile: &Bundle,
+    request_id: &str,
+    context: &PaidService,
+    facilitator: Option<Facilitator>,
+) -> Result<Request> {
+    purchase_with_guard(
+        profile,
+        request_id,
+        context,
+        facilitator,
+        Some(crate::packets::PurchaseGuard { expires_at: None }),
+    )
+}
+
+pub(crate) fn purchase_with_guard(
+    profile: &Bundle,
+    request_id: &str,
+    context: &PaidService,
+    facilitator: Option<Facilitator>,
+    guard: Option<crate::packets::PurchaseGuard>,
+) -> Result<Request> {
+    context.validate()?;
+    let config = &profile.config;
+    if context.asset != config.mint {
+        return Err(Error::usage(format!(
+            "The seller asks for another asset than {}, which this wallet holds",
+            config.asset_symbol
+        )));
+    }
+    let units = context
+        .amount
+        .parse::<u64>()
+        .map_err(|_| Error::usage("The seller's amount is out of range"))?;
+    let purchase = match (config.route, context.settled_by, facilitator) {
+        (Route::Vault, SettledBy::Seller, _) => {
+            return Err(Error::unsupported(EXACT_NEEDS_NATIVE));
+        }
+        (Route::Vault, SettledBy::Payer, None) => guard
+            .filter(|guard| guard.expires_at.is_some())
+            .map(|guard| Purchase {
+                settled_by: None,
+                guard: Some(guard),
+            }),
+        (Route::Native, SettledBy::Payer, None) => Some(Purchase {
+            settled_by: None,
+            guard,
+        }),
+        (Route::Native, SettledBy::Seller, Some(facilitator))
+            if Some(facilitator.settle_within) == context.settle_within =>
+        {
+            Some(Purchase {
+                settled_by: Some(facilitator),
+                guard,
+            })
+        }
+        _ => {
+            return Err(Error::usage(
+                "The payment and the seller's challenge differ on who settles the payment",
+            ));
+        }
+    };
+    build(profile, request_id, &context.pay_to, units, None, purchase)
+}
+
+fn build(
+    profile: &Bundle,
+    request_id: &str,
+    recipient: &str,
+    units: u64,
+    op: Option<VaultOp>,
+    purchase: Option<Purchase>,
+) -> Result<Request> {
     profile.validate()?;
     if request_id.is_empty() || request_id.len() > 128 {
         return Err(Error::usage("A request id has 1 to 128 characters"));
@@ -44,6 +131,7 @@ pub fn operation(
         recipient: recipient.into(),
         units,
         operation: op,
+        purchase,
     };
     // A request that cannot become a payment of this wallet is refused before it leaves.
     crate::packets::check_request(&wallet, &profile.config, &request)?;
@@ -88,7 +176,7 @@ pub fn sign(
 ) -> Result<Signature> {
     let (doc, message) = check_prepared(profile, request, prepared, now)?;
     // The agent keeps the rule on its own clock too: a server that ignored it gets no signature.
-    crate::runtime::day_end(now)?;
+    crate::runtime::payment_day_end(&doc.request, now)?;
     if agent.identity() != doc.config.agent {
         return Err(Error::usage("Only the wallet's agent signs its payments"));
     }

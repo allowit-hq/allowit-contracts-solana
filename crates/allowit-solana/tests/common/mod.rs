@@ -16,7 +16,9 @@ pub use allowit_solana::{
     native::{Address, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, Wallet},
     owner::{self, Journal, Ledger, Observation, Recent, Request, Retained},
     payment::{Finalized, Receipts, TokenBalance},
-    runtime::{Bank, Bundle, Chain, Consent, Runtime, consent_message, consent_payload},
+    runtime::{
+        Bank, Bundle, Chain, Consent, HistoryStart, Runtime, consent_message, consent_payload,
+    },
 };
 pub use base64::{Engine as _, engine::general_purpose::STANDARD};
 pub use litesvm::LiteSVM;
@@ -27,6 +29,9 @@ pub use solana_signature::Signature;
 pub use solana_transaction::Transaction;
 pub use std::collections::BTreeMap;
 pub use std::sync::{Arc, Mutex};
+
+pub mod lighthouse;
+pub mod paid;
 
 pub const DECIMALS: u8 = 6;
 pub const TOKEN: u64 = 1_000_000;
@@ -54,14 +59,25 @@ impl Journal for Book {
 }
 
 pub fn amount_of(svm: &LiteSVM, at: &Address) -> Option<(Address, u64)> {
+    token_balance(svm, at).map(|balance| (balance.mint, balance.units))
+}
+
+pub struct TokenAccountBalance {
+    pub mint: Address,
+    pub owner: Address,
+    pub units: u64,
+}
+
+fn token_balance(svm: &LiteSVM, at: &Address) -> Option<TokenAccountBalance> {
     let account = svm.get_account(at)?;
     if account.owner != TOKEN_PROGRAM || account.data.len() != TOKEN_ACCOUNT_LEN as usize {
         return None;
     }
-    Some((
-        Address::new_from_array(account.data[0..32].try_into().unwrap()),
-        u64::from_le_bytes(account.data[64..72].try_into().unwrap()),
-    ))
+    Some(TokenAccountBalance {
+        mint: Address::new_from_array(account.data[0..32].try_into().unwrap()),
+        owner: Address::new_from_array(account.data[32..64].try_into().unwrap()),
+        units: u64::from_le_bytes(account.data[64..72].try_into().unwrap()),
+    })
 }
 
 pub struct State {
@@ -75,6 +91,9 @@ pub struct State {
     pub genesis: String,
     pub submissions: usize,
     pub finalized: BTreeMap<[u8; 64], Finalized>,
+    pub token_balances: BTreeMap<[u8; 64], [Vec<Option<TokenAccountBalance>>; 2]>,
+    /// The first seller challenge paid by each settled transaction.
+    pub settled_proofs: BTreeMap<[u8; 64], &'static str>,
     /// Each account's finalized transactions, in the order the ledger took them.
     pub named: BTreeMap<Address, Vec<[u8; 64]>>,
     /// What a test states of a program in place of the ledger's own accounts: the program,
@@ -82,6 +101,26 @@ pub struct State {
     pub programs: BTreeMap<Address, Option<allowit_solana::runtime::Program>>,
     /// The block height at which the ledger took each finalized transaction.
     pub heights: BTreeMap<[u8; 64], u64>,
+    /// The last valid height of each blockhash that `recent` gave: past it, the ledger takes no
+    /// transaction with that blockhash.
+    pub issued: BTreeMap<[u8; 32], u64>,
+    /// How many blocks the bank that gives a blockhash is behind the bank that `bank` reads.
+    pub recent_lag: u64,
+    /// The history of every account is longer than the rail reads: a read lists at most this
+    /// many of its newest rows, and says that it is not complete when there are more.
+    pub history_bound: Option<usize>,
+    /// The next reads of a history that come from a node behind every block of the test: they
+    /// list nothing ([`Chain::history`] of [`Svm`]).
+    pub stale_histories: usize,
+    /// The ledger's clock: the block time of the bank now, in Unix seconds. A transaction that
+    /// the ledger takes has the block time five seconds after it.
+    pub clock: u64,
+    /// How many reads of a history, and of a transaction, the ledger answered.
+    pub history_reads: usize,
+    pub transaction_reads: usize,
+    /// Every read of a blockhash is refused, as the RPC answers a node's refusal other than
+    /// one for a bank that it has not reached.
+    pub refuse_blockhash_reads: bool,
 }
 impl State {
     /// The answer of a read of a transaction: the stated error of a ledger that cannot be read.
@@ -126,10 +165,14 @@ impl Ledger for Svm {
             .minimum_balance_for_rent_exemption(len as usize))
     }
     fn recent(&self) -> Result<Recent> {
-        let state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
+        let blockhash = state.svm.latest_blockhash();
+        let last_valid_height = state.height.saturating_sub(state.recent_lag) + 150;
+        let kept = state.issued.entry(blockhash.to_bytes()).or_default();
+        *kept = (*kept).max(last_valid_height);
         Ok(Recent {
-            blockhash: state.svm.latest_blockhash(),
-            last_valid_height: state.height + 150,
+            blockhash,
+            last_valid_height,
         })
     }
     fn submit(&self, wire: &[u8]) -> Result<()> {
@@ -140,9 +183,25 @@ impl Ledger for Svm {
         }
         let tx =
             wincode::deserialize::<Transaction>(wire).map_err(|_| Error::usage("undecodable"))?;
+        // A blockhash past its last valid height is unknown to the ledger.
+        if state
+            .issued
+            .get(&tx.message.recent_blockhash.to_bytes())
+            .is_some_and(|last_valid| *last_valid < state.height)
+        {
+            return Err(Error::usage("Blockhash not found"));
+        }
         let id: [u8; 64] = tx.signatures[0].into();
         let keys = tx.message.account_keys.clone();
-        let before: Vec<_> = keys.iter().map(|key| amount_of(&state.svm, key)).collect();
+        if keys.contains(&allowit_solana::native::LIGHTHOUSE_PROGRAM) {
+            let mut clock = state.svm.get_sysvar::<solana_clock::Clock>();
+            clock.unix_timestamp = i64::try_from(state.clock).unwrap();
+            state.svm.set_sysvar(&clock);
+        }
+        let before: Vec<_> = keys
+            .iter()
+            .map(|key| token_balance(&state.svm, key))
+            .collect();
         let result = state.svm.send_transaction(tx);
         if state.svm.get_transaction(&Signature::from(id)).is_none() {
             return Err(Error::usage("refused"));
@@ -151,16 +210,20 @@ impl Ledger for Svm {
             Ok(meta) => (false, meta.fee),
             Err(failure) => (true, failure.meta.fee),
         };
-        let balances = keys
+        let after: Vec<_> = keys
+            .iter()
+            .map(|key| token_balance(&state.svm, key))
+            .collect();
+        let balances = after
             .iter()
             .enumerate()
-            .filter_map(|(index, key)| {
-                let (mint, after) = amount_of(&state.svm, key)?;
+            .filter_map(|(index, balance)| {
+                let balance = balance.as_ref()?;
                 Some(TokenBalance {
                     index,
-                    mint,
-                    before: before[index].map_or(0, |(_, amount)| amount),
-                    after,
+                    mint: balance.mint,
+                    before: before[index].as_ref().map_or(0, |balance| balance.units),
+                    after: balance.units,
                 })
             })
             .collect();
@@ -169,6 +232,8 @@ impl Ledger for Svm {
         }
         let height = state.height;
         state.heights.insert(id, height);
+        state.token_balances.insert(id, [before, after]);
+        let block_time = state.clock + 5;
         state.finalized.insert(
             id,
             Finalized {
@@ -176,7 +241,7 @@ impl Ledger for Svm {
                 failed,
                 fee,
                 slot: 42,
-                block_time: Some(NOW + 5),
+                block_time: Some(block_time),
                 balances,
             },
         );
@@ -217,8 +282,9 @@ impl Ledger for Svm {
 }
 impl Receipts for Svm {
     fn transaction(&self, signature: &[u8; 64]) -> Result<Option<Finalized>> {
-        let state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
         state.read()?;
+        state.transaction_reads += 1;
         Ok(state.finalized.get(signature).cloned())
     }
 }
@@ -256,22 +322,119 @@ impl Chain for Svm {
             }))
     }
     fn bank(&self) -> Result<Bank> {
+        let state = self.0.lock().unwrap();
         Ok(Bank {
-            height: self.0.lock().unwrap().height,
-            time: Some(NOW),
+            height: state.height,
+            time: Some(state.clock),
         })
     }
     fn account_at(&self, address: &Address) -> Result<(u64, Option<owner::Account>)> {
         let height = self.0.lock().unwrap().height;
         Ok((height, Ledger::account(self, address)?))
     }
-    fn history(&self, address: &Address, _: u64) -> Result<Vec<[u8; 64]>> {
-        let state = self.0.lock().unwrap();
-        Ok(state
+    /// The ledger's slots are its block heights. A stale read comes from a node that has
+    /// finalized none of the test's blocks: it lists nothing, its bank is at height 0, and it
+    /// cannot answer for a later slot, as the RPC answers a node's refusal (-32016). The read
+    /// ends at the first transaction whose block time is before `since`: the history is
+    /// complete there.
+    fn history(
+        &self,
+        address: &Address,
+        start: HistoryStart,
+        min_slot: u64,
+    ) -> Result<allowit_solana::runtime::History> {
+        let mut state = self.0.lock().unwrap();
+        state.history_reads += 1;
+        if state.stale_histories > 0 {
+            state.stale_histories -= 1;
+            if min_slot > 0 {
+                return Err(Error::uncertain(
+                    "Minimum context slot has not been reached",
+                ));
+            }
+            return Ok(allowit_solana::runtime::History {
+                signatures: Vec::new(),
+                complete: matches!(start, HistoryStart::Time(_)),
+                slot: 0,
+                height: 0,
+            });
+        }
+        if min_slot > state.height {
+            return Err(Error::uncertain(
+                "Minimum context slot has not been reached",
+            ));
+        }
+        let mut signatures: Vec<[u8; 64]> = state
             .named
             .get(address)
-            .map(|ids| ids.iter().rev().copied().collect())
-            .unwrap_or_default())
+            .map(|ids| {
+                ids.iter()
+                    .rev()
+                    .copied()
+                    .take_while(|id| match start {
+                        HistoryStart::Time(since) => state
+                            .finalized
+                            .get(id)
+                            .and_then(|finalized| finalized.block_time)
+                            .is_none_or(|time| time >= since),
+                        HistoryStart::Blockhash(hash) => {
+                            state.issued.get(&hash.to_bytes()).is_none_or(|last| {
+                                state.heights[id]
+                                    >= last.saturating_sub(owner::BLOCKHASH_LIFE_BLOCKS)
+                            })
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let complete = state
+            .history_bound
+            .is_none_or(|bound| signatures.len() <= bound)
+            && match start {
+                HistoryStart::Time(_) => true,
+                HistoryStart::Blockhash(hash) => state
+                    .issued
+                    .get(&hash.to_bytes())
+                    .is_some_and(|last| state.height > *last),
+            };
+        signatures.truncate(state.history_bound.unwrap_or(usize::MAX));
+        Ok(allowit_solana::runtime::History {
+            signatures,
+            complete,
+            slot: state.height,
+            height: state.height,
+        })
+    }
+    /// A blockhash that `recent` gave is valid up to its last valid height.
+    fn blockhash_valid(
+        &self,
+        blockhash: &solana_hash::Hash,
+        min_slot: u64,
+    ) -> Result<allowit_solana::runtime::BlockhashRead> {
+        let state = self.0.lock().unwrap();
+        state.read()?;
+        if state.refuse_blockhash_reads {
+            return Err(Error::config(
+                "The Solana RPC refused isBlockhashValid: RPC request failed (Refused).",
+            ));
+        }
+        if min_slot > state.height {
+            return Err(Error::uncertain(
+                "Minimum context slot has not been reached",
+            ));
+        }
+        let valid = state
+            .issued
+            .get(&blockhash.to_bytes())
+            .is_some_and(|last_valid| *last_valid >= state.height);
+        Ok(allowit_solana::runtime::BlockhashRead {
+            slot: state.height,
+            valid,
+        })
+    }
+    fn block_time(&self, slot: u64) -> Option<u64> {
+        let state = self.0.lock().unwrap();
+        (slot == state.height).then_some(state.clock)
     }
 }
 
@@ -330,9 +493,19 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
         genesis: DEVNET_GENESIS.into(),
         submissions: 0,
         finalized: BTreeMap::new(),
+        token_balances: BTreeMap::new(),
+        settled_proofs: BTreeMap::new(),
         named: BTreeMap::new(),
         programs: BTreeMap::new(),
         heights: BTreeMap::new(),
+        issued: BTreeMap::new(),
+        recent_lag: 0,
+        history_bound: None,
+        stale_histories: 0,
+        clock: NOW,
+        history_reads: 0,
+        transaction_reads: 0,
+        refuse_blockhash_reads: false,
     })));
     let setup = Request::Setup {
         allowance,
