@@ -130,12 +130,11 @@ impl Runtime {
             .ok_or_else(|| Error::config("The wallet's vault is closed"))
     }
 
-    /// The snapshot of a vault: the ledger's state and balance. The configuration revision is
-    /// the vault's version on the ledger, as a contract wallet reports its own: an owner's
-    /// update moves it, and the next update names it. With the server's own account of the
-    /// wallet's usage, its counters and nonce stay the accounting that it evaluates. Without
-    /// one, such as a read of the revision before an update, the accounting is the vault's own:
-    /// its nonce and the figures that its rules keep.
+    /// The snapshot of a vault: the ledger's state and balance. With the server's own account
+    /// of the wallet's usage, that account stays the accounting that it evaluates, unchanged.
+    /// Without one, such as a read of the revision before an owner's update, the accounting is
+    /// the vault's own: its version on the ledger as the configuration revision, which the next
+    /// update names, its nonce and the figures that its rules keep.
     pub(crate) fn vault_observed(
         &self,
         config: &WalletConfig,
@@ -144,10 +143,9 @@ impl Runtime {
         let bank = self.chain.bank()?;
         let held = self.vault_live(config)?;
         let accounting = match accounting {
-            Some(server) => Accounting {
-                deployment_version: u64::from(held.state.version),
-                ..server.clone()
-            },
+            // The server's journal keeps the revision that this rail reported when it
+            // installed the vault, and the server compares the next reads with it.
+            Some(server) => server.clone(),
             None => {
                 let figures = &held.state.figures;
                 Accounting {

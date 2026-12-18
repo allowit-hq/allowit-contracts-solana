@@ -1046,7 +1046,7 @@ fn a_vault_reports_its_version_as_the_configuration_revision() {
     let configuration = f.installed().config;
     let read = f.runtime.discover_snapshot(&configuration, None).unwrap();
     assert_eq!(read.accounting.deployment_version, 1);
-    // The server's counters and nonce stay its own; the revision is the ledger's.
+    // The server's own account stays its own, its revision included.
     let server = Accounting {
         deployment_version: 7,
         calls: 3,
@@ -1057,14 +1057,24 @@ fn a_vault_reports_its_version_as_the_configuration_revision() {
         .runtime
         .discover_snapshot(&configuration, Some(&server))
         .unwrap();
-    assert_eq!(
-        (
-            read.accounting.deployment_version,
-            read.accounting.calls,
-            read.accounting.nonce
-        ),
-        (1, 3, 9)
-    );
+    assert_eq!(read.accounting, server);
+}
+
+#[test]
+fn a_vault_read_with_the_servers_account_keeps_the_journals_revision() {
+    // A vault installed by an earlier rail has the journal revision 1 while its ledger version
+    // is 0. The server's next preparation refuses a revision below its journal.
+    let f = vault_fixture(5 * TOKEN);
+    assert_eq!(f.state().version, 0);
+    let journal = Accounting {
+        deployment_version: 1,
+        ..Accounting::default()
+    };
+    let read = f
+        .runtime
+        .discover_snapshot(&f.installed().config, Some(&journal))
+        .unwrap();
+    assert_eq!(read.accounting, journal);
 }
 
 #[test]
