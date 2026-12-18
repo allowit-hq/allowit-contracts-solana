@@ -130,19 +130,38 @@ impl Runtime {
             .ok_or_else(|| Error::config("The wallet's vault is closed"))
     }
 
-    /// The snapshot of a vault: the ledger's state and balance. The server's own account of
-    /// the wallet's usage stays the accounting that it evaluates; the vault keeps its own
-    /// figures for its rules.
+    /// The snapshot of a vault: the ledger's state and balance. The configuration revision is
+    /// the vault's version on the ledger, as a contract wallet reports its own: an owner's
+    /// update moves it, and the next update names it. With the server's own account of the
+    /// wallet's usage, its counters and nonce stay the accounting that it evaluates. Without
+    /// one, such as a read of the revision before an update, the accounting is the vault's own:
+    /// its nonce and the figures that its rules keep.
     pub(crate) fn vault_observed(
         &self,
         config: &WalletConfig,
         accounting: Option<&Accounting>,
     ) -> Result<Snapshot> {
-        let accounting = accounting.cloned().ok_or_else(|| {
-            Error::config("A vault wallet requires the server's own account of its usage")
-        })?;
         let bank = self.chain.bank()?;
         let held = self.vault_live(config)?;
+        let accounting = match accounting {
+            Some(server) => Accounting {
+                deployment_version: u64::from(held.state.version),
+                ..server.clone()
+            },
+            None => {
+                let figures = &held.state.figures;
+                Accounting {
+                    nonce: held.state.nonce,
+                    deployment_version: u64::from(held.state.version),
+                    spent_daily: figures.day_spent,
+                    spent_total: figures.spent,
+                    spent_day: figures.day,
+                    volume_daily: figures.day_total,
+                    calls: figures.calls,
+                    ..Accounting::default()
+                }
+            }
+        };
         let evidence = SnapshotDoc {
             config: config.clone(),
             observed_height: bank.height,

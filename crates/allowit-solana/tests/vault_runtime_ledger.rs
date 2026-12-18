@@ -1011,6 +1011,62 @@ fn standard_update_refuses_recreated_vault() {
     assert_eq!(f.state().params, stored(&f, &limits(4, 2)).1);
 }
 
+/// The server reads a vault's configuration revision before an owner's update without its own
+/// account of the wallet's usage. On Devnet every vault policy update was refused then. The
+/// revision is the vault's version on the ledger, with or without the server's account, and
+/// the update that names it prepares.
+#[test]
+fn a_vault_reports_its_version_as_the_configuration_revision() {
+    use allowit_core::{policy::PolicyValue, vendor::runtime::ParamsUpdate};
+    let mut f = vault_fixture(5 * TOKEN);
+    let configuration = f.installed().config;
+    let read = f
+        .runtime
+        .discover_snapshot(&configuration, None)
+        .expect("a vault reports its revision without the server's accounting");
+    assert_eq!(read.accounting.deployment_version, 0);
+    assert_eq!(read.accounting.nonce, f.state().nonce);
+    assert_eq!(read.accounting.calls, f.state().figures.calls);
+    let limit = PolicyValue(AllowitValue::Int(i128::from(4 * TOKEN)));
+    let update = f
+        .runtime
+        .prepare_params_update(
+            &f.installed(),
+            &ParamsUpdate {
+                policy_id: "policy-1".into(),
+                expected_revision: Some(read.accounting.deployment_version),
+                changes: BTreeMap::from([("payment_limit".into(), limit.clone())]),
+            },
+            10_000,
+            NOW,
+        )
+        .expect("the update that names the revision read prepares");
+    assert_eq!(owner_step(&f, &update), Status::Confirmed);
+    f.config.params.insert("payment_limit".into(), limit);
+    let configuration = f.installed().config;
+    let read = f.runtime.discover_snapshot(&configuration, None).unwrap();
+    assert_eq!(read.accounting.deployment_version, 1);
+    // The server's counters and nonce stay its own; the revision is the ledger's.
+    let server = Accounting {
+        deployment_version: 7,
+        calls: 3,
+        nonce: 9,
+        ..Accounting::default()
+    };
+    let read = f
+        .runtime
+        .discover_snapshot(&configuration, Some(&server))
+        .unwrap();
+    assert_eq!(
+        (
+            read.accounting.deployment_version,
+            read.accounting.calls,
+            read.accounting.nonce
+        ),
+        (1, 3, 9)
+    );
+}
+
 #[test]
 fn vault_resume_requires_the_reviewed_creation_and_limit() {
     let f = vault_fixture(3 * TOKEN);
