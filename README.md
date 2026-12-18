@@ -26,7 +26,8 @@ deployment in [`docs/vault-abi3.md`](docs/vault-abi3.md); [`sbf-tests`](sbf-test
   payment). The rail reads the descriptor strictly: its fields must name the installation of its `config`. A Native
   wallet's descriptor must carry the owner's approval of its source (`sourceApproval`), signed by the owner alone over
   the consent of that installation, revision, IR hash and portable rules and params. A vault's carries none: its
-  import reads the vault on the ledger, which must hold the installation's roles, kind and params.
+  import reads the vault on the ledger, which must hold the installation's roles, kind and params (a Custom vault's
+  params are the values in its check state, so its descriptor is refused before the owner wrote them).
 - The outcome of `policy deploy`, `policy activate` and `policy update` names its policy document under
   `selection.policy`, with its `code`, beside the installation under `configuration`, as the SDK reads an owner step's
   outcome. A vault's update keeps the selection of the outcome that it updates.

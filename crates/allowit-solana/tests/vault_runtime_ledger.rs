@@ -4359,6 +4359,50 @@ fn a_vault_imports_from_the_servers_descriptor_only_with_the_params_on_the_ledge
     );
 }
 
+/// A Custom vault keeps its params in its check state, which the vault state does not name: the
+/// server's descriptor of one is imported only while the check state holds exactly its values,
+/// and not before the owner wrote them. The owner's signed profile is imported as before.
+#[test]
+fn a_custom_vault_imports_from_the_servers_descriptor_only_with_the_values_on_the_ledger() {
+    let f = custom_fixture(5 * TOKEN);
+    let descriptor =
+        |config: &WalletConfig| serde_json::to_vec(&descriptor_of(config, None)).unwrap();
+    let i = f
+        .runtime
+        .import(&f.authority, &descriptor(&f.config))
+        .unwrap();
+    assert_eq!(i.description.wallet, f.config.wallet);
+    let mut other = f.config.clone();
+    let limit = other.params.get_mut("payment_limit").unwrap();
+    *limit = allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(6 * TOKEN)));
+    other.validate().unwrap();
+    let Err(error) = f.runtime.import(&f.authority, &descriptor(&other)) else {
+        panic!("a descriptor of other values than the check state's is imported");
+    };
+    assert!(
+        error
+            .message
+            .contains("not the values that the installation names"),
+        "{}",
+        error.message
+    );
+
+    VALUES.set(false);
+    let f = custom_fixture(5 * TOKEN);
+    let Err(error) = f.runtime.import(&f.authority, &descriptor(&f.config)) else {
+        panic!("a descriptor is imported before the owner wrote its values");
+    };
+    assert!(
+        error
+            .message
+            .contains("has not written the wallet's values"),
+        "{}",
+        error.message
+    );
+    // The owner's own profile carries the owner's consent to these params.
+    f.installed();
+}
+
 #[test]
 fn conditional_recovery_skips_the_wallet_asset_mint() {
     CHECK.set("allowit_rules.so");

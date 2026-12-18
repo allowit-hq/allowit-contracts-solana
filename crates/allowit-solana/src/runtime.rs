@@ -1651,7 +1651,8 @@ impl RuntimeProvider for Runtime {
 
     /// Import a wallet's public profile for the server `authority`: the installation is valid,
     /// the owner consented to its source, the server is this authority, and the ledger holds
-    /// the wallet's token account.
+    /// the wallet's token account. A vault's descriptor from the server is imported only while
+    /// the ledger holds its params: in the vault state, and for a Custom vault in its check state.
     fn import(&self, authority: &ServerAuthority, bytes: &[u8]) -> Result<Installation> {
         let profile = PublicProfile::decode(bytes)?;
         let wallet = profile.validate()?;
@@ -1672,6 +1673,13 @@ impl RuntimeProvider for Runtime {
         };
         if closed {
             return Err(Error::config("The wallet's token account is closed"));
+        }
+        // The server's descriptor of a vault carries no signature, so the ledger confirms its
+        // params. A Custom vault keeps them in its check state, not in the vault state that
+        // `vault_held` compares: the descriptor is imported only while the check state holds
+        // exactly its values.
+        if matches!(profile, PublicProfile::Server(_)) && config.route == Route::Vault {
+            self.check_values_ready(config)?;
         }
         let raw = |text: String| {
             RawValue::from_string(text).map_err(|_| Error::config("Cannot retain the installation"))
