@@ -2071,6 +2071,15 @@ pub(crate) mod tests {
                 .iter()
                 .any(|ix| ix.data.windows(32).any(|bytes| bytes == seller.as_ref()))
         );
+        // The wallet's own token account named as the payee is refused before anything is
+        // signed: its associated token account would hold the payment where no key moves it.
+        let mut own = request(&config, 1_000_000);
+        own.recipient = wallet.token_account().to_string();
+        let err = payment_message(&wallet, &config, &own, blockhash, None).unwrap_err();
+        assert_eq!(
+            err.message,
+            "A payment goes to another account than the wallet's own"
+        );
         // It names the seller's address only in the check that the address owns that account
         // when the payment runs: the Associated Token Account program's `CreateIdempotent`.
         assert!(keys(&to_seller).contains(&account) && keys(&to_seller).contains(&seller));

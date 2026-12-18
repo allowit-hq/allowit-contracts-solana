@@ -1126,6 +1126,33 @@ mod tests {
             )
             .is_err()
         );
+        // A Native transfer names the payee's wallet address and credits its associated token
+        // account: the wallet's own token account named as the payee is refused, as the
+        // associated token account of that address is one that no key can move.
+        assert!(
+            w.guarded_payment_keeping_delegate(
+                &to,
+                1,
+                6,
+                Budget::PAYMENT,
+                "m",
+                &w.server,
+                Hash::default()
+            )
+            .is_ok()
+        );
+        assert!(
+            w.guarded_payment_keeping_delegate(
+                &w.token_account(),
+                1,
+                6,
+                Budget::PAYMENT,
+                "m",
+                &w.server,
+                Hash::default()
+            )
+            .is_err()
+        );
         let recover = OwnerStep::Recover {
             to: w.token_account(),
             amount: 1,
