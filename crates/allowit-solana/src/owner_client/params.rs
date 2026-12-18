@@ -898,6 +898,11 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
                 "action": UPDATE_PARAMS, "status": "confirmed", "configuration": updated,
                 "transactions": record.transactions,
             });
+            if let Some(selection) =
+                outcome_selection(&document, native_revision.is_some().then_some(&policy))
+            {
+                done["selection"] = selection;
+            }
             if let Some(revision) = native_revision {
                 done["policy"] = policy;
                 done["revision"] = revision.into();
@@ -917,6 +922,16 @@ pub(crate) fn update(cx: &Context<'_>, r: UpdateParams<'_>) -> Result<Value> {
     Err(Error::uncertain(
         "The update needs another staged transaction. Run it again with the same request ID.",
     ))
+}
+
+/// The `selection` of an update's outcome, as the SDK reads an owner step's outcome: the new
+/// policy `native` of a Native update, or the selection of the vault's document `document`. A
+/// vault's params change; its source does not.
+fn outcome_selection(document: &Value, native: Option<&Value>) -> Option<Value> {
+    match native {
+        Some(policy) => Some(json!({"policy": policy})),
+        None => document.get("selection").cloned(),
+    }
 }
 
 fn check_saved_params(policies: &Value, id: &str, config: &WalletConfig) -> Result<()> {
@@ -1642,6 +1657,23 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         updated.params = params(10, 5);
         check_saved_params(&listed(10, 5), "policy-1", &updated).unwrap();
         assert!(check_saved_params(&listed(4, 5), "policy-1", &updated).is_err());
+    }
+
+    #[test]
+    fn an_update_outcome_keeps_the_policy_that_its_document_selected() {
+        let deployed = json!({"installed": true, "configuration": {"policySource": "code"},
+            "selection": {"policy": {"id": "policy-1", "code": "code"}}});
+        let selection = outcome_selection(&deployed, None).unwrap();
+        assert_eq!(
+            selection["policy"]["code"],
+            deployed["configuration"]["policySource"]
+        );
+        assert_eq!(outcome_selection(&json!({"configuration": {}}), None), None);
+        let native = json!({"id": "policy-1", "code": "new code"});
+        assert_eq!(
+            outcome_selection(&deployed, Some(&native)).unwrap(),
+            json!({"policy": native})
+        );
     }
 
     #[test]

@@ -17,7 +17,9 @@ pub use allowit_solana::{
     owner::{self, Journal, Ledger, Observation, Recent, Request, Retained},
     payment::{Finalized, Receipts, TokenBalance},
     runtime::{
-        Bank, Bundle, Chain, Consent, HistoryStart, Runtime, consent_message, consent_payload,
+        Bank, Bundle, Chain, Consent, DESCRIPTOR_PROFILE, Descriptor, DetachedSignature, Endpoints,
+        HistoryStart, Portable, PublicProfile, Runtime, SourceApproval, consent_message,
+        consent_payload,
     },
 };
 pub use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -610,6 +612,80 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
         config,
         authority,
         payee,
+    }
+}
+
+/// The server's descriptor (`allowit-wallet-v1`) of the installation `config`, as the server
+/// exports it: its portable policy holds the installation's params, and a Native wallet's carries
+/// the approval of its source that `approving` signed.
+pub fn descriptor_of(config: &WalletConfig, approving: Option<&KeySigner>) -> Descriptor {
+    let hash = |bytes: &[u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let params = match serde_json::to_value(&config.params).unwrap() {
+        serde_json::Value::Object(params) => params,
+        _ => unreachable!("params are a map"),
+    };
+    let mut descriptor = Descriptor {
+        version: 1,
+        profile: DESCRIPTOR_PROFILE.into(),
+        network: config.network.clone(),
+        policy_id: "policy-1".into(),
+        source_hash: hash(&config.source_hash),
+        ir_hash: String::new(),
+        module_digest: hash(&config.module_digest),
+        wallet: config.wallet.clone(),
+        route: serde_json::json!(match config.route {
+            Route::Native => "native",
+            Route::Vault => "vault",
+        }),
+        config: config.clone(),
+        endpoints: Endpoints {
+            execute: "/api/native/execute".into(),
+            status: "/api/native/execute/status".into(),
+        },
+        language: "allowit-portable-v1".into(),
+        portable: Portable {
+            language: "allowit-portable-v1".into(),
+            source_hash: hash(&config.source_hash),
+            tier: "standard".into(),
+            rules: params.keys().cloned().collect(),
+            params,
+            params_hash: "3bae6d20839881872a3f8c84935e0fd38570958ef687c95d7ef97cd7c3e47481".into(),
+            asset: serde_json::json!({"address": config.mint, "decimals": config.decimals,
+                "symbol": config.asset_symbol}),
+            unresolved: Vec::new(),
+            build: serde_json::json!({"attempts": 1, "libraryRevision":
+                "6965d415347d4088a6c6f524137ff2e8ca19924a", "prefix": [], "writesState": false}),
+            kinds: BTreeMap::new(),
+        },
+        source_approval: None,
+    };
+    if let Some(signer) = approving {
+        descriptor.source_approval = Some(approval_of(&descriptor, 1, signer));
+    }
+    descriptor
+}
+
+/// The approval of `descriptor`'s source at `revision` that `signer` signed, as the server keeps
+/// it.
+pub fn approval_of(descriptor: &Descriptor, revision: u32, signer: &KeySigner) -> SourceApproval {
+    let portable = &descriptor.portable;
+    let payload = consent_payload(
+        &descriptor.config,
+        &descriptor.policy_id,
+        revision,
+        &descriptor.ir_hash,
+        &portable.language,
+        &portable.rules,
+        &serde_json::Value::Object(portable.params.clone()),
+        &portable.params_hash,
+    );
+    let message = consent_message(&payload).unwrap();
+    SourceApproval {
+        revision,
+        signatures: vec![DetachedSignature {
+            signer: signer.identity().into(),
+            signature: signer.sign_bytes(message.as_bytes()).unwrap(),
+        }],
     }
 }
 

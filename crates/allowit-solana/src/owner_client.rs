@@ -956,6 +956,9 @@ pub fn activate(cx: &Context<'_>, r: crate::activation::ActivateRequest<'_>) -> 
     let store = (cx.store)()?;
     let mut active = crate::activation::activate(&host, &store, &approval, r.request_id)?;
     active["configuration"] = json!(approval.config);
+    // The outcome names its policy under `selection` as well, as the SDK reads an owner step's
+    // outcome.
+    active["selection"] = json!({"policy": policy});
     active["policy"] = policy;
     active["paramsRevision"] = 1.into();
     Ok(active)

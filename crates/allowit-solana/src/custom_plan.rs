@@ -17,11 +17,15 @@
 //! - a `match` on the name that `allowit::operations` gave: the statements of its `"transfer"`
 //!   arm, as if they stood in its place. The other arms never run on this rail, whose vault
 //!   executes transfers only;
-//! - `let NAME: T = ctx.params[KEY].ok();` with `T` one of `i128`, `u64` and `u32`, as a typed
-//!   read, which stops where the compiled read stops;
+//! - `let NAME: T = ctx.params[KEY].ok();`, `let NAME: T = allowit::param(ctx, KEY);` and
+//!   `let NAME = allowit::param::<T>(ctx, KEY);` with `T` one of `i128`, `u64` and `u32`, as a
+//!   typed read, which stops where the compiled read stops;
 //! - `assert!(CONDITION);` over such names, integer literals and the request's `amount`,
 //!   `amount_in`, `min_out` and `spent_units` (each an `i128`): comparisons of two integers of
 //!   one type, as Rust compiles them, joined by `&&` and `||`, in parentheses as needed;
+//! - `if CONDITION {}` with such a condition, an empty body and no else, or an else of such
+//!   branches or of an empty block: it runs nothing and adds no step. Core's derivation leaves
+//!   it of a branch on a call that only the server runs, such as the owner's decision;
 //! - the final `Ok(())`.
 //!
 //! Anything else has no plan: another statement, the policy's own state, arithmetic, a local
@@ -2543,6 +2547,9 @@ impl Reader {
                 Stmt::Expr(Expr::Match(matched), _) => self.operation_match(matched)?,
                 Stmt::Expr(expr, _)
                     if self.discarded && fixed_unit_or_return(expr, &self.imported_errors) => {}
+                // What Core's derivation leaves of a branch on a call that only the server runs,
+                // such as the owner's decision: an empty branch, which runs nothing.
+                Stmt::Expr(Expr::If(branch), _) => self.empty_branch(branch)?,
                 Stmt::Local(local) => {
                     let Some(init) = &local.init else {
                         return refuse("a `let` without a value");
@@ -2571,21 +2578,40 @@ impl Reader {
                     {
                         return refuse("a `let` uses a constant as a pattern");
                     }
-                    if let Pat::Type(typed) = &local.pat {
-                        let key = self.typed_read(&init.expr)?;
+                    // A typed read names its type on the binding, in the turbofish of
+                    // `allowit::param::<T>`, or in both alike.
+                    let annotated = match &local.pat {
+                        Pat::Type(typed) => Some(&*typed.ty),
+                        _ => None,
+                    };
+                    let turbofish = param_turbofish(&init.expr);
+                    if annotated.is_some() || turbofish.is_some() {
+                        let (key, named) = self.typed_read(&init.expr)?;
+                        let ty = match (annotated, named) {
+                            (Some(annotated), Some(named))
+                                if annotated.to_token_stream().to_string()
+                                    != named.to_token_stream().to_string() =>
+                            {
+                                return refuse("a param read that names two types");
+                            }
+                            (Some(ty), _) | (None, Some(ty)) => ty,
+                            (None, None) => {
+                                return refuse("a param read that names no type");
+                            }
+                        };
                         self.rule_amounts.remove(&bound);
                         self.addresses.remove(&bound);
                         self.reads.remove(&bound);
                         if self.operation.as_deref() == Some(bound.as_str()) {
                             self.operation = None;
                         }
-                        if self.discarded && self.is_address_type(&typed.ty) {
+                        if self.discarded && self.is_address_type(ty) {
                             let binding = self.bindings.get() + 1;
                             self.bindings.set(binding);
                             self.addresses.insert(bound, binding);
                             continue;
                         }
-                        let ty = integer_type(&typed.ty).ok_or_else(|| {
+                        let ty = integer_type(ty).ok_or_else(|| {
                             PlanRefusal("a param read of another type than an integer".to_owned())
                         })?;
                         self.reads.insert(bound, (ty, key.clone()));
@@ -2701,9 +2727,54 @@ impl Reader {
         })
     }
 
-    /// The key of `ctx.params[KEY].ok()`.
-    fn typed_read(&self, expr: &Expr) -> std::result::Result<String, PlanRefusal> {
+    /// `if COND {}`, with no attribute and no else, or an else of such branches or of an empty
+    /// block: it runs nothing and adds no step. Its conditions are ones that an assertion takes
+    /// ([`Self::truth`]), which read and compare and never stop the program.
+    fn empty_branch(&self, branch: &syn::ExprIf) -> std::result::Result<(), PlanRefusal> {
+        let refuse = || Err(PlanRefusal("a branch that runs statements".to_owned()));
+        if !branch.attrs.is_empty() || !branch.then_branch.stmts.is_empty() {
+            return refuse();
+        }
+        self.truth(&branch.cond, 0)?;
+        let Some((_, otherwise)) = &branch.else_branch else {
+            return Ok(());
+        };
+        match &**otherwise {
+            Expr::If(next) => self.empty_branch(next),
+            Expr::Block(block)
+                if block.attrs.is_empty()
+                    && block.label.is_none()
+                    && block.block.stmts.is_empty() =>
+            {
+                Ok(())
+            }
+            _ => refuse(),
+        }
+    }
+
+    /// The key of `ctx.params[KEY].ok()` or of `allowit::param(ctx, KEY)`, with the type that
+    /// the turbofish of `allowit::param::<T>` names. Both stop the program on a failed read.
+    fn typed_read<'e>(
+        &self,
+        expr: &'e Expr,
+    ) -> std::result::Result<(String, Option<&'e SynType>), PlanRefusal> {
         let refuse = || PlanRefusal("a `let` that reads something other than a param".to_owned());
+        if let Expr::Call(call) = expr {
+            let turbofish = param_turbofish(expr);
+            // `allowit::param` without generics, or with the one type of a turbofish.
+            let is_param = param_path(&call.func)
+                .is_some_and(|arguments| arguments.is_none() || turbofish.is_some());
+            let key = match call.args.iter().collect::<Vec<_>>().as_slice() {
+                [ctx, key] if is_param && is_name(ctx, "ctx") => match key {
+                    Expr::Reference(reference) if reference.mutability.is_none() => {
+                        &*reference.expr
+                    }
+                    key => key,
+                },
+                _ => return Err(refuse()),
+            };
+            return Ok((self.key(key)?, turbofish));
+        }
         let Expr::MethodCall(call) = expr else {
             return Err(refuse());
         };
@@ -2721,7 +2792,7 @@ impl Reader {
                 if is_name(&field.base, "ctx")
                     && matches!(&field.member, syn::Member::Named(name) if name == "params") =>
             {
-                self.key(index)
+                Ok((self.key(index)?, None))
             }
             _ => Err(refuse()),
         }
@@ -3233,6 +3304,42 @@ fn transfer_arm(matched: &ExprMatch) -> std::result::Result<usize, PlanRefusal> 
         }
     }
     Err(PlanRefusal("the policy has no rules for a transfer".into()))
+}
+
+/// The path `allowit::param` or `allowit::param::<T>` that `func` calls, with its arguments.
+fn param_path(func: &Expr) -> Option<&syn::PathArguments> {
+    let Expr::Path(path) = func else {
+        return None;
+    };
+    let segments: Vec<&syn::PathSegment> = path.path.segments.iter().collect();
+    match segments.as_slice() {
+        [namespace, name]
+            if path.qself.is_none()
+                && path.path.leading_colon.is_none()
+                && namespace.ident.unraw() == "allowit"
+                && namespace.arguments.is_none()
+                && name.ident.unraw() == "param" =>
+        {
+            Some(&name.arguments)
+        }
+        _ => None,
+    }
+}
+
+/// The one type that the turbofish of a call `allowit::param::<T>(..)` names.
+fn param_turbofish(expr: &Expr) -> Option<&SynType> {
+    let Expr::Call(call) = expr else {
+        return None;
+    };
+    match param_path(&call.func)? {
+        syn::PathArguments::AngleBracketed(arguments) => {
+            match arguments.args.iter().collect::<Vec<_>>().as_slice() {
+                [syn::GenericArgument::Type(ty)] => Some(ty),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// The integer type that a typed read names.
@@ -4419,6 +4526,123 @@ mod tests {
         );
     }
 
+    /// The Custom draft of the second live run on Devnet: the canonical checks, the owner's
+    /// threshold read by `allowit::param`, and a branch on it that asks the owner. Core's
+    /// derivation leaves an empty branch of the decision, which runs nothing on chain: the plan
+    /// is the checks and the read, which stops as the compiled read stops.
+    #[test]
+    fn a_policy_that_asks_its_owner_has_a_plan_of_its_checks_and_its_read() {
+        const OWNER_DECISION: &str = include_str!("../tests/fixtures/owner-decision.rs");
+        assert!(
+            onchain_part(OWNER_DECISION)
+                .unwrap()
+                .contains("    if ctx.request.amount > threshold {}\n")
+        );
+        assert_eq!(
+            plan(OWNER_DECISION).unwrap().unwrap(),
+            [
+                rule("operations", "operations"),
+                rule("tokens", "tokens"),
+                rule("payment_limit", "payment_limit"),
+                rule("daily_spending_limit", "daily_spending_limit"),
+                rule("destinations", "destinations"),
+                Step::Read {
+                    ty: Type::I128,
+                    key: "approval_threshold".into()
+                },
+            ]
+        );
+    }
+
+    /// `body` as the statements of `execute`, before its `Ok(())`.
+    fn executing(body: &str) -> String {
+        format!(
+            "use allowit::prelude::*;\nconst KEY: &str = \"limit\";\npub fn execute(ctx: &AllowitContext) -> allowit::Result {{\n{body}\n    Ok(())\n}}\n"
+        )
+    }
+
+    fn has_plan(source: &str) -> bool {
+        matches!(plan(source), Ok(Ok(_)))
+    }
+
+    #[test]
+    fn a_param_read_by_allowit_param_is_a_typed_read() {
+        let read = |ty, key: &str| Step::Read {
+            ty,
+            key: key.into(),
+        };
+        for (body, step) in [
+            (
+                "    let t: i128 = allowit::param(ctx, \"t\");",
+                read(Type::I128, "t"),
+            ),
+            (
+                "    let t: u64 = allowit::param(ctx, &\"t\");",
+                read(Type::U64, "t"),
+            ),
+            (
+                "    let t = allowit::param::<u32>(ctx, KEY);",
+                read(Type::U32, "limit"),
+            ),
+            (
+                "    let t: i128 = allowit::param::<i128>(ctx, allowit::PAYMENT_LIMIT);",
+                read(Type::I128, "payment_limit"),
+            ),
+        ] {
+            assert_eq!(plan(&executing(body)).unwrap().unwrap(), [step], "{body}");
+        }
+        for body in [
+            // No type, two types, a type that no plan reads, generics that are no one type.
+            "    let t = allowit::param(ctx, \"t\");",
+            "    let t: i128 = allowit::param::<u64>(ctx, \"t\");",
+            "    let t: bool = allowit::param(ctx, \"t\");",
+            "    let t: i128 = allowit::param::<i128, u8>(ctx, \"t\");",
+            // A key that is no fixed text.
+            "    let k = \"t\";\n    let t: i128 = allowit::param(ctx, k);",
+            // Another function of `allowit`.
+            "    let t: i128 = allowit::arg(ctx, \"t\");",
+        ] {
+            assert!(!has_plan(&executing(body)), "{body}");
+        }
+    }
+
+    #[test]
+    fn an_empty_branch_adds_no_step_and_any_other_branch_has_no_plan() {
+        let read = "    let t: i128 = allowit::param(ctx, \"t\");\n";
+        let only_read = [Step::Read {
+            ty: Type::I128,
+            key: "t".into(),
+        }];
+        for branch in [
+            "    if ctx.request.amount > t {}",
+            "    if ctx.request.amount > t {};",
+            "    if (ctx.request.amount > t) && t >= 0 {} else if t < 5 {} else {}",
+        ] {
+            assert_eq!(
+                plan(&executing(&format!("{read}{branch}")))
+                    .unwrap()
+                    .unwrap(),
+                only_read,
+                "{branch}"
+            );
+        }
+        for branch in [
+            // A body or an else that runs statements.
+            "    if ctx.request.amount > t {\n        assert!(t > 0);\n    }",
+            "    if ctx.request.amount > t {} else {\n        assert!(t > 0);\n    }",
+            "    if ctx.request.amount > t {} else if t > 0 {\n        assert!(t > 1);\n    }",
+            // A condition with arithmetic, a call, or a pattern.
+            "    if ctx.request.amount + 1 > t {}",
+            "    if ctx.request.amount > t.abs() {}",
+            "    if let Some(x) = Some(t) {}",
+        ] {
+            assert!(
+                !has_plan(&executing(&format!("{read}{branch}"))),
+                "{branch}"
+            );
+        }
+    }
+
     #[test]
     fn discarded_operation_arms_still_have_to_type_check() {
         let source = |other: &str| {
@@ -4789,7 +5013,8 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
 }
 "#;
         assert!(plan(source).unwrap_err().message.contains("\"a-cap\""));
-        assert!(plan(&source.replace("a-cap", "cap")).unwrap().is_err());
+        // A readable key borrowed the same way is a typed read: `&&str` derefs to the key.
+        assert!(plan(&source.replace("a-cap", "cap")).unwrap().is_ok());
     }
 
     #[test]

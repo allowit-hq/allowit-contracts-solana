@@ -215,7 +215,10 @@ pub fn draft_params(
         .iter()
         .find(|t| mint.is_some() && t.issuer == mint && Some(t.code) == symbol)
         .ok_or_else(|| invalid("its token is not a token that the rail lists"))?;
-    let public_profile = document.get("consent").is_some() && document.get("config").is_some();
+    // A public profile: the owner's own (`consent`) or the server's descriptor (`profile`).
+    let public_profile = document.get("config").is_some()
+        && (document.get("consent").is_some()
+            || document["profile"] == crate::runtime::DESCRIPTOR_PROFILE);
     Ok(allowit_core::vendor::plugin::DraftParams {
         params: params
             .iter()

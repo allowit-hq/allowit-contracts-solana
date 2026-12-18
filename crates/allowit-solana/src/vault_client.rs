@@ -629,6 +629,7 @@ pub fn deploy_with(
         network,
         config: &config,
         policy_id: draft["id"].as_str().unwrap_or_default(),
+        draft: &draft,
         agent: r.agent,
         amount: r.amount,
         units,
@@ -645,14 +646,14 @@ pub fn deploy_with(
         }
         None => match deployment.prepare()? {
             // The ledger holds the vault already: the server says that it installed it.
-            Step::Installed(reply) => return installed(reply, &config),
+            Step::Installed(reply) => return installed(reply, &config, &draft),
             Step::Sign(message) => {
                 check_creation(&config, units, &message)?;
                 deployment.sign(&creation, &message)?
             }
         },
     };
-    installed(deployment.submit(&signed)?, &config)
+    installed(deployment.submit(&signed)?, &config, &draft)
 }
 
 /// What the server answers to the preparation of a deployment.
@@ -669,6 +670,8 @@ struct Deployment<'a> {
     network: &'a str,
     config: &'a WalletConfig,
     policy_id: &'a str,
+    /// The reviewed policy document: the outcome names it under `selection`.
+    draft: &'a Value,
     agent: &'a str,
     amount: Option<&'a str>,
     units: u64,
@@ -860,7 +863,7 @@ impl Deployment<'_> {
             // The transaction that completes the values is the last one: the server installs
             // the wallet with it. Before it the server installs nothing.
             if runtime.check_values_held(config)?.is_some() {
-                return installed(sent?, config);
+                return installed(sent?, config, self.draft);
             }
             last = Some((name, sent.err()));
         }
@@ -871,7 +874,7 @@ impl Deployment<'_> {
         }
         // The ledger holds the vault and its values: the server installs it on a preparation.
         match self.prepare()? {
-            Step::Installed(reply) => installed(reply, config),
+            Step::Installed(reply) => installed(reply, config, self.draft),
             Step::Sign(_) => Err(Error::usage(
                 "The server prepared another step, and the ledger holds the wallet and its values already. Nothing was signed.",
             )),
@@ -891,8 +894,10 @@ impl Deployment<'_> {
 /// leaves the deployment uncertain: the creation may be on the ledger. The answer to a
 /// preparation states the installation itself. The answer to a signed step that the server
 /// sent states the step's receipt, and the same statement of the installation under
-/// `installation`.
-fn installed(mut reply: Value, config: &WalletConfig) -> Result<Value> {
+/// `installation`. The outcome holds the installation under `configuration` and the reviewed
+/// policy document `draft` under `selection.policy`, as the SDK reads an owner step's outcome:
+/// a later params update reads the policy's source and param kinds there.
+fn installed(mut reply: Value, config: &WalletConfig, draft: &Value) -> Result<Value> {
     let said = if reply.get("installed").is_some() {
         &reply
     } else {
@@ -909,6 +914,7 @@ fn installed(mut reply: Value, config: &WalletConfig) -> Result<Value> {
     reply["wallet"] = json!(config.wallet);
     reply["configuration"] = serde_json::to_value(config)
         .map_err(|_| Error::config("Cannot encode the installation"))?;
+    reply["selection"] = json!({"policy": draft});
     Ok(reply)
 }
 
@@ -1084,12 +1090,18 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             installation(&draft("common"), &address(1), &address(2), &address(3), &[]).unwrap();
         let reply = json!({"installed": true, "policyId": "policy-1",
             "installation": {"wallet": config.wallet, "policyInstance": "07".repeat(32)}});
-        let done = installed(reply.clone(), &config).unwrap();
+        let done = installed(reply.clone(), &config, &draft("common")).unwrap();
         assert_eq!(done["configuration"]["wallet"], json!(config.wallet));
+        // The outcome names the reviewed policy, whose source the installation holds.
+        assert_eq!(done["selection"]["policy"], draft("common"));
+        assert_eq!(
+            done["selection"]["policy"]["code"],
+            done["configuration"]["policySource"]
+        );
         // The answer to a signed step that the server sent: the receipt, and the installation
         // under `installation`.
         let sent = json!({"policyId": "policy-1", "transactionHash": "ab", "installation": reply});
-        let done = installed(sent.clone(), &config).unwrap();
+        let done = installed(sent.clone(), &config, &draft("common")).unwrap();
         assert_eq!(done["wallet"], json!(config.wallet));
         for other in [
             json!({}),
@@ -1102,7 +1114,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             json!({"installed": true, "installation": {"wallet": address(9), "policyInstance": "07".repeat(32)}}),
             json!({"installed": true, "wallet": config.wallet}),
         ] {
-            let refused = installed(other, &config).unwrap_err();
+            let refused = installed(other, &config, &draft("common")).unwrap_err();
             assert_eq!(refused.code, Error::uncertain("").code);
         }
     }

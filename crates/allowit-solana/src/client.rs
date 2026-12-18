@@ -24,7 +24,7 @@ use crate::agent;
 use crate::config::{Route, hex32};
 use crate::networks;
 use crate::packets::{self, Facilitator, PACKETS, PreparedDoc, ReceiptDoc, Request, SignedDoc};
-use crate::runtime::{Bundle, Runtime};
+use crate::runtime::{PublicProfile, Runtime};
 use allowit_core::{
     PAYMENT_LIMIT,
     client::store::Store,
@@ -101,7 +101,7 @@ pub struct Record {
     pub version: u8,
     pub origin: String,
     pub request_id: String,
-    pub profile: Bundle,
+    pub profile: PublicProfile,
     pub request: Request,
     /// The prepared payment that the agent signed, once it signed.
     pub prepared: Option<PreparedDoc>,
@@ -254,25 +254,29 @@ pub struct WalletLimits {
     pub payment_limit: Option<Quantity>,
 }
 
-pub(crate) fn wallet_limits(backend: &dyn Backend, profile: &Bundle) -> Result<WalletLimits> {
+pub(crate) fn wallet_limits(
+    backend: &dyn Backend,
+    profile: &PublicProfile,
+) -> Result<WalletLimits> {
     // Vault figures come from installed on-chain state. This route reads server accounting.
-    if profile.config.route == Route::Vault {
+    if profile.config().route == Route::Vault {
         return Ok(WalletLimits::default());
     }
-    let (status, body) = match backend.post(LIMITS_PATH, &json!({"policyId": profile.policy_id}))? {
-        Sent::Reply(status, body) => (status, body),
-        Sent::Unanswered => {
-            return Err(uncertain(
-                "The Allowit server did not answer the limits read.",
-            ));
-        }
-    };
+    let (status, body) =
+        match backend.post(LIMITS_PATH, &json!({"policyId": profile.policy_id()}))? {
+            Sent::Reply(status, body) => (status, body),
+            Sent::Unanswered => {
+                return Err(uncertain(
+                    "The Allowit server did not answer the limits read.",
+                ));
+            }
+        };
     match status {
         404 => Ok(WalletLimits::default()),
         200..=299 => {
             let accounting: Accounting = serde_json::from_slice(&body)
                 .map_err(|_| uncertain("The Allowit server's answer is not a limits report."))?;
-            let asset = wallet_asset(&profile.config);
+            let asset = wallet_asset(profile.config());
             Ok(WalletLimits {
                 limits: accounting.limits(&asset),
                 payment_limit: accounting.payment_limit(&asset),
@@ -286,7 +290,7 @@ pub(crate) fn wallet_limits(backend: &dyn Backend, profile: &Bundle) -> Result<W
 pub struct Client<'a> {
     pub backend: &'a dyn Backend,
     pub records: &'a dyn Records,
-    pub profile: &'a Bundle,
+    pub profile: &'a PublicProfile,
     pub agent: &'a dyn Signer,
     pub clock: &'a dyn Fn() -> Result<u64>,
     /// The agent's own view of the ledger, when it has an RPC endpoint. With it the client reads
@@ -396,7 +400,7 @@ impl Backend for HttpBackend<'_> {
 impl Client<'_> {
     fn check(&self) -> Result<()> {
         self.profile.validate()?;
-        if self.agent.identity() != self.profile.config.agent {
+        if self.agent.identity() != self.profile.config().agent {
             return Err(Error::config(
                 "The agent key differs from the wallet profile's agent",
             ));
@@ -444,7 +448,7 @@ impl Client<'_> {
         request: Option<(&Request, Option<&PaidService>)>,
         request_id: &str,
     ) -> Result<Option<Record>> {
-        let name = hex32::encode(&operation_nonce(&self.profile.policy_id, request_id));
+        let name = hex32::encode(&operation_nonce(self.profile.policy_id(), request_id));
         let Some(record) = self.load(&name)? else {
             return Ok(None);
         };
@@ -662,7 +666,7 @@ impl Client<'_> {
         ) else {
             return Ok(None);
         };
-        if prepared.config != self.profile.config || prepared.request != record.request {
+        if prepared.config != *self.profile.config() || prepared.request != record.request {
             return Ok(None);
         }
         let (Some(carrier), Some(agent)) = (decode_signature(carrier), decode_signature(agent))
@@ -778,7 +782,7 @@ impl Client<'_> {
         };
         match self.call(
             STATUS_PATH,
-            json!({"policyId": self.profile.policy_id, "requestId": record.request_id}),
+            json!({"policyId": self.profile.policy_id(), "requestId": record.request_id}),
         ) {
             // A reply without the signed payment says nothing of a carrier that the journal
             // names: the agent's own read of that carrier decides.
@@ -870,7 +874,7 @@ impl Client<'_> {
         let retained = self.retained_purchase(request_id, context)?;
         let offer = if retained.is_none()
             && (context.settled_by == SettledBy::Payer
-                || self.profile.config.route == crate::config::Route::Native)
+                || self.profile.config().route == crate::config::Route::Native)
         {
             let now = (self.clock)()?;
             let remembered = crate::x402::remembered_at(context, now)?;
@@ -1021,7 +1025,7 @@ impl Client<'_> {
         };
         // The intent is retained before the backend hears of it.
         self.save(&record)?;
-        let mut body = json!({"policyId": self.profile.policy_id, "requestId": request_id,
+        let mut body = json!({"policyId": self.profile.policy_id(), "requestId": request_id,
             "phase": "prepare", "request": request});
         // Only the payment of a seller's challenge names what it buys.
         if let Some(context) = record
@@ -1052,7 +1056,7 @@ impl Client<'_> {
         self.save(&record)?;
         let reply = self.call(
             EXECUTE_PATH,
-            json!({"policyId": self.profile.policy_id, "requestId": request_id,
+            json!({"policyId": self.profile.policy_id(), "requestId": request_id,
                 "phase": "submit", "agentSignature": signature}),
         )?;
         // A fresh authorization goes to the caller at once: its read searches no history.
@@ -1197,10 +1201,10 @@ mod tests {
     fn the_limits_read_authenticates_only_the_policy_and_reports_observed_counters() {
         use allowit_core::vendor::plugin::RailPlugin as _;
         let fixtures = (crate::PLUGIN.test_support().fixtures)();
-        let profile: Bundle = serde_json::from_slice(&fixtures.public_profile).unwrap();
+        let profile: PublicProfile = serde_json::from_slice(&fixtures.public_profile).unwrap();
         let agent = key(2);
         let clock = || Ok(1_800_000_000);
-        let asset = wallet_asset(&profile.config);
+        let asset = wallet_asset(profile.config());
         let report = LimitReport {
             param: "daily_spending_limit".into(),
             limit: Quantity::new(10_000_000, asset.clone()),
@@ -1230,7 +1234,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(body).unwrap(),
-            json!({"policyId": profile.policy_id})
+            json!({"policyId": profile.policy_id()})
         );
         assert_eq!(
             request_proof::verify(
@@ -1274,14 +1278,14 @@ mod tests {
         }
 
         let fixtures = (crate::PLUGIN.test_support().fixtures)();
-        let mut profile: Bundle = serde_json::from_slice(&fixtures.public_profile).unwrap();
-        profile.config.route = Route::Vault;
-        profile.config.tier = Some(Tier::Standard);
-        profile.config.params.insert(
+        let mut profile: PublicProfile = serde_json::from_slice(&fixtures.public_profile).unwrap();
+        profile.config_mut().route = Route::Vault;
+        profile.config_mut().tier = Some(Tier::Standard);
+        profile.config_mut().params.insert(
             DAILY_SPENDING_LIMIT.into(),
             PolicyValue(AllowitValue::Int(2_000_000)),
         );
-        let asset = wallet_asset(&profile.config);
+        let asset = wallet_asset(profile.config());
         let backend = Reporting(LimitReport {
             param: DAILY_SPENDING_LIMIT.into(),
             limit: Quantity::new(10_000_000, asset.clone()),
@@ -1300,14 +1304,14 @@ mod tests {
         use allowit_core::{AllowitValue, PAYMENT_LIMIT, policy::PolicyValue};
 
         let fixtures = (crate::PLUGIN.test_support().fixtures)();
-        let mut profile: Bundle = serde_json::from_slice(&fixtures.public_profile).unwrap();
-        profile.config.params.insert(
+        let mut profile: PublicProfile = serde_json::from_slice(&fixtures.public_profile).unwrap();
+        profile.config_mut().params.insert(
             PAYMENT_LIMIT.into(),
             PolicyValue(AllowitValue::Int(5_000_000)),
         );
         let body = json!({"paymentLimits": [{
             "param": PAYMENT_LIMIT,
-            "limit": Quantity::new(1_000_000, wallet_asset(&profile.config)),
+            "limit": Quantity::new(1_000_000, wallet_asset(profile.config())),
         }]})
         .to_string();
         let (origin, server) = exchange(format!(
@@ -1321,7 +1325,7 @@ mod tests {
         assert_eq!(limits.limits, None);
         assert_eq!(
             limits.payment_limit,
-            Some(Quantity::new(1_000_000, wallet_asset(&profile.config)))
+            Some(Quantity::new(1_000_000, wallet_asset(profile.config())))
         );
         server.join().unwrap();
 

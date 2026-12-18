@@ -297,8 +297,13 @@ the check state with its instruction `4`.
 
 The rules plan (`custom_plan` of the rail crate, `allowit::plan` of the on-chain binding) is a pure function of the
 source: Core derives the on-chain part, and the rail reads it. A plan expresses canonical rules on the owner's params,
-typed reads of params (`i128`, `u64`, `u32`), assertions of comparisons joined by `&&` and `||` over such reads, integer
-literals and the request's `amount`, `amount_in`, `min_out` and `spent_units` (each an `i128`). Both sides of a
+typed reads of params (`i128`, `u64`, `u32`, as `ctx.params[KEY].ok()`, `allowit::param(ctx, KEY)` or
+`allowit::param::<T>(ctx, KEY)`), assertions of comparisons joined by `&&` and `||` over such reads, integer
+literals and the request's `amount`, `amount_in`, `min_out` and `spent_units` (each an `i128`). An `if` whose
+condition an assertion could take, with an empty body and no else (or an else of such branches or of an empty block),
+runs nothing and adds no step: Core's derivation leaves it of a branch on a call that only the server runs, such as
+the owner's decision, so a policy that asks its owner above a threshold has a plan of its checks and of the
+threshold's read. Both sides of a
 comparison have one type, as Rust requires. A literal needs a typed operand on the other side and must fit that
 operand's type. A plan can also express a `match` on the operation, whose
 arm for a transfer is the arm that Rust takes (the vault executes transfers only). The other arms add no step, but
@@ -369,8 +374,8 @@ slot) a write does not change the plan: a later write with another plan is refus
 do in a wallet of its own program. The plan changes only when the owner closes the check state (instruction `4`) and
 writes it again, and the program closes the check state only of a paused wallet. A paused wallet pays nothing, and its
 resume moves its version, so a payment that the agent and the server signed runs under the plan that they signed it
-under, or not at all. A typed read of another type or range and a false assertion stop the program, as `ok` and
-`assert!` of the compiled source stop it: the ledger gives the same error for both forms, and a rule's refusal is error
+under, or not at all. A typed read of another type or range and a false assertion stop the program, as `ok`,
+`param` and `assert!` of the compiled source stop it: the ledger gives the same error for both forms, and a rule's refusal is error
 3001 in both. A rule answers from the request and its value alone, and no step changes either, so the program runs a
 rule that an earlier step of the same rule and key passed only once: the answer is the same, and a plan that repeats
 a rule on a long list (32 `operations` steps on one list of 23 custom calls with 32-character function names and
@@ -411,15 +416,18 @@ constant of the keys in key order, each with whether it is daily. Core derives b
 build hook (`custom_wallet_build`, `crates/allowit-solana/src/custom_build.rs`) writes the crate, the rail's
 on-chain policy binding (`crates/policy`), the root manifest, the toolchain file and those two files to a
 folder, at the paths that they have in this repository, with the manifests of the other workspace members and an
-empty library for each, and runs `cargo build-sbf` there in the pinned image of `scripts/build-sbf.sh`. The
+empty library for each, and runs `cargo build-sbf` on it in the pinned image of `scripts/build-sbf.sh`. The
 image fixes the operating system, the tools and the paths, so the owner's device and the server build the same
-bytes from the same source. The hash of a check program is the SHA-256 of those bytes; an installation names it,
+bytes from the same source. The hook mounts no folder of the caller: it creates the container (`docker create`),
+copies the folder into it at `/build` (`docker cp`), runs it (`docker start -a`), copies
+`target/check/allowit_check.so` out of it, and removes it (`docker rm -f`) in every case. The Docker client streams
+both copies, so a client that runs in a container and drives the Docker of its host builds as well. The hash of a check program is the SHA-256 of those bytes; an installation names it,
 and the rail compares it with the program on the ledger before every payment.
 
 The build needs Docker and the network (crates.io, GitHub and the image's registry). `ALLOWIT_DOCKER_BIN` names
-the Docker binary; `SBF_TOOLS_CACHE` names a host folder that keeps the downloaded platform tools between
-builds. A build is stopped after one hour, and its refusal says so. The image builds as root; before it leaves,
-it opens the files that it wrote to every user, so that the caller can remove the folder. The build refuses,
+the Docker binary; `SBF_TOOLS_CACHE` names a folder or a volume of the Docker host (as `docker create -v` takes it:
+a path as the Docker host names it, or a volume's name) that keeps the downloaded platform tools between builds. A
+build is stopped after one hour, and its refusal says so. The build refuses,
 before it runs, a source over 262,144 bytes, a source whose on-chain part does not pass Core's portable gate or
 holds `unsafe`, `include!`, `include_str!`, `include_bytes!` or `#[path`, and a source that keeps more than 8
 state keys on chain. The five texts are matched as plain text, anywhere in the part, a name or a comment

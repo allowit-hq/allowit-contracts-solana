@@ -150,7 +150,7 @@ impl Backend for Server<'_> {
 
 struct World {
     f: Fixture,
-    profile: Bundle,
+    profile: PublicProfile,
     journal: Journal,
 }
 fn world() -> World {

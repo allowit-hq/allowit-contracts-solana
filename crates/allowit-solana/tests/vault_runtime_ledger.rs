@@ -3301,6 +3301,13 @@ fn the_owners_client_deploys_a_custom_vault_in_two_transactions() {
     let done = run("deploy-1", "2").unwrap();
     assert_eq!(done["installed"], true);
     assert_eq!(done["wallet"], f.config.wallet.as_str());
+    // The outcome names the reviewed policy under `selection`, as a later params update reads
+    // it: its source is the installation's.
+    assert_eq!(done["selection"]["policy"], draft);
+    assert_eq!(
+        done["selection"]["policy"]["code"],
+        done["configuration"]["policySource"]
+    );
     assert_eq!(
         *server.calls.borrow(),
         ["prepare", "submit", "prepare", "submit"]
@@ -4267,6 +4274,89 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
 fn a_custom_policy_wallet_of_a_rules_plan_pays_through_the_shared_rules_program() {
     let f = a_rules_wallet_is_created_pays_refuses_and_closes();
     assert_eq!(f.vault.program, vault::DEVNET_PROGRAM);
+}
+
+/// The Custom draft of the second live run on Devnet asks its owner above a threshold. Its
+/// wallet runs the plan of its on-chain part in the shared rules program: a payment above the
+/// threshold within the payment limit pays (the server asks the owner first), and one over the
+/// payment limit is refused on chain.
+#[test]
+fn a_policy_that_asks_its_owner_pays_and_refuses_through_the_shared_rules_program() {
+    const OWNER_DECISION: &str = include_str!("fixtures/owner-decision.rs");
+    CHECK.set("allowit_rules.so");
+    VALUES.set(false);
+    SOURCE.set(OWNER_DECISION);
+    let mut f = custom_fixture(10 * TOKEN);
+    let value = |value: AllowitValue| allowit_core::policy::PolicyValue(value);
+    let list = |item: AllowitValue| value(AllowitValue::List(vec![item].into_iter().collect()));
+    let int = |units: u64| value(AllowitValue::Int(i128::from(units)));
+    f.config.params = BTreeMap::from([
+        (
+            "operations".into(),
+            list(AllowitValue::Str(allowit_core::String::from("transfer"))),
+        ),
+        (
+            "tokens".into(),
+            list(AllowitValue::Addr(allowit_core::Address::new(
+                USDC_DEVNET.to_string(),
+            ))),
+        ),
+        ("payment_limit".into(), int(TOKEN)),
+        ("daily_spending_limit".into(), int(5 * TOKEN)),
+        (
+            "destinations".into(),
+            list(AllowitValue::Addr(allowit_core::Address::new(
+                f.payee_owner.to_string(),
+            ))),
+        ),
+        ("approval_threshold".into(), int(TOKEN / 2)),
+    ]);
+    f.config.validate().unwrap();
+    hold_values(&f.chain, &f.vault, &f.config);
+    let i = f.installed();
+    let (_, signed) = f.signed(&i, 1, TOKEN * 8 / 10);
+    assert_eq!(ledger_error(&f, &signed), None);
+    assert_eq!(f.balance(&f.payee), TOKEN * 8 / 10);
+    let (_, signed) = f.signed(&i, 2, TOKEN + 1);
+    let denial = ledger_error(&f, &signed).expect("the rules program refuses the payment");
+    assert!(denial.contains("Custom("), "{denial}");
+    assert_eq!(f.balance(&f.payee), TOKEN * 8 / 10);
+}
+
+/// The server's descriptor of a vault carries no approval: the import reads the vault on the
+/// ledger, and a descriptor whose params are not the ones on the ledger is refused.
+#[test]
+fn a_vault_imports_from_the_servers_descriptor_only_with_the_params_on_the_ledger() {
+    let f = vault_fixture(5 * TOKEN);
+    let descriptor = descriptor_of(&f.config, None);
+    let i = f
+        .runtime
+        .import(&f.authority, &serde_json::to_vec(&descriptor).unwrap())
+        .unwrap();
+    assert_eq!(i.description.wallet, f.config.wallet);
+    let profile = PublicProfile::decode(&serde_json::to_vec(&descriptor).unwrap()).unwrap();
+    assert_eq!(profile.config().kind(), WalletKind::Standard);
+    let mut other = f.config.clone();
+    let limit = other.params.values_mut().next().unwrap();
+    *limit = allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(6 * TOKEN)));
+    let Err(error) = f.runtime.import(
+        &f.authority,
+        &serde_json::to_vec(&descriptor_of(&other, None)).unwrap(),
+    ) else {
+        panic!("a descriptor of other params is imported");
+    };
+    assert!(
+        error.message.contains("differs from the installation"),
+        "{}",
+        error.message
+    );
+    // A vault's descriptor carries no approval of its source.
+    let approved = descriptor_of(&f.config, Some(&f.owner));
+    assert!(
+        f.runtime
+            .import(&f.authority, &serde_json::to_vec(&approved).unwrap())
+            .is_err()
+    );
 }
 
 #[test]
@@ -5863,7 +5953,7 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
     const PRICE: u64 = 20_000;
     for tier in [Tier::Simple, Tier::Standard] {
         let f = fixture(tier, 10 * TOKEN);
-        let profile: Bundle = serde_json::from_slice(&f.bundle()).unwrap();
+        let profile: PublicProfile = serde_json::from_slice(&f.bundle()).unwrap();
         let journal = Journal::default();
         let server = Server::new(&f.runtime, f.installed(), &f.server);
         let client = allowit_solana::client::Client {

@@ -21,6 +21,15 @@ deployment in [`docs/vault-abi3.md`](docs/vault-abi3.md); [`sbf-tests`](sbf-test
 - Use `wallet setup` for Native setup, `policy deploy` for vault deployment, and `wallet import` to
   import a profile. `policy fund`, `policy activate`, `policy export`, and `policy export-pair` work
   according to the wallet kind.
+- A wallet's public profile is the owner's own (`policy export`: the installation and the owner's signed consent)
+  or the server's descriptor `allowit-wallet-v1` (`wallet import --policy`, and the server's own import for each
+  payment). The rail reads the descriptor strictly: its fields must name the installation of its `config`. A Native
+  wallet's descriptor must carry the owner's approval of its source (`sourceApproval`), signed by the owner alone over
+  the consent of that installation, revision, IR hash and portable rules and params. A vault's carries none: its
+  import reads the vault on the ledger, which must hold the installation's roles, kind and params.
+- The outcome of `policy deploy`, `policy activate` and `policy update` names its policy document under
+  `selection.policy`, with its `code`, beside the installation under `configuration`, as the SDK reads an owner step's
+  outcome. A vault's update keeps the selection of the outcome that it updates.
 - Use `policy params set` or `policy revise` for a draft, and `policy update` to change installed params.
   `policy verify` and `policy owner-status` inspect owner operations. `policy pause`, `policy resume`,
   `policy withdraw`, and `policy close` manage a wallet.

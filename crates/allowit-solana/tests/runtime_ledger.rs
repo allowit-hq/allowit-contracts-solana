@@ -361,6 +361,72 @@ fn no_payment_is_prepared_admitted_or_signed_in_the_last_two_minutes_of_a_utc_da
     assert_eq!(f.chain.0.lock().unwrap().submissions, 0);
 }
 
+/// The server's descriptor of a Native wallet, which the server imports for each payment and an
+/// agent imports with `wallet import --policy`: the server's approval of the source holds the
+/// owner's signature over the consent of the descriptor's own installation and policy.
+#[test]
+fn a_native_wallet_imports_from_the_servers_descriptor_with_its_owners_approval() {
+    let f = fixture(5 * TOKEN, 10 * TOKEN);
+    let mut config = f.config.clone();
+    config.params = BTreeMap::from([(
+        "payment_limit".into(),
+        allowit_core::policy::PolicyValue(allowit_core::AllowitValue::Int(1_000_000)),
+    )]);
+    let descriptor = descriptor_of(&config, Some(&f.owner));
+    let bytes = serde_json::to_vec(&descriptor).unwrap();
+    let i = f.runtime.import(&f.authority, &bytes).unwrap();
+    assert_eq!(i.description.policy_id, "policy-1");
+    assert_eq!(i.description.wallet, f.config.wallet);
+    assert_eq!(i.export.unwrap().get().as_bytes(), bytes.as_slice());
+    let refused = |d: &Descriptor| {
+        f.runtime
+            .import(&f.authority, &serde_json::to_vec(d).unwrap())
+            .is_err()
+    };
+    // A changed param, revision or IR hash is another consent than the owner signed.
+    let mut changed = descriptor.clone();
+    changed.portable.params.insert(
+        "payment_limit".into(),
+        serde_json::json!({"Int": "2000000"}),
+    );
+    assert!(refused(&changed));
+    let mut changed = descriptor.clone();
+    changed.source_approval.as_mut().unwrap().revision = 2;
+    assert!(refused(&changed));
+    let mut changed = descriptor.clone();
+    changed.ir_hash = "ab".repeat(32);
+    assert!(refused(&changed));
+    // The agent's or the server's approval is none of the owner's, alone or beside it.
+    assert!(refused(&descriptor_of(&config, Some(&f.agent))));
+    assert!(refused(&descriptor_of(&config, Some(&f.server))));
+    let mut both = descriptor.clone();
+    both.source_approval
+        .as_mut()
+        .unwrap()
+        .signatures
+        .extend(approval_of(&descriptor, 1, &f.agent).signatures);
+    assert!(refused(&both));
+    // A Native wallet's descriptor without the approval is refused.
+    let mut none = descriptor.clone();
+    none.source_approval = None;
+    assert!(refused(&none));
+    // Fields that name another installation than the config.
+    let mut other = descriptor.clone();
+    other.wallet = f.payee.to_string();
+    assert!(refused(&other));
+    let mut other = descriptor.clone();
+    other.route = serde_json::json!("vault");
+    assert!(refused(&other));
+    // Any other field is no descriptor.
+    let mut extra = serde_json::to_value(&descriptor).unwrap();
+    extra["extra"] = serde_json::json!(1);
+    assert!(
+        f.runtime
+            .import(&f.authority, &serde_json::to_vec(&extra).unwrap())
+            .is_err()
+    );
+}
+
 #[test]
 fn an_installation_is_imported_only_with_its_owners_consent_and_its_own_server() {
     let f = fixture(5 * TOKEN, 10 * TOKEN);

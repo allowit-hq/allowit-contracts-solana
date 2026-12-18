@@ -453,6 +453,191 @@ impl Bundle {
     }
 }
 
+/// The name of the server's public wallet descriptor.
+pub const DESCRIPTOR_PROFILE: &str = "allowit-wallet-v1";
+
+/// The server's public descriptor of an installed wallet (`allowit-wallet-v1`): the wallet's
+/// installation, the policy that the server approved for it, and for a Native wallet the owner's
+/// approval of its source. An agent's client imports it, and the server imports it for each
+/// payment of a Native wallet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Descriptor {
+    pub version: u8,
+    pub profile: String,
+    pub network: String,
+    pub policy_id: String,
+    pub source_hash: String,
+    pub ir_hash: String,
+    pub module_digest: String,
+    pub wallet: String,
+    pub route: Value,
+    pub config: WalletConfig,
+    pub endpoints: Endpoints,
+    pub language: String,
+    pub portable: Portable,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_approval: Option<SourceApproval>,
+}
+
+/// The server's endpoints of a descriptor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Endpoints {
+    pub execute: String,
+    pub status: String,
+}
+
+/// The portable policy of a descriptor, as the server's draft holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Portable {
+    pub language: String,
+    pub source_hash: String,
+    pub tier: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
+    pub params: serde_json::Map<String, Value>,
+    pub params_hash: String,
+    /// Display only.
+    pub asset: Value,
+    pub unresolved: Vec<String>,
+    /// Display only.
+    pub build: Value,
+    /// Display only.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub kinds: std::collections::BTreeMap<String, String>,
+}
+
+/// The owner's approval of a Native wallet's policy source, as the server keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceApproval {
+    pub revision: u32,
+    pub signatures: Vec<DetachedSignature>,
+}
+
+/// One signature of an approval: its signer's address and the signature's bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DetachedSignature {
+    pub signer: String,
+    pub signature: Vec<u8>,
+}
+
+impl Descriptor {
+    /// Check the descriptor by itself: a valid installation that its own fields name, and for a
+    /// Native wallet the owner's signature over the consent that the server's approval names.
+    /// A vault has no such approval: its importer reads the vault on the ledger instead.
+    pub fn validate(&self) -> Result<Wallet> {
+        let bad = |what: &str| Error::config(format!("Invalid Solana wallet profile: {what}"));
+        let wallet = self.config.validate()?;
+        let c = &self.config;
+        if self.version != 1
+            || self.profile != DESCRIPTOR_PROFILE
+            || self.policy_id.is_empty()
+            || self.policy_id.len() > 128
+        {
+            return Err(bad("its version, profile or policy id"));
+        }
+        if self.network != c.network
+            || self.wallet != c.wallet
+            || self.source_hash != hex32::encode(&c.source_hash)
+            || self.module_digest != hex32::encode(&c.module_digest)
+            || self.route != config::custody_encoding(route_custody(c.route))?
+            || self.language != self.portable.language
+            || self.portable.source_hash != self.source_hash
+            || !self.portable.unresolved.is_empty()
+        {
+            return Err(bad("its fields name another installation than its config"));
+        }
+        match (c.route, &self.source_approval) {
+            (Route::Vault, None) => Ok(wallet),
+            (Route::Vault, Some(_)) => Err(bad("a vault has no source approval")),
+            (Route::Native, None) => Err(bad("the owner's approval of its source is missing")),
+            (Route::Native, Some(approval)) => {
+                if approval.signatures.is_empty() || approval.signatures.len() > 20 {
+                    return Err(bad("the owner's approval of its source"));
+                }
+                let portable = &self.portable;
+                let payload = consent_payload(
+                    c,
+                    &self.policy_id,
+                    approval.revision,
+                    &self.ir_hash,
+                    &portable.language,
+                    &portable.rules,
+                    &Value::Object(portable.params.clone()),
+                    &portable.params_hash,
+                );
+                let message = consent_message(&payload)?;
+                // The owner alone approves a Native wallet's source: every signature is the
+                // owner's, over the consent that this descriptor names.
+                for signature in &approval.signatures {
+                    if signature.signer != c.owner {
+                        return Err(bad("its source approval has another signer than the owner"));
+                    }
+                    payment::verify(&wallet.owner, message.as_bytes(), &signature.signature)
+                        .map_err(|_| bad("the owner did not sign this consent"))?;
+                }
+                Ok(wallet)
+            }
+        }
+    }
+}
+
+/// A wallet's public profile, in either form that this rail reads: the owner's own [`Bundle`]
+/// (`policy export`), or the server's [`Descriptor`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PublicProfile {
+    Owner(Box<Bundle>),
+    Server(Box<Descriptor>),
+}
+
+impl PublicProfile {
+    /// The profile of `bytes`, in either form; nothing else.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let invalid = || Error::config("Invalid Solana wallet profile");
+        if let Ok(bundle) = serde_json::from_slice::<Bundle>(bytes) {
+            return Ok(Self::Owner(Box::new(bundle)));
+        }
+        serde_json::from_slice::<Descriptor>(bytes)
+            .map(|descriptor| Self::Server(Box::new(descriptor)))
+            .map_err(|_| invalid())
+    }
+
+    pub fn policy_id(&self) -> &str {
+        match self {
+            Self::Owner(bundle) => &bundle.policy_id,
+            Self::Server(descriptor) => &descriptor.policy_id,
+        }
+    }
+
+    pub fn config(&self) -> &WalletConfig {
+        match self {
+            Self::Owner(bundle) => &bundle.config,
+            Self::Server(descriptor) => &descriptor.config,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn config_mut(&mut self) -> &mut WalletConfig {
+        match self {
+            Self::Owner(bundle) => &mut bundle.config,
+            Self::Server(descriptor) => &mut descriptor.config,
+        }
+    }
+
+    /// Check the profile by itself ([`Bundle::validate`], [`Descriptor::validate`]).
+    pub fn validate(&self) -> Result<Wallet> {
+        match self {
+            Self::Owner(bundle) => bundle.validate(),
+            Self::Server(descriptor) => descriptor.validate(),
+        }
+    }
+}
+
 /// The description that hosts read of an installation.
 fn description(config: &WalletConfig, policy_id: &str) -> Description {
     Description {
@@ -1468,22 +1653,22 @@ impl RuntimeProvider for Runtime {
     /// the owner consented to its source, the server is this authority, and the ledger holds
     /// the wallet's token account.
     fn import(&self, authority: &ServerAuthority, bytes: &[u8]) -> Result<Installation> {
-        let bundle: Bundle = serde_json::from_slice(bytes)
-            .map_err(|_| Error::config("Invalid Solana wallet profile"))?;
-        let wallet = bundle.validate()?;
-        if bundle.config.network != self.network || authority.network() != self.network {
+        let profile = PublicProfile::decode(bytes)?;
+        let wallet = profile.validate()?;
+        let (config, policy_id) = (profile.config(), profile.policy_id());
+        if config.network != self.network || authority.network() != self.network {
             return Err(Error::config(
                 "The wallet profile belongs to another network than this runtime",
             ));
         }
-        if authority.public_key() != bundle.config.server {
+        if authority.public_key() != config.server {
             return Err(Error::config(
                 "The wallet profile names another server than the configured authority",
             ));
         }
-        let closed = match bundle.config.route {
+        let closed = match config.route {
             Route::Native => self.held(&wallet)?.is_none(),
-            Route::Vault => self.vault_held(&bundle.config)?.is_none(),
+            Route::Vault => self.vault_held(config)?.is_none(),
         };
         if closed {
             return Err(Error::config("The wallet's token account is closed"));
@@ -1492,8 +1677,8 @@ impl RuntimeProvider for Runtime {
             RawValue::from_string(text).map_err(|_| Error::config("Cannot retain the installation"))
         };
         Ok(Installation {
-            description: description(&bundle.config, &bundle.policy_id),
-            config: raw(serde_json::to_string(&bundle.config)
+            description: description(config, policy_id),
+            config: raw(serde_json::to_string(config)
                 .map_err(|_| Error::config("Cannot encode the installation"))?)?,
             export: Some(raw(String::from_utf8(bytes.to_vec())
                 .map_err(|_| Error::config("Invalid Solana wallet profile"))?)?),

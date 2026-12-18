@@ -23,7 +23,7 @@ const PRICE: u64 = 20_000;
 
 struct World {
     f: Fixture,
-    profile: Bundle,
+    profile: PublicProfile,
     journal: Kept,
     facilitator: KeySigner,
     seller: Address,
