@@ -308,7 +308,8 @@ fn uncertain(what: &str) -> Error {
 /// A refusal of the backend: its status, its stable code and its text, where it gives them.
 /// A 503 or 504 `network_unavailable` says that the server sent nothing to the network: it
 /// keeps the exit code of a network that did not answer, and the caller sends the same request
-/// ID again.
+/// ID again. A 409 `policy_denied` takes the exit code of a policy denial, with the rule and the
+/// error that denied.
 fn refusal(status: u16, body: &[u8]) -> Error {
     let reply: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let text = |key: &str| reply.get(key).and_then(Value::as_str).map(str::to_owned);
@@ -319,15 +320,46 @@ fn refusal(status: u16, body: &[u8]) -> Error {
         Some(code) => {
             let unavailable = matches!(status, 503 | 504)
                 && code == allowit_core::vendor::owner_session::NETWORK_UNAVAILABLE;
+            let denied = status == 409 && code == POLICY_DENIED_CODE;
             let mut refused = Error::refused(status, code, message);
             if unavailable {
                 refused.code = crate::plugin::NETWORK_UNAVAILABLE;
+            }
+            if denied {
+                refused.code = POLICY_DENIED;
+                // The rule that denied and its error, where each is a plain identifier: a host
+                // names them, and nothing else of the server's details.
+                let identifier = |key: &str| {
+                    reply["details"][key]
+                        .as_str()
+                        .filter(|value| {
+                            !value.is_empty()
+                                && value.len() <= 64
+                                && value
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        })
+                        .map(|value| (key.to_owned(), Value::from(value)))
+                };
+                let details: serde_json::Map<String, Value> = ["rule", "error"]
+                    .into_iter()
+                    .filter_map(identifier)
+                    .collect();
+                if !details.is_empty() {
+                    refused = refused.with_details(Value::Object(details));
+                }
             }
             refused
         }
         None => Error::api(status, message),
     }
 }
+
+/// The server's code of an operation that the policy denied.
+const POLICY_DENIED_CODE: &str = "policy_denied";
+
+/// The exit code of a policy denial in the shared CLI exit table.
+const POLICY_DENIED: i32 = 20;
 
 fn record_name(request: &Request) -> String {
     hex32::encode(&request.nonce)
@@ -1394,5 +1426,34 @@ mod tests {
         }
         // Another status with that code is the server's refusal as it is.
         assert_eq!(refusal(409, body).code, 4);
+    }
+
+    /// The server's 409 `policy_denied`, in the form of the Devnet run: the agent sees the exit
+    /// code of a policy denial, not of another refusal, with the rule and its error.
+    #[test]
+    fn a_policy_denial_takes_the_exit_code_of_a_denial() {
+        for (rule, error) in [
+            ("payment_limit", "PaymentLimitExceeded"),
+            ("destinations", "DestinationNotAllowed"),
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "error": format!("The policy denied this operation: `{rule}` ({error})."),
+                "code": "policy_denied",
+                "details": {"rule": rule, "error": error, "contractError": null},
+            }))
+            .unwrap();
+            let denied = refusal(409, &body);
+            assert_eq!(denied.code, 20, "{}", denied.message);
+            assert_eq!(denied.api_code.as_deref(), Some("policy_denied"));
+            assert_eq!(denied.status, Some(409));
+            assert!(denied.message.contains(rule), "{}", denied.message);
+            assert_eq!(denied.details, Some(json!({"rule": rule, "error": error})));
+        }
+        // A detail that is no plain identifier is left out.
+        let body =
+            br#"{"error":"denied","code":"policy_denied","details":{"rule":"a b","error":"E"}}"#;
+        assert_eq!(refusal(409, body).details, Some(json!({"error": "E"})));
+        // Another status with that code is the server's refusal as it is.
+        assert_eq!(refusal(400, body).code, 4);
     }
 }
