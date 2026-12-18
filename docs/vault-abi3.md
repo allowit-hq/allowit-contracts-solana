@@ -28,6 +28,9 @@ params: the values of those rules, encoded as in section "Params".
   expires_at > now + 600; amount 0; destination equal to the vault's token account.
   Standard: Core's preflight for each stored rule in order. Custom: a CPI to check_program (below).
   Then the figures and the nonce move, and the program transfers with TransferChecked, signed by the PDA.
+  A Standard vault enforces its rules here, at settlement. A transaction that a rule refuses fails and
+  lapses, and no denial reaches the agent. So the server evaluates the stored rules before it co-signs,
+  and denies the payment then.
 2 SetPause { paused, version }        Signer: owner.
 3 Stop { version }                    Signer: owner. Pauses and moves the whole balance to an owner's token account.
 4 Recover { amount }                  Signer: owner. Moves amount to a token account owned by the owner.
