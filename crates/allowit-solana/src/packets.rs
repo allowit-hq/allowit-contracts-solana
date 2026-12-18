@@ -2055,14 +2055,14 @@ pub(crate) mod tests {
             bought.request
         );
         assert_ne!(bought.request_hash, request_hash(&transfer).unwrap());
-        // The transfer credits the token account that it names; the purchase credits the
-        // associated token account of the wallet address that it names.
+        // The transfer and the purchase both credit the associated token account of the
+        // wallet address that they name.
         let seller: Address = transfer.recipient.parse().unwrap();
         let account = crate::x402::associated_token_account(&seller, &wallet.mint);
         let blockhash = Hash::new_from_array([3; 32]);
         let to_account = payment_message(&wallet, &config, &transfer, blockhash, None).unwrap();
         let keys = |message: &Message| payment::account_keys(message.message_bytes()).unwrap();
-        assert!(keys(&to_account).contains(&seller) && !keys(&to_account).contains(&account));
+        assert!(keys(&to_account).contains(&seller) && keys(&to_account).contains(&account));
         // It names the seller's address only in the check that the address owns that account
         // when the payment runs: the Associated Token Account program's `CreateIdempotent`.
         assert!(keys(&to_seller).contains(&account) && keys(&to_seller).contains(&seller));

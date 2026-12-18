@@ -447,6 +447,14 @@ impl Wallet {
         payer: &Address,
         blockhash: Hash,
     ) -> Result<Prepared> {
+        // The wallet's own token account named as the payee is refused before anything is
+        // signed, as a vault refuses its own: its associated token account would hold the
+        // payment where no key can move it.
+        if *pay_to == self.token_account() {
+            return Err(Error::usage(
+                "A payment goes to another account than the wallet's own",
+            ));
+        }
         let destination = crate::x402::associated_token_account(pay_to, &self.mint);
         let mut ixs =
             self.payment_ixs(&destination, amount, decimals, budget, Some(memo), payer)?;
