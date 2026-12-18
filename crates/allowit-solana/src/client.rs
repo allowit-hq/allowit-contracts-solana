@@ -306,6 +306,9 @@ fn uncertain(what: &str) -> Error {
 }
 
 /// A refusal of the backend: its status, its stable code and its text, where it gives them.
+/// A 503 or 504 `network_unavailable` says that the server sent nothing to the network: it
+/// keeps the exit code of a network that did not answer, and the caller sends the same request
+/// ID again.
 fn refusal(status: u16, body: &[u8]) -> Error {
     let reply: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let text = |key: &str| reply.get(key).and_then(Value::as_str).map(str::to_owned);
@@ -313,7 +316,15 @@ fn refusal(status: u16, body: &[u8]) -> Error {
         .or_else(|| text("message"))
         .unwrap_or_else(|| "the server gave no reason".to_owned());
     match text("code") {
-        Some(code) => Error::refused(status, code, message),
+        Some(code) => {
+            let unavailable = matches!(status, 503 | 504)
+                && code == allowit_core::vendor::owner_session::NETWORK_UNAVAILABLE;
+            let mut refused = Error::refused(status, code, message);
+            if unavailable {
+                refused.code = crate::plugin::NETWORK_UNAVAILABLE;
+            }
+            refused
+        }
         None => Error::api(status, message),
     }
 }
@@ -1360,5 +1371,28 @@ mod tests {
         let bare = refusal(503, b"");
         assert_eq!(bare.status, Some(503));
         assert!(bare.message.contains("503"));
+    }
+
+    /// The server's 503 `network_unavailable` sent nothing to the network: the agent sees the
+    /// exit code of a network that did not answer and retries with the same request ID, not a
+    /// refusal of its request.
+    #[test]
+    fn a_network_that_did_not_answer_keeps_its_exit_code() {
+        let body = br#"{"error":"The rail network did not answer. Retry with the same request ID.","code":"network_unavailable","details":{"retry":"same_request_id"}}"#;
+        for status in [503, 504] {
+            let unavailable = refusal(status, body);
+            assert_eq!(unavailable.code, crate::plugin::NETWORK_UNAVAILABLE);
+            assert_eq!(unavailable.status, Some(status));
+            assert_eq!(unavailable.api_code.as_deref(), Some("network_unavailable"));
+            assert!(
+                unavailable
+                    .message
+                    .ends_with("Retry with the same request ID."),
+                "{}",
+                unavailable.message
+            );
+        }
+        // Another status with that code is the server's refusal as it is.
+        assert_eq!(refusal(409, body).code, 4);
     }
 }

@@ -274,6 +274,15 @@ impl Transport for HttpTransport {
                     "The Solana RPC answered {method} from a node behind the bank that the read needs; read again"
                 ))
             }
+            // A node that limits the rate of its callers answers HTTP 429 before it reads the
+            // call: nothing was processed, and the same request may be sent again later.
+            ErrorKind::Http if error.http_status == Some(429) => {
+                let mut limited = Error::uncertain(format!(
+                    "Solana RPC {method}: rate limited (HTTP 429); nothing was processed; retry with the same request ID"
+                ));
+                limited.code = NETWORK_UNAVAILABLE;
+                limited
+            }
             // The node answered and refused, or answered in another form.
             _ => Error::config(format!("The Solana RPC refused {method}: {error}")),
         })
@@ -1386,6 +1395,22 @@ mod tests {
 
     /// A Solana node on a local socket that answers each call with the JSON-RPC `error`.
     fn refusing_node(error: Value) -> (Arc<dyn Transport>, std::thread::JoinHandle<()>) {
+        answering_node(move |id| {
+            let body =
+                serde_json::to_string(&serde_json::json!({"jsonrpc":"2.0","id":id,"error":error}))
+                    .unwrap();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        })
+    }
+
+    /// A Solana node on a local socket that answers one call with the whole HTTP reply that
+    /// `reply` gives for the call's id.
+    fn answering_node(
+        reply: impl FnOnce(&Value) -> String + Send + 'static,
+    ) -> (Arc<dyn Transport>, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -1418,17 +1443,7 @@ mod tests {
                 &seen[String::from_utf8_lossy(&seen).find("\r\n\r\n").unwrap() + 4..],
             )
             .unwrap();
-            let body = serde_json::to_vec(
-                &serde_json::json!({"jsonrpc":"2.0","id":request["id"],"error":error}),
-            )
-            .unwrap();
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .unwrap();
-            stream.write_all(&body).unwrap();
+            stream.write_all(reply(&request["id"]).as_bytes()).unwrap();
         });
         (PLUGIN.connect(DEVNET, &endpoint).unwrap(), node)
     }
@@ -1458,6 +1473,66 @@ mod tests {
             .unwrap_err();
         server.join().unwrap();
         assert!(refused.config, "{}", refused.message);
+    }
+
+    /// The public Devnet node limits the rate of its callers: it answers HTTP 429 with a
+    /// `Retry-After` and a JSON-RPC error before it reads the call. Nothing was processed, so the
+    /// call is retried with the same request ID as when no node answers: it is no refusal of
+    /// the node and no error of the configuration.
+    #[test]
+    fn a_rate_limited_call_was_not_processed_and_is_retried() {
+        let limiting_node = || {
+            answering_node(|_| {
+                let body = r#"{"jsonrpc":"2.0","error":{"code":429,"message":"Too many requests for a specific RPC call"},"id":1}"#;
+                format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            })
+        };
+        let (node, server) = limiting_node();
+        let limited = node
+            .call("getAccountInfo", serde_json::json!([]))
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(limited.code, NETWORK_UNAVAILABLE, "{}", limited.message);
+        assert!(!limited.config, "{}", limited.message);
+        assert!(limited.message.contains("HTTP 429"), "{}", limited.message);
+        // A read that proves a state keeps the code of a call that got no answer.
+        let (node, server) = limiting_node();
+        let read = crate::owner::Ledger::network_genesis(&crate::rpc::Rpc(node)).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(read.code, NETWORK_UNAVAILABLE, "{}", read.message);
+        assert!(!read.config, "{}", read.message);
+    }
+
+    /// The server answers a ledger read that got no answer as 503 `network_unavailable`, which
+    /// a caller retries with the same request ID: Core's default would answer 409 with no code.
+    #[test]
+    fn a_network_that_did_not_answer_is_the_servers_503() {
+        struct Unused;
+        impl Transport for Unused {
+            fn call(&self, _: &str, _: Value) -> Result<Value> {
+                unreachable!("a problem reads no ledger")
+            }
+        }
+        let runtime =
+            crate::runtime::Runtime::new(DEVNET, Arc::new(crate::rpc::Rpc(Arc::new(Unused))))
+                .unwrap();
+        let mut unavailable = Error::uncertain("Solana RPC getAccountInfo: network unavailable");
+        unavailable.code = NETWORK_UNAVAILABLE;
+        let problem = runtime.problem(&unavailable);
+        assert_eq!((problem.status, problem.code), (503, "network_unavailable"));
+        assert_eq!(
+            problem.details,
+            Some(serde_json::json!({"retry": "same_request_id"}))
+        );
+        let refused = runtime.problem(&Error::config("The wallet's vault is closed"));
+        assert_eq!((refused.status, refused.code), (409, ""));
+        // A typed refusal of the rail keeps Core's default, whatever its exit code.
+        let mut coded = Error::coded("operation_refused", "x");
+        coded.code = NETWORK_UNAVAILABLE;
+        assert_eq!(runtime.problem(&coded).status, 409);
     }
 
     #[test]

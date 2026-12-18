@@ -25,9 +25,9 @@ use allowit_core::vendor::{
     runtime::{
         Accounting, Action, Evaluator, ExpenseBound, FeeCeiling, Installation,
         OWNER_TRANSACTION_EXPIRED, ObservedAuthorization, OperationOutcome, OwnerAction,
-        OwnerPacket, OwnerSigned, PacketProvider as _, Prepared, Receipt, RequestPacket, Resources,
-        SendingAccounts, Settlement, Signature, Signed, Signer, Snapshot, Status, Terms, Usage,
-        Validity, owner::Configuration,
+        OwnerPacket, OwnerSigned, PacketProvider as _, Prepared, Problem, Receipt, RequestPacket,
+        Resources, SendingAccounts, Settlement, Signature, Signed, Signer, Snapshot, Status, Terms,
+        Usage, Validity, owner::Configuration,
     },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -1582,6 +1582,26 @@ fn units(value: i128) -> Result<u64> {
 }
 
 impl RuntimeProvider for Runtime {
+    /// A ledger read that the network did not answer, or that its node turned away before it
+    /// read it (HTTP 429), decided nothing: the server answers 503 `network_unavailable`, and
+    /// the caller sends the same request ID again. Any other error is Core's default refusal.
+    fn problem(&self, error: &Error) -> Problem {
+        if error.code == crate::plugin::NETWORK_UNAVAILABLE && error.api_code.is_none() {
+            return Problem {
+                status: 503,
+                code: allowit_core::vendor::owner_session::NETWORK_UNAVAILABLE,
+                message: error.to_string(),
+                details: Some(json!({"retry": "same_request_id"})),
+            };
+        }
+        Problem {
+            status: 409,
+            code: "",
+            message: error.to_string(),
+            details: None,
+        }
+    }
+
     fn discover_snapshot(
         &self,
         configuration: &Configuration,
