@@ -1011,15 +1011,25 @@ fn standard_update_refuses_recreated_vault() {
     assert_eq!(f.state().params, stored(&f, &limits(4, 2)).1);
 }
 
+/// The configuration that the server passes for an installation: its native document, read as
+/// the owner runtime reads it.
+fn configuration_of(
+    installation: &Installation,
+) -> allowit_core::vendor::runtime::owner::Configuration {
+    allowit_solana::owner_runtime::OWNER_RUNTIME
+        .configuration(DEVNET, installation.native_document())
+        .unwrap()
+}
+
 /// The server reads a vault's configuration revision before an owner's update without its own
-/// account of the wallet's usage. On Devnet every vault policy update was refused then. The
-/// revision is the vault's version on the ledger, with or without the server's account, and
-/// the update that names it prepares.
+/// account of the wallet's usage. On Devnet every vault policy update was refused then. Without
+/// the server's account the revision is the vault's version on the ledger, and the update that
+/// names it prepares; with it, the server's account stays unchanged.
 #[test]
 fn a_vault_reports_its_version_as_the_configuration_revision() {
     use allowit_core::{policy::PolicyValue, vendor::runtime::ParamsUpdate};
     let mut f = vault_fixture(5 * TOKEN);
-    let configuration = f.installed().config;
+    let configuration = configuration_of(&f.installed());
     let read = f
         .runtime
         .discover_snapshot(&configuration, None)
@@ -1043,7 +1053,7 @@ fn a_vault_reports_its_version_as_the_configuration_revision() {
         .expect("the update that names the revision read prepares");
     assert_eq!(owner_step(&f, &update), Status::Confirmed);
     f.config.params.insert("payment_limit".into(), limit);
-    let configuration = f.installed().config;
+    let configuration = configuration_of(&f.installed());
     let read = f.runtime.discover_snapshot(&configuration, None).unwrap();
     assert_eq!(read.accounting.deployment_version, 1);
     // The server's own account stays its own, its revision included.
@@ -1072,7 +1082,7 @@ fn a_vault_read_with_the_servers_account_keeps_the_journals_revision() {
     };
     let read = f
         .runtime
-        .discover_snapshot(&f.installed().config, Some(&journal))
+        .discover_snapshot(&configuration_of(&f.installed()), Some(&journal))
         .unwrap();
     assert_eq!(read.accounting, journal);
 }
