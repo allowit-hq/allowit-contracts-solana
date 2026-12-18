@@ -472,7 +472,10 @@ pub struct Fixture {
     pub wallet: Wallet,
     pub config: WalletConfig,
     pub authority: ServerAuthority,
+    /// The payee's token account: the associated token account of [`Fixture::payee_owner`].
     pub payee: Address,
+    /// The payee's wallet address, which a transfer names.
+    pub payee_owner: Address,
 }
 
 /// A Devnet USDC wallet that its owner set up with `allowance` and that holds `balance`.
@@ -498,10 +501,11 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
     data[45] = 1;
     let account = token_program_account(data, &svm);
     svm.set_account(mint, account).unwrap();
-    let payee = Address::new_from_array([8; 32]);
+    let payee_owner = Address::new_from_array([7; 32]);
+    let payee = allowit_solana::x402::associated_token_account(&payee_owner, &mint);
     let mut data = vec![0u8; 165];
     data[0..32].copy_from_slice(mint.as_ref());
-    data[32..64].copy_from_slice(&[7; 32]);
+    data[32..64].copy_from_slice(payee_owner.as_ref());
     data[108] = 1;
     let account = token_program_account(data, &svm);
     svm.set_account(payee, account).unwrap();
@@ -612,6 +616,7 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
         config,
         authority,
         payee,
+        payee_owner,
     }
 }
 
@@ -722,7 +727,7 @@ impl Fixture {
     }
     pub fn transfer(&self, units: u64) -> Action {
         Action::Transfer {
-            recipient: self.payee.to_string(),
+            recipient: self.payee_owner.to_string(),
             units: i128::from(units),
         }
     }

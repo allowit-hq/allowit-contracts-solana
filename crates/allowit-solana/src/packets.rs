@@ -467,11 +467,22 @@ pub fn message_hash(message: &[u8]) -> [u8; 32] {
     Sha256::digest(message).into()
 }
 
-/// The compute budget of a payment of this module: its transfer, the transfer of nothing that
-/// keeps the wallet's delegate ([`Wallet::payment_keeping_delegate`]) and its 72-byte memo, which
-/// the deployed Memo program takes about 27,000 units for ([`payment::memo_units`]). The priority
-/// fee stays one lamport, so the fee of a payment is the same as with a smaller limit.
+/// The compute budget of a Native transfer: its transfer, the transfer of nothing that keeps the
+/// wallet's delegate ([`Wallet::payment_keeping_delegate`]), the check that the payee owns the
+/// credited account ([`payment::GUARD_UNITS`]) and its 72-byte memo, which the deployed Memo
+/// program takes about 27,000 units for ([`payment::memo_units`]). The priority fee stays one
+/// lamport, so the fee of a payment is the same as with a smaller limit.
 pub const PAYMENT_BUDGET: Budget = Budget {
+    units: DIRECT_PAYMENT_BUDGET.units + payment::GUARD_UNITS,
+    micro_lamports_per_unit: 1,
+};
+
+/// The compute budget of a Native transfer that the rail made before a transfer named the
+/// payee's wallet address: the transfer to the token account that the request named, the
+/// transfer of nothing that keeps the wallet's delegate and the memo. Such a payment can be on
+/// the ledger, and its retained packet still reads ([`PreparedDoc::validate`]); the rail signs
+/// none any more ([`PreparedDoc::validate_signable`]).
+pub const DIRECT_PAYMENT_BUDGET: Budget = Budget {
     units: 46_000,
     micro_lamports_per_unit: 1,
 };
@@ -635,14 +646,17 @@ fn payment_message_with(
         ));
     }
     let Some(purchase) = &request.purchase else {
-        // SPL Token clears the delegate of an account whose allowance a transfer spends whole:
-        // the payment fails instead, so the wallet keeps naming its server on the ledger.
-        return wallet.payment_keeping_delegate(
+        // A transfer names the payee's wallet address, as a vault transfer does: the payment
+        // credits that address's associated token account of the wallet's mint, and fails
+        // unless the address still owns it when the payment runs. SPL Token clears the delegate
+        // of an account whose allowance a transfer spends whole: the payment fails instead, so
+        // the wallet keeps naming its server on the ledger.
+        return wallet.guarded_payment_keeping_delegate(
             &recipient,
             request.units,
             config.decimals,
             PAYMENT_BUDGET,
-            Some(&memo(request)),
+            &memo(request),
             &wallet.server,
             blockhash,
         );
@@ -900,23 +914,35 @@ impl PreparedDoc {
             && self.request.operation.is_none()
             && self.request.purchase.is_none()
         {
-            // A Native transfer as the rail made it before: the same transfer and memo, with no
-            // transfer of nothing after it, under the earlier compute limit.
+            // A Native transfer as the rail made it before, to the token account that the
+            // request named: with the transfer of nothing after it and no check of the payee,
+            // or, earlier still, the same transfer and memo alone, under the earlier compute
+            // limit.
             let recipient: Address = self
                 .request
                 .recipient
                 .parse()
                 .map_err(|_| bad("the recipient is not an address"))?;
+            let memo = memo(&self.request);
+            let direct = wallet.payment_keeping_delegate(
+                &recipient,
+                self.request.units,
+                self.config.decimals,
+                DIRECT_PAYMENT_BUDGET,
+                Some(&memo),
+                &wallet.server,
+                blockhash,
+            )?;
             let plain = wallet.payment(
                 &recipient,
                 self.request.units,
                 self.config.decimals,
                 PLAIN_PAYMENT_BUDGET,
-                Some(&memo(&self.request)),
+                Some(&memo),
                 &wallet.server,
                 blockhash,
             )?;
-            if plain.message_bytes() != message {
+            if direct.message_bytes() != message && plain.message_bytes() != message {
                 return Err(bad("the message is not the requested payment"));
             }
             false

@@ -215,7 +215,7 @@ pub static FORMATS: Formats = Formats {
     wallet_error,
     recipient: (
         any_address,
-        "a base58 Solana address: the payee's token account for a Native wallet, the payee's wallet address for a vault",
+        "a base58 Solana address: the payee's wallet address, whose associated token account the payment credits",
     ),
     token: (any_address, "a base58 Solana mint address"),
     // A Solana wallet signs the bytes of a text, not a digest of it: see `MESSAGES`. This is the

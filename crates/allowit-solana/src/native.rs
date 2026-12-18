@@ -431,6 +431,30 @@ impl Wallet {
         Prepared::new(&ixs, payer, blockhash)
     }
 
+    /// The transfer of `amount` to the associated token account of the wallet address
+    /// `pay_to`: [`Self::payment_keeping_delegate`], and before the memo the check that `pay_to`
+    /// owns that account when the payment runs ([`token_owner_guard`]). The payee can hand its
+    /// account to another owner after the server read it; the payment then fails and moves
+    /// nothing, and never credits an account that the payee no longer owns.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn guarded_payment_keeping_delegate(
+        &self,
+        pay_to: &Address,
+        amount: u64,
+        decimals: u8,
+        budget: Budget,
+        memo: &str,
+        payer: &Address,
+        blockhash: Hash,
+    ) -> Result<Prepared> {
+        let destination = crate::x402::associated_token_account(pay_to, &self.mint);
+        let mut ixs =
+            self.payment_ixs(&destination, amount, decimals, budget, Some(memo), payer)?;
+        ixs.insert(3, self.keeps_delegate(decimals));
+        ixs.insert(4, token_owner_guard(&destination, pay_to));
+        Prepared::new(&ixs, payer, blockhash)
+    }
+
     /// The `TransferChecked` of nothing from the wallet's token account to itself, by the
     /// delegate with the agent's and the server's signatures: it fails unless the account still
     /// names the wallet's delegate (see [`Wallet::payment_keeping_delegate`]).

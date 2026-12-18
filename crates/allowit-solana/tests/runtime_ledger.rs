@@ -22,21 +22,89 @@ fn refused_for(error: Error, reason: &str) {
     );
 }
 
+/// A Native transfer names the payee's wallet address, as a vault transfer does, and credits
+/// that address's associated token account of the wallet's mint. On Devnet the rail wanted a
+/// token account there while the policy's destinations named wallet addresses, so no agent
+/// payment passed.
+#[test]
+fn a_transfer_names_the_payees_wallet_address_and_credits_its_associated_token_account() {
+    use allowit_solana::packets::PreparedDoc;
+    let f = fixture(5 * TOKEN, 10 * TOKEN);
+    let i = f.installed();
+    let accounting = Accounting::default();
+    let request = f
+        .runtime
+        .request(&i, [30; 32], f.transfer(TOKEN), Some(&accounting))
+        .unwrap();
+    // The policy evaluates the wallet address that the request names.
+    let Action::Transfer { recipient, .. } = f.runtime.action(&i, &request).unwrap() else {
+        panic!("a transfer");
+    };
+    assert_eq!(recipient, f.payee_owner.to_string());
+    let prepared = f
+        .runtime
+        .prepare(
+            &i,
+            &request,
+            &Terms::default(),
+            Some(&accounting),
+            f.validity(),
+        )
+        .unwrap();
+    let doc: PreparedDoc = serde_json::from_str(prepared.0.document().get()).unwrap();
+    let message: Message = wincode::deserialize(&STANDARD.decode(&doc.message).unwrap()).unwrap();
+    let key = |index: u8| message.account_keys[usize::from(index)];
+    // The transfer credits the associated token account of the payee's wallet address.
+    let transfer = &message.instructions[2];
+    assert_eq!(key(transfer.program_id_index), TOKEN_PROGRAM);
+    assert_eq!(key(transfer.accounts[2]), f.payee);
+    // The check that the address still owns that account when the payment runs.
+    let guard = message
+        .instructions
+        .iter()
+        .find(|ix| key(ix.program_id_index) == allowit_solana::native::LIGHTHOUSE_PROGRAM)
+        .expect("the payee's owner check");
+    assert_eq!(key(guard.accounts[0]), f.payee);
+    assert_eq!(&guard.data[3..35], f.payee_owner.as_ref());
+    // It runs on the ledger and credits the payee's account.
+    let by_agent = f.runtime.sign(&i, &prepared, &f.agent, NOW).unwrap();
+    let by_server = f.runtime.sign(&i, &prepared, &f.server, NOW).unwrap();
+    let signed = f
+        .runtime
+        .authorize(&i, &prepared, &[by_agent, by_server], NOW)
+        .unwrap();
+    assert_eq!(
+        f.runtime.broadcast(&signed, NOW).unwrap(),
+        Status::Submitted
+    );
+    assert_eq!(f.runtime.status(&signed).unwrap(), Status::Confirmed);
+    assert_eq!(f.balance(&f.payee), TOKEN);
+    let receipt = f.runtime.observe(&signed).unwrap().unwrap();
+    receipt
+        .0
+        .provider()
+        .verify_receipt(&receipt.0, &signed.0)
+        .unwrap();
+}
+
 #[test]
 fn a_payment_to_an_account_that_cannot_receive_the_token_is_refused_before_signing() {
     let f = fixture(5 * TOKEN, 10 * TOKEN);
     let i = f.installed();
     let accounting = Accounting::default();
     let mint: Address = USDC_DEVNET.parse().unwrap();
-    let token = |mint: &Address, state: u8| {
+    let token = |mint: &Address, holder: &Address, state: u8| {
         let mut data = vec![0u8; 165];
         data[0..32].copy_from_slice(mint.as_ref());
-        data[32..64].copy_from_slice(&[7; 32]);
+        data[32..64].copy_from_slice(holder.as_ref());
         data[108] = state;
         data
     };
-    let set = |seed: u8, owner: Address, data: Vec<u8>| {
-        let at = Address::new_from_array([seed; 32]);
+    // The wallet address `seed`, whose associated token account of the mint holds `data`.
+    let set = |seed: u8, owner: Address, data: Option<Vec<u8>>| {
+        let holder = Address::new_from_array([seed; 32]);
+        let at = allowit_solana::x402::associated_token_account(&holder, &mint);
+        let data = data.unwrap_or_else(|| token(&mint, &holder, 1));
         let account = Account {
             lamports: 2_039_280,
             data,
@@ -51,25 +119,35 @@ fn a_payment_to_an_account_that_cannot_receive_the_token_is_refused_before_signi
             .svm
             .set_account(at, account)
             .unwrap();
-        at
+        holder
     };
+    let other_mint = Address::new_from_array([6; 32]);
+    let holder = |seed: u8| Address::new_from_array([seed; 32]);
     let cases = [
-        ("no account", Address::new_from_array([21; 32])),
+        (
+            "no associated token account",
+            Address::new_from_array([21; 32]),
+        ),
         (
             "another mint",
-            set(
-                22,
-                TOKEN_PROGRAM,
-                token(&Address::new_from_array([6; 32]), 1),
-            ),
+            set(22, TOKEN_PROGRAM, Some(token(&other_mint, &holder(22), 1))),
         ),
-        ("a system account", set(23, SYSTEM_PROGRAM, vec![])),
-        ("a frozen account", set(24, TOKEN_PROGRAM, token(&mint, 2))),
+        ("a system account", set(23, SYSTEM_PROGRAM, Some(vec![]))),
+        (
+            "a frozen account",
+            set(24, TOKEN_PROGRAM, Some(token(&mint, &holder(24), 2))),
+        ),
         (
             "an uninitialized account",
-            set(25, TOKEN_PROGRAM, token(&mint, 0)),
+            set(25, TOKEN_PROGRAM, Some(token(&mint, &holder(25), 0))),
+        ),
+        (
+            "an account of another owner",
+            set(26, TOKEN_PROGRAM, Some(token(&mint, &holder(9), 1))),
         ),
         ("a wallet key", address(&signer(9))),
+        // The payee's token account named in place of its wallet address.
+        ("a token account", f.payee),
     ];
     for (what, recipient) in cases {
         let request = f
@@ -95,6 +173,21 @@ fn a_payment_to_an_account_that_cannot_receive_the_token_is_refused_before_signi
             )
             .expect_err(what);
         assert!(refused.message.contains("Nothing was signed"), "{what}");
+        match what {
+            "a token account" => assert!(
+                refused.message.contains("is a token account. A payment from this wallet names the payee's wallet address"),
+                "{}",
+                refused.message
+            ),
+            "no associated token account" | "a wallet key" => assert!(
+                refused
+                    .message
+                    .contains("the recipient opens its associated token account of mint"),
+                "{}",
+                refused.message
+            ),
+            _ => {}
+        }
         refused_for(refused, "recipient_token_account");
     }
     assert_eq!(f.chain.0.lock().unwrap().submissions, 0);
@@ -199,111 +292,131 @@ fn a_payment_leaves_the_last_base_unit_of_the_allowance() {
 
 #[test]
 fn a_payment_of_the_earlier_form_settles_and_is_no_longer_signed() {
-    use allowit_solana::packets::{self, PLAIN_PAYMENT_BUDGET, PreparedDoc, SignedDoc};
-    let f = fixture(5 * TOKEN, 10 * TOKEN);
-    let i = f.installed();
-    let accounting = Accounting::default();
-    let request = f
-        .runtime
-        .request(&i, [45; 32], f.transfer(2 * TOKEN), Some(&accounting))
+    use allowit_solana::packets::{
+        self, DIRECT_PAYMENT_BUDGET, PLAIN_PAYMENT_BUDGET, PreparedDoc, SignedDoc,
+    };
+    // The rail's earlier Native transfers named the payee's token account and credited it: the
+    // plain transfer and the memo, and after it the transfer that kept the delegate.
+    for keeps_delegate in [false, true] {
+        let f = fixture(5 * TOKEN, 10 * TOKEN);
+        let i = f.installed();
+        let accounting = Accounting::default();
+        let request = f
+            .runtime
+            .request(&i, [45; 32], f.transfer(2 * TOKEN), Some(&accounting))
+            .unwrap();
+        let prepared = f
+            .runtime
+            .prepare(
+                &i,
+                &request,
+                &Terms::default(),
+                Some(&accounting),
+                f.validity(),
+            )
+            .unwrap();
+        // The same payment as the rail made it before, to the token account that its request
+        // named, under the earlier compute limit, on the same blockhash. Its packet was
+        // retained before the upgrade.
+        let mut doc: PreparedDoc = serde_json::from_str(prepared.0.document().get()).unwrap();
+        let current = STANDARD.decode(&doc.message).unwrap();
+        let keys = usize::from(current[3]);
+        let at = 4 + 32 * keys;
+        let blockhash = solana_hash::Hash::new_from_array(current[at..at + 32].try_into().unwrap());
+        let wallet = doc.config.roles().unwrap();
+        let memo = format!(
+            "allowit:{}",
+            doc.request
+                .nonce
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        doc.request.recipient = f.payee.to_string();
+        doc.request_hash = packets::request_hash(&doc.request).unwrap();
+        let earlier_form = if keeps_delegate {
+            wallet.payment_keeping_delegate(
+                &f.payee,
+                doc.request.units,
+                doc.config.decimals,
+                DIRECT_PAYMENT_BUDGET,
+                Some(&memo),
+                &wallet.server,
+                blockhash,
+            )
+        } else {
+            wallet.payment(
+                &f.payee,
+                doc.request.units,
+                doc.config.decimals,
+                PLAIN_PAYMENT_BUDGET,
+                Some(&memo),
+                &wallet.server,
+                blockhash,
+            )
+        }
         .unwrap();
-    let prepared = f
-        .runtime
-        .prepare(
-            &i,
-            &request,
-            &Terms::default(),
-            Some(&accounting),
-            f.validity(),
-        )
+        assert_ne!(earlier_form.message_bytes(), &current[..]);
+        doc.message = STANDARD.encode(earlier_form.message_bytes());
+        doc.transaction_hash = packets::message_hash(earlier_form.message_bytes());
+        let earlier = packets::prepared(&doc).unwrap();
+        // The rail no longer admits or signs it.
+        assert!(f.runtime.revalidate(&i, &earlier, NOW).is_err());
+        assert!(f.runtime.sign(&i, &earlier, &f.server, NOW).is_err());
+        // Signed before the upgrade, it lands after it: its status, receipt and settlement
+        // read.
+        let wire = earlier_form
+            .wire(&[
+                earlier_form.sign(&f.server).unwrap(),
+                earlier_form.sign(&f.agent).unwrap(),
+            ])
+            .unwrap();
+        let signed = packets::signed(&SignedDoc {
+            prepared: doc.clone(),
+            wire: STANDARD.encode(wire),
+        })
         .unwrap();
-    // The same payment as the rail made it before its payments kept the delegate: the plain
-    // transfer and the memo, under the earlier compute limit, on the same blockhash. Its packet
-    // was retained before the upgrade.
-    let mut doc: PreparedDoc = serde_json::from_str(prepared.0.document().get()).unwrap();
-    let current = STANDARD.decode(&doc.message).unwrap();
-    let keys = usize::from(current[3]);
-    let at = 4 + 32 * keys;
-    let blockhash = solana_hash::Hash::new_from_array(current[at..at + 32].try_into().unwrap());
-    let wallet = doc.config.roles().unwrap();
-    let memo = format!(
-        "allowit:{}",
-        doc.request
-            .nonce
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    );
-    let plain = wallet
-        .payment(
-            &doc.request.recipient.parse().unwrap(),
-            doc.request.units,
-            doc.config.decimals,
-            PLAIN_PAYMENT_BUDGET,
-            Some(&memo),
-            &wallet.server,
-            blockhash,
-        )
-        .unwrap();
-    assert_ne!(plain.message_bytes(), &current[..]);
-    doc.message = STANDARD.encode(plain.message_bytes());
-    doc.transaction_hash = packets::message_hash(plain.message_bytes());
-    let earlier = packets::prepared(&doc).unwrap();
-    // The rail no longer admits or signs it: its last transfer could clear the delegate.
-    assert!(f.runtime.revalidate(&i, &earlier, NOW).is_err());
-    assert!(f.runtime.sign(&i, &earlier, &f.server, NOW).is_err());
-    // Signed before the upgrade, it lands after it: its status, receipt and settlement read.
-    let wire = plain
-        .wire(&[
-            plain.sign(&f.server).unwrap(),
-            plain.sign(&f.agent).unwrap(),
-        ])
-        .unwrap();
-    let signed = packets::signed(&SignedDoc {
-        prepared: doc.clone(),
-        wire: STANDARD.encode(wire),
-    })
-    .unwrap();
-    assert_eq!(
-        f.runtime.status(&signed).unwrap(),
-        Status::SubmissionUnknown
-    );
-    assert_eq!(
-        f.runtime.broadcast(&signed, NOW).unwrap(),
-        Status::Submitted
-    );
-    assert_eq!(f.runtime.status(&signed).unwrap(), Status::Confirmed);
-    assert_eq!(f.balance(&f.payee), 2 * TOKEN);
-    let receipt = f.runtime.observe(&signed).unwrap().unwrap();
-    let provider = receipt.0.provider();
-    provider.verify_receipt(&receipt.0, &signed.0).unwrap();
-    assert_eq!(
-        provider.receipt_info(&receipt.0).unwrap().fee.native_units,
-        10_001
-    );
-    let settlement = f
-        .runtime
-        .settle_receipt(&earlier, &signed, &receipt, Some(&accounting), 0)
-        .unwrap();
-    assert_eq!(settlement.outcome, OperationOutcome::Executed);
-    // The same transfer under another limit is no payment of the rail, earlier or now.
-    let other = wallet
-        .payment(
-            &doc.request.recipient.parse().unwrap(),
-            doc.request.units,
-            doc.config.decimals,
-            allowit_solana::native::Budget {
-                units: 41_000,
-                micro_lamports_per_unit: 1,
-            },
-            Some(&memo),
-            &wallet.server,
-            blockhash,
-        )
-        .unwrap();
-    doc.message = STANDARD.encode(other.message_bytes());
-    doc.transaction_hash = packets::message_hash(other.message_bytes());
-    assert!(packets::prepared(&doc).is_err());
+        assert_eq!(
+            f.runtime.status(&signed).unwrap(),
+            Status::SubmissionUnknown
+        );
+        assert_eq!(
+            f.runtime.broadcast(&signed, NOW).unwrap(),
+            Status::Submitted
+        );
+        assert_eq!(f.runtime.status(&signed).unwrap(), Status::Confirmed);
+        assert_eq!(f.balance(&f.payee), 2 * TOKEN);
+        let receipt = f.runtime.observe(&signed).unwrap().unwrap();
+        let provider = receipt.0.provider();
+        provider.verify_receipt(&receipt.0, &signed.0).unwrap();
+        assert_eq!(
+            provider.receipt_info(&receipt.0).unwrap().fee.native_units,
+            10_001
+        );
+        let settlement = f
+            .runtime
+            .settle_receipt(&earlier, &signed, &receipt, Some(&accounting), 0)
+            .unwrap();
+        assert_eq!(settlement.outcome, OperationOutcome::Executed);
+        // The same transfer under another limit is no payment of the rail, earlier or now.
+        let other = wallet
+            .payment(
+                &f.payee,
+                doc.request.units,
+                doc.config.decimals,
+                allowit_solana::native::Budget {
+                    units: 41_000,
+                    micro_lamports_per_unit: 1,
+                },
+                Some(&memo),
+                &wallet.server,
+                blockhash,
+            )
+            .unwrap();
+        doc.message = STANDARD.encode(other.message_bytes());
+        doc.transaction_hash = packets::message_hash(other.message_bytes());
+        assert!(packets::prepared(&doc).is_err());
+    }
 }
 
 #[test]

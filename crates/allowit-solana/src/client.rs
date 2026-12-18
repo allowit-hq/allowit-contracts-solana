@@ -866,8 +866,8 @@ impl Client<'_> {
         agent::request(self.profile, request_id, recipient, units)
     }
 
-    /// Pay `units` to `recipient` under `request_id`: the payee's token account for a Native
-    /// wallet, the payee's wallet address for a vault. Wait up to `wait`
+    /// Pay `units` to `recipient` under `request_id`: the payee's wallet address, whose
+    /// associated token account of the wallet's mint the payment credits. Wait up to `wait`
     /// for the outcome. A repeat of the id continues the retained request.
     pub fn execute(
         &self,

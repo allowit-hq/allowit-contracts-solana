@@ -738,6 +738,16 @@ impl Runtime {
         let at: Address = recipient
             .parse()
             .map_err(|_| Error::usage("The recipient is not a Solana address"))?;
+        Self::token_account_ready(wallet, recipient, self.chain.account(&at)?)
+    }
+
+    /// [`Self::recipient_ready`] for the account that one read of `recipient` gave: the owner
+    /// of that ready token account of the wallet's mint.
+    fn token_account_ready(
+        wallet: &Wallet,
+        recipient: &str,
+        account: Option<Account>,
+    ) -> Result<Address> {
         let refused = |what: String| {
             Error::coded(
                 OPERATION_REFUSED,
@@ -746,7 +756,7 @@ impl Runtime {
             .with_details(json!({"reason": "recipient_token_account", "recipient": recipient}))
         };
         let mint = wallet.mint;
-        let Some(account) = self.chain.account(&at)? else {
+        let Some(account) = account else {
             return Err(refused(format!(
                 "has no account on the ledger. A payment goes to a token account of the mint {mint}: the recipient opens one, and the agent asks again"
             )));
@@ -772,38 +782,82 @@ impl Runtime {
         }
     }
 
-    /// The account that the Native payment of `request` credits can receive it: the token
-    /// account that a transfer names, or, for the payment of a seller's challenge, the
-    /// associated token account of the seller's wallet address, which that address owns.
+    /// The account that the Native payment of `request` credits can receive it. A transfer
+    /// names the payee's wallet address, as a vault transfer does, and the payment of a
+    /// seller's challenge names the seller's: either payment credits the associated token
+    /// account of that address and the wallet's mint, which the address must own. A missing
+    /// account is refused: opening it is the payee's step, and nothing here creates it. A
+    /// token account named in place of the wallet address is refused too.
     pub(crate) fn payee_ready(&self, wallet: &Wallet, request: &Request) -> Result<()> {
-        if request.purchase.is_none() {
-            return self.recipient_ready(wallet, &request.recipient).map(drop);
-        }
-        let seller = &request.recipient;
-        let payee: Address = seller
-            .parse()
-            .map_err(|_| Error::usage("The seller's pay-to address is not a Solana address"))?;
-        let at = crate::x402::associated_token_account(&payee, &wallet.mint);
-        let owner = self
-            .recipient_ready(wallet, &at.to_string())
-            .map_err(|mut refused| {
-                refused.message = format!(
-                    "The seller {seller} is paid at its associated token account. {}",
-                    refused.message
+        let named = &request.recipient;
+        let purchase = request.purchase.is_some();
+        let payee: Address = named.parse().map_err(|_| {
+            Error::usage(if purchase {
+                "The seller's pay-to address is not a Solana address"
+            } else {
+                "The recipient is not a Solana address"
+            })
+        })?;
+        let mint = wallet.mint;
+        let at = crate::x402::associated_token_account(&payee, &mint);
+        let refused = |what: String| {
+            Error::coded(
+                OPERATION_REFUSED,
+                format!("The recipient {named} {what}. Nothing was signed."),
+            )
+            .with_details(json!({
+                "reason": "recipient_token_account",
+                "recipient": named,
+                "destination": at.to_string(),
+            }))
+        };
+        let destination = self.chain.account(&at)?;
+        let missing = destination.is_none();
+        let owner = match Self::token_account_ready(wallet, &at.to_string(), destination) {
+            Ok(owner) => owner,
+            Err(mut error) if purchase => {
+                error.message = format!(
+                    "The seller {named} is paid at its associated token account. {}",
+                    error.message
                 );
-                refused
-            })?;
-        // The seller can still hand the account to another owner before the payment runs. The
-        // payment checks the owner again on the ledger and
-        // fails then, so it never credits an account that the seller no longer owns.
+                return Err(error);
+            }
+            Err(mut error) => {
+                // The payee's own account is read only when its destination is not ready, to
+                // name a token account that stands in place of the wallet address.
+                let token_account = self.chain.account(&payee)?.is_some_and(|account| {
+                    account.owner == TOKEN_PROGRAM
+                        && account.data.len() == TOKEN_ACCOUNT_LEN as usize
+                });
+                if token_account {
+                    return Err(refused(
+                        "is a token account. A payment from this wallet names the payee's wallet address and goes to that address's associated token account".into(),
+                    ));
+                }
+                if missing {
+                    return Err(refused(format!(
+                        "has no associated token account {at} of the mint {mint}: the recipient opens its associated token account of mint {mint}, and the agent asks again"
+                    )));
+                }
+                error.message = format!(
+                    "The recipient {named} is paid at its associated token account. {}",
+                    error.message
+                );
+                return Err(error);
+            }
+        };
+        // The payee can still hand the account to another owner before the payment runs. The
+        // payment checks the owner again on the ledger and fails then, so it never credits an
+        // account that the payee no longer owns.
         if owner != payee {
+            let who = if purchase { "seller" } else { "recipient" };
             return Err(Error::coded(
                 OPERATION_REFUSED,
                 format!(
-                    "The associated token account {at} of the seller {seller} belongs to another owner. Nothing was signed."
+                    "The associated token account {at} of the {who} {named} belongs to another owner. Nothing was signed."
                 ),
             )
-            .with_details(json!({"reason": "recipient_token_account", "recipient": seller})));
+            .with_details(json!({"reason": "recipient_token_account", "recipient": named})));
         }
         Ok(())
     }
@@ -1318,14 +1372,18 @@ impl Runtime {
             let (moved, back) = Self::vault_op_effects(config, request, operation, &change_of)?;
             return Ok((moved, Some(back)));
         }
-        // A vault payment credits the associated token account of the payee it names, and so
-        // does a Native wallet's payment of a seller's challenge.
+        // A payment credits the associated token account of the payee's wallet address that it
+        // names, from a vault and from a Native wallet alike.
         let recipient: Address = match config.route {
             Route::Native => {
                 let named: Address = request.recipient.parse().map_err(|_| "the recipient")?;
-                match request.purchase {
-                    Some(_) => crate::x402::associated_token_account(&named, &wallet.mint),
-                    None => named,
+                let associated = crate::x402::associated_token_account(&named, &wallet.mint);
+                // A transfer of the rail's earlier form credited the token account that it
+                // named: its message names no associated token account of that account.
+                if request.purchase.is_some() || keys.contains(&associated) {
+                    associated
+                } else {
+                    named
                 }
             }
             Route::Vault => {
@@ -1790,10 +1848,10 @@ impl RuntimeProvider for Runtime {
         if request.policy_instance != config.policy_instance {
             return Err(Error::usage("The request belongs to another installation"));
         }
-        // The policy evaluates the recipient that the request names, with no ledger read: a
-        // Native wallet's is the token account that it credits, a vault's the payee's wallet
-        // address, the owner of the destination that the vault's rules read. A deposit's or a
-        // redeem's is the tokenized vault's state.
+        // The policy evaluates the recipient that the request names, with no ledger read: the
+        // payee's wallet address, for a Native wallet and a vault alike. The payment credits
+        // that address's associated token account of the wallet's mint, which the address must
+        // own when the payment runs. A deposit's or a redeem's is the tokenized vault's state.
         Ok(match request.operation {
             None => Action::Transfer {
                 recipient: request.recipient,

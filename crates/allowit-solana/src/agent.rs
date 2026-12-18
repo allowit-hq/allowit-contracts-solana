@@ -15,7 +15,7 @@ use allowit_core::vendor::{
     typed_request::operation_nonce,
 };
 
-/// The agent's request under `request_id`: a transfer of `units` to the token account
+/// The agent's request under `request_id`: a transfer of `units` to the payee's wallet address
 /// `recipient` from the wallet of `profile`. The operation id is the one that the server derives
 /// from the same policy and request ids.
 pub fn request(

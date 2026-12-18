@@ -50,8 +50,9 @@ deployment in [`docs/vault-abi3.md`](docs/vault-abi3.md); [`sbf-tests`](sbf-test
   A receipt omits counters if the server reports a wallet fee in the policy asset.
 - Fund Devnet keys through the faucet web form or a funded Devnet account. The Devnet harness uses its
   funding pool. A recipient opens the required token account before payment and pays its deposit.
-  The rail refuses a missing account before signing. A direct Native transfer names the recipient's token
-  account. A vault transfer or a paid call names the recipient's wallet address.
+  The rail refuses a missing account before signing and creates none. A transfer, from a Native wallet or a
+  vault, and a paid call name the recipient's wallet address; the payment credits that address's associated
+  token account of the wallet's mint. A token account named in place of the wallet address is refused.
 
 Policies call `solana::balance` with a portable list containing the holder address and either the asset
 symbol or its mint address. The result is a list containing the holder, mint, balance and total in base units,
