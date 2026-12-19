@@ -122,14 +122,20 @@ as `ownerSignComparesIntent`: a host offers the owner steps of a rail only when 
   values are in its check state on the network, which is read instead (see "Custom wallet"); `data.installed`
   changes nothing there. The step of a Simple change writes no value: it moves the vault to its next version with
   the same source, roles and no rules, and the service saves the new values when it confirms the step.
-- A Native refill approves the amount of the intent, and no other allowance: SPL Token's approval states an
-  absolute allowance, which replaces what the delegate may still spend. A refill that added what the network showed
-  would approve again what the delegate spent while the owner signed. A Native pause moves the whole allowance that
+- A Native refill moves the amount of the intent from the owner's associated token account into the wallet and
+  raises the allowance by it, in the one transaction that the owner signs (the crate's `OwnerStep::Fund`):
+  `TransferChecked`, then the assertions of the delegate that the wallet names and of the allowance that it may
+  still spend, then `ApproveChecked` of the wallet's own delegate for that allowance and the amount. SPL Token's
+  approval states an absolute allowance; the assertions make the step fail when the delegate spent while the owner
+  signed, so nothing is approved twice and nothing moves. The element compares the amount with the intent, and the
+  delegate and the allowance with the network, and refuses an owner whose associated token account holds less than
+  the amount with `owner_balance_low`, before signing. It says what the step moves. An approval alone moves no tokens
+  and is no refill. A Native pause moves the whole allowance that
   the wallet's own delegate may still spend to an address that cannot sign and that names the wallet's agent and
   server (`pausedDelegateOf`): the wallet keeps naming its server. A resume moves that allowance back to the wallet's
   own delegate. Each asserts at execution the delegate and the allowance that it moves, and the element compares
   them with the network before the wallet opens. A revocation is refused for a pause. A refill also resumes a paused
-  wallet, with the allowance of the refill.
+  wallet, with the kept allowance and the amount of the refill.
 - A Native return goes to the owner's associated token account while the network names the owner as its holder (SPL
   Token lets a holder hand a token account to another key), and moves no more than the wallet holds. Its step opens
   that account first when it is not open. A return of no amount moves the whole balance and asserts it at execution.
@@ -281,7 +287,8 @@ of two, at an address derived from the owner, the agent and the server. No Allow
   signed. `read` states the amount that the signed bytes move into the wallet. The element says what the step moves.
 - SPL Token closes no multisig: when the owner closes the wallet, the delegate's deposit stays, and a later wallet of
   the same agent and server reuses the delegate.
-- `checkAsset` reads the mint of signed setup bytes, or of the refill step that the server prepares, and refuses
+- `checkAsset` reads the mint of signed setup bytes, or of the refill step that the server prepares (a refill as
+  above: an approval alone is none), and refuses
   another mint than the reviewed policy's with `asset_mismatch`. A policy without a listed token is refused too: a
   Solana wallet holds a token, never SOL.
 - `send` sends the bytes and returns the ledger (the block height of the transaction's block) once the finalized bank

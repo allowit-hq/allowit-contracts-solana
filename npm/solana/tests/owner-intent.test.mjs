@@ -98,7 +98,7 @@ function differences(a, b, whole, path = '') {
 }
 /** The signed fields that the `field` cases of the fixture change, one case or more each. */
 const FIELDS = [
-  '.custom.step.agent', '.custom.step.deposit', '.custom.step.values', '.custom.step.write.values', '.steps.steps.0.allowance',
+  '.custom.step.agent', '.custom.step.deposit', '.custom.step.values', '.custom.step.write.values',
   '.vault.step.agent', '.vault.step.amount', '.vault.step.deposit', '.vault.step.policy.params.0.value',
 ];
 /** One instruction as the network runs it: its program, its accounts with their roles, and its data. */
@@ -180,13 +180,14 @@ test('every changed step changes one signed field, replaces one operation, or is
     }
   }
   // The signed fields that the changed steps compare, each in a case of its own; and the fields of an instruction
-  // that no builder of the package makes: the destination of a Native close, and the destination of a return of a
-  // Native wallet or a vault that opens the owner's token account: such a return goes to it, and a return to another
-  // account asserts that account's owner.
+  // that no builder of the package makes: the destination of a Native close, the destination of a return of a
+  // Native wallet or a vault that opens the owner's token account (such a return goes to it, and a return to another
+  // account asserts that account's owner), and the source of a Native refill, the owner's token account.
   assert.deepEqual([...fields].sort(), FIELDS);
-  assert.deepEqual([...unread].sort(), [`${vaultProgram(network)}:.accounts.4.address`, 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA:.accounts.1.address',
-    'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA:.accounts.2.address'].sort());
-  assert.ok(operations >= 3 && requests >= 15, `${operations} operations, ${requests} requests`);
+  assert.deepEqual([...unread].sort(), [`${vaultProgram(network)}:.accounts.4.address`, 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA:.accounts.0.address',
+    'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA:.accounts.1.address', 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA:.accounts.2.address'].sort());
+  // A refill is no step of the size of another operation: the operations replace the one instruction of a close.
+  assert.ok(operations >= 2 && requests >= 15, `${operations} operations, ${requests} requests`);
   // The check of the frame fails for a changed step whose blockhash changed too, and for its honest step with only its
   // blockhash changed.
   const changed = fixture.cases.find(c => c.change === 'field'), of = honest(changed.of);
@@ -408,8 +409,10 @@ const accountRead = (address, value) => ({url: fixture.cases.find(c => c.reads.l
 test('a Native wallet takes an approval only for the server of the delegate that it names on the network', async () => {
   const entry = honest('native fund USDC'), {intent} = entry;
   const roles = {owner: intent.owner, mint: intent.reviewed.asset.issuer, agent: intent.agent, server: v.server};
-  const step = (allowance, server = v.server, action = 'fund', kind = action === 'fund' ? 'approve' : action) => {
-    const bytes = messageBytes(ownerStepsMessage({...roles, server}, [{kind, allowance, decimals: 6}], 'allowit:owner:refill', v.blockhash));
+  // A refill (`fund`) of 1.5 USDC raises `allowance`; any other step states `allowance`.
+  const step = (allowance, server = v.server, action = 'fund', kind = action, more = {}) => {
+    const one = kind === 'fund' ? {kind, amount: 1_500_000n, allowance, decimals: 6, paused: false, ...more} : {kind, allowance, decimals: 6};
+    const bytes = messageBytes(ownerStepsMessage({...roles, server}, [one], 'allowit:owner:refill', v.blockhash));
     return {action, payload: base64(bytes), hash: messageHash(bytes), expiresAt: now + 240};
   };
   const run = (refill, reads, more = {}) => ownerStepCheck(network, refill, {intent: {...intent, ...more}}, ledger(reads), now);
@@ -420,14 +423,27 @@ test('a Native wallet takes an approval only for the server of the delegate that
   const multisigA = Buffer.from(delegateRead.reply.result.value.data[0], 'base64');
   multisigA.set(address(earlier), 35);
   const withA = [...entry.reads, accountRead(walletOf({...roles, server: earlier}).delegate, {...delegateRead.reply.result.value, data: [multisigA.toString('base64'), 'base64']})];
-  // A refill approves the amount of the request: whatever the delegate may still spend, and whatever it spends while
-  // the owner signs, the allowance after the step is the refill.
-  assert.equal(await run(step(1_500_000n), entry.reads), intent.owner);
+  // A refill moves the amount of the request into the wallet and raises what the delegate may still spend by it. It
+  // raises the allowance that the network holds, and asserts it when it runs: a refill prepared before the delegate
+  // spent is prepared again.
+  assert.equal(await run(step(3_000_000n), entry.reads), intent.owner);
   const spent = withAccount(entry.reads, intent.wallet, data => {data.writeBigUInt64LE(0n, 121); return data;});
-  assert.equal(await run(step(1_500_000n), spent), intent.owner);
-  const added = await refusal(() => run(step(4_500_000n), entry.reads));
+  assert.equal(await run(step(0n), spent), intent.owner);
+  const before = await refusal(() => run(step(3_000_000n), spent));
+  assert.equal(before.code, 'wallet_mismatch');
+  assert.match(before.message, /raises an allowance of 3 USDC, and the wallet's delegate may spend 0 USDC on the network\. Prepare this step again/);
+  const added = await refusal(() => run(step(3_000_000n, v.server, 'fund', 'fund', {amount: 4_500_000n}), entry.reads));
   assert.equal(added.code, 'owner_step_differs');
-  assert.match(added.message, /A refill approves the amount of your request, 1\.5 USDC, and replaces what the wallet could still spend/);
+  assert.match(added.message, /The step moves 4\.5 USDC into the wallet\. A refill moves the amount of your request, 1\.5 USDC/);
+  // An approval alone moves no tokens: it is no refill.
+  assert.equal((await refusal(() => run(step(1_500_000n, v.server, 'fund', 'approve'), entry.reads))).code, 'owner_step_differs');
+  // An owner whose associated token account holds less than the refill signs nothing.
+  const home = associatedTokenAccount(intent.owner, roles.mint);
+  const poor = withAccount(entry.reads, home, data => {data.writeBigUInt64LE(1_000_000n, 64); return data;});
+  const low = await refusal(() => run(step(3_000_000n), poor));
+  assert.equal(low.code, 'owner_balance_low');
+  assert.match(low.message, /Your account holds 1 USDC, less than the 1\.5 USDC that the refill moves into the wallet/);
+  assert.equal((await refusal(() => run(step(3_000_000n), withAccount(entry.reads, home, () => null)))).code, 'owner_balance_low');
   // A pause keeps the whole allowance that the delegate may still spend (3 USDC) at the address of the pause, which
   // names B: the wallet keeps naming B, and a resume and a refill are held to B.
   const paused = {action: 'pause', amount: undefined};
@@ -439,7 +455,6 @@ test('a Native wallet takes an approval only for the server of the delegate that
   assert.equal((await refusal(() => run(step(0n, v.server, 'pause', 'approve'), entry.reads, paused))).code, 'owner_step_differs');
   // A pause that bundles a return is no step that the rail makes, and a revocation is no pause: the network would then
   // name no server for the wallet.
-  const home = associatedTokenAccount(intent.owner, roles.mint);
   const bundled = messageBytes(ownerStepsMessage(roles, [{kind: 'pause', allowance: 3_000_000n, decimals: 6}, {kind: 'recover', to: home, amount: 5_000_000n, decimals: 6}],
     'allowit:owner:pause', v.blockhash));
   const both = await refusal(() => run({action: 'pause', payload: base64(bundled), hash: messageHash(bundled), expiresAt: now + 240}, entry.reads, paused));
@@ -449,22 +464,25 @@ test('a Native wallet takes an approval only for the server of the delegate that
   assert.equal(revocation.code, 'owner_step_differs');
   assert.match(revocation.message, /^The step revokes the delegate of the wallet: the network would then name no server for it/);
   // The paused wallet names the address of its pause: a resume moves the kept allowance back to B, and a refill to B
-  // also resumes it. A resume of a wallet that is not paused is refused.
+  // raises the kept allowance and also resumes it. A resume of a wallet that is not paused is refused, and so is a
+  // refill prepared for a wallet that is not paused.
   const parked = withAccount(entry.reads, intent.wallet, data => {data.set(address(pausedDelegateOf(roles)), 76); return data;});
   const atPause = [...parked, accountRead(pausedDelegateOf(roles), null)];
   const resumed = {action: 'resume', amount: undefined};
   assert.equal(await run(step(3_000_000n, v.server, 'resume'), atPause, resumed), intent.owner);
-  assert.equal(await run(step(1_500_000n), atPause), intent.owner);
+  assert.equal(await run(step(3_000_000n, v.server, 'fund', 'fund', {paused: true}), atPause), intent.owner);
+  assert.equal((await refusal(() => run(step(3_000_000n), atPause))).code, 'wallet_mismatch');
+  assert.equal((await refusal(() => run(step(3_000_000n, v.server, 'fund', 'fund', {paused: true}), entry.reads))).code, 'wallet_mismatch');
   const active = await refusal(() => run(step(3_000_000n, v.server, 'resume'), entry.reads, resumed));
   assert.equal(active.code, 'wallet_mismatch');
   assert.match(active.message, /holds no allowance that a pause kept/);
-  const toA = await refusal(() => run(step(1_500_000n, earlier), withAccount(withA, intent.wallet, data => {data.writeBigUInt64LE(0n, 121); return data;})));
+  const toA = await refusal(() => run(step(0n, earlier), withAccount(withA, intent.wallet, data => {data.writeBigUInt64LE(0n, 121); return data;})));
   assert.equal(toA.code, 'wallet_mismatch');
   assert.match(toA.message, /server of this wallet on the network differs/);
   // A wallet whose delegate was revoked names no server: a refill to A, whose multisig exists, and one to B are both
   // refused, and so is a pause that would name a delegate again.
   const revoked = withAccount(withA, intent.wallet, data => {data.fill(0, 72, 108); data.writeBigUInt64LE(0n, 121); return data;});
-  for (const refill of [step(1_500_000n, earlier), step(1_500_000n)]) {
+  for (const refill of [step(0n, earlier), step(0n)]) {
     const error = await refusal(() => run(refill, revoked));
     assert.equal(error.code, 'wallet_mismatch');
     assert.match(error.message, /names no agent and server on the network: its delegate was revoked, or never approved/);
@@ -1130,8 +1148,8 @@ test('native_refill_rejects_wallet_read_older_than_finalized_setup', async () =>
   const entry = honest('native fund USDC'), {intent} = entry;
   const roles = {owner: intent.owner, mint: intent.reviewed.asset.issuer, agent: intent.agent, server: v.server};
   const earlier = {...roles, server: v.recipient};
-  const delegateA = walletOf(earlier).delegate, delegateB = walletOf(roles).delegate;
-  const bytes = messageBytes(ownerStepsMessage(earlier, [{kind: 'approve', allowance: 1_500_000n, decimals: 6}], 'allowit:owner:refill', v.blockhash));
+  const delegateA = walletOf(earlier).delegate, delegateB = walletOf(roles).delegate, home = associatedTokenAccount(intent.owner, roles.mint);
+  const bytes = messageBytes(ownerStepsMessage(earlier, [{kind: 'fund', amount: 1_500_000n, allowance: 3_000_000n, decimals: 6, paused: false}], 'allowit:owner:refill', v.blockhash));
   const refillA = {...entry.step, payload: base64(bytes), hash: messageHash(bytes)};
   const valueAt = at => entry.reads.find(read => read.body.params[0] === at).reply.result.value;
   const walletB = valueAt(intent.wallet), multisigB = valueAt(delegateB);
@@ -1153,7 +1171,7 @@ test('native_refill_rejects_wallet_read_older_than_finalized_setup', async () =>
     },
     getAccountInfo: ([at, config]) => {
       if (at === intent.wallet) slots.push(config.minContextSlot);
-      return {context: {slot: at === intent.wallet ? slot : 5_001}, value: at === intent.wallet ? value : at === delegateA ? multisigA : multisigB};
+      return {context: {slot: at === intent.wallet ? slot : 5_001}, value: at === intent.wallet ? value : at === delegateA ? multisigA : at === home ? valueAt(home) : multisigB};
     },
   }), now);
   for (let attempt = 0; attempt < 2; attempt++) {

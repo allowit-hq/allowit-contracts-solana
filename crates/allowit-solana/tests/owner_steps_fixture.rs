@@ -812,7 +812,8 @@ fn fixture(code: &[u8]) -> Value {
 
     // The Native wallet: the owner's token account for the agent, with the delegate of the agent
     // and the server. It holds 7 USDC, of which its delegate may still spend 3. The owner's
-    // associated token account of the token is open: a return goes there.
+    // associated token account of the token is open and holds 5 USDC: a return goes there, and a
+    // refill moves its tokens from there.
     let native = Wallet {
         owner: owner_at,
         mint,
@@ -838,6 +839,7 @@ fn fixture(code: &[u8]) -> Value {
     let mut home_account = vec![0u8; 165];
     home_account[0..32].copy_from_slice(mint.as_ref());
     home_account[32..64].copy_from_slice(owner_at.as_ref());
+    home_account[64..72].copy_from_slice(&5_000_000u64.to_le_bytes());
     home_account[108] = 1;
     // The wallet with `balance` in its account: the close takes an empty one. A paused wallet
     // keeps its allowance at the address of the pause, which a resume moves back.
@@ -885,13 +887,16 @@ fn fixture(code: &[u8]) -> Value {
         }
         intent
     };
-    // A refill approves the amount of the request; a pause moves the allowance that the
-    // delegate may still spend (3 USDC) to the address of the pause, which names the agent and
-    // the server, so the wallet keeps naming its server. A return of the whole balance opens the
-    // owner's token account if it is not open and asserts the balance.
-    let approve = |allowance: u64| OwnerStep::Approve {
+    // A refill moves the amount of the request from the owner's associated token account into
+    // the wallet and raises the allowance that the delegate may still spend (3 USDC) by it,
+    // asserting that allowance; a pause moves that allowance to the address of the pause, which
+    // names the agent and the server, so the wallet keeps naming its server. A return of the whole
+    // balance opens the owner's token account if it is not open and asserts the balance.
+    let fund = |amount: u64, allowance: u64| OwnerStep::Fund {
+        amount,
         allowance,
         decimals: 6,
+        paused: false,
     };
     let pause = OwnerStep::Pause {
         allowance: 3_000_000,
@@ -954,11 +959,56 @@ fn fixture(code: &[u8]) -> Value {
             Instruction::new_with_bytes(MEMO_PROGRAM, memo.as_bytes(), vec![]),
         ])
     };
+    // The honest refill with its tokens taken from another token account than the owner's: no
+    // step that the rail makes.
+    let fund_from = |from: &Address| {
+        let token = native.token_account();
+        let checked = |tag: u8, units: u64| {
+            let mut data = vec![tag];
+            data.extend_from_slice(&units.to_le_bytes());
+            data.push(6);
+            data
+        };
+        let guard = |data: Vec<u8>| {
+            Instruction::new_with_bytes(
+                native::LIGHTHOUSE_PROGRAM,
+                &data,
+                vec![AccountMeta::new_readonly(token, false)],
+            )
+        };
+        let delegate_guard = [&[9u8, 0, 3, 1][..], native.delegate().as_ref(), &[0]].concat();
+        let allowance_guard = [&[9u8, 0, 6][..], &3_000_000u64.to_le_bytes(), &[0]].concat();
+        Body::Instructions(vec![
+            Instruction::new_with_bytes(
+                TOKEN_PROGRAM,
+                &checked(12, 1_500_000),
+                vec![
+                    AccountMeta::new(*from, false),
+                    AccountMeta::new_readonly(mint, false),
+                    AccountMeta::new(token, false),
+                    AccountMeta::new_readonly(owner_at, true),
+                ],
+            ),
+            guard(delegate_guard),
+            guard(allowance_guard),
+            Instruction::new_with_bytes(
+                TOKEN_PROGRAM,
+                &checked(13, 4_500_000),
+                vec![
+                    AccountMeta::new(token, false),
+                    AccountMeta::new_readonly(mint, false),
+                    AccountMeta::new_readonly(native.delegate(), false),
+                    AccountMeta::new_readonly(owner_at, true),
+                ],
+            ),
+            Instruction::new_with_bytes(MEMO_PROGRAM, memo.as_bytes(), vec![]),
+        ])
+    };
     for (case, action, body, intent, refusal) in [
         (
             "",
             "fund",
-            steps(&[approve(1_500_000)]),
+            steps(&[fund(1_500_000, 3_000_000)]),
             intent("fund", json!({"amount": "1.5"})),
             None,
         ),
@@ -990,30 +1040,19 @@ fn fixture(code: &[u8]) -> Value {
             intent("close", json!({})),
             None,
         ),
+        // A refill's amount is both what it moves and part of what it approves, so no step of the
+        // rail changes it in one instruction: the package's tests refuse another amount on their
+        // own. Its source is one signed field.
         (
-            ": another amount",
+            ": another source",
             "fund",
-            steps(&[approve(1_500_001)]),
+            fund_from(&stranger),
             intent("fund", json!({"amount": "1.5"})),
-            Some("spend up to 1.500001 USDC"),
+            Some("is no step of the wallet"),
         ),
-        (
-            ": what is left and the refill",
-            "fund",
-            steps(&[approve(4_500_000)]),
-            intent("fund", json!({"amount": "1.5"})),
-            Some("spend up to 4.5 USDC"),
-        ),
-        // A revocation and a return in the place of the one instruction of a refill and of a
-        // close. A revocation in the place of a pause is no step of the same size: the tests of the
+        // A revocation and a return in the place of the one instruction of a close. A revocation
+        // in the place of a pause or of a refill is no step of the same size: the tests of the
         // package refuse it on their own.
-        (
-            ": a revocation",
-            "fund",
-            steps(&[OwnerStep::Stop]),
-            intent("fund", json!({"amount": "1.5"})),
-            Some("Revoke the delegate of the wallet"),
-        ),
         (
             ": a revocation",
             "close",

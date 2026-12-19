@@ -143,11 +143,12 @@ pub enum Request {
     Setup { allowance: u64, decimals: u8 },
     /// Steps that the owner takes alone, in one transaction.
     Steps(Vec<OwnerStep>),
-    /// Add `units` to what the wallet's own delegate may still spend. The request is the
+    /// Move `units` from the owner's associated token account into the wallet and add them to
+    /// what the wallet's delegate may still spend ([`refill_step`]). The request is the
     /// addition: the transaction approves the allowance that the ledger shows when it is
-    /// prepared plus `units`, and a replacement after a lapse reads the ledger again. A payment
-    /// that settles between that read and the approval is not subtracted: the owner's
-    /// transaction states the allowance that it approves, and no more than it can be spent.
+    /// prepared plus `units`, and a replacement after a lapse reads the ledger again. The
+    /// approval asserts the allowance that it read, so a payment that settles between that read
+    /// and the approval fails the transaction, and nothing moves.
     Refill { units: u64, decimals: u8 },
 }
 
@@ -247,6 +248,17 @@ fn identity(wallet: &Wallet, request: &Request) -> [u8; 32] {
                         hash.update(allowance.to_le_bytes());
                         hash.update([*decimals]);
                     }
+                    OwnerStep::Fund {
+                        amount,
+                        allowance,
+                        decimals,
+                        paused,
+                    } => {
+                        hash.update([8]);
+                        hash.update(amount.to_le_bytes());
+                        hash.update(allowance.to_le_bytes());
+                        hash.update([*decimals, u8::from(*paused)]);
+                    }
                     OwnerStep::Stop => hash.update([1]),
                     OwnerStep::Recover {
                         to,
@@ -312,6 +324,87 @@ pub fn remaining(ledger: &dyn Ledger, wallet: &Wallet) -> Result<u64> {
     })
 }
 
+/// The refusal of a refill whose owner holds less of the wallet's token than the amount.
+pub const OWNER_BALANCE_LOW: &str = "owner_balance_low";
+
+/// What the owner's associated token account of the wallet's mint holds, in base units: 0 when
+/// it is not open, or holds another account than a token account of the owner and the mint.
+pub fn owner_tokens(ledger: &dyn Ledger, wallet: &Wallet) -> Result<u64> {
+    let address = crate::vault::associated_token_account(&wallet.owner, &wallet.mint);
+    Ok(ledger
+        .account(&address)?
+        .filter(|account| {
+            let data = &account.data;
+            account.owner == crate::native::TOKEN_PROGRAM
+                && data.len() == TOKEN_ACCOUNT_LEN as usize
+                && data[0..32] == wallet.mint.to_bytes()
+                && data[32..64] == wallet.owner.to_bytes()
+                && data[108] == 1
+        })
+        .map_or(0, |account| {
+            u64::from_le_bytes(account.data[64..72].try_into().expect("8 bytes"))
+        }))
+}
+
+/// The refill of `units` of the wallet as the ledger holds it now ([`OwnerStep::Fund`]): the
+/// tokens move from the owner's associated token account, and the allowance that the wallet's
+/// delegate (its own multisig, or the address of a pause) may still spend rises by them. A wallet
+/// that names no delegate of this installation takes no refill: it is set up again. An owner whose
+/// associated token account holds less than `units` is refused with [`OWNER_BALANCE_LOW`] before
+/// anything is signed.
+pub fn refill_step(
+    ledger: &dyn Ledger,
+    wallet: &Wallet,
+    units: u64,
+    decimals: u8,
+) -> Result<OwnerStep> {
+    if units == 0 {
+        return Err(Error::usage("A refill adds a positive amount"));
+    }
+    let account = ledger
+        .account(&wallet.token_account())?
+        .ok_or_else(|| Error::usage("The wallet's token account is closed"))?;
+    let data = &account.data;
+    if account.owner != crate::native::TOKEN_PROGRAM || !wallet.is_token_account(data) {
+        return Err(Error::config(
+            "The wallet's address holds another account than its token account",
+        ));
+    }
+    let delegate = (data[72..76] == [1, 0, 0, 0]).then(|| &data[76..108]);
+    let paused = if delegate == Some(&wallet.delegate().to_bytes()[..]) {
+        false
+    } else if delegate == Some(&wallet.paused_delegate().to_bytes()[..]) {
+        true
+    } else {
+        return Err(Error::usage(
+            "The wallet names no delegate of this installation: set it up again",
+        ));
+    };
+    let allowance = u64::from_le_bytes(data[121..129].try_into().expect("8 bytes"));
+    check_owner_tokens(ledger, wallet, units)?;
+    Ok(OwnerStep::Fund {
+        amount: units,
+        allowance,
+        decimals,
+        paused,
+    })
+}
+
+/// Refuse a refill of `units` with [`OWNER_BALANCE_LOW`] when the owner's associated token
+/// account holds less: the transaction would fail as a whole and cost its fee.
+pub fn check_owner_tokens(ledger: &dyn Ledger, wallet: &Wallet, units: u64) -> Result<()> {
+    let held = owner_tokens(ledger, wallet)?;
+    if held < units {
+        return Err(Error::coded(
+            OWNER_BALANCE_LOW,
+            format!(
+                "The owner's token account holds {held} base units, less than the {units} base units that the refill moves into the wallet. Add tokens to the owner's account and try again. Nothing was signed."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// What the setup finds at `address`, for an account of `len` bytes.
 fn find(
     ledger: &dyn Ledger,
@@ -359,16 +452,7 @@ fn prepare(
         }
         Request::Steps(steps) => wallet.owner_steps_tagged(steps, &tag, blockhash),
         Request::Refill { units, decimals } => {
-            if *units == 0 {
-                return Err(Error::usage("A refill adds a positive amount"));
-            }
-            let allowance = remaining(ledger, wallet)?
-                .checked_add(*units)
-                .ok_or_else(|| Error::usage("The allowance is out of range"))?;
-            let step = OwnerStep::Approve {
-                allowance,
-                decimals: *decimals,
-            };
+            let step = refill_step(ledger, wallet, *units, *decimals)?;
             wallet.owner_steps_tagged(&[step], &tag, blockhash)
         }
     }

@@ -24,7 +24,7 @@ import { type OwnerStepsFacts, type PolicyApproval, type SetupFacts } from './na
 import { type Send } from './rpc.js';
 import { type VaultStepFacts } from './vault.js';
 /** The refusal of a step that is not the owner's request, or that the page cannot compare with it. */
-export type RefusalCode = 'owner_step_differs' | 'wallet_mismatch' | 'network_unavailable';
+export type RefusalCode = 'owner_step_differs' | 'wallet_mismatch' | 'network_unavailable' | 'owner_balance_low';
 export declare class OwnerStepRefused extends Error {
     readonly code: RefusalCode;
     constructor(message: string, code?: RefusalCode);

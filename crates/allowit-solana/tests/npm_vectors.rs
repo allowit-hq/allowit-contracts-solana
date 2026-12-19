@@ -99,11 +99,28 @@ fn vectors() -> Value {
         )
         .unwrap();
     let signed = first.wire(&[first.sign(&owner).unwrap()]).unwrap();
+    // The refill: 7 USDC from the owner's associated token account into the wallet, and the
+    // allowance of 2.5 USDC that the delegate may still spend raised by them.
     let refill = wallet
         .owner_steps_tagged(
-            &[OwnerStep::Approve {
-                allowance: 7_000_000,
+            &[OwnerStep::Fund {
+                amount: 7_000_000,
+                allowance: 2_500_000,
                 decimals: 6,
+                paused: false,
+            }],
+            "allowit:owner:fund",
+            blockhash,
+        )
+        .unwrap();
+    // A refill of a paused wallet, which resumes it with the kept allowance and the amount.
+    let paused_refill = wallet
+        .owner_steps_tagged(
+            &[OwnerStep::Fund {
+                amount: 1_000_000,
+                allowance: 2_500_000,
+                decimals: 6,
+                paused: true,
             }],
             "allowit:owner:fund",
             blockhash,
@@ -682,6 +699,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         },
     });
     out["fundedSetups"] = json!(funded_setups);
+    out["pausedRefill"] = message(paused_refill.message_bytes());
     out["ownerTokenAccount"] =
         json!(vault::associated_token_account(&wallet.owner, &wallet.mint).to_string());
     out

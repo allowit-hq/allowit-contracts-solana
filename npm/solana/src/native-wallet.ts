@@ -4,8 +4,9 @@
  * funds the wallet from its associated token account of the mint and approves the delegate for an allowance, with one
  * signed transaction. No Allowit program runs.
  *
- * The setup moves the amount of the request into the wallet and approves the same amount. The wallet pays from what
- * its token account holds, up to the allowance. Only the owner stops, refills, recovers and closes it. SPL Token closes
+ * The setup moves the amount of the request into the wallet and approves the same amount, and a refill moves its amount
+ * into the wallet and raises the allowance by it. The wallet pays from what its token account holds, up to the
+ * allowance. Only the owner stops, refills, recovers and closes it. SPL Token closes
  * no multisig: the delegate's deposit stays when the wallet is closed, and a later wallet of the same agent and server
  * reuses the delegate.
  *
@@ -239,8 +240,15 @@ export function setupOf(messageBytesIn: Uint8Array, parsed: Message): SetupFacts
 
 /** One step that the owner takes alone: the crate's `OwnerStep`. */
 export type OwnerStepFact =
-  /** Approve `allowance` to the wallet's delegate: the refill, which replaces the earlier allowance. */
+  /** Approve `allowance` to the wallet's delegate, which replaces the earlier allowance. */
   | {kind: 'approve'; allowance: bigint; decimals: number}
+  /**
+   * The refill: move `amount` from the owner's associated token account into the wallet and approve the wallet's own
+   * delegate for `allowance + amount`. The approval asserts at execution that the wallet names the delegate that it
+   * named when the step was prepared (its own multisig, or the address of a pause when `paused`) with `allowance`
+   * left. A refill of a paused wallet resumes it.
+   */
+  | {kind: 'fund'; amount: bigint; allowance: bigint; decimals: number; paused: boolean}
   /** Park the remaining allowance with the owner while the multisig is paused. */
   | {kind: 'pause' | 'resume'; allowance: bigint; decimals: number}
   /** Revoke the delegate: no payment can follow. */
@@ -279,6 +287,17 @@ export function ownerStepsMessage(roles: Roles, steps: readonly OwnerStepFact[],
   const ixs = steps.flatMap((step): Instruction | Instruction[] => {
     switch (step.kind) {
       case 'approve': return token(13, [w(own.tokenAccount), r(roles.mint), r(own.delegate), rs(roles.owner)], checked(step.allowance, step.decimals));
+      case 'fund': {
+        if (step.amount <= 0n) throw new Error('A refill moves a positive amount.');
+        const from = step.paused ? pausedDelegateOf(roles) : own.delegate;
+        checked(step.allowance, step.decimals);
+        return [
+          token(12, [w(associatedTokenAccount(roles.owner, roles.mint)), r(roles.mint), w(own.tokenAccount), rs(roles.owner)], checked(step.amount, step.decimals)),
+          {program: LIGHTHOUSE_PROGRAM, accounts: [r(own.tokenAccount)], data: concat([9, 0, 3, 1], address(from)!, [0])},
+          {program: LIGHTHOUSE_PROGRAM, accounts: [r(own.tokenAccount)], data: concat([9, 0, 6], u64(step.allowance), [0])},
+          token(13, [w(own.tokenAccount), r(roles.mint), r(own.delegate), rs(roles.owner)], checked(step.allowance + step.amount, step.decimals)),
+        ];
+      }
       case 'pause': case 'resume': {
         const paused = pausedDelegateOf(roles);
         const [from, to] = step.kind === 'pause' ? [own.delegate, paused] : [paused, own.delegate];
@@ -347,6 +366,20 @@ export function ownerStepsOf(messageBytesIn: Uint8Array, parsed: Message, networ
     const recoveryGuard = body.findIndex(isTokenBalanceGuard);
     if (recoveryGuard >= 0 && (recoveryGuard > 1 || body.length !== recoveryGuard + 2)) return null;
     const ownerGuard = body.findIndex(ix => ix.program === LIGHTHOUSE_PROGRAM && ix.data[0] === 9 && ix.data[2] === 1);
+    // A refill: the transfer from the owner's associated token account, the assertions of the delegate and the
+    // allowance that it raises, and the approval. The rebuilt bytes decide every account and value.
+    const [fund, delegateGuard, allowanceGuard, approval] = body;
+    if (body.length === 4 && fund.program === TOKEN_PROGRAM && fund.data.length === 10 && fund.data[0] === 12
+      && delegateGuard.program === LIGHTHOUSE_PROGRAM && delegateGuard.data.length === 37
+      && allowanceGuard.program === LIGHTHOUSE_PROGRAM && allowanceGuard.data.length === 12
+      && approval.program === TOKEN_PROGRAM && approval.data[0] === 13) {
+      const step: OwnerStepFact = {kind: 'fund', amount: readU64(fund.data, 1), allowance: readU64(allowanceGuard.data, 3), decimals: fund.data[9],
+        paused: base58(delegateGuard.data.subarray(4, 36)) === paused};
+      const rebuilt = ownerStepsMessage(roles, [step], tag, parsed.blockhash);
+      if (!equal(messageBytes(rebuilt), messageBytesIn)) return null;
+      const own = walletOf(roles);
+      return {...roles, wallet: own.tokenAccount, delegate: own.delegate, steps: [step]};
+    }
     const steps = (guarded ? body.slice(2) : body.filter((_, i) => i !== recoveryGuard && i !== ownerGuard)).map((ix, index, steps): OwnerStepFact | null => {
       const [kind, length] = [ix.data[0], ix.data.length];
       if (ix.program === ASSOCIATED_TOKEN_PROGRAM && index === 0 && steps[1]?.data[0] === 12) return {kind: 'open_owner_token_account'};
@@ -470,8 +503,18 @@ export interface PreparedSetup {
 /** The hash of a step: the SHA-256 of the message that the owner signs, as lowercase hexadecimal. */
 export const messageHash = (message: Uint8Array): string => hex(sha256(message));
 
-/** The refusal of a setup whose owner holds less of the wallet's token than the amount: Core's `OWNER_BALANCE_LOW`. */
+/** The refusal of a setup or a refill whose owner holds less of the wallet's token than the amount: Core's `OWNER_BALANCE_LOW`. */
 export const OWNER_BALANCE_LOW = 'owner_balance_low';
+
+/**
+ * What the owner's associated token account of `mint` holds, in base units: 0 when it is not open, or holds another
+ * account than a token account of the owner and the mint. A setup and a refill move their tokens from it. An
+ * unreadable node throws.
+ */
+export async function ownerTokensOf(network: string, owner: string, mint: string, send?: Send): Promise<bigint> {
+  const tokens = await account(network, associatedTokenAccount(owner, mint), send);
+  return tokens && tokens.owner === TOKEN_PROGRAM && ownerTokenAccount(tokens.data, mint, owner) ? readU64(tokens.data, 64) : 0n;
+}
 
 /**
  * Prepares the setup of the wallet of an agent: one transaction on a finalized blockhash, built from what the
@@ -491,9 +534,7 @@ export async function prepareSetup({network, owner, agent, server, amount, asset
   const tokenFound = await find(id, own.tokenAccount, TOKEN_ACCOUNT_LEN, data => isTokenAccount(data, held.mint, owner), 'wallet', send);
   const delegateFound = await find(id, own.delegate, MULTISIG_LEN, data => isDelegate(data, agent, server), 'delegate', send);
   if (allowance > 0n) {
-    const source = associatedTokenAccount(owner, held.mint);
-    const tokens = await account(id, source, send);
-    const balance = tokens && tokens.owner === TOKEN_PROGRAM && ownerTokenAccount(tokens.data, held.mint, owner) ? readU64(tokens.data, 64) : 0n;
+    const balance = await ownerTokensOf(id, owner, held.mint, send);
     if (balance < allowance)
       throw Object.assign(new Error(`Your account holds ${plainDecimal(balance, held.decimals)} ${held.symbol}, less than the ${plainDecimal(allowance, held.decimals)} ${held.symbol} that the setup moves into the wallet. Add ${held.symbol} to your account and try again. Nothing was signed.`),
         {code: OWNER_BALANCE_LOW});
@@ -610,8 +651,8 @@ export function stepsAre(facts: OwnerStepsFacts, action: string): boolean {
     step?.kind === 'recover' && step.to === associatedTokenAccount(facts.owner, facts.mint);
   const guardedReturn = facts.steps.length >= 2 && first.kind === 'open_owner_token_account' && toOwner(second);
   switch (action) {
-    // A refill approves a positive allowance, which replaces the earlier one.
-    case 'fund': return facts.steps.length === 1 && first.kind === 'approve' && first.allowance > 0n;
+    // A refill moves a positive amount into the wallet and raises the allowance by it.
+    case 'fund': return facts.steps.length === 1 && first.kind === 'fund' && first.amount > 0n;
     case 'pause': case 'resume': return facts.steps.length === 1 && first.kind === action;
     // Idempotent ATA creation also checks its existing authority and mint at execution.
     case 'return': return facts.steps.length === 2 && guardedReturn;
@@ -680,15 +721,16 @@ export function stepsHold(facts: OwnerStepsFacts, installation: unknown): boolea
 }
 
 /**
- * The refill step of a wallet, as the server builds it: owner steps of one approval of the wallet's own delegate, on
- * the wallet that the memo's roles name. Null for any other payload, an approval of another delegate or of another
- * token account among them. The payload is the base64 text of the message.
+ * The refill step of a wallet, as the server builds it: owner steps of one refill, which moves tokens from the owner's
+ * associated token account into the wallet that the memo's roles name and raises the allowance of its own delegate.
+ * Null for any other payload, an approval of another delegate or of another token account among them. The payload is
+ * the base64 text of the message.
  */
 function refillOf(payload: string, network: string): OwnerStepsFacts | null {
   const bytes = unbase64(payload);
   const parsed = bytes ? readMessage(bytes) : null;
   const facts = bytes && parsed ? ownerStepsOf(bytes, parsed, network) : null;
-  return facts && facts.steps.length === 1 && facts.steps[0].kind === 'approve' ? facts : null;
+  return facts && facts.steps.length === 1 && facts.steps[0].kind === 'fund' ? facts : null;
 }
 const assetLabel = (asset: {symbol: string; issuer: string | null}) => asset.issuer === null ? asset.symbol : `${asset.symbol} (mint ${asset.issuer})`;
 
@@ -723,7 +765,7 @@ export function checkAsset(payload: string, network: string, asset?: WalletAsset
     throw refused('The installation of this policy (its wallet, agent and server) was not given, so the refill step that the Allowit server prepared cannot be checked against it. Nothing was signed.');
   if (!stepsHold(refill, installation))
     throw refused(`The refill step that the Allowit server prepared names the wallet ${refill.wallet} with the agent ${refill.agent} and the server ${refill.server}, which is not the installation of this policy. Nothing was signed; prepare the refill again.`);
-  if (refill.mint !== expected.mint) throw refused(`The refill step approves the token ${refill.mint}, and the reviewed policy pays in ${assetLabel(want)}. Nothing was signed.`);
+  if (refill.mint !== expected.mint) throw refused(`The refill step moves the token ${refill.mint}, and the reviewed policy pays in ${assetLabel(want)}. Nothing was signed.`);
 }
 
 /**

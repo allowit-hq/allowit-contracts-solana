@@ -62,7 +62,8 @@ test('the token of signed setup bytes and of a refill step is checked against th
   mismatch(() => checkAsset(signed, v.network, null), /not a token/);
   mismatch(() => checkAsset(signed, v.network, {symbol: 'SOL', issuer: null}), /not a token/);
   mismatch(() => checkAsset(signed, v.network, {symbol: 'USDC', issuer: v.agent}), /not a token/);
-  // The refill step that the server prepares is the crate's owner step: one approval and a memo.
+  // The refill step that the server prepares is the crate's owner step: a transfer into the wallet, the raised approval
+  // and a memo.
   ownerChain.keypairSetup.checkAsset(v.refill.message, v.network, USDC, installation);
   mismatch(() => checkAsset(v.setups[0].message, v.network, USDC, installation), /neither/);
   mismatch(() => checkAsset('AAAA', v.network, USDC, installation), /neither/);
@@ -74,22 +75,29 @@ test('a refill step is checked against the wallet that its memo names, and every
   // The forger makes the crate's refill byte for byte, so the cases below differ from it only where they say.
   assert.equal(await forgedRefill(), v.refill.message);
   checkAsset(await forgedRefill(), v.network, USDC, installation);
+  // The crate's refill of a paused wallet is a refill too.
+  checkAsset(v.pausedRefill.message, v.network, USDC, installation);
   // An approval of another delegate, here a key of the attacker, on the wallet itself.
   mismatch(await forgedRefill({delegate: v.recipient}), /neither/);
-  // The same approval on another token account of the owner.
+  // The same refill into another token account of the owner.
   mismatch(await forgedRefill({account: v.recipient}), /neither/);
   // A memo that names no roles, or another server, whose delegate the approval does not name.
   mismatch(await forgedRefill({memo: 'allowit:owner:fund'}), /neither/);
   mismatch(await forgedRefill({memo: `allowit:steps:${v.agent}:${v.recipient}:allowit:owner:fund`}), /neither/);
-  // A stop, a recovery or a close is no refill.
+  // A stop, a recovery, a close, a pause or a resume is no refill, and neither is an approval alone, which moves no
+  // tokens.
   for (const step of v.ownerSteps) mismatch(step.message, /neither/);
+  const {ownerStepsMessage} = await import('../dist/native-wallet.js');
+  const {base64} = await import('../dist/bytes.js');
+  const {messageBytes} = await import('../dist/message.js');
+  mismatch(base64(messageBytes(ownerStepsMessage(roles, [{kind: 'approve', allowance: 9_500_000n, decimals: 6}], 'allowit:owner:fund', v.blockhash))), /neither/);
 });
 
 test('a refill step holds only for the wallet, the agent and the server of the installation of the request', async () => {
   const {ownerStepsMessage} = await import('../dist/native-wallet.js');
   const {base64} = await import('../dist/bytes.js');
   const {messageBytes} = await import('../dist/message.js');
-  const built = changed => base64(messageBytes(ownerStepsMessage({...roles, ...changed}, [{kind: 'approve', allowance: 7_000_000n, decimals: 6}], 'allowit:owner:fund', v.blockhash)));
+  const built = changed => base64(messageBytes(ownerStepsMessage({...roles, ...changed}, [{kind: 'fund', amount: 7_000_000n, allowance: 2_500_000n, decimals: 6, paused: false}], 'allowit:owner:fund', v.blockhash)));
   const refused = (payload, stated, pattern) => assert.throws(() => checkAsset(payload, v.network, USDC, stated), error => error.code === 'asset_mismatch' && pattern.test(error.message));
   assert.equal(built({}), v.refill.message);
   // H1: the memo names the real agent and a server X, and the approval names the delegate of {agent, X}. The token

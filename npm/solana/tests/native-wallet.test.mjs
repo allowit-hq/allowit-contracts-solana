@@ -28,6 +28,36 @@ test('native_return_refuses_ata_with_different_token_owner', () => {
   assert.equal(accepts([{kind: 'open_owner_token_account'}, transfer]), true);
 });
 
+test('a Native refill moves its amount from the owner and raises the allowance that it asserts, as the crate makes it', () => {
+  const read = bytes => ownerStepsOf(bytes, readMessage(bytes), v.network);
+  const fund = {kind: 'fund', amount: 7_000_000n, allowance: 2_500_000n, decimals: 6, paused: false};
+  const paused = {kind: 'fund', amount: 1_000_000n, allowance: 2_500_000n, decimals: 6, paused: true};
+  for (const [vector, step] of [[v.refill, fund], [v.pausedRefill, paused]]) {
+    const made = ownerStepsMessage(roles, [step], 'allowit:owner:fund', v.blockhash);
+    assert.equal(base64(messageBytes(made)), vector.message);
+    const facts = read(unbase64(vector.message));
+    assert.deepEqual(facts.steps, [step]);
+    assert.equal(stepsAre(facts, 'fund'), true);
+    assert.equal(stepsAre(facts, 'resume'), false);
+    // The tokens come from the owner's associated token account into the wallet; the wallet's own delegate is approved
+    // for what was left and the amount, after the assertions of the delegate that the wallet names and its allowance.
+    const [transfer, delegateGuard, allowanceGuard, approve] = instructionsOf(made);
+    assert.deepEqual(transfer.accounts.map(meta => meta.address), [associatedTokenAccount(roles.owner, roles.mint), roles.mint, v.tokenAccount, roles.owner]);
+    assert.equal(base58(delegateGuard.data.subarray(4, 36)), step.paused ? pausedDelegateOf(roles) : v.delegate);
+    assert.equal(Buffer.from(allowanceGuard.data).readBigUInt64LE(3), step.allowance);
+    assert.equal(approve.accounts[2].address, v.delegate);
+    assert.equal(Buffer.from(approve.data).readBigUInt64LE(1), step.allowance + step.amount);
+  }
+  // An approval alone moves no tokens: it is no refill. A refill without its assertions, or that moves nothing, is none.
+  const approval = ownerStepsMessage(roles, [{kind: 'approve', allowance: 9_500_000n, decimals: 6}], 'allowit:owner:fund', v.blockhash);
+  assert.equal(stepsAre(read(messageBytes(approval)), 'fund'), false);
+  const [transfer, delegateGuard, allowanceGuard, approve, memo] = instructionsOf(ownerStepsMessage(roles, [fund], 'allowit:owner:fund', v.blockhash));
+  for (const ixs of [[transfer, approve, memo], [transfer, allowanceGuard, delegateGuard, approve, memo], [transfer, delegateGuard, delegateGuard, approve, memo]]) {
+    assert.equal(read(messageBytes(compile(ixs, roles.owner, v.blockhash))), null);
+  }
+  assert.throws(() => ownerStepsMessage(roles, [{...fund, amount: 0n}], 'allowit:owner:fund', v.blockhash), /positive amount/);
+});
+
 test('a Native pause keeps the allowance for the same installation and return pays the owner ATA', () => {
   const read = steps => {
     const message = ownerStepsMessage(roles, steps, 'owner-step', v.blockhash);

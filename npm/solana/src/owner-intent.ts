@@ -23,7 +23,7 @@ import {base58, hex, readU32, readU64, sha256, unbase64, utf8} from './bytes.js'
 import {checkCodeRefusal, customParamsOnChain, customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram, rulesCodeOf, type CustomExpected, type CustomStepFacts} from './custom.js';
 import {MAX_TRANSACTION_BYTES, address, canSign, readMessage, type Message} from './message.js';
 import {APPROVE_POLICY, MAX_FEE_LAMPORTS, MIN_FEE_LAMPORTS, SET_UP_WALLET, SYSTEM_PROGRAM, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, canonical, delegateIsSetUp, messageHash, ownerStepsOf,
-  pausedDelegateOf, plainDecimal, policyApproval, nativePolicyInstance, sameFound, setupFound, setupOf, stepsAre, units, walletAddressOf, walletOnChain, type OwnerStepsFacts, type PolicyApproval, type SetupFacts} from './native-wallet.js';
+  OWNER_BALANCE_LOW, ownerTokensOf, pausedDelegateOf, plainDecimal, policyApproval, nativePolicyInstance, sameFound, setupFound, setupOf, stepsAre, units, walletAddressOf, walletOnChain, type OwnerStepsFacts, type PolicyApproval, type SetupFacts} from './native-wallet.js';
 import {SOL_MINT, assets, canonicalNetwork, type AssetInfo} from './networks.js';
 import {translate, type Translated} from './policy-translator.js';
 import {account, accountContext, type Account, type Send} from './rpc.js';
@@ -31,7 +31,7 @@ import {RULE_TYPES, RULES_PROGRAMS, STANDARD_PARAMS, VAULT_DECIMALS, associatedT
   vaultInitializationRefusal, vaultState, vaultStepHolds, vaultStepOf, vaultStepRefusal, type VaultExpected, type VaultParam, type VaultStepFacts} from './vault.js';
 
 /** The refusal of a step that is not the owner's request, or that the page cannot compare with it. */
-export type RefusalCode = 'owner_step_differs' | 'wallet_mismatch' | 'network_unavailable';
+export type RefusalCode = 'owner_step_differs' | 'wallet_mismatch' | 'network_unavailable' | 'owner_balance_low';
 export class OwnerStepRefused extends Error {
   constructor(message: string, readonly code: RefusalCode = 'owner_step_differs') {
     super(message);
@@ -152,7 +152,7 @@ export function asked(intent: OwnerIntent, network: string): string {
   switch (intent.action) {
     case 'create_wallet': return `You asked to create the ${KIND_NAMES[intent.walletKind]} wallet of this policy${intent.agent ? ` for the agent ${intent.agent}` : ''} and to fund it${amount}.`;
     case 'fund': return intent.walletKind === 'native'
-      ? `You asked to let the agent and the server of this policy spend up to ${intent.amount ?? 'an amount'}${unit} from its wallet.`
+      ? `You asked to move ${intent.amount ?? 'an amount'}${unit} from your account into the wallet of this policy and to let its agent and its server spend that much more from it.`
       : `You asked to fund the wallet of this policy${amount}.`;
     case 'update_params': return 'You asked to change the values of this policy to the values that you reviewed.';
     case 'pause': return 'You asked to pause the wallet of this policy.';
@@ -176,6 +176,9 @@ export function describe(facts: OwnerStepsFacts, network: string): string[] {
       case 'approve': return step.allowance === 0n
         ? `Stop the wallet ${facts.wallet}: its agent and its server can pay nothing until you approve an allowance again. The wallet keeps its agent and its server.`
         : `Let the wallet's agent and the server spend up to ${amount(step.allowance, step.decimals)} from the wallet ${facts.wallet}. This replaces the earlier allowance: what they could still spend before is not added to it. It moves no tokens.`;
+      case 'fund': return `Move ${amount(step.amount, step.decimals)} from your account's token account ${associatedTokenAccount(facts.owner, facts.mint)} into the wallet ${facts.wallet}, and let the wallet's agent and the server spend up to ${amount(step.allowance + step.amount, step.decimals)} from it: what they could still spend, ${amount(step.allowance, step.decimals)}, and this amount.`
+        + (step.paused ? ' This resumes the paused wallet.' : '')
+        + ' The step fails if they spend from the wallet before it runs.';
       case 'pause': return `Pause the wallet ${facts.wallet}: its agent and its server can pay nothing. Its remaining allowance of ${amount(step.allowance, step.decimals)} is kept, for a resume, at an address that cannot sign and that names its agent and its server.`;
       case 'resume': return `Resume the wallet ${facts.wallet} with its kept allowance of ${amount(step.allowance, step.decimals)}: its agent and its server can pay again.`;
       case 'open_owner_token_account': return 'Open your token account of this token if it is not open. You pay its account deposit.';
@@ -212,7 +215,7 @@ export type StepReading =
  * the allowance anew with each approval, so the approval that lands last decides (`approvals.ts`).
  */
 export const approvesDelegate = (reading: StepReading | null): reading is Extract<StepReading, {kind: 'setup' | 'native'}> =>
-  reading?.kind === 'setup' || (reading?.kind === 'native' && reading.steps.steps.some(one => one.kind === 'approve' || one.kind === 'pause' || one.kind === 'resume'));
+  reading?.kind === 'setup' || (reading?.kind === 'native' && reading.steps.steps.some(one => one.kind === 'approve' || one.kind === 'fund' || one.kind === 'pause' || one.kind === 'resume'));
 
 /**
  * The step of `tx`, read for the wallet of `intent`: a Native wallet's setup or owner steps, or the step of a vault
@@ -402,7 +405,7 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
     // The steps of each action, as the rail's runtime makes them (`stepsAre`): a return and a close with funds open
     // your token account when it is not open and move the funds there.
     if (!stepsAre(facts, intent.action)) throw differs(does(id, reading));
-    if (facts.steps.some(each => (each.kind === 'recover' || each.kind === 'approve' || each.kind === 'pause' || each.kind === 'resume') && each.decimals !== listed.decimals))
+    if (facts.steps.some(each => (each.kind === 'recover' || each.kind === 'approve' || each.kind === 'fund' || each.kind === 'pause' || each.kind === 'resume') && each.decimals !== listed.decimals))
       throw differs('The step counts the token in other decimals than the network lists.');
     // A return of an amount moves that amount; a return of no amount moves the whole balance, and fails when the balance
     // changed before it runs.
@@ -414,14 +417,14 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
         throw differs('The step moves part of the funds: a return of the whole balance fails when the balance changed before it runs.');
       }
     }
-    // A refill approves the amount of the request and no more: the allowance that it states replaces the earlier one,
-    // so what the delegate spends while the owner signs is never approved a second time.
-    if (intent.action === 'fund' && one.kind === 'approve') {
+    // A refill moves the amount of the request into the wallet and raises the allowance by it, and by no more: the
+    // approval asserts the allowance that it raises, so what the delegate spends while the owner signs fails the step.
+    if (intent.action === 'fund' && one.kind === 'fund') {
       const funding = amount(listed.decimals, 'the refill');
-      if (one.allowance !== funding)
-        throw differs(`The step lets the agent and the server spend up to ${plainDecimal(one.allowance, listed.decimals)} ${listed.symbol}. A refill approves the amount of your request, ${plainDecimal(funding, listed.decimals)} ${listed.symbol}, and replaces what the wallet could still spend.`);
+      if (one.amount !== funding)
+        throw differs(`The step moves ${plainDecimal(one.amount, listed.decimals)} ${listed.symbol} into the wallet. A refill moves the amount of your request, ${plainDecimal(funding, listed.decimals)} ${listed.symbol}, and raises what the wallet can spend by it.`);
     }
-    const approves = one.kind === 'approve' || one.kind === 'pause' || one.kind === 'resume';
+    const approves = one.kind === 'approve' || one.kind === 'fund' || one.kind === 'pause' || one.kind === 'resume';
     if (approves) await checkEarlierApproval(id, facts.wallet, step.hash, send);
     const held = await walletOnChain(id, facts.wallet, send);
     if (held === 'absent') throw mismatch('This wallet does not exist on the network.');
@@ -446,6 +449,15 @@ async function compare(id: string, step: OwnerStep, tx: StepMessage, intent: Own
     // A pause and a resume move the allowance that the wallet holds now, whole: the step asserts it at execution too.
     if ((one.kind === 'pause' || one.kind === 'resume') && held.allowance !== one.allowance)
       throw mismatch(`The step keeps an allowance of ${plainDecimal(one.allowance, listed.decimals)} ${listed.symbol}, and the wallet's delegate may spend ${plainDecimal(held.allowance, listed.decimals)} ${listed.symbol} on the network. Prepare this step again.`);
+    // A refill raises the allowance that the wallet's delegate holds now, and the step asserts it at execution too. Its
+    // tokens come from your associated token account, which must hold them: the transaction fails as a whole otherwise.
+    if (one.kind === 'fund') {
+      if (one.paused !== parked || held.allowance !== one.allowance)
+        throw mismatch(`The step raises ${one.paused ? 'the kept allowance of a paused wallet' : 'an allowance'} of ${plainDecimal(one.allowance, listed.decimals)} ${listed.symbol}, and the wallet's delegate may spend ${plainDecimal(held.allowance, listed.decimals)} ${listed.symbol} on the network${parked ? ' while the wallet is paused' : ''}. Prepare this step again.`);
+      const tokens = await ownerTokensOf(id, intent.owner, listed.id, send);
+      if (tokens < one.amount)
+        throw new OwnerStepRefused(`Your account holds ${plainDecimal(tokens, listed.decimals)} ${listed.symbol}, less than the ${plainDecimal(one.amount, listed.decimals)} ${listed.symbol} that the refill moves into the wallet. Add ${listed.symbol} to your account and try again.`, OWNER_BALANCE_LOW);
+    }
     // SPL Token closes only an empty token account and moves no more than the account holds.
     const moved = recover && recover.kind === 'recover' ? recover.amount : 0n;
     if (facts.steps.some(each => each.kind === 'close') && held.balance !== moved)

@@ -2490,10 +2490,13 @@ impl RuntimeProvider for Runtime {
     /// A pause moves the allowance to an address that cannot sign and that names the wallet's
     /// agent and server ([`Wallet::paused_delegate`]): the wallet keeps naming its server, so a
     /// resume and a refill are held to that server and to no earlier one, whose multisig SPL Token
-    /// keeps. A refill is a new approval of the wallet's own delegate for the amount of the
-    /// request, which replaces what the delegate may still spend: what it spends while the owner
-    /// signs is not approved again. The tokens themselves come to the wallet's account by a plain
-    /// transfer: the approval moves none.
+    /// keeps. A refill ([`OwnerStep::Fund`]) moves the amount of the request from the owner's
+    /// associated token account into the wallet and approves the wallet's own delegate for what
+    /// it may still spend and that amount, in one owner transaction; the approval asserts the
+    /// allowance that it raises, so what the delegate spends while the owner signs is not
+    /// approved again. A refill of a paused wallet resumes it. An owner whose associated token
+    /// account holds less than the amount is refused with `owner_balance_low` before anything is
+    /// signed.
     fn prepare_owner(
         &self,
         i: &Installation,
@@ -2912,13 +2915,19 @@ impl Runtime {
                     ));
                 }
                 self.check_native_delegate(wallet)?;
-                // SPL Token's approval states the whole allowance: the refill approves the amount
-                // of the request, which replaces what the delegate may still spend.
+                // The refill moves the amount from the owner's associated token account into the
+                // wallet and raises what the delegate may still spend by it, in the one
+                // transaction that the owner signs. The approval asserts the delegate and the
+                // allowance that it raises, so what the delegate spends meanwhile fails the step.
+                let amount = units(amount)?;
+                crate::owner::check_owner_tokens(&*self.chain, wallet, amount)?;
                 (
                     "fund",
-                    OwnerStep::Approve {
-                        allowance: units(amount)?,
+                    OwnerStep::Fund {
+                        amount,
+                        allowance,
                         decimals,
+                        paused: !own_delegate,
                     },
                 )
             }

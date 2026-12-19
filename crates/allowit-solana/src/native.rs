@@ -112,8 +112,21 @@ pub enum Found {
 /// One step that the owner takes alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnerStep {
-    /// Approve `allowance` to the delegate: the refill, which replaces the earlier allowance.
+    /// Approve `allowance` to the delegate, which replaces the earlier allowance.
     Approve { allowance: u64, decimals: u8 },
+    /// The refill: move `amount` from the owner's associated token account of the mint into the
+    /// wallet, and approve the wallet's own delegate for `allowance + amount`. The approval
+    /// asserts at execution that the wallet names the delegate that it named when the step was
+    /// prepared (its own multisig, or the address of a pause when `paused`) with `allowance`
+    /// left, so what the delegate spends while the owner signs fails the step and is never
+    /// approved again. A refill of a paused wallet resumes it with the kept allowance and the
+    /// amount.
+    Fund {
+        amount: u64,
+        allowance: u64,
+        decimals: u8,
+        paused: bool,
+    },
     /// Park the unused allowance at the non-signing address of this installation.
     Pause { allowance: u64, decimals: u8 },
     /// Restore the allowance from the non-signing address to the wallet's multisig.
@@ -617,6 +630,41 @@ impl Wallet {
                     allowance,
                     decimals,
                 } => self.approve(allowance, decimals),
+                OwnerStep::Fund {
+                    amount,
+                    allowance,
+                    decimals,
+                    paused,
+                } => {
+                    if amount == 0 {
+                        return Err(Error::usage("A refill moves a positive amount"));
+                    }
+                    let raised = allowance
+                        .checked_add(amount)
+                        .ok_or_else(|| Error::usage("The allowance is out of range"))?;
+                    let token = self.token_account();
+                    // TransferChecked from the owner's associated token account; the owner signs.
+                    ixs.push(token_ix(
+                        12,
+                        vec![
+                            w(crate::vault::associated_token_account(
+                                &self.owner,
+                                &self.mint,
+                            )),
+                            r(self.mint),
+                            w(token),
+                            rs(self.owner),
+                        ],
+                        &amount_and_decimals(amount, decimals),
+                    ));
+                    let from = if paused {
+                        self.paused_delegate()
+                    } else {
+                        self.delegate()
+                    };
+                    ixs.extend(allowance_guards(token, from, allowance));
+                    self.approve(raised, decimals)
+                }
                 OwnerStep::Pause {
                     allowance,
                     decimals,
@@ -1302,6 +1350,68 @@ mod tests {
             w.funded_setup_tagged(1, 6, 0, NOTHING, NOTHING, tag, Hash::default())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_refill_moves_the_amount_from_the_owner_and_raises_the_allowance_it_asserts() {
+        let w = wallet();
+        let keys = |message: &solana_message::Message,
+                    ix: &solana_message::compiled_instruction::CompiledInstruction|
+         -> Vec<Address> {
+            ix.accounts
+                .iter()
+                .map(|i| message.account_keys[*i as usize])
+                .collect()
+        };
+        for (paused, from) in [(false, w.delegate()), (true, w.paused_delegate())] {
+            let fund = OwnerStep::Fund {
+                amount: 1_500_000,
+                allowance: 3_000_000,
+                decimals: 6,
+                paused,
+            };
+            let prepared = w.owner_steps(&[fund], Hash::default()).unwrap();
+            assert_eq!(prepared.signers(), [w.owner]);
+            let message = prepared.message();
+            let ixs = &message.instructions;
+            assert_eq!(ixs.len(), 4);
+            let program = |at: usize| message.account_keys[ixs[at].program_id_index as usize];
+            // The transfer from the owner's associated token account into the wallet.
+            assert_eq!(program(0), TOKEN_PROGRAM);
+            assert_eq!(
+                ixs[0].data,
+                [&[12u8][..], &1_500_000u64.to_le_bytes(), &[6]].concat()
+            );
+            assert_eq!(
+                keys(message, &ixs[0]),
+                [
+                    crate::vault::associated_token_account(&w.owner, &w.mint),
+                    w.mint,
+                    w.token_account(),
+                    w.owner,
+                ]
+            );
+            // The delegate and the allowance that the step was prepared on, asserted.
+            assert_eq!(program(1), LIGHTHOUSE_PROGRAM);
+            assert_eq!(ixs[1].data[4..36], from.to_bytes());
+            assert_eq!(program(2), LIGHTHOUSE_PROGRAM);
+            assert_eq!(ixs[2].data[3..11], 3_000_000u64.to_le_bytes());
+            // The wallet's own delegate, approved for what was left and the amount.
+            assert_eq!(program(3), TOKEN_PROGRAM);
+            assert_eq!(ixs[3].data[0], 13);
+            assert_eq!(ixs[3].data[1..9], 4_500_000u64.to_le_bytes());
+            assert_eq!(keys(message, &ixs[3])[2], w.delegate());
+        }
+        // A refill moves a positive amount, and the raised allowance fits.
+        for (amount, allowance) in [(0, 1), (2, u64::MAX - 1)] {
+            let fund = OwnerStep::Fund {
+                amount,
+                allowance,
+                decimals: 6,
+                paused: false,
+            };
+            assert!(w.owner_steps(&[fund], Hash::default()).is_err());
+        }
     }
 
     #[test]

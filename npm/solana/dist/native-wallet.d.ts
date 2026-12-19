@@ -4,8 +4,9 @@
  * funds the wallet from its associated token account of the mint and approves the delegate for an allowance, with one
  * signed transaction. No Allowit program runs.
  *
- * The setup moves the amount of the request into the wallet and approves the same amount. The wallet pays from what
- * its token account holds, up to the allowance. Only the owner stops, refills, recovers and closes it. SPL Token closes
+ * The setup moves the amount of the request into the wallet and approves the same amount, and a refill moves its amount
+ * into the wallet and raises the allowance by it. The wallet pays from what its token account holds, up to the
+ * allowance. Only the owner stops, refills, recovers and closes it. SPL Token closes
  * no multisig: the delegate's deposit stays when the wallet is closed, and a later wallet of the same agent and server
  * reuses the delegate.
  *
@@ -130,11 +131,24 @@ export interface SetupFacts extends Roles {
 export declare function setupOf(messageBytesIn: Uint8Array, parsed: Message): SetupFacts | null;
 /** One step that the owner takes alone: the crate's `OwnerStep`. */
 export type OwnerStepFact = 
-/** Approve `allowance` to the wallet's delegate: the refill, which replaces the earlier allowance. */
+/** Approve `allowance` to the wallet's delegate, which replaces the earlier allowance. */
 {
     kind: 'approve';
     allowance: bigint;
     decimals: number;
+}
+/**
+ * The refill: move `amount` from the owner's associated token account into the wallet and approve the wallet's own
+ * delegate for `allowance + amount`. The approval asserts at execution that the wallet names the delegate that it
+ * named when the step was prepared (its own multisig, or the address of a pause when `paused`) with `allowance`
+ * left. A refill of a paused wallet resumes it.
+ */
+ | {
+    kind: 'fund';
+    amount: bigint;
+    allowance: bigint;
+    decimals: number;
+    paused: boolean;
 }
 /** Park the remaining allowance with the owner while the multisig is paused. */
  | {
@@ -231,8 +245,14 @@ export interface PreparedSetup {
 }
 /** The hash of a step: the SHA-256 of the message that the owner signs, as lowercase hexadecimal. */
 export declare const messageHash: (message: Uint8Array) => string;
-/** The refusal of a setup whose owner holds less of the wallet's token than the amount: Core's `OWNER_BALANCE_LOW`. */
+/** The refusal of a setup or a refill whose owner holds less of the wallet's token than the amount: Core's `OWNER_BALANCE_LOW`. */
 export declare const OWNER_BALANCE_LOW = "owner_balance_low";
+/**
+ * What the owner's associated token account of `mint` holds, in base units: 0 when it is not open, or holds another
+ * account than a token account of the owner and the mint. A setup and a refill move their tokens from it. An
+ * unreadable node throws.
+ */
+export declare function ownerTokensOf(network: string, owner: string, mint: string, send?: Send): Promise<bigint>;
 /**
  * Prepares the setup of the wallet of an agent: one transaction on a finalized blockhash, built from what the
  * finalized bank holds at the wallet's two addresses. It funds the wallet with `amount` from the owner's associated

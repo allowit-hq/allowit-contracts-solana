@@ -265,7 +265,8 @@ impl Step<'_> {
                         | OwnerStep::Pause { allowance, .. }
                         | OwnerStep::Resume { allowance, .. } => Some(*allowance),
                         OwnerStep::Recover { amount, .. }
-                        | OwnerStep::RecoverAll { amount, .. } => Some(*amount),
+                        | OwnerStep::RecoverAll { amount, .. }
+                        | OwnerStep::Fund { amount, .. } => Some(*amount),
                         _ => None,
                     });
                     (

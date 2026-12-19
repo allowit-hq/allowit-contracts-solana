@@ -514,10 +514,13 @@ fn not_registered(document: &Value, error: Error) -> Error {
     refused
 }
 
-/// Add `amount` to what the wallet of `document` may still spend: the owner's own approval,
-/// which also resumes a stopped wallet. The server is not asked: it reads the allowance from
-/// the ledger. No tokens move; the wallet spends what its account holds. `fee_limit` bounds the
-/// network fee in lamports and is checked before the owner signs.
+/// Move `amount` from the owner's associated token account into the wallet of `document` and
+/// add it to what the wallet may still spend, in one transaction that the owner signs
+/// ([`OwnerStep::Fund`](crate::native::OwnerStep::Fund)); a refill of a paused wallet resumes
+/// it. The server is not asked: it reads the allowance from the ledger. An owner whose
+/// associated token account holds less is refused with `owner_balance_low`, and a wallet that
+/// names no delegate of this installation is set up again, both before the owner signs.
+/// `fee_limit` bounds the network fee in lamports and is checked before the owner signs.
 pub fn fund(
     cx: &Context<'_>,
     document: &[u8],
@@ -545,7 +548,7 @@ pub fn fund(
     if config.owner != cx.signer.address() {
         return Err(Error::usage("Only the wallet's owner refills it"));
     }
-    // The refill approves the allowance of the wallet's delegate, the multisig of the agent and
+    // The refill raises the allowance of the wallet's delegate, the multisig of the agent and
     // the server. As at the setup, that server must be the independently configured authority:
     // a document that names another server key is refused before the owner signs.
     if config.server != cx.authority.public_key() {
@@ -600,7 +603,7 @@ pub fn fund(
                 request_id,
                 REFILL,
                 &signature,
-                "The refill transaction failed on the ledger: the allowance is unchanged, and its fee was paid. Use a new request ID.",
+                "The refill transaction failed on the ledger: no tokens moved, the allowance is unchanged, and its fee was paid. Use a new request ID.",
             ));
         }
     };

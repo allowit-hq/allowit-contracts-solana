@@ -49,19 +49,19 @@ export function withOwnerTokens(answers, owner = v.owner, balance = undefined, m
 }
 
 /**
- * A refill step as an attacker that prepares owner steps could make it: one `ApproveChecked` of 7 USDC and a memo,
- * with `account` as the token account, `delegate` as the delegate and `memo` as the memo. The defaults are the crate's
- * own refill step.
+ * A refill step as an attacker that prepares owner steps could make it: the crate's refill (a `TransferChecked` of 7
+ * USDC from the owner's associated token account, the assertions of the delegate and of the allowance that it raises,
+ * an `ApproveChecked` and a memo), with `account` as the token account that it funds and approves, `delegate` as the
+ * delegate that it approves and `memo` as the memo. The defaults are the crate's own refill step.
  */
 export async function forgedRefill({account = v.tokenAccount, delegate = v.delegate, memo} = {}) {
-  const {base64, concat, u64, unbase64, utf8} = await import('../dist/bytes.js');
+  const {base64, unbase64, utf8} = await import('../dist/bytes.js');
   const {compile, instructionsOf, messageBytes, readMessage} = await import('../dist/message.js');
-  const {MEMO_PROGRAM, TOKEN_PROGRAM} = await import('../dist/native-wallet.js');
-  const real = instructionsOf(readMessage(unbase64(v.refill.message)));
-  const meta = (address, writable = false, signer = false) => ({address, signer, writable});
+  const [transfer, delegateGuard, allowanceGuard, approve, note] = instructionsOf(readMessage(unbase64(v.refill.message)));
+  const swap = (ix, at, address) => ({...ix, accounts: ix.accounts.map((meta, i) => i === at ? {...meta, address} : meta)});
   return base64(messageBytes(compile([
-    {program: TOKEN_PROGRAM, accounts: [meta(account, true), meta(v.mint), meta(delegate), meta(v.owner, false, true)], data: concat([13], u64(7_000_000n), [6])},
-    {program: MEMO_PROGRAM, accounts: [], data: memo === undefined ? real[1].data : utf8(memo)},
+    swap(transfer, 2, account), swap(delegateGuard, 0, account), swap(allowanceGuard, 0, account), swap(swap(approve, 0, account), 2, delegate),
+    memo === undefined ? note : {...note, data: utf8(memo)},
   ], v.owner, v.blockhash)));
 }
 
