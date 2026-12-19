@@ -1,7 +1,7 @@
 import { base58, base64, concat, equal, hex, readU64, sha256, u32, u64, unbase64, utf8 } from './bytes.js';
 import { MAX_TRANSACTION_BYTES, address, canSign, compile, instructionsOf, messageBytes, programAddress, readMessage, readWire, verify, withSeed } from './message.js';
 import { assets, canonicalNetwork } from './networks.js';
-import { account, accountAt, deposit, recentBlockhashContext, sendRaw, status } from './rpc.js';
+import { account, accountAt, blockHeight, deposit, recentBlockhashContext, sendRaw, status } from './rpc.js';
 import { approvalFinalizedAt, approving } from './approvals.js';
 import { remember } from './signatures.js';
 /** The action of the owner step that sets up the agent's wallet. */
@@ -616,7 +616,8 @@ export function checkAsset(payload, network, asset, installation) {
         throw refused(`The refill step approves the token ${refill.mint}, and the reviewed policy pays in ${assetLabel(want)}. Nothing was signed.`);
 }
 /**
- * Sends signed setup bytes and waits until the finalized bank holds them. The slot of the successful transaction, or
+ * Sends signed setup bytes and waits until the finalized bank holds them. The ledger of the successful transaction (the
+ * block height of its block), or
  * null without a certain answer: a refused send, a failed transaction and a wait that ends early are all null, and the
  * workflow settles them from the saved bytes.
  */
@@ -629,8 +630,14 @@ export async function sendSetup(network, signedPayload, hash, send, wait = ms =>
     await sendRaw(network, signedPayload, send).catch(() => null);
     for (let attempt = 0; attempt < 30; attempt++) {
         const seen = await status(network, signature, send).catch(() => null);
-        if (seen?.status?.finalized)
-            return seen.status.failed ? null : seen.status.slot;
+        if (seen?.status?.finalized) {
+            if (seen.status.failed)
+                return null;
+            // The ledger of the setup is the block height of its block, as the server's receipts name a ledger.
+            const ledger = await blockHeight(network, seen.status.slot, send).catch(() => null);
+            if (ledger !== null)
+                return ledger;
+        }
         await wait(2_000);
     }
     return null;

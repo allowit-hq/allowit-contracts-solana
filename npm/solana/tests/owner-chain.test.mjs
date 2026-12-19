@@ -104,10 +104,18 @@ test('a refill step holds only for the wallet, the agent and the server of the i
   refused(v.refill.message, {wallet: v.tokenAccount, agent: v.agent}, /installation/);
 });
 
+/**
+ * The finalized block of a slot: its height is lower than its slot, as on every cluster where a leader skipped a slot.
+ * A ledger is a block height, so a ledger read as the slot differs from the server's receipt.
+ */
+const SKIPPED = 10;
+const block = ([slot, options]) => (options?.commitment === 'finalized' && options.transactionDetails === 'none'
+  ? {blockHeight: slot - SKIPPED, blockTime: null, blockhash: v.blockhash, parentSlot: slot - 1} : new Error('a full block'));
 /** A node that holds `held` for the setup's signature; `sent` collects what was sent. */
 const chain = (held, sent = [], extra = {}) => node({
   sendTransaction: ([bytes]) => (sent.push(bytes), 'ignored'),
   getSignatureStatuses: () => ({context: {slot: 50}, value: [typeof held === 'function' ? held() : held]}),
+  getBlock: block,
   ...extra,
 });
 const finalized = (slot, err = null) => ({slot, confirmations: null, err, confirmationStatus: 'finalized'});
@@ -116,10 +124,14 @@ test('a setup is sent once and is done only when the finalized bank holds it wit
   const {setup, signed} = await signedSetup();
   const wait = async () => {};
   const sent = [];
-  assert.equal(await sendSetup(v.network, signed, setup.step.hash, chain(finalized(77), sent), wait), 77);
+  assert.equal(await sendSetup(v.network, signed, setup.step.hash, chain(finalized(77), sent), wait), 77 - SKIPPED);
   assert.deepEqual(sent, [signed]);
   // A refused send proves nothing: the status decides.
-  assert.equal(await sendSetup(v.network, signed, setup.step.hash, chain(finalized(78), [], {sendTransaction: new Error('already processed')}), wait), 78);
+  assert.equal(await sendSetup(v.network, signed, setup.step.hash, chain(finalized(78), [], {sendTransaction: new Error('already processed')}), wait), 78 - SKIPPED);
+  // A node that gives no height of the block is no certain answer yet: the wait goes on.
+  let heights = 0;
+  assert.equal(await sendSetup(v.network, signed, setup.step.hash, chain(finalized(78), [], {getBlock: params => (++heights < 3 ? new Error('slot skipped') : block(params))}), wait), 78 - SKIPPED);
+  assert.equal(heights, 3);
   assert.equal(await sendSetup(v.network, signed, setup.step.hash, chain(finalized(79, {InstructionError: [0, 'Custom']})), wait), null);
   // Confirmed and not finalized is not done; a node without an answer is not done.
   let polls = 0;
@@ -132,11 +144,14 @@ test('a setup is sent once and is done only when the finalized bank holds it wit
   assert.deepEqual(other, []);
 });
 
-test('the record of a step is its finalized slot, missing, or no answer', async () => {
+test('the record of a step is the block height of its finalized block, missing, or no answer', async () => {
   const {setup} = await signedSetup();
   const hash = setup.step.hash;
-  assert.deepEqual(await transaction(v.network, hash, chain(finalized(90))), {hash, ledger: 90, successful: true});
-  assert.deepEqual(await transaction(v.network, hash, chain(finalized(91, 'AccountInUse'))), {hash, ledger: 91, successful: false});
+  assert.deepEqual(await transaction(v.network, hash, chain(finalized(90))), {hash, ledger: 90 - SKIPPED, successful: true});
+  assert.deepEqual(await transaction(v.network, hash, chain(finalized(91, 'AccountInUse'))), {hash, ledger: 91 - SKIPPED, successful: false});
+  // Without the height of the block, the record is no clear answer: a slot is never given as the ledger.
+  assert.equal(await transaction(v.network, hash, chain(finalized(90), [], {getBlock: new Error('slot skipped')})), null);
+  assert.equal(await transaction(v.network, hash, chain(finalized(90), [], {getBlock: {blockHeight: null}})), null);
   assert.equal(await transaction(v.network, hash, chain(null)), 'missing');
   assert.equal(await transaction(v.network, hash, chain({slot: 92, err: null, confirmationStatus: 'confirmed'})), null);
   assert.equal(await transaction(v.network, hash, node({})), null);
@@ -148,12 +163,15 @@ test('the record of a step is its finalized slot, missing, or no answer', async 
 test('past its time bound a step never applied only when its blockhash lapsed and a current node holds no transaction', async () => {
   const {setup, signed} = await signedSetup();
   const hash = setup.step.hash;
-  const at = (held, valid, slots = [50, 50]) => node({
+  const at = (held, valid, slots = [50, 50], getBlock = block) => node({
     isBlockhashValid: {context: {slot: slots[0]}, value: valid},
     getSignatureStatuses: {context: {slot: slots[1]}, value: [held]},
+    getBlock,
   });
-  assert.deepEqual(await expiredRecord(v.network, hash, signed, at(finalized(60), false)), {ledger: 60});
-  assert.deepEqual(await expiredRecord(v.network, hash, signed, at(finalized(60), true)), {ledger: 60});
+  assert.deepEqual(await expiredRecord(v.network, hash, signed, at(finalized(60), false)), {ledger: 60 - SKIPPED});
+  assert.deepEqual(await expiredRecord(v.network, hash, signed, at(finalized(60), true)), {ledger: 60 - SKIPPED});
+  // A ran transaction whose block height the node does not give proves nothing yet.
+  await assert.rejects(expiredRecord(v.network, hash, signed, at(finalized(60), false, [50, 50], new Error('slot skipped'))), /refused getBlock/);
   // Finalized with an error: it ran, created nothing and can never run again.
   assert.equal(await expiredRecord(v.network, hash, signed, at(finalized(61, 'err'), false)), null);
   assert.equal(await expiredRecord(v.network, hash, signed, at(null, false)), null);
@@ -168,4 +186,29 @@ test('past its time bound a step never applied only when its blockhash lapsed an
   await assert.rejects(expiredRecord(v.network, hash, unsignedWire, at(null, false)), /not the step/);
   assert.equal(messageHash(unbase64(setup.step.payload)), hash);
   assert.ok(signedSetupOf(signed, v.network));
+});
+
+test('the approval hook takes the server\'s name of the installation and holds it to the one that the host states', async () => {
+  const {hex, sha256, utf8} = await import('../dist/bytes.js');
+  const {canonical, policyApproval} = await import('../dist/native-wallet.js');
+  const at = v.consent.message.indexOf('\n');
+  const source = 'pub fn execute() {}', params = {payment_limit: {Int: '1000000'}};
+  const approval = change => policyApproval(`${v.consent.message.slice(0, at)}\n${JSON.stringify({...JSON.parse(v.consent.message.slice(at + 1)),
+    source, sourceHash: hex(sha256(utf8(source))), params, paramsHash: hex(sha256(utf8(canonical(params)))), ...change})}`, v.network);
+  const reviewed = {source, params, asset: USDC};
+  const holds = (change, stated) => ownerChain.approval.holds(approval(change), v.tokenAccount, reviewed, stated);
+  // The server names the installation of a Native policy as its record does; the SDK states the wallet, agent and server.
+  const named = 'ab'.repeat(32);
+  assert.equal(holds({policyInstance: named}, installation), true);
+  assert.equal(holds({}, installation), true);
+  // A host that states the name holds the approval to it.
+  assert.equal(holds({policyInstance: named}, {...installation, policyInstance: named}), true);
+  assert.equal(holds({policyInstance: named}, {...installation, policyInstance: 'cd'.repeat(32)}), false);
+  assert.equal(holds({policyInstance: named}, {...installation, policyInstance: 7}), false);
+  // A name of another form, and an approval without the installation of the request, never hold.
+  assert.equal(holds({policyInstance: 'AB'.repeat(32)}, installation), false);
+  assert.equal(holds({policyInstance: named}, undefined), false);
+  // Every other field is still the reviewed policy's.
+  assert.equal(holds({policyInstance: named, agent: v.recipient}, installation), false);
+  assert.equal(ownerChain.approval.holds(approval({policyInstance: named}), v.tokenAccount, {...reviewed, source: `${source} `}, installation), false);
 });

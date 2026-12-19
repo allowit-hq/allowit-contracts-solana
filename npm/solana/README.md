@@ -40,6 +40,17 @@ so the rail remembers the signature of each hash when it reads signed bytes (`si
 `localStorage`). A hash whose signed bytes this browser never saw has no record: `ownerChain.transaction` then gives
 null, never `'missing'`, and the SDK keeps the step saved.
 
+The **ledger** of a transaction on this rail is the block height of the finalized block that holds it: the height that
+the server's receipt names (the crate's `ReceiptInfo::observed_height`) and the count of every height that the rail
+reads of the bank. The status of a signature names the slot of that block, another count wherever a leader skipped
+its slot, so `ownerChain.transaction`, `expiredRecord` and the setup's `send` read the block's height with `getBlock`.
+Without that height a record is no clear answer.
+
+The element reads the public RPC node of the network. A node that limits the page (HTTP 429, or an error of code 429)
+is asked again after 1, 2, 4 and 8 seconds, or after the wait that its `Retry-After` names, up to 30 seconds
+(`call` in `src/rpc.ts`). `owner-sign` shows the owner each wait (`onRateLimited`). When the waits are spent, the
+call fails with the code `rate_limited`, and the element says so and signs nothing.
+
 `owner-sign` signs only a message that one key signs, whose hash is the reviewed `step.hash`, before `step.expiresAt`.
 The wallet gets the transaction without a signature and must return exactly that message with the owner's valid
 signature. A wallet that changes the transaction, for example by adding its own instruction, is refused with
@@ -161,7 +172,10 @@ An approval of a Native policy (`approve_policy`) signs a message. With `data.in
 wallet of the owner, the token and the agent of the intent. `approvalHolds` compares the source, values, token,
 agent, rules when reviewed, and policy instance. It uses `intent.installation` if supplied and derives the instance
 from the wallet and network for a new setup only: an approval of a change of values (`update_params`) is refused
-when the intent states no installation. The message is the rail's own text: its JSON has no space, no key twice and
+when the intent states no installation. The policy instance is the server's name of the installation, which the
+policy's own record holds; the SDK's `approval.holds` hook holds it to `installation.policyInstance` when the host
+states one, and else only to its form, and the element then holds it to the intent's `installation` before the
+wallet signs. The message is the rail's own text: its JSON has no space, no key twice and
 every string and number in its plain form, and its keys stand in the rail's order, which is the order of their code
 units (`"10"` before `"2"`), not the order in which `JSON.stringify` writes them (`plainJson`). A Native approval has
 no tier and includes a 32-byte module digest encoded as lowercase hex. Right before the wallet signs, the wallet must name the delegate of the approval's agent
@@ -196,8 +210,9 @@ What the check does not establish:
 - The deposits that a step pays are bounded as `customStepRefusal` bounds them, and are not in the intent.
 - `recover_shares` has no action in Core's intent: the element signs no such step. The close of a wallet recovers
   its shares.
-- The SDK's `approval.holds` and refill hooks must still pass the installation to the rail, and the SDK must hand the
-  intent to the signer of an approval (TASK-1368). No owner journey has run in a browser wallet on Devnet.
+- The SDK passes the installation (its wallet, agent and server) to `approval.holds` and to the refill's
+  `checkAsset`, and hands the intent to the signer of an approval. It passes no policy instance, so `holds` takes the
+  approval's own and the element holds it to the intent's `installation`.
 
 `tests/fixtures/owner-steps.json` holds every honest step and steps with a changed agent, amount, recipient, value
 or action; the crate's test `tests/owner_steps_fixture.rs` writes it (`ALLOWIT_WRITE_VECTORS=1`). The package ships
@@ -208,7 +223,9 @@ it answers once the signed step settled (`settled`) and, for an honest step, its
 owner with the page, so a host's test stands for the wallet with this data and names no rail. A changed case holds
 `refusal`, a part of the element's text, the honest case that it changes (`of`) and how (`change`): `field`, one
 signed field of that step changed; `operation`, its one operation replaced by another; or `request`, that step's own
-bytes under the intent of another honest step.
+bytes under the intent of another honest step. Every wallet kind has a resume, and a resume that is refused: a Native
+wallet's resume finds the wallet paused. The policy source of every case is in the form that the policy generator writes
+(`&ctx.params[allowit::PAYMENT_LIMIT]`), so a host's view of the source can change its value.
 
 #### The policy translator
 
@@ -260,7 +277,8 @@ of two, at an address derived from the owner, the agent and the server. No Allow
 - `checkAsset` reads the mint of signed setup bytes, or of the refill step that the server prepares, and refuses
   another mint than the reviewed policy's with `asset_mismatch`. A policy without a listed token is refused too: a
   Solana wallet holds a token, never SOL.
-- `send` sends the bytes and returns the slot once the finalized bank holds the transaction without an error.
+- `send` sends the bytes and returns the ledger (the block height of the transaction's block) once the finalized bank
+  holds the transaction without an error.
 - `configuration` is the installation document that the server registers, the same document as the rail crate's
   `owner_client::installation`.
 
@@ -478,8 +496,6 @@ update by a commit or by one write.
 - A wallet's creation with a check program of its own (a source without a rules plan) is compared as every Custom
   step is, and no test of the signing element runs it with an intent: the fixture's Custom wallet is of the shared
   rules program.
-- The app's browser tests of owner steps expect a resume of a Native wallet. This rail has none, so its fixture has
-  no such case.
 - No transaction of this package has been sent to a network, and no browser wallet has signed one: the tests use a fake
   RPC node and a fake Wallet Standard wallet.
 - Wallets that add instructions to a transaction before signing (some do for single-signer transactions) cannot sign

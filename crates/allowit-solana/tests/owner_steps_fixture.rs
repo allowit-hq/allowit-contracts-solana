@@ -54,10 +54,11 @@ const FIXTURE_PATH: &str = concat!(
 );
 /// The deposit that the fixture's bank asks for every account.
 const RENT: u64 = 1_500_000;
-/// One policy source for every kind: one canonical check on the owner's param of its name.
+/// One policy source for every kind: one canonical check on the owner's param of its name, in
+/// the form that the policy generator writes, so a host's source view can change its value.
 const SOURCE: &str = "use allowit::prelude::*;
 pub fn execute(ctx: &AllowitContext) -> allowit::Result {
-    allowit::payment_limit(ctx, &ctx.params[\"payment_limit\"].ok())?;
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])?;
     Ok(())
 }
 ";
@@ -815,13 +816,13 @@ fn fixture(code: &[u8]) -> Value {
         agent: agent_at,
         server: server_at,
     };
-    let token_account = |balance: u64, allowance: u64| {
+    let token_account = |balance: u64, allowance: u64, delegate: Address| {
         let mut account = vec![0u8; 165];
         account[0..32].copy_from_slice(mint.as_ref());
         account[32..64].copy_from_slice(owner_at.as_ref());
         account[64..72].copy_from_slice(&balance.to_le_bytes());
         account[72..76].copy_from_slice(&1u32.to_le_bytes());
-        account[76..108].copy_from_slice(native.delegate().as_ref());
+        account[76..108].copy_from_slice(delegate.as_ref());
         account[108] = 1;
         account[121..129].copy_from_slice(&allowance.to_le_bytes());
         account
@@ -835,20 +836,32 @@ fn fixture(code: &[u8]) -> Value {
     home_account[0..32].copy_from_slice(mint.as_ref());
     home_account[32..64].copy_from_slice(owner_at.as_ref());
     home_account[108] = 1;
-    // The wallet with `balance` in its account: the close takes an empty one.
-    let bank = |balance: u64| {
-        Bank::default()
+    // The wallet with `balance` in its account: the close takes an empty one. A paused wallet
+    // keeps its allowance at the address of the pause, which a resume moves back.
+    let bank = |balance: u64, paused: bool| {
+        let delegate = if paused {
+            native.paused_delegate()
+        } else {
+            native.delegate()
+        };
+        let bank = Bank::default()
             .with(
                 &native.token_account(),
                 &TOKEN_PROGRAM.to_string(),
-                token_account(balance, 3_000_000),
+                token_account(balance, 3_000_000, delegate),
             )
             .with(
                 &native.delegate(),
                 &TOKEN_PROGRAM.to_string(),
                 multisig.clone(),
             )
-            .with(&home, &TOKEN_PROGRAM.to_string(), home_account.clone())
+            .with(&home, &TOKEN_PROGRAM.to_string(), home_account.clone());
+        // The address of the pause holds no account: nobody can sign for it.
+        if paused {
+            bank.without(&native.paused_delegate())
+        } else {
+            bank
+        }
     };
     let stranger = vault::associated_token_account(&other_at, &mint);
     let steps = |steps: &[OwnerStep]| {
@@ -878,6 +891,10 @@ fn fixture(code: &[u8]) -> Value {
         decimals: 6,
     };
     let pause = OwnerStep::Pause {
+        allowance: 3_000_000,
+        decimals: 6,
+    };
+    let resume = OwnerStep::Resume {
         allowance: 3_000_000,
         decimals: 6,
     };
@@ -947,6 +964,13 @@ fn fixture(code: &[u8]) -> Value {
             "pause",
             steps(&[pause]),
             intent("pause", json!({})),
+            None,
+        ),
+        (
+            "",
+            "resume",
+            steps(&[resume]),
+            intent("resume", json!({})),
             None,
         ),
         (
@@ -1050,6 +1074,14 @@ fn fixture(code: &[u8]) -> Value {
             intent("fund", json!({"amount": "1.5"})),
             Some("Pause the wallet"),
         ),
+        // A resume asked for, and the pause of the wallet prepared in its place.
+        (
+            ": the step of native pause USDC",
+            "pause",
+            steps(&[pause]),
+            intent("resume", json!({})),
+            Some("Pause the wallet"),
+        ),
     ] {
         let name = format!("native {} USDC{case}", intent["action"].as_str().unwrap());
         let of = match case.split_once(": the step of ") {
@@ -1064,7 +1096,7 @@ fn fixture(code: &[u8]) -> Value {
             action,
             body,
             intent,
-            bank: bank(if closing { 0 } else { 7_000_000 }),
+            bank: bank(if closing { 0 } else { 7_000_000 }, action == "resume"),
             lengths: vec![],
             refusal,
             installed: None,
@@ -1126,7 +1158,7 @@ fn fixture(code: &[u8]) -> Value {
             }
             if case.refusal.is_none()
                 && entry["intent"]["walletKind"] == "native"
-                && matches!(case.action, "fund" | "pause" | "set_up_wallet")
+                && matches!(case.action, "fund" | "pause" | "resume" | "set_up_wallet")
             {
                 reads.as_array_mut().unwrap().push(json!({
                     "url": RPC,

@@ -304,7 +304,7 @@ test('standard_creation_rejects_unknown_operation', async () => {
   const entry = honest('standard create_wallet'), tx = stepMessage(entry.step);
   const {vault} = readStep(network, tx, entry.intent);
   const tag = new TextDecoder().decode(instructionsOf(tx.parsed).at(-1).data);
-  const source = entry.intent.reviewed.source.replace('allowit::payment_limit(ctx, &ctx.params["payment_limit"].ok())',
+  const source = entry.intent.reviewed.source.replace('allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])',
     'allowit::operations(ctx, &ctx.params["operations"].ok())');
   assert.deepEqual((await translate(source, ledger([]))).standard, {rules: ['operations']});
   const run = value => {
@@ -611,7 +611,7 @@ test('standard_creation_rejects_empty_rules', async () => {
   const entry = honest('standard create_wallet'), tx = stepMessage(entry.step);
   const {vault} = readStep(network, tx, entry.intent);
   const tag = new TextDecoder().decode(instructionsOf(tx.parsed).at(-1).data);
-  const source = entry.intent.reviewed.source.replace('    allowit::payment_limit(ctx, &ctx.params["payment_limit"].ok())?;\n', '');
+  const source = entry.intent.reviewed.source.replace('    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])?;\n', '');
   assert.notEqual(source, entry.intent.reviewed.source);
   assert.deepEqual((await translate(source, ledger([]))).standard, {rules: []});
   assert.equal(vault.step.deposit, 25_000_000n);

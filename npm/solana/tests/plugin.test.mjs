@@ -420,6 +420,54 @@ test('owner-sign signs every honest step of the crate for its intent, and shows 
   }
 });
 
+test('owner-sign tells the owner when the network node limits its reads, waits and asks again', async () => {
+  const {setRateLimitPause} = await import('../dist/rpc.js');
+  const entry = honest('standard pause');
+  await atFixture(entry.reads, async page => {
+    // The node refuses the first two reads of the check with HTTP 429; the element then shows why nothing happens.
+    const ledger = globalThis.fetch;
+    let limited = 0;
+    globalThis.fetch = async (url, init) => limited++ < 2
+      ? {ok: false, status: 429, headers: {get: () => null}, json: async () => ({jsonrpc: '2.0', id: 1, error: {code: 429, message: 'Too many requests'}})}
+      : ledger(url, init);
+    const made = ownerSign(entry);
+    const shown = [];
+    const previous = setRateLimitPause(async ms => void shown.push([ms, made.all('p').find(p => p.attributes.get('role') === 'status').textContent]));
+    try {
+      const seen = events(made, 'allowit-signed', 'allowit-error');
+      await click(made, 'Sign in wallet');
+      assert.deepEqual(shown.map(([ms]) => ms), [1_000, 2_000]);
+      for (const [ms, text] of shown)
+        assert.equal(text, `The Solana network node limits the requests of this page. The check tries again in ${ms / 1_000} s; nothing is signed yet.`);
+      assert.deepEqual(seen, [['allowit-signed', {signedPayload: entry.signed, hash: entry.step.hash}]]);
+      assert.deepEqual(page.asked, [entry.step.payload]);
+    } finally {
+      setRateLimitPause(previous);
+    }
+  });
+});
+
+test('owner-sign says that the network node limits its reads once the waits are spent, and signs nothing', async () => {
+  const {setRateLimitPause} = await import('../dist/rpc.js');
+  const entry = honest('standard pause');
+  await atFixture(entry.reads, async page => {
+    globalThis.fetch = async () => ({ok: false, status: 429, headers: {get: () => null}, json: async () => null});
+    const previous = setRateLimitPause(async () => {});
+    try {
+      const made = ownerSign(entry);
+      const seen = events(made, 'allowit-signed', 'allowit-error');
+      await click(made, 'Sign in wallet');
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0][0], 'allowit-error');
+      assert.match(seen[0][1].message, /limits the requests of this page/);
+      assert.match(made.textContent, /Wait a minute, then try again/);
+      assert.deepEqual(page.asked, []);
+    } finally {
+      setRateLimitPause(previous);
+    }
+  });
+});
+
 test('dedicated_custom_write_discloses_retained_check_state_deposit', async () => {
   // The close of a Custom wallet returns the deposit of the account of its values only in the shared rules program.
   // A wallet with a check program of its own leaves that account with the program: the review says so before the

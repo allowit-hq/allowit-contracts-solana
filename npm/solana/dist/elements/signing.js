@@ -6,7 +6,7 @@ import { approving, withApprovalPrompt } from '../approvals.js';
 import { isRulesProgram } from '../custom.js';
 import { OwnerStepRefused, approvalCheck, approvesDelegate, describe, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage, storedSettingsOf } from '../owner-intent.js';
 import { reviewAnswer } from '../review-answer.js';
-import { blockhashValid } from '../rpc.js';
+import { blockhashValid, onRateLimited } from '../rpc.js';
 import { signInAccount } from '../sign-in.js';
 import { remember } from '../signatures.js';
 import { base, emit, expiry, h } from './base.js';
@@ -14,6 +14,8 @@ import { formatUnits, link } from './display.js';
 export { describe, stepMessage };
 const failure = (error, code) => ({ code: String(error?.code ?? code), message: error instanceof Error ? error.message : String(error) });
 const sol = (lamports) => `${formatUnits(lamports.toString(), 9)} SOL`;
+/** What the owner reads while a read that the network's node limited waits for its next attempt. */
+export const rateLimitNotice = (waitMs) => `The Solana network node limits the requests of this page. The check tries again in ${Math.max(1, Math.ceil(waitMs / 1_000))} s; nothing is signed yet.`;
 export function ownerStep(value) {
     if (!value || typeof value !== 'object')
         return null;
@@ -134,6 +136,11 @@ export function ownerSignElement() {
                 const node = button(label, async () => {
                     node.disabled = true;
                     status.textContent = 'Checking the step…';
+                    // A read that the network's node limits is asked again after a wait: the owner reads why nothing happens.
+                    const quiet = onRateLimited(({ waitMs }) => {
+                        if (live())
+                            status.textContent = rateLimitNotice(waitMs);
+                    });
                     try {
                         if (lapsed())
                             throw expired();
@@ -155,6 +162,7 @@ export function ownerSignElement() {
                         emit(this, 'allowit-error', failure(shown, 'sign'));
                     }
                     finally {
+                        quiet();
                         node.disabled = false;
                     }
                 });

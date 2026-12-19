@@ -7,7 +7,7 @@ import {approving, withApprovalPrompt} from '../approvals.js';
 import {isRulesProgram} from '../custom.js';
 import {OwnerStepRefused, approvalCheck, approvesDelegate, describe, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage, storedSettingsOf, type ApprovalReading} from '../owner-intent.js';
 import {reviewAnswer} from '../review-answer.js';
-import {blockhashValid} from '../rpc.js';
+import {blockhashValid, onRateLimited} from '../rpc.js';
 import {signInAccount} from '../sign-in.js';
 import {remember} from '../signatures.js';
 import {base, emit, expiry, h, type Data} from './base.js';
@@ -17,6 +17,9 @@ export {describe, stepMessage};
 type Failure = {code: string; message: string};
 const failure = (error: unknown, code: string): Failure => ({code: String((error as {code?: unknown})?.code ?? code), message: error instanceof Error ? error.message : String(error)});
 const sol = (lamports: bigint) => `${formatUnits(lamports.toString(), 9)} SOL`;
+/** What the owner reads while a read that the network's node limited waits for its next attempt. */
+export const rateLimitNotice = (waitMs: number): string =>
+  `The Solana network node limits the requests of this page. The check tries again in ${Math.max(1, Math.ceil(waitMs / 1_000))} s; nothing is signed yet.`;
 
 /**
  * An owner step is Core's contract. On this rail, for a transaction, `payload` is the base64 text of its message and
@@ -130,6 +133,10 @@ export function ownerSignElement() {
       const signer = (label: string, sign: () => Promise<string | null>) => {
         const node = button(label, async () => {
           node.disabled = true; status.textContent = 'Checking the step…';
+          // A read that the network's node limits is asked again after a wait: the owner reads why nothing happens.
+          const quiet = onRateLimited(({waitMs}) => {
+            if (live()) status.textContent = rateLimitNotice(waitMs);
+          });
           try {
             if (lapsed()) throw expired();
             const signedPayload = await sign();
@@ -144,7 +151,7 @@ export function ownerSignElement() {
             const shown = refused(error);
             status.textContent = shown instanceof Error ? shown.message : String(shown);
             emit(this, 'allowit-error', failure(shown, 'sign'));
-          } finally {node.disabled = false;}
+          } finally {quiet(); node.disabled = false;}
         });
         return node;
       };

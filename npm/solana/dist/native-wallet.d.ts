@@ -321,7 +321,8 @@ export declare function stepsHold(facts: OwnerStepsFacts, installation: unknown)
  */
 export declare function checkAsset(payload: string, network: string, asset?: WalletAsset | null, installation?: Installation | null): void;
 /**
- * Sends signed setup bytes and waits until the finalized bank holds them. The slot of the successful transaction, or
+ * Sends signed setup bytes and waits until the finalized bank holds them. The ledger of the successful transaction (the
+ * block height of its block), or
  * null without a certain answer: a refused send, a failed transaction and a wait that ends early are all null, and the
  * workflow settles them from the saved bytes.
  */
