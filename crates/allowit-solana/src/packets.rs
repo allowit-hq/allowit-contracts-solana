@@ -368,6 +368,9 @@ pub struct ReceiptDoc {
     pub failed: bool,
     pub slot: u64,
     pub block_time: Option<u64>,
+    /// The block height of the finalized block that holds the transaction: the ledger that the
+    /// receipt names ([`ReceiptInfo::observed_height`]), in the count of every height that the
+    /// rail reads of the bank. `slot` is that block's slot.
     pub observed_height: u64,
     pub fee_lamports: u64,
     /// The transfer that the transaction made, if it was a payment that succeeded. For a vault

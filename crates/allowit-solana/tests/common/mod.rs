@@ -242,7 +242,8 @@ impl Ledger for Svm {
                 wire: wire.to_vec(),
                 failed,
                 fee,
-                slot: 42,
+                // The ledger's slots are its block heights: the block of this slot is at `height`.
+                slot: height,
                 block_time: Some(block_time),
                 balances,
             },
@@ -345,6 +346,15 @@ impl Chain for Svm {
                 lamports: account.lamports,
                 data: account.data,
             }))
+    }
+    /// The ledger's slots are its block heights. A slot past the bank has no finalized block.
+    fn block_height(&self, slot: u64) -> Result<u64> {
+        let state = self.0.lock().unwrap();
+        state.read()?;
+        if slot > state.height {
+            return Err(Error::uncertain("The block of this slot is not finalized"));
+        }
+        Ok(slot)
     }
     fn bank(&self) -> Result<Bank> {
         let state = self.0.lock().unwrap();

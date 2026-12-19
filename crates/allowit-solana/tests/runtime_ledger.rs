@@ -651,11 +651,22 @@ fn a_payment_passes_every_step_and_settles_what_the_ledger_moved() {
     assert_eq!(f.runtime.status(&signed).unwrap(), Status::Confirmed);
     assert_eq!(f.balance(&f.payee), 2 * TOKEN);
 
+    let settled_at = f.chain.0.lock().unwrap().height;
     let receipt = f.runtime.observe(&signed).unwrap().unwrap();
     let provider = receipt.0.provider();
     provider.verify_receipt(&receipt.0, &signed.0).unwrap();
     let info = provider.receipt_info(&receipt.0).unwrap();
     assert_eq!(info.status, Status::Confirmed);
+    // The receipt's ledger is the block that holds the payment, as an owner's client reads it
+    // from the signature: a read at a later bank names the same block.
+    assert_eq!(info.observed_height, settled_at);
+    f.chain.0.lock().unwrap().height = settled_at + 40;
+    let later = f.runtime.observe(&signed).unwrap().unwrap();
+    assert_eq!(
+        provider.receipt_info(&later.0).unwrap().observed_height,
+        settled_at
+    );
+    f.chain.0.lock().unwrap().height = settled_at;
     assert_eq!(info.fee.native_units, 10_001);
     assert_eq!(info.debits[0].units, i128::from(2 * TOKEN));
     assert_eq!(

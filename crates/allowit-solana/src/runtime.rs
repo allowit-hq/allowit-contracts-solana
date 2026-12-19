@@ -91,6 +91,11 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     }
     /// The finalized bank now.
     fn bank(&self) -> Result<Bank>;
+    /// The block height of the finalized block at `slot`: the ledger of a transaction in that
+    /// block, as its receipt names it. Heights count blocks and slots count leader turns, so
+    /// the two differ wherever a slot was skipped. A height that cannot be read is an uncertain
+    /// error.
+    fn block_height(&self, slot: u64) -> Result<u64>;
     /// The account at `address`, if any, as one read of the finalized bank holds it, with the
     /// block height of that bank. A read whose height cannot be established is an uncertain
     /// error.
@@ -1340,7 +1345,9 @@ impl Runtime {
             failed: finalized.failed,
             slot: finalized.slot,
             block_time: finalized.block_time,
-            observed_height: self.chain.bank()?.height,
+            // The ledger of a receipt is the block that holds its transaction, as Core's
+            // settlement names it: the height of that block, which a later read gives again.
+            observed_height: self.chain.block_height(finalized.slot)?,
             fee_lamports: finalized.fee,
             transfer: moved,
             wire: STANDARD.encode(wire),

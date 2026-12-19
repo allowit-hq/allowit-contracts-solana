@@ -760,6 +760,21 @@ impl Chain for Rpc {
 
     /// The finalized bank's block height, and the time of its slot's block where the node
     /// states one. A node that cannot say the time still gives the height.
+    fn block_height(&self, slot: u64) -> Result<u64> {
+        let block = self
+            .call(
+                "getBlock",
+                json!([slot, {"commitment":"finalized","transactionDetails":"none",
+                    "rewards":false,"maxSupportedTransactionVersion":1}]),
+            )
+            .map_err(uncertain)?;
+        block["blockHeight"].as_u64().ok_or_else(|| {
+            Error::uncertain(
+                "The Solana RPC answered getBlock without the height of the block of a transaction; read again",
+            )
+        })
+    }
+
     fn bank(&self) -> Result<Bank> {
         let bad = || malformed("getEpochInfo");
         let bank = self.call("getEpochInfo", json!([{"commitment":"finalized"}]))?;
@@ -1159,6 +1174,28 @@ mod tests {
         ])
         .0
         .observe(&[7; 64])
+    }
+
+    /// The ledger of a transaction is the height of the finalized block of its slot, which
+    /// `getBlock` gives: a skipped slot makes the two differ. A reply without the height is an
+    /// uncertain error, and so is a node that refuses the call.
+    #[test]
+    fn the_height_of_a_transaction_is_the_height_of_its_finalized_block() {
+        let (ledger, node) = rpc(vec![(
+            "getBlock",
+            json!({"blockHeight": 3_870_112, "blockTime": 1_800_000_000, "parentSlot": 4_050_210}),
+        )]);
+        assert_eq!(ledger.block_height(4_050_211).unwrap(), 3_870_112);
+        let asked = node.asked.lock().unwrap();
+        assert_eq!(asked[0].1[0], 4_050_211);
+        assert_eq!(asked[0].1[1]["commitment"], "finalized");
+        assert_eq!(asked[0].1[1]["transactionDetails"], "none");
+        drop(asked);
+        let unknown = Error::uncertain("").code;
+        let (silent, _) = rpc(vec![("getBlock", json!({"blockTime": 1}))]);
+        assert_eq!(silent.block_height(4_050_211).unwrap_err().code, unknown);
+        let (refusing, _) = rpc(vec![]);
+        assert_eq!(refusing.block_height(4_050_211).unwrap_err().code, unknown);
     }
 
     /// The dated account read: the account of one reply, and the block height of that reply's
