@@ -206,8 +206,11 @@ export function stepLines(network, reading) {
     switch (reading.kind) {
         case 'setup': {
             const { setup } = reading, token = assets(network).find(a => a.id === setup.mint && a.decimals === setup.decimals);
-            const allowance = token ? `${plainDecimal(setup.allowance, token.decimals)} ${token.symbol}` : `${setup.allowance} base units of the token ${setup.mint}`;
-            return [`Set up the wallet ${setup.wallet} for the agent ${setup.agent}, and let that agent and the server ${setup.server} spend up to ${allowance} from it, only together. This step moves no tokens.`];
+            const of = (value) => token ? `${plainDecimal(value, token.decimals)} ${token.symbol}` : `${value} base units of the token ${setup.mint}`;
+            const moves = setup.funding > 0n
+                ? `This step moves ${of(setup.funding)} from your account's token account ${associatedTokenAccount(setup.owner, setup.mint)} into the wallet.`
+                : 'This step moves no tokens.';
+            return [`Set up the wallet ${setup.wallet} for the agent ${setup.agent}, and let that agent and the server ${setup.server} spend up to ${of(setup.allowance)} from it, only together. ${moves}`];
         }
         case 'native': return describe(reading.steps, network).slice(0, -1);
         case 'vault': return describeVaultStep(reading.vault, network);
@@ -320,6 +323,9 @@ async function compare(id, step, tx, intent, send, now, installed) {
             throw differs(`The step sets up a wallet of the token ${setup.mint}, which is not the token of this policy.`);
         if (setup.allowance !== amount(listed.decimals, 'the funding'))
             throw differs(`The step lets the agent and the server spend up to ${plainDecimal(setup.allowance, listed.decimals)} ${listed.symbol}: its funding is not the amount of your request.`);
+        // The setup funds the wallet with the amount of the request, so the agent can pay once it is set up.
+        if (setup.funding !== setup.allowance)
+            throw differs(`The step moves ${plainDecimal(setup.funding, listed.decimals)} ${listed.symbol} into the wallet: its funding is not the amount of your request.`);
         // The bytes are sent again until the time that their memo names: the time of the step, and five minutes at most.
         if (setup.validUntil !== step.expiresAt)
             throw differs('The step is valid until another time than this page states.');

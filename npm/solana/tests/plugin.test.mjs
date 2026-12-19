@@ -9,7 +9,7 @@ import {approvalStep, canonical, installationOnChain, messageHash, ownerStepsMes
 import {address} from '../dist/message.js';
 import {signatureOf} from '../dist/signatures.js';
 import {associatedTokenAccount} from '../dist/vault.js';
-import {USDC, creationGuard, fixture, forgedRefill, honest, installation, ledger as fixtureLedger, node, roles, snapshot, v} from './helpers.mjs';
+import {USDC, creationGuard, fixture, forgedRefill, honest, installation, ledger as fixtureLedger, node, roles, snapshot, v, withOwnerTokens} from './helpers.mjs';
 
 class FakeNode extends EventTarget {
   constructor(tag) {
@@ -263,13 +263,13 @@ test('the sign-in element connects, then signs only the whole sign-in message of
   assert.equal(errors[0][1].code, 'wallet_unavailable');
 });
 
-/** The network of a setup: no account at the wallet's addresses yet. */
-const setupNode = node({
+/** The network of a setup: no account at the wallet's addresses yet, and the owner's USDC that the setup moves in. */
+const setupNode = node(withOwnerTokens({
   getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 1_488_440 : 2_810_840,
   getAccountInfo: {context: {slot: 10}, value: null},
   getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 400}},
   isBlockhashValid: {context: {slot: 10}, value: true},
-});
+}, owner));
 /** A setup of `owner` as the workflow prepares it. */
 async function setup(now = Date.now()) {
   return prepareSetup({network, owner, agent: v.agent, server: v.server, amount: '5', asset: USDC, fetch: setupNode, now: () => now});
@@ -815,7 +815,7 @@ test('owner-sign signs the setup of a Native wallet for the intent of its creati
     const made = element('owner-sign', {network, step: prepared.step, summary: [{label: 'Policy', value: 'Pay for data'}], owner, intent});
     const text = made.textContent;
     assert.ok(text.includes(prepared.wallet) && text.includes(v.agent) && text.includes(v.server), text);
-    assert.match(text, /spend up to 5 USDC from it, only together\. This step moves no tokens/);
+    assert.match(text, /spend up to 5 USDC from it, only together\. This step moves 5 USDC from your account's token account \S+ into the wallet\./);
     assert.match(text, /0\.00429928 SOL that the network locks/);
     const seen = events(made, 'allowit-signed', 'allowit-error');
     await click(made, 'Sign in wallet');

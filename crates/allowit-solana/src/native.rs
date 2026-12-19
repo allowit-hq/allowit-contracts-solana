@@ -3,7 +3,9 @@
 //!
 //! - The owner opens both accounts from its own key (`createAccountWithSeed`), so the setup needs
 //!   no other key, and approves the multisig for an allowance: one owner transaction. A setup
-//!   reuses an account that is already the one it needs, and opens one that someone funded.
+//!   reuses an account that is already the one it needs, and opens one that someone funded. A
+//!   funded setup also moves the wallet's first tokens from the owner's associated token account
+//!   in the same transaction.
 //! - A payment moves tokens with `TransferChecked`, authority the multisig: the agent and the server
 //!   both sign, and SPL Token checks both signatures and the allowance. The fee payer is the x402
 //!   facilitator or the server; the agent holds a key and no account.
@@ -279,7 +281,7 @@ impl Wallet {
         delegate: Found,
         blockhash: Hash,
     ) -> Result<Prepared> {
-        let ixs = self.setup_ixs(allowance, decimals, token, delegate)?;
+        let ixs = self.setup_ixs(allowance, decimals, token, delegate, 0)?;
         Prepared::new(&ixs, &self.owner, blockhash)
     }
     /// [`Wallet::setup`] with a UTF-8 `tag` as its memo, which makes the transaction of one
@@ -293,7 +295,29 @@ impl Wallet {
         tag: &str,
         blockhash: Hash,
     ) -> Result<Prepared> {
-        let mut ixs = self.setup_ixs(allowance, decimals, token, delegate)?;
+        let mut ixs = self.setup_ixs(allowance, decimals, token, delegate, 0)?;
+        ixs.push(tag_ix(tag)?);
+        Prepared::new(&ixs, &self.owner, blockhash)
+    }
+    /// [`Wallet::setup_tagged`] that also funds the wallet: a `TransferChecked` of `funding` from
+    /// the owner's associated token account of the mint to the wallet's token account, before the
+    /// approval. The owner's one signature opens, funds and approves the wallet, and the
+    /// transaction fails as a whole when the owner's account holds less than `funding`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn funded_setup_tagged(
+        &self,
+        allowance: u64,
+        decimals: u8,
+        funding: u64,
+        token: Found,
+        delegate: Found,
+        tag: &str,
+        blockhash: Hash,
+    ) -> Result<Prepared> {
+        if funding == 0 {
+            return Err(Error::usage("A funded setup moves a positive amount"));
+        }
+        let mut ixs = self.setup_ixs(allowance, decimals, token, delegate, funding)?;
         ixs.push(tag_ix(tag)?);
         Prepared::new(&ixs, &self.owner, blockhash)
     }
@@ -303,6 +327,7 @@ impl Wallet {
         decimals: u8,
         token: Found,
         delegate: Found,
+        funding: u64,
     ) -> Result<Vec<Instruction>> {
         self.check()?;
         let (token_address, delegate_address) = (self.token_account(), self.delegate());
@@ -332,6 +357,22 @@ impl Wallet {
                 19,
                 vec![w(delegate_address), r(self.agent), r(self.server)],
                 &[2],
+            ));
+        }
+        if funding > 0 {
+            // TransferChecked from the owner's associated token account; the owner signs.
+            ixs.push(token_ix(
+                12,
+                vec![
+                    w(crate::vault::associated_token_account(
+                        &self.owner,
+                        &self.mint,
+                    )),
+                    r(self.mint),
+                    w(token_address),
+                    rs(self.owner),
+                ],
+                &amount_and_decimals(funding, decimals),
             ));
         }
         ixs.push(self.approve(allowance, decimals));
@@ -1201,6 +1242,64 @@ mod tests {
         assert!(w.owner_steps(&[], Hash::default()).is_err());
         assert!(
             w.owner_steps(&[OwnerStep::Stop; MAX_OWNER_STEPS + 1], Hash::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_funded_setup_moves_the_funding_from_the_owner_before_the_approval() {
+        let w = wallet();
+        let tag = "allowit:setup:test";
+        let plain = w
+            .setup_tagged(5_000_000, 6, NOTHING, Found::Ready, tag, Hash::default())
+            .unwrap();
+        let funded = w
+            .funded_setup_tagged(
+                5_000_000,
+                6,
+                4_000_000,
+                NOTHING,
+                Found::Ready,
+                tag,
+                Hash::default(),
+            )
+            .unwrap();
+        assert_eq!(funded.signers(), [w.owner]);
+        let message = funded.message();
+        let ixs = &message.instructions;
+        assert_eq!(ixs.len(), plain.message().instructions.len() + 1);
+        // The transfer comes right before the approval and the memo.
+        let transfer = &ixs[ixs.len() - 3];
+        let keys =
+            |ix: &solana_message::compiled_instruction::CompiledInstruction| -> Vec<Address> {
+                ix.accounts
+                    .iter()
+                    .map(|i| message.account_keys[*i as usize])
+                    .collect()
+            };
+        assert_eq!(
+            message.account_keys[transfer.program_id_index as usize],
+            TOKEN_PROGRAM
+        );
+        assert_eq!(
+            transfer.data,
+            [&[12u8][..], &4_000_000u64.to_le_bytes(), &[6]].concat()
+        );
+        assert_eq!(
+            keys(transfer),
+            [
+                crate::vault::associated_token_account(&w.owner, &w.mint),
+                w.mint,
+                w.token_account(),
+                w.owner,
+            ]
+        );
+        let approve = &ixs[ixs.len() - 2];
+        assert_eq!(approve.data[0], 13);
+        assert_eq!(approve.data[1..9], 5_000_000u64.to_le_bytes());
+        // A funded setup moves a positive amount.
+        assert!(
+            w.funded_setup_tagged(1, 6, 0, NOTHING, NOTHING, tag, Hash::default())
                 .is_err()
         );
     }

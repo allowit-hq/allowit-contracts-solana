@@ -66,6 +66,27 @@ fn vectors() -> Value {
         vector
     })
     .collect();
+    // Funded setups: the same openings, and the wallet's first tokens from the owner's
+    // associated token account.
+    let funded_setups: Vec<Value> = [
+        (
+            Found::Nothing { deposit: 1_488_440 },
+            Found::Nothing { deposit: 2_810_840 },
+        ),
+        (Found::Ready, Found::Ready),
+    ]
+    .into_iter()
+    .map(|(token, delegate)| {
+        let prepared = wallet
+            .funded_setup_tagged(5_000_000, 6, 5_000_000, token, delegate, tag, blockhash)
+            .unwrap();
+        let mut vector = message(prepared.message_bytes());
+        vector["token"] = found(token);
+        vector["delegate"] = found(delegate);
+        vector["funding"] = json!("5000000");
+        vector
+    })
+    .collect();
     // The signed setup of the first case, as the owner's wallet returns it.
     let first = wallet
         .setup_tagged(
@@ -554,7 +575,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                 .unwrap(),
         ),
     ];
-    json!({
+    let mut out = json!({
         "network": DEVNET,
         "owner": owner.identity(),
         "agent": agent.identity(),
@@ -659,7 +680,11 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                 "steps": earlier_rules_steps,
             },
         },
-    })
+    });
+    out["fundedSetups"] = json!(funded_setups);
+    out["ownerTokenAccount"] =
+        json!(vault::associated_token_account(&wallet.owner, &wallet.mint).to_string());
+    out
 }
 
 #[test]

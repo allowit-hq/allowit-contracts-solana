@@ -99,14 +99,19 @@ function open(owner, at, seedText, space, found) {
     return out;
 }
 /**
- * The setup message: each account that is not ready, with its deposit, then the approval of the allowance to the
- * delegate, then the memo. Only the owner signs, and the owner pays the fee and the deposits.
+ * The setup message: each account that is not ready, with its deposit, then the funding of the wallet from the owner's
+ * associated token account, then the approval of the allowance to the delegate, then the memo (the crate's
+ * `funded_setup_tagged`, or `setup_tagged` without funding). Only the owner signs, and the owner pays the fee and the
+ * deposits.
  */
 export function setupMessage(terms) {
     const { owner, mint, agent, server, allowance, decimals } = terms;
     const own = walletOf(terms);
     if (allowance < 0n || allowance > MAX_ALLOWANCE || !Number.isInteger(decimals) || decimals < 0 || decimals > 255)
         throw new Error('The allowance is out of range.');
+    const funding = terms.funding ?? 0n;
+    if (funding < 0n || funding > MAX_ALLOWANCE)
+        throw new Error('The funding is out of range.');
     const memo = utf8(terms.tag);
     if (memo.length === 0 || memo.length > 256)
         throw new Error('A transaction tag has 1 to 256 bytes.');
@@ -119,6 +124,9 @@ export function setupMessage(terms) {
     if (terms.delegate !== 'ready')
         ixs.push(token(19, [w(own.delegate), r(agent), r(server)], [2]));
     // ApproveChecked: the allowance replaces an earlier one.
+    // TransferChecked: the wallet's first tokens, from the owner's associated token account.
+    if (funding > 0n)
+        ixs.push(token(12, [w(associatedTokenAccount(owner, mint)), r(mint), w(own.tokenAccount), rs(owner)], concat(u64(funding), [decimals])));
     ixs.push(token(13, [w(own.tokenAccount), r(mint), r(own.delegate), rs(owner)], concat(u64(allowance), [decimals])));
     ixs.push({ program: MEMO_PROGRAM, accounts: [], data: memo });
     const message = compile(ixs, owner, terms.blockhash);
@@ -165,11 +173,14 @@ export function setupOf(messageBytesIn, parsed) {
         };
         const [tokenFound, delegateFound] = [found(wallet), found(delegate)];
         const allowance = readU64(approve.data, 1), decimals = approve.data[9];
-        const rebuilt = setupMessage({ ...roles, allowance, decimals, token: tokenFound, delegate: delegateFound, tag, blockhash: parsed.blockhash });
+        // The funding, when the instruction before the approval is a token transfer; the rebuilt bytes decide its accounts.
+        const fund = ixs.at(-3);
+        const funding = fund && fund.program === TOKEN_PROGRAM && fund.data.length === 10 && fund.data[0] === 12 ? readU64(fund.data, 1) : 0n;
+        const rebuilt = setupMessage({ ...roles, allowance, decimals, token: tokenFound, delegate: delegateFound, tag, blockhash: parsed.blockhash, funding });
         if (!equal(messageBytes(rebuilt), messageBytesIn))
             return null;
         const lamports = (f) => f === 'ready' ? 0n : 'nothing' in f ? f.nothing : f.funded;
-        return { ...roles, wallet, delegate, allowance, decimals, deposits: lamports(tokenFound) + lamports(delegateFound), opens: { token: tokenFound, delegate: delegateFound },
+        return { ...roles, wallet, delegate, allowance, funding, decimals, deposits: lamports(tokenFound) + lamports(delegateFound), opens: { token: tokenFound, delegate: delegateFound },
             validUntil: Number(until), blockhash: parsed.blockhash };
     }
     catch {
@@ -381,9 +392,14 @@ function isDelegate(data, agent, server) {
 }
 /** The hash of a step: the SHA-256 of the message that the owner signs, as lowercase hexadecimal. */
 export const messageHash = (message) => hex(sha256(message));
+/** The refusal of a setup whose owner holds less of the wallet's token than the amount: Core's `OWNER_BALANCE_LOW`. */
+export const OWNER_BALANCE_LOW = 'owner_balance_low';
 /**
  * Prepares the setup of the wallet of an agent: one transaction on a finalized blockhash, built from what the
- * finalized bank holds at the wallet's two addresses. Only the owner signs it.
+ * finalized bank holds at the wallet's two addresses. It funds the wallet with `amount` from the owner's associated
+ * token account of the token and approves the same amount to the delegate, so the wallet can pay once it is set up.
+ * An owner whose associated token account holds less is refused with `OWNER_BALANCE_LOW` before anything is signed.
+ * Only the owner signs it.
  */
 export async function prepareSetup({ network, owner, agent, server, amount, asset, fetch: send, now = Date.now }) {
     const id = canonicalNetwork(network);
@@ -397,9 +413,16 @@ export async function prepareSetup({ network, owner, agent, server, amount, asse
     const own = walletOf(roles);
     const tokenFound = await find(id, own.tokenAccount, TOKEN_ACCOUNT_LEN, data => isTokenAccount(data, held.mint, owner), 'wallet', send);
     const delegateFound = await find(id, own.delegate, MULTISIG_LEN, data => isDelegate(data, agent, server), 'delegate', send);
+    if (allowance > 0n) {
+        const source = associatedTokenAccount(owner, held.mint);
+        const tokens = await account(id, source, send);
+        const balance = tokens && tokens.owner === TOKEN_PROGRAM && ownerTokenAccount(tokens.data, held.mint, owner) ? readU64(tokens.data, 64) : 0n;
+        if (balance < allowance)
+            throw Object.assign(new Error(`Your account holds ${plainDecimal(balance, held.decimals)} ${held.symbol}, less than the ${plainDecimal(allowance, held.decimals)} ${held.symbol} that the setup moves into the wallet. Add ${held.symbol} to your account and try again. Nothing was signed.`), { code: OWNER_BALANCE_LOW });
+    }
     const { blockhash, at: validAt } = await recentBlockhashContext(id, send);
     const validUntil = Math.floor(now() / 1000) + SETUP_WINDOW_SECS;
-    const message = messageBytes(setupMessage({ ...roles, allowance, decimals: held.decimals, token: tokenFound, delegate: delegateFound, tag: setupTag(agent, server, validUntil), blockhash }));
+    const message = messageBytes(setupMessage({ ...roles, allowance, funding: allowance, decimals: held.decimals, token: tokenFound, delegate: delegateFound, tag: setupTag(agent, server, validUntil), blockhash }));
     const hash = messageHash(message);
     return {
         wallet: own.tokenAccount,
@@ -419,8 +442,9 @@ export async function prepareSetup({ network, owner, agent, server, amount, asse
     };
 }
 /**
- * What signed setup bytes are: their hash, their roles, the token of their wallet, the allowance that they approve,
- * as decimal text, and the time until which they are sent again. Null for bytes that are no setup of this network
+ * What signed setup bytes are: their hash, their roles, the token of their wallet, the amount that they move into the
+ * wallet (`amount`, the funding: "0" for a setup that funds nothing), as decimal text, and the time until which they
+ * are sent again. Null for bytes that are no setup of this network
  * with its owner's signature. The signed bytes decide; saved metadata is unsigned.
  */
 export function signedSetupOf(signedPayload, network) {
@@ -435,7 +459,7 @@ export function signedSetupOf(signedPayload, network) {
     const hash = messageHash(signed.message);
     remember(hash, signed.signatures[0]);
     return { hash, owner: setup.owner, wallet: setup.wallet, agent: setup.agent, server: setup.server, validUntil: setup.validUntil,
-        asset: { symbol: listed.symbol, issuer: listed.id }, amount: plainDecimal(setup.allowance, listed.decimals), signature: signed.signatures[0], blockhash: setup.blockhash };
+        asset: { symbol: listed.symbol, issuer: listed.id }, amount: plainDecimal(setup.funding, listed.decimals), signature: signed.signatures[0], blockhash: setup.blockhash };
 }
 /** The installation in `value`, or null for anything else: a wallet address and two different keys that can sign. */
 export function installationOf(value) {

@@ -11,7 +11,7 @@ import {SYSTEM_PROGRAM, approvalMessage, approvalStep, canonical, messageHash, o
 import {OwnerStepRefused, approvalCheck, asked, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage} from '../dist/owner-intent.js';
 import {translate} from '../dist/policy-translator.js';
 import {RULES_PROGRAMS, associatedTokenAccount, programAddress, vaultProgram, vaultStepMessage} from '../dist/vault.js';
-import {fixture, honest, ledger, node, v} from './helpers.mjs';
+import {fixture, honest, ledger, node, v, withOwnerTokens} from './helpers.mjs';
 
 const {network, now} = fixture;
 const check = (entry, more = {}) => ownerStepCheck(network, entry.step, {intent: entry.intent, owner: fixture.owner, installed: entry.installed, ...more}, ledger(entry.reads), now);
@@ -558,8 +558,8 @@ test('a step whose signed transaction exceeds the packet is no step', () => {
 });
 
 test('the setup of a Native wallet is the setup of the owner\'s request', async () => {
-  const absent = {getAccountInfo: {context: {slot: 10}, value: null}, getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 2_039_280 : 2_260_000,
-    getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 100}}};
+  const absent = withOwnerTokens({getAccountInfo: {context: {slot: 10}, value: null}, getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 2_039_280 : 2_260_000,
+    getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 100}}});
   const asset = {symbol: 'USDC', issuer: v.mint};
   const prepared = await prepareSetup({network, owner: v.owner, agent: v.agent, server: v.server, amount: '5', asset, fetch: node(absent), now: () => now * 1000});
   const intent = {action: 'create_wallet', owner: v.owner, walletKind: 'native', reviewed: {source: 'pub fn execute() {}', params: {}, asset}, agent: v.agent, amount: '5'};
@@ -579,12 +579,18 @@ test('the setup of a Native wallet is the setup of the owner\'s request', async 
   await differs({}, /longer than five minutes/, prepared.step, now - 400);
   // What the setup opens follows from the network: the deposit that it asks for an account, and no more.
   const wallet = walletAddressOf(v.owner, v.mint, v.agent);
-  const setupStep = (token, delegate, answers = absent) => {
-    const bytes = messageBytes(setupMessage({owner: v.owner, mint: v.mint, agent: v.agent, server: v.server, allowance: 5_000_000n, decimals: 6, token, delegate,
+  const setupStep = (token, delegate, funding = 5_000_000n) => {
+    const bytes = messageBytes(setupMessage({owner: v.owner, mint: v.mint, agent: v.agent, server: v.server, allowance: 5_000_000n, funding, decimals: 6, token, delegate,
       tag: `allowit:setup:${v.agent}:${v.server}:${prepared.step.expiresAt}`, blockhash: v.blockhash}));
     return {action: 'set_up_wallet', payload: base64(bytes), hash: messageHash(bytes), expiresAt: prepared.step.expiresAt};
   };
   assert.equal(setupStep({nothing: 2_039_280n}, {nothing: 2_260_000n}).hash, prepared.step.hash);
+  // The setup moves the amount of the request into the wallet, and the owner reads that it does.
+  assert.match(stepLines(network, readStep(network, stepMessage(prepared.step), ownerIntentOf(intent))).join(' '),
+    new RegExp(`This step moves 5 USDC from your account's token account ${v.ownerTokenAccount} into the wallet\\.`));
+  // A setup that funds the wallet with another amount, or with nothing, is not the owner's request.
+  await differs({}, /moves 0 USDC into the wallet: its funding is not the amount of your request/, setupStep({nothing: 2_039_280n}, {nothing: 2_260_000n}, 0n));
+  await differs({}, /moves 4 USDC into the wallet: its funding is not the amount of your request/, setupStep({nothing: 2_039_280n}, {nothing: 2_260_000n}, 4_000_000n));
   for (const [token, delegate] of [[{nothing: 2_039_281n}, {nothing: 2_260_000n}], [{nothing: 2_039_280n}, {nothing: 2_260_001n}], [{funded: 2_039_280n}, {nothing: 2_260_000n}]]) {
     const error = await refusal(() => ownerStepCheck(network, setupStep(token, delegate), {intent}, node(absent), now));
     assert.equal(error.code, 'wallet_mismatch', error.message);
@@ -592,14 +598,14 @@ test('the setup of a Native wallet is the setup of the owner\'s request', async 
   }
   // An address that someone funded before the setup holds a System account: the setup adds what its deposit lacks.
   const system = lamports => ({context: {slot: 10}, value: {lamports, owner: SYSTEM_PROGRAM, data: ['', 'base64'], executable: false, rentEpoch: 0, space: 0}});
-  const funded = {...absent, getAccountInfo: ([at]) => at === wallet ? system(1_000_000) : {context: {slot: 10}, value: null}};
+  const funded = withOwnerTokens({...absent, getAccountInfo: ([at]) => at === wallet ? system(1_000_000) : {context: {slot: 10}, value: null}});
   const seeded = await prepareSetup({network, owner: v.owner, agent: v.agent, server: v.server, amount: '5', asset, fetch: node(funded), now: () => now * 1000});
   assert.equal(seeded.step.hash, setupStep({funded: 1_039_280n}, {nothing: 2_260_000n}).hash);
   assert.equal(await ownerStepCheck(network, seeded.step, {intent}, node(funded), now), v.owner);
   // The same bytes for an address that the network no longer funds pay too little, and another account there is refused.
   const short = await refusal(() => ownerStepCheck(network, seeded.step, {intent}, node(absent), now));
   assert.match(short.message, /other deposits than the network asks/);
-  const taken = {...absent, getAccountInfo: ([at]) => at === wallet ? {context: {slot: 10}, value: {...system(1_000_000).value, data: ['AAAA', 'base64'], space: 3}} : {context: {slot: 10}, value: null}};
+  const taken = withOwnerTokens({...absent, getAccountInfo: ([at]) => at === wallet ? {context: {slot: 10}, value: {...system(1_000_000).value, data: ['AAAA', 'base64'], space: 3}} : {context: {slot: 10}, value: null}});
   const foreign = await refusal(() => ownerStepCheck(network, seeded.step, {intent}, node(taken), now));
   assert.equal(foreign.code, 'wallet_mismatch');
   assert.match(foreign.message, /holds an account that is not this wallet's token account/);
@@ -894,8 +900,8 @@ test('a step is named as the runtime names it: a Native setup set_up_wallet, and
     assert.equal(error.code, 'owner_step_differs', `${kind}: ${error.message}`);
     assert.match(error.message, /^The step is named set_up_wallet\. You asked to create the /, kind);
   }
-  const absent = {getAccountInfo: {context: {slot: 10}, value: null}, getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 2_039_280 : 2_260_000,
-    getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 100}}};
+  const absent = withOwnerTokens({getAccountInfo: {context: {slot: 10}, value: null}, getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 2_039_280 : 2_260_000,
+    getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 100}}});
   const asset = {symbol: 'USDC', issuer: v.mint};
   const prepared = await prepareSetup({network, owner: v.owner, agent: v.agent, server: v.server, amount: '5', asset, fetch: node(absent), now: () => now * 1000});
   const intent = {action: 'create_wallet', owner: v.owner, walletKind: 'native', reviewed: {source: 'pub fn execute() {}', params: {}, asset}, agent: v.agent, amount: '5'};

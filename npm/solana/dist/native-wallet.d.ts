@@ -1,10 +1,13 @@
 /**
  * The Native wallet of an agent on Solana: the owner's token account of one mint for one agent, with an SPL Token
- * multisig of the agent and the server, two of two, as its delegate. The owner opens both accounts from its own key
- * and approves the delegate for an allowance with one signed transaction. No Allowit program runs.
+ * multisig of the agent and the server, two of two, as its delegate. The owner opens both accounts from its own key,
+ * funds the wallet from its associated token account of the mint and approves the delegate for an allowance, with one
+ * signed transaction. No Allowit program runs.
  *
- * The setup approves and moves no tokens. The wallet pays from what its token account holds, up to the allowance; the
- * owner sends tokens to the wallet address. Only the owner stops, refills, recovers and closes it.
+ * The setup moves the amount of the request into the wallet and approves the same amount. The wallet pays from what
+ * its token account holds, up to the allowance. Only the owner stops, refills, recovers and closes it. SPL Token closes
+ * no multisig: the delegate's deposit stays when the wallet is closed, and a later wallet of the same agent and server
+ * reuses the delegate.
  *
  * This module builds the setup exactly as the rail crate does (`crates/allowit-solana/src/native.rs`), reads signed
  * setup bytes back, and returns the installation document that the server registers. `tests/vectors.json` holds what
@@ -77,7 +80,11 @@ export type Found =
 }
 /** The account is already the one that the wallet needs: reuse it. */
  | 'ready';
-/** The terms of one setup: the roles, the allowance in base units, what the ledger holds, the memo and the blockhash. */
+/**
+ * The terms of one setup: the roles, the allowance in base units, what the ledger holds, the memo and the blockhash.
+ * `funding`, in base units, moves from the owner's associated token account of the mint into the wallet: 0 or absent
+ * moves nothing.
+ */
 export interface SetupTerms extends Roles {
     allowance: bigint;
     decimals: number;
@@ -85,10 +92,13 @@ export interface SetupTerms extends Roles {
     delegate: Found;
     tag: string;
     blockhash: string;
+    funding?: bigint;
 }
 /**
- * The setup message: each account that is not ready, with its deposit, then the approval of the allowance to the
- * delegate, then the memo. Only the owner signs, and the owner pays the fee and the deposits.
+ * The setup message: each account that is not ready, with its deposit, then the funding of the wallet from the owner's
+ * associated token account, then the approval of the allowance to the delegate, then the memo (the crate's
+ * `funded_setup_tagged`, or `setup_tagged` without funding). Only the owner signs, and the owner pays the fee and the
+ * deposits.
  */
 export declare function setupMessage(terms: SetupTerms): Message;
 /** What a setup message does, read from its bytes. */
@@ -98,6 +108,8 @@ export interface SetupFacts extends Roles {
     delegate: string;
     /** What the delegate may spend, in base units of the token. */
     allowance: bigint;
+    /** What the setup moves from the owner's associated token account into the wallet, in base units: 0 for none. */
+    funding: bigint;
     decimals: number;
     /** The deposits that the owner pays for accounts that the setup opens, in lamports. */
     deposits: bigint;
@@ -219,14 +231,20 @@ export interface PreparedSetup {
 }
 /** The hash of a step: the SHA-256 of the message that the owner signs, as lowercase hexadecimal. */
 export declare const messageHash: (message: Uint8Array) => string;
+/** The refusal of a setup whose owner holds less of the wallet's token than the amount: Core's `OWNER_BALANCE_LOW`. */
+export declare const OWNER_BALANCE_LOW = "owner_balance_low";
 /**
  * Prepares the setup of the wallet of an agent: one transaction on a finalized blockhash, built from what the
- * finalized bank holds at the wallet's two addresses. Only the owner signs it.
+ * finalized bank holds at the wallet's two addresses. It funds the wallet with `amount` from the owner's associated
+ * token account of the token and approves the same amount to the delegate, so the wallet can pay once it is set up.
+ * An owner whose associated token account holds less is refused with `OWNER_BALANCE_LOW` before anything is signed.
+ * Only the owner signs it.
  */
 export declare function prepareSetup({ network, owner, agent, server, amount, asset, fetch: send, now }: SetupInput): Promise<PreparedSetup>;
 /**
- * What signed setup bytes are: their hash, their roles, the token of their wallet, the allowance that they approve,
- * as decimal text, and the time until which they are sent again. Null for bytes that are no setup of this network
+ * What signed setup bytes are: their hash, their roles, the token of their wallet, the amount that they move into the
+ * wallet (`amount`, the funding: "0" for a setup that funds nothing), as decimal text, and the time until which they
+ * are sent again. Null for bytes that are no setup of this network
  * with its owner's signature. The signed bytes decide; saved metadata is unsigned.
  */
 export declare function signedSetupOf(signedPayload: string, network: string): {

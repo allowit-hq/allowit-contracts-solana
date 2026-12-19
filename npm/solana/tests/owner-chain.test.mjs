@@ -7,7 +7,7 @@ import {readWire, wire} from '../dist/message.js';
 import {checkAsset, messageHash, prepareSetup, sendSetup, signedSetupOf} from '../dist/native-wallet.js';
 import {expiredRecord, ownerChain, transaction} from '../dist/owner-chain.js';
 import {signatureOf} from '../dist/signatures.js';
-import {USDC, forgedRefill, installation, node, roles, v} from './helpers.mjs';
+import {USDC, forgedRefill, installation, node, roles, v, withOwnerTokens} from './helpers.mjs';
 
 const secret = Uint8Array.from({length: 32}, (_, i) => i + 1);
 const owner = base58(ed25519.getPublicKey(secret));
@@ -15,11 +15,11 @@ const NOW = 1_800_000_000_000;
 
 /** A setup of `owner`, prepared against an empty ledger and signed as a wallet signs it. */
 async function signedSetup(input = {}) {
-  const fetch = node({
+  const fetch = node(withOwnerTokens({
     getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 1_488_440 : 2_810_840,
     getAccountInfo: {context: {slot: 10}, value: null},
     getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 400}},
-  });
+  }, owner));
   const setup = await prepareSetup({network: v.network, owner, agent: v.agent, server: v.server, amount: '5', asset: USDC, fetch, now: () => NOW, ...input});
   const message = unbase64(setup.step.payload);
   const sign = key => base64(wire([ed25519.sign(message, key)], message));

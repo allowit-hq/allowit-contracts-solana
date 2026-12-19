@@ -264,8 +264,10 @@ of two, at an address derived from the owner, the agent and the server. No Allow
 
 `ownerChain.keypairSetup`:
 
-- `prepare` reads the finalized bank at both addresses, the two deposits and a finalized blockhash, and builds one
-  transaction: each account that is not there yet, then `ApproveChecked` of the allowance to the delegate, then a memo.
+- `prepare` reads the finalized bank at both addresses, the two deposits, the owner's associated token account of the
+  mint and a finalized blockhash, and builds one transaction: each account that is not there yet, then
+  `TransferChecked` of the amount from the owner's associated token account into the wallet, then `ApproveChecked` of
+  the same amount to the delegate, then a memo (the crate's `Wallet::funded_setup_tagged`).
   Only the owner signs, so `complete` adds no signature: it checks that the wallet returned the same message with the
   owner's signature.
 - The memo is `allowit:setup:<agent>:<server>:<valid until>`. `read` takes the agent and the server from it and
@@ -273,8 +275,12 @@ of two, at an address derived from the owner, the agent and the server. No Allow
   that the owner signs are the addresses of those roles. `validUntil` is the Unix time until which the workflow sends
   the same bytes again, about the life of a blockhash. It is not what decides whether the bytes can still run: the
   blockhash does, and `expiredRecord` reads it.
-- `amount` is the **allowance**: what the agent and the server may spend together. The setup moves no tokens. The
-  wallet pays from what its token account holds, so the owner sends tokens to the wallet address. The element says so.
+- `amount` is what the setup moves into the wallet and the **allowance**: what the agent and the server may spend
+  together. So the wallet can pay once it is set up, and the SDK's workflow runs no funding step after it. An owner
+  whose associated token account holds less than the amount is refused with `owner_balance_low` before anything is
+  signed. `read` states the amount that the signed bytes move into the wallet. The element says what the step moves.
+- SPL Token closes no multisig: when the owner closes the wallet, the delegate's deposit stays, and a later wallet of
+  the same agent and server reuses the delegate.
 - `checkAsset` reads the mint of signed setup bytes, or of the refill step that the server prepares, and refuses
   another mint than the reviewed policy's with `asset_mismatch`. A policy without a listed token is refused too: a
   Solana wallet holds a token, never SOL.

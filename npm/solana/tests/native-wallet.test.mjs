@@ -7,7 +7,7 @@ import {APPROVE_POLICY, SET_UP_WALLET, approvalHolds, approvalMessage, approvalS
   associatedTokenAccount, ownerStepsMessage, ownerStepsOf, pausedDelegateOf, policyApproval, prepareSetup,
   setupMessage, setupOf, signedSetupOf, stepsAre, walletConfiguration, walletOf, walletOwner} from '../dist/native-wallet.js';
 
-import {USDC, installation, found, node, roles, v} from './helpers.mjs';
+import {USDC, installation, found, node, ownerTokens, roles, v} from './helpers.mjs';
 
 test('native_pause_rejects_revoke_that_discards_allowance', () => {
   const message = ownerStepsMessage(roles, [{kind: 'stop'}], 'owner-step', v.blockhash);
@@ -104,6 +104,35 @@ test('every setup message is byte for byte the message of the crate', () => {
   assert.throws(() => setupMessage({...roles, allowance: 1n, decimals: 6, token: 'ready', delegate: 'ready', tag: '', blockhash: v.blockhash}), /tag/);
 });
 
+test('every funded setup message is byte for byte the message of the crate, and reads back with its funding', () => {
+  assert.equal(associatedTokenAccount(v.owner, v.mint), v.ownerTokenAccount);
+  assert.ok(v.fundedSetups.length > 0);
+  for (const vector of v.fundedSetups) {
+    const terms = {...roles, allowance: BigInt(v.allowance), funding: BigInt(vector.funding), decimals: 6, token: found(vector.token), delegate: found(vector.delegate), tag: v.tag, blockhash: v.blockhash};
+    const bytes = messageBytes(setupMessage(terms));
+    assert.equal(base64(bytes), vector.message, JSON.stringify([vector.token, vector.delegate]));
+    assert.equal(messageHash(bytes), vector.hash);
+    // The transfer moves the funding from the owner's associated token account into the wallet, right before the approval.
+    const ixs = instructionsOf(readMessage(bytes));
+    const transfer = ixs.at(-3);
+    assert.deepEqual(transfer.accounts.map(a => a.address), [v.ownerTokenAccount, v.mint, v.tokenAccount, v.owner]);
+    assert.equal(transfer.data[0], 12);
+  }
+  assert.throws(() => setupMessage({...roles, allowance: 1n, funding: -1n, decimals: 6, token: 'ready', delegate: 'ready', tag: v.tag, blockhash: v.blockhash}), /funding is out of range/);
+});
+
+test('a setup is refused before any signature when the owner holds less than it moves into the wallet', async () => {
+  const low = error => error.code === 'owner_balance_low' && /holds 4\.5 USDC, less than the 5 USDC/.test(error.message);
+  await assert.rejects(prepared({accounts: {[v.ownerTokenAccount]: ownerTokens(v.owner, v.mint, 4_500_000n).value}}), low);
+  await assert.rejects(prepared({accounts: {[v.ownerTokenAccount]: null}}), error => error.code === 'owner_balance_low' && /holds 0 USDC/.test(error.message));
+  // An account of another owner at that address holds nothing of the owner's.
+  await assert.rejects(prepared({accounts: {[v.ownerTokenAccount]: ownerTokens(v.agent).value}}), error => error.code === 'owner_balance_low');
+  // Exactly the amount is enough.
+  const {setup} = await prepared({accounts: {[v.ownerTokenAccount]: ownerTokens(v.owner, v.mint, 5_000_000n).value}});
+  const message = unbase64(setup.step.payload);
+  assert.equal(setupOf(message, readMessage(message)).funding, 5_000_000n);
+});
+
 test('message bytes that are cut, extended or versioned are no message', () => {
   const bytes = unbase64(v.setups[0].message);
   assert.equal(readMessage(bytes.subarray(0, bytes.length - 1)), null);
@@ -117,7 +146,8 @@ test('message bytes that are cut, extended or versioned are no message', () => {
 /** A setup as this package prepares it, with the given ledger state. */
 async function prepared(state = {}, now = 1_800_000_000_000) {
   const asked = [];
-  const accounts = state.accounts ?? {};
+  // The owner's associated token account holds what the setup moves, unless the state says otherwise.
+  const accounts = {[v.ownerTokenAccount]: ownerTokens(v.owner).value, ...state.accounts};
   const fetch = node({
     getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 1_488_440 : 2_810_840,
     getAccountInfo: ([at]) => ({context: {slot: 10}, value: accounts[at] ?? null}),
@@ -153,13 +183,13 @@ test('a prepared setup opens what the finalized bank lacks and is read back from
   const message = unbase64(setup.step.payload);
   assert.equal(messageHash(message), setup.step.hash);
   const facts = setupOf(message, readMessage(message));
-  assert.deepEqual({...facts, allowance: String(facts.allowance), deposits: String(facts.deposits)}, {
-    ...roles, wallet: v.tokenAccount, delegate: v.delegate, allowance: '5000000', decimals: 6, deposits: String(1_488_440 + 2_810_840),
+  assert.deepEqual({...facts, allowance: String(facts.allowance), funding: String(facts.funding), deposits: String(facts.deposits)}, {
+    ...roles, wallet: v.tokenAccount, delegate: v.delegate, allowance: '5000000', funding: '5000000', decimals: 6, deposits: String(1_488_440 + 2_810_840),
     opens: {token: {nothing: 1_488_440n}, delegate: {nothing: 2_810_840n}}, validUntil: 1_800_000_090, blockhash: v.blockhash,
   });
   // The same roles on the crate's tag and deposits give the crate's first message.
-  const same = setupMessage({...roles, allowance: 5_000_000n, decimals: 6, token: {nothing: 1_488_440n}, delegate: {nothing: 2_810_840n}, tag: v.tag, blockhash: v.blockhash});
-  assert.equal(base64(messageBytes(same)), v.setups[0].message);
+  const same = setupMessage({...roles, allowance: 5_000_000n, funding: 5_000_000n, decimals: 6, token: {nothing: 1_488_440n}, delegate: {nothing: 2_810_840n}, tag: v.tag, blockhash: v.blockhash});
+  assert.equal(base64(messageBytes(same)), v.fundedSetups[0].message);
 });
 
 test('a setup reuses accounts that are ready, tops up a funded address and refuses any other account', async () => {

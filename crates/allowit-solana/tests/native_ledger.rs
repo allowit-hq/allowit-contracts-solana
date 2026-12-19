@@ -477,3 +477,113 @@ fn a_closed_wallet_opens_again() {
     let account = token_account(&f.svm, &f.wallet.token_account()).unwrap();
     assert_eq!((account.amount, account.delegated), (2 * TOKEN, TOKEN));
 }
+
+/// A funded setup of `funding`, reading both addresses first.
+fn funded_set_up(f: &mut Fixture, allowance: u64, funding: u64) -> Result<(), String> {
+    let deposit = f
+        .svm
+        .minimum_balance_for_rent_exemption(TOKEN_ACCOUNT_LEN as usize);
+    let multisig = f
+        .svm
+        .minimum_balance_for_rent_exemption(native::MULTISIG_LEN as usize);
+    let token = f.svm.get_account(&f.wallet.token_account());
+    let delegate = f.svm.get_account(&f.wallet.delegate());
+    let setup = f
+        .wallet
+        .funded_setup_tagged(
+            allowance,
+            DECIMALS,
+            funding,
+            f.wallet.token_found(view(&token), deposit).unwrap(),
+            f.wallet.delegate_found(view(&delegate), multisig).unwrap(),
+            "allowit:setup:ledger",
+            f.svm.latest_blockhash(),
+        )
+        .unwrap();
+    send(&mut f.svm, &setup, &[&f.owner])
+}
+
+/// The owner's associated token account of the wallet's mint, holding `balance`.
+fn owner_tokens(f: &mut Fixture, balance: u64) -> Address {
+    let (owner, mint_address) = (f.wallet.owner, f.wallet.mint);
+    let at = allowit_solana::vault::associated_token_account(&owner, &mint_address);
+    plain_token_account(&mut f.svm, at, &mint_address, &owner);
+    if balance > 0 {
+        mint_to(&mut f.svm, &mint_address, &at, &f.owner, balance);
+    }
+    at
+}
+
+#[test]
+fn a_funded_setup_moves_the_first_tokens_with_the_one_owner_signature() {
+    let mut f = fixture();
+    let source = owner_tokens(&mut f, 10 * TOKEN);
+    let before = f.svm.get_balance(&f.wallet.owner).unwrap();
+    funded_set_up(&mut f, 4 * TOKEN, 4 * TOKEN).unwrap();
+    let account = token_account(&f.svm, &f.wallet.token_account()).unwrap();
+    assert_eq!((account.amount, account.delegated), (4 * TOKEN, 4 * TOKEN));
+    assert_eq!(account.delegate, Some(f.wallet.delegate()));
+    assert_eq!(token_account(&f.svm, &source).unwrap().amount, 6 * TOKEN);
+    // One owner transaction of one signature: the deposits and its fee.
+    let deposits = f.svm.minimum_balance_for_rent_exemption(165)
+        + f.svm.minimum_balance_for_rent_exemption(355);
+    assert_eq!(
+        before - f.svm.get_balance(&f.wallet.owner).unwrap(),
+        deposits + native::LAMPORTS_PER_SIGNATURE
+    );
+    // The agent and the server pay from it at once.
+    let server = address(&f.server);
+    let payee = f.payee_account;
+    let prepared = payment(&f, &payee, TOKEN, None, &server).unwrap();
+    send(&mut f.svm, &prepared, &[&f.server, &f.agent]).unwrap();
+    assert_eq!(token_account(&f.svm, &payee).unwrap().amount, TOKEN);
+}
+
+#[test]
+fn a_funded_setup_that_the_owner_cannot_pay_opens_nothing() {
+    let mut f = fixture();
+    owner_tokens(&mut f, 3 * TOKEN);
+    assert!(funded_set_up(&mut f, 4 * TOKEN, 4 * TOKEN).is_err());
+    assert!(
+        f.svm
+            .get_account(&f.wallet.token_account())
+            .is_none_or(|a| a.lamports == 0)
+    );
+    assert!(
+        f.svm
+            .get_account(&f.wallet.delegate())
+            .is_none_or(|a| a.lamports == 0)
+    );
+}
+
+#[test]
+fn spl_token_closes_no_multisig_so_the_delegate_stays_for_the_next_wallet() {
+    let mut f = fixture();
+    set_up(&mut f, TOKEN, 0);
+    let close = steps(&f, &[OwnerStep::Stop, OwnerStep::Close]);
+    send(&mut f.svm, &close, &[&f.owner]).unwrap();
+    // CloseAccount names a token account; on the multisig SPL Token refuses it, whoever signs.
+    let (owner, delegate) = (f.wallet.owner, f.wallet.delegate());
+    let ix = Instruction::new_with_bytes(
+        TOKEN_PROGRAM,
+        &[9],
+        vec![
+            AccountMeta::new(delegate, false),
+            AccountMeta::new(owner, false),
+            AccountMeta::new_readonly(owner, true),
+        ],
+    );
+    let message = Message::new_with_blockhash(&[ix], Some(&owner), &f.svm.latest_blockhash());
+    let signature: [u8; 64] = f
+        .owner
+        .sign_bytes(&message.serialize())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let tx = Transaction {
+        signatures: vec![Signature::from(signature)],
+        message,
+    };
+    assert!(f.svm.send_transaction(tx).is_err());
+    assert!(f.svm.get_account(&delegate).is_some_and(|a| a.lamports > 0));
+}
