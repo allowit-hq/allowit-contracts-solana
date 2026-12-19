@@ -218,8 +218,9 @@ What the check does not establish:
 or action; the crate's test `tests/owner_steps_fixture.rs` writes it (`ALLOWIT_WRITE_VECTORS=1`). The package ships
 it for a host's own browser tests of the real element: each case holds the step, the owner's intent, what the
 finalized bank answers for the element's reads (`reads`: the URL, the JSON body of the request and the reply), what
-it answers once the signed step settled (`settled`) and, for an honest step, its bytes with the owner's signature
-(`signed`); `wallet.install` is the source of a function that registers a Wallet Standard wallet of the fixture's
+it answers once the signed step settled (`settled`: the signature's status and the block at its slot), the ledger of
+that settled step (`ledger`, the block height of that block, which a server's receipt names) and, for an honest step,
+its bytes with the owner's signature (`signed`); `wallet.install` is the source of a function that registers a Wallet Standard wallet of the fixture's
 owner with the page, so a host's test stands for the wallet with this data and names no rail. A changed case holds
 `refusal`, a part of the element's text, the honest case that it changes (`of`) and how (`change`): `field`, one
 signed field of that step changed; `operation`, its one operation replaced by another; or `request`, that step's own

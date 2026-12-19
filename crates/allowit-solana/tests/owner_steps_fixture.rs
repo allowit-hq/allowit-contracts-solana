@@ -41,6 +41,9 @@ use std::{collections::BTreeMap, path::PathBuf};
 const NOW: u64 = 1_800_000_000;
 /// The slot of the bank that answers every read, and of every settled step.
 const SLOT: u64 = 4_242;
+/// The block height of the block at `SLOT`: the ledger of every settled step. Slots were skipped
+/// before it, so a slot named as the ledger is not this height.
+const HEIGHT: u64 = SLOT - 42;
 /// The slot of the creation of every vault.
 const CREATED: u64 = SLOT - 1;
 /// The public RPC endpoint of Solana Devnet, as a browser requests it.
@@ -1182,7 +1185,16 @@ fn fixture(code: &[u8]) -> Value {
                             "params": [[bs58::encode(&signed[1..65]).into_string()], {"searchTransactionHistory": true}]},
                         "reply": {"jsonrpc": "2.0", "id": 1, "result": {"context": {"slot": SLOT},
                             "value": [{"slot": SLOT, "confirmations": null, "err": null, "confirmationStatus": "finalized"}]}},
+                    }, {
+                        // Its ledger is the height of the block at that slot.
+                        "url": RPC,
+                        "body": {"jsonrpc": "2.0", "id": 1, "method": "getBlock",
+                            "params": [SLOT, {"commitment": "finalized", "transactionDetails": "none",
+                                "rewards": false, "maxSupportedTransactionVersion": 0}]},
+                        "reply": {"jsonrpc": "2.0", "id": 1, "result": {"blockHeight": HEIGHT, "blockTime": null,
+                            "blockhash": Hash::new_from_array([8; 32]).to_string(), "parentSlot": SLOT - 1}},
                     }]));
+                    entry.insert("ledger".into(), json!(HEIGHT));
                     entry.insert("signed".into(), json!(STANDARD.encode(&signed)));
                 }
             }

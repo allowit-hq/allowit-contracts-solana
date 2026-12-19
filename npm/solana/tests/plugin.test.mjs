@@ -420,6 +420,22 @@ test('owner-sign signs every honest step of the crate for its intent, and shows 
   }
 });
 
+test('the settled reads of each honest fixture step give its record, at the ledger that the fixture names', async () => {
+  const {ownerChain} = await import('../dist/owner-chain.js');
+  const settled = fixture.cases.filter(c => !c.refusal);
+  assert.ok(settled.length > 0);
+  for (const entry of settled) {
+    assert.ok(Number.isSafeInteger(entry.ledger) && entry.ledger !== entry.settled[0].reply.result.value[0].slot, entry.name);
+    await atFixture(entry.reads, async () => {
+      await click(ownerSign(entry), 'Sign in wallet');
+      // A host serves only these reads once the step settled.
+      globalThis.fetch = fixtureLedger(entry.settled);
+      const record = await ownerChain.transaction(network, entry.step.hash);
+      assert.deepEqual(record, {hash: entry.step.hash, ledger: entry.ledger, successful: true}, entry.name);
+    });
+  }
+});
+
 test('owner-sign tells the owner when the network node limits its reads, waits and asks again', async () => {
   const {setRateLimitPause} = await import('../dist/rpc.js');
   const entry = honest('standard pause');
