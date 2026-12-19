@@ -304,8 +304,9 @@ fn identity(wallet: &Wallet, request: &Request) -> [u8; 32] {
     hash.finalize().into()
 }
 
-/// What the wallet's own delegate may still spend, as the ledger shows it now. Another
-/// delegate's allowance is not this wallet's: a refill replaces it and adds nothing to it.
+/// What the wallet's own delegate may still spend, as the ledger shows it now: 0 while the
+/// wallet names another delegate, such as the address of a pause, whose kept allowance a refill
+/// raises ([`refill_step`]).
 pub fn remaining(ledger: &dyn Ledger, wallet: &Wallet) -> Result<u64> {
     let account = ledger
         .account(&wallet.token_account())?
