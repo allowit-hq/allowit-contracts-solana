@@ -742,7 +742,7 @@ pub fn question(network: &str, step: allowit_core::vendor::owner::Question<'_>) 
             amount.map_or_else(|| "0".to_owned(), shown)
         )),
         Question::Fund { amount } => Some(format!(
-            "Fund the wallet on {label} by {} of its asset. A Native wallet's on-chain allowance increases by this amount, and no wallet asset moves. A vault receives a transfer from the owner's associated token account. The owner pays the network fee",
+            "Fund the wallet on {label} by {} of its asset: this amount moves from the owner's associated token account into the wallet, in one transaction that the owner signs. A Native wallet receives it in its token account, and its delegate's on-chain allowance increases by the same amount. A vault receives it as a deposit. The owner pays the network fee",
             shown(amount)
         )),
         _ => None,
@@ -1316,8 +1316,13 @@ mod tests {
             fund.contains("on-chain allowance") && fund.contains("by 2.5"),
             "{fund}"
         );
-        assert!(fund.contains("no wallet asset moves"), "{fund}");
-        assert!(fund.contains("receives a transfer"), "{fund}");
+        // A Native refill is a transfer out of the owner's account, so the owner confirms that.
+        assert!(!fund.contains("no wallet asset moves"), "{fund}");
+        assert!(
+            fund.contains("moves from the owner's associated token account into the wallet"),
+            "{fund}"
+        );
+        assert!(fund.contains("A vault receives it as a deposit"), "{fund}");
         // A typed amount that is no plain decimal never reaches the terminal.
         for typed in [
             "1\nYes",
