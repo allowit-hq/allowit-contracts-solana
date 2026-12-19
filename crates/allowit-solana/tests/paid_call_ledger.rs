@@ -1799,9 +1799,29 @@ fn a_missing_history_transaction_cannot_hide_the_next_carrier_or_prove_lapse() {
     assert!(w.f.runtime.lapsed(&prepared).is_err());
 }
 
+/// A node of the history tests. A node that gives a transaction gives the height of its block
+/// as well, which its receipt names: the test ledger's slots are its block heights.
 fn history_rpc(
     call: impl Fn(&str, serde_json::Value) -> Result<serde_json::Value> + Send + Sync + 'static,
 ) -> Runtime {
+    let given = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let call = move |method: &str, params: serde_json::Value| {
+        if method == "getBlock"
+            && params[1]["transactionDetails"] == "none"
+            && params[0]
+                .as_u64()
+                .is_some_and(|slot| given.lock().unwrap().contains(&slot))
+        {
+            return Ok(json!({"blockHeight": params[0]}));
+        }
+        let reply = call(method, params)?;
+        if method == "getTransaction"
+            && let Some(slot) = reply["slot"].as_u64()
+        {
+            given.lock().unwrap().insert(slot);
+        }
+        Ok(reply)
+    };
     struct Transport<F>(F);
     impl<F> allowit_core::vendor::runtime::Transport for Transport<F>
     where
