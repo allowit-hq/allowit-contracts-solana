@@ -950,6 +950,29 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
     low(&f);
     owner_tokens(&f, 5 * TOKEN);
     let before = f.balance(&f.wallet.token_account());
+    let refill = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Fund {
+                units: 3 * TOKEN as i128,
+            },
+            5_000,
+            NOW + 4,
+        )
+        .unwrap();
+    let message = owner_message(&refill);
+    let token = token_instructions(&message);
+    assert_eq!(
+        token.iter().map(|(data, _)| data[0]).collect::<Vec<_>>(),
+        [12, 13]
+    );
+    assert_eq!(token[0].1[0], ata);
+    assert_eq!(token[0].1[2], f.wallet.token_account());
+    assert_eq!(token[0].0[1..9], (3 * TOKEN).to_le_bytes());
+    assert_eq!(token[1].1[0], f.wallet.token_account());
+    assert_eq!(token[1].1[2], f.wallet.delegate());
+    assert_eq!(token[1].0[1..9], (8 * TOKEN).to_le_bytes());
     assert_eq!(
         run(
             OwnerAction::Fund {

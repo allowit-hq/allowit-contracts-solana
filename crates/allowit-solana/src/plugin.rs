@@ -2,6 +2,8 @@
 //!
 //! It connects the Native and vault runtimes, the server hooks, the agent's execution and status
 //! reads, and the owner's setup and management workflows to the host interfaces.
+mod boundary_fixture;
+
 use crate::client::{Client, HttpBackend, Record};
 use crate::config::{Route, WalletConfig, source_hash};
 use crate::networks::{self, DEVNET, USDC_DEVNET};
@@ -1304,9 +1306,18 @@ pub(crate) fn fixture_approval(
 /// A Devnet ledger without the fixture wallet, for the shared tests that run offline: the
 /// finalized bank at block height 1,000, a blockhash valid to height 1,150, the deposits of a
 /// token account and a multisig, no account and no signature. Any other method is refused.
-struct OfflineLedger;
+#[derive(Default)]
+struct OfflineLedger(std::sync::Mutex<Option<boundary_fixture::Ledger>>);
 impl Transport for OfflineLedger {
     fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let mut fixture = self.0.lock().unwrap();
+        if method == "allowitReplay_preparePaymentFixture" {
+            *fixture = Some(boundary_fixture::Ledger::new(&params));
+            return Ok(Value::Null);
+        }
+        if let Some(ledger) = fixture.as_ref() {
+            return ledger.call(method, params);
+        }
         let context = json!({"slot": 1_200});
         Ok(match method {
             "getEpochInfo" => json!({"blockHeight": 1_000, "absoluteSlot": 1_200, "epoch": 0}),
@@ -1370,7 +1381,7 @@ fn fixtures() -> Fixtures {
         // The server's descriptor, as an agent imports it with `wallet import --policy`.
         public_profile: serde_json::to_vec(&fixture_descriptor()).expect("a profile encodes"),
         owner_generation: fixture_generation(&bundle.config),
-        chain: Some(Arc::new(OfflineLedger)),
+        chain: Some(Arc::new(OfflineLedger::default())),
         live: None,
         wallet_code: crate::custom_build::fixture_wallet_code(),
     }
