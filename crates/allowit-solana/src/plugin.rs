@@ -2,6 +2,7 @@
 //!
 //! It connects the Native and vault runtimes, the server hooks, the agent's execution and status
 //! reads, and the owner's setup and management workflows to the host interfaces.
+#[cfg(any(test, feature = "test-support"))]
 mod boundary_fixture;
 
 use crate::client::{Client, HttpBackend, Record};
@@ -1306,31 +1307,9 @@ pub(crate) fn fixture_approval(
 /// A Devnet ledger without the fixture wallet, for the shared tests that run offline: the
 /// finalized bank at block height 1,000, a blockhash valid to height 1,150, the deposits of a
 /// token account and a multisig, no account and no signature. Any other method is refused.
-#[derive(Default)]
-struct OfflineLedger(std::sync::Mutex<Option<boundary_fixture::Ledger>>);
+struct OfflineLedger;
 impl Transport for OfflineLedger {
     fn call(&self, method: &str, params: Value) -> Result<Value> {
-        if method == "allowitReplay_deployOutcome" {
-            return boundary_fixture::deploy::outcome();
-        }
-        if method == "allowitReplay_paymentFacts" {
-            return Ok(boundary_fixture::payment_facts());
-        }
-        let mut fixture = self.0.lock().unwrap();
-        if method == "allowitReplay_reservation" {
-            networks::network(params.as_str().unwrap_or_default())?;
-            let ledger = boundary_fixture::Ledger::expired_reservation();
-            let packets = ledger.call("allowitReplay_getPaymentFixture", Value::Null)?;
-            *fixture = Some(ledger);
-            return Ok(json!({"prepared": packets["prepared"], "signed": packets["signed"]}));
-        }
-        if method == "allowitReplay_preparePaymentFixture" {
-            *fixture = Some(boundary_fixture::Ledger::new(&params));
-            return Ok(Value::Null);
-        }
-        if let Some(ledger) = fixture.as_ref() {
-            return ledger.call(method, params);
-        }
         let context = json!({"slot": 1_200});
         Ok(match method {
             "getEpochInfo" => json!({"blockHeight": 1_000, "absoluteSlot": 1_200, "epoch": 0}),
@@ -1382,6 +1361,10 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
 
 fn fixtures() -> Fixtures {
     let bundle = fixture_bundle();
+    #[cfg(any(test, feature = "test-support"))]
+    let chain = Arc::new(boundary_fixture::Replay::default());
+    #[cfg(not(any(test, feature = "test-support")))]
+    let chain = Arc::new(OfflineLedger);
     let mut invalid = bundle.config.owner.clone();
     invalid.push('0');
     Fixtures {
@@ -1394,7 +1377,7 @@ fn fixtures() -> Fixtures {
         // The server's descriptor, as an agent imports it with `wallet import --policy`.
         public_profile: serde_json::to_vec(&fixture_descriptor()).expect("a profile encodes"),
         owner_generation: fixture_generation(&bundle.config),
-        chain: Some(Arc::new(OfflineLedger::default())),
+        chain: Some(chain),
         live: None,
         wallet_code: crate::custom_build::fixture_wallet_code(),
     }
@@ -1416,6 +1399,20 @@ pub fn verify_message(address: &str, message: &[u8], signature: &[u8]) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deployment_outcome_contains_the_registered_policy_document() {
+        let replay = (PLUGIN.test_support().fixtures)().chain.unwrap();
+        let deployment = replay
+            .call("allowitReplay_deployOutcome", Value::Null)
+            .unwrap();
+        let original = &deployment["draft"];
+        let policy = &deployment["outcome"]["selection"]["policy"];
+        assert_eq!(policy["code"], original["code"]);
+        let kept = PLUGIN.draft_params(DEVNET, policy).unwrap();
+        let expected = PLUGIN.draft_params(DEVNET, original).unwrap();
+        assert_eq!(kept.params, expected.params);
+    }
 
     /// A Solana node on a local socket that answers each call with the JSON-RPC `error`.
     fn refusing_node(error: Value) -> (Arc<dyn Transport>, std::thread::JoinHandle<()>) {

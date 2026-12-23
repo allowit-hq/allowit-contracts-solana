@@ -1,5 +1,5 @@
 //! Registered payment and account replay used by shared server tests.
-pub(super) mod deploy;
+mod deploy;
 
 use super::*;
 use crate::{
@@ -20,7 +20,38 @@ const RECEIPT_LEDGER: u64 = 190;
 const ACCOUNT_LEDGER: u64 = 290;
 const VALID_HEIGHT: usize = 250;
 
-pub(super) fn payment_facts() -> Value {
+#[derive(Default)]
+pub(super) struct Replay(Mutex<Option<Ledger>>);
+
+impl Transport for Replay {
+    fn call(&self, method: &str, params: Value) -> Result<Value> {
+        match method {
+            "allowitReplay_deployOutcome" => return deploy::outcome(),
+            "allowitReplay_paymentFacts" => return Ok(payment_facts()),
+            _ => {}
+        }
+        let mut fixture = self.0.lock().unwrap();
+        match method {
+            "allowitReplay_reservation" => {
+                networks::network(params.as_str().unwrap_or_default())?;
+                let ledger = Ledger::expired_reservation();
+                let packets = ledger.call("allowitReplay_getPaymentFixture", Value::Null)?;
+                *fixture = Some(ledger);
+                Ok(json!({"prepared": packets["prepared"], "signed": packets["signed"]}))
+            }
+            "allowitReplay_preparePaymentFixture" => {
+                *fixture = Some(Ledger::new(&params));
+                Ok(Value::Null)
+            }
+            _ => match fixture.as_ref() {
+                Some(ledger) => ledger.call(method, params),
+                None => OfflineLedger.call(method, params),
+            },
+        }
+    }
+}
+
+fn payment_facts() -> Value {
     json!({
         "amount": PAYMENT_UNITS,
         "paymentLimit": 100,
