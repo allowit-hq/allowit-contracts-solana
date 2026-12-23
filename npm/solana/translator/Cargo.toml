@@ -21,7 +21,8 @@ allowit_core = { package = "allowit-solana-translator-core", path = "core" }
 serde_json = "1"
 # As the rail crate takes them: the rules plan reads the on-chain part that Core derived.
 proc-macro2 = { version = "1", default-features = false }
-syn = { version = "2", default-features = false, features = ["full", "parsing", "visit"] }
+quote = { version = "1", default-features = false }
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "visit", "visit-mut"] }
 
 [profile.release]
 codegen-units = 1

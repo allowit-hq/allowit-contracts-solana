@@ -2,11 +2,96 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {base58, base64, hex, sha256, unbase58, unbase64, utf8} from '../dist/bytes.js';
-import {address, canSign, messageBytes, readMessage, readWire, verify} from '../dist/message.js';
+import {address, canSign, compile, instructionsOf, messageBytes, readMessage, readWire, verify} from '../dist/message.js';
 import {APPROVE_POLICY, SET_UP_WALLET, approvalHolds, approvalMessage, approvalSignedBy, approvalStep, canonical, messageHash,
-  policyApproval, prepareSetup, setupMessage, setupOf, signedSetupOf, walletConfiguration, walletOf, walletOwner} from '../dist/native-wallet.js';
+  associatedTokenAccount, ownerStepsMessage, ownerStepsOf, pausedDelegateOf, policyApproval, prepareSetup,
+  setupMessage, setupOf, signedSetupOf, stepsAre, walletConfiguration, walletOf, walletOwner} from '../dist/native-wallet.js';
 
-import {USDC, installation, found, node, roles, v} from './helpers.mjs';
+import {USDC, installation, found, node, ownerTokens, roles, v} from './helpers.mjs';
+
+test('native_pause_rejects_revoke_that_discards_allowance', () => {
+  const message = ownerStepsMessage(roles, [{kind: 'stop'}], 'owner-step', v.blockhash);
+  const facts = ownerStepsOf(messageBytes(message), message, v.network);
+  assert.equal(stepsAre(facts, 'pause'), false);
+});
+
+test('native_return_refuses_ata_with_different_token_owner', () => {
+  const to = associatedTokenAccount(roles.owner, roles.mint);
+  const transfer = {kind: 'recover', amount: 7n, decimals: 6, to};
+  const accepts = steps => {
+    const message = ownerStepsMessage(roles, steps, 'owner-step', v.blockhash);
+    return stepsAre(ownerStepsOf(messageBytes(message), message, v.network), 'return');
+  };
+  // An address alone cannot assert token authority. The associated token program must
+  // check it in the same transaction, even when the account already exists.
+  assert.equal(accepts([transfer]), false);
+  assert.equal(accepts([{kind: 'open_owner_token_account'}, transfer]), true);
+});
+
+test('a Native refill moves its amount from the owner and raises the allowance that it asserts, as the crate makes it', () => {
+  const read = bytes => ownerStepsOf(bytes, readMessage(bytes), v.network);
+  const fund = {kind: 'fund', amount: 7_000_000n, allowance: 2_500_000n, decimals: 6, paused: false};
+  const paused = {kind: 'fund', amount: 1_000_000n, allowance: 2_500_000n, decimals: 6, paused: true};
+  for (const [vector, step] of [[v.refill, fund], [v.pausedRefill, paused]]) {
+    const made = ownerStepsMessage(roles, [step], 'allowit:owner:fund', v.blockhash);
+    assert.equal(base64(messageBytes(made)), vector.message);
+    const facts = read(unbase64(vector.message));
+    assert.deepEqual(facts.steps, [step]);
+    assert.equal(stepsAre(facts, 'fund'), true);
+    assert.equal(stepsAre(facts, 'resume'), false);
+    // The tokens come from the owner's associated token account into the wallet; the wallet's own delegate is approved
+    // for what was left and the amount, after the assertions of the delegate that the wallet names and its allowance.
+    const [transfer, delegateGuard, allowanceGuard, approve] = instructionsOf(made);
+    assert.deepEqual(transfer.accounts.map(meta => meta.address), [associatedTokenAccount(roles.owner, roles.mint), roles.mint, v.tokenAccount, roles.owner]);
+    assert.equal(base58(delegateGuard.data.subarray(4, 36)), step.paused ? pausedDelegateOf(roles) : v.delegate);
+    assert.equal(Buffer.from(allowanceGuard.data).readBigUInt64LE(3), step.allowance);
+    assert.equal(approve.accounts[2].address, v.delegate);
+    assert.equal(Buffer.from(approve.data).readBigUInt64LE(1), step.allowance + step.amount);
+  }
+  // An approval alone moves no tokens: it is no refill. A refill without its assertions, or that moves nothing, is none.
+  const approval = ownerStepsMessage(roles, [{kind: 'approve', allowance: 9_500_000n, decimals: 6}], 'allowit:owner:fund', v.blockhash);
+  assert.equal(stepsAre(read(messageBytes(approval)), 'fund'), false);
+  const [transfer, delegateGuard, allowanceGuard, approve, memo] = instructionsOf(ownerStepsMessage(roles, [fund], 'allowit:owner:fund', v.blockhash));
+  for (const ixs of [[transfer, approve, memo], [transfer, allowanceGuard, delegateGuard, approve, memo], [transfer, delegateGuard, delegateGuard, approve, memo]]) {
+    assert.equal(read(messageBytes(compile(ixs, roles.owner, v.blockhash))), null);
+  }
+  assert.throws(() => ownerStepsMessage(roles, [{...fund, amount: 0n}], 'allowit:owner:fund', v.blockhash), /positive amount/);
+});
+
+test('a Native pause keeps the allowance for the same installation and return pays the owner ATA', () => {
+  const read = steps => {
+    const message = ownerStepsMessage(roles, steps, 'owner-step', v.blockhash);
+    return ownerStepsOf(messageBytes(message), message, v.network);
+  };
+  assert.equal(canSign(pausedDelegateOf(roles)), false);
+  assert.notEqual(pausedDelegateOf(roles), pausedDelegateOf({...roles, server: v.recipient}));
+  const pause = {kind: 'pause', allowance: 2_500_000n, decimals: 6};
+  const resume = {...pause, kind: 'resume'};
+  const fromRust = (vector, step) => {
+    const made = ownerStepsMessage(roles, [step], 'allowit:owner:steps', v.blockhash);
+    assert.equal(base64(messageBytes(made)), vector.message);
+    const bytes = unbase64(vector.message);
+    return ownerStepsOf(bytes, readMessage(bytes), v.network);
+  };
+  const parked = fromRust(v.ownerSteps[4], pause);
+  assert.deepEqual(parked.steps, [pause]);
+  assert.equal(stepsAre(parked, 'pause'), true);
+  assert.equal(stepsAre(parked, 'resume'), false);
+  const resumed = fromRust(v.ownerSteps[5], resume);
+  assert.equal(stepsAre(resumed, 'resume'), true);
+  assert.equal(stepsAre(read([{...pause, kind: 'approve'}]), 'resume'), false);
+  const nativePause = ownerStepsMessage(roles, [pause], 'owner-step', v.blockhash);
+  const [delegate, allowance, approve, memo] = instructionsOf(nativePause);
+  for (const guards of [[delegate], [allowance], [allowance, delegate], [delegate, {...allowance, data: Uint8Array.of(9, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0)}]]) {
+    const altered = compile([...guards, approve, memo], roles.owner, v.blockhash);
+    assert.equal(ownerStepsOf(messageBytes(altered), altered, v.network), null);
+  }
+  const to = associatedTokenAccount(roles.owner, roles.mint);
+  const returned = read([{kind: 'open_owner_token_account'}, {kind: 'recover', amount: 5n, decimals: 6, to}]);
+  assert.equal(stepsAre(returned, 'return'), true);
+  assert.equal(stepsAre(returned, 'close'), false);
+  assert.equal(stepsAre(read([{kind: 'recover', amount: 5n, decimals: 6, to: v.recipient}]), 'return'), false);
+});
 
 test('base58 and base64 read only the one encoding of their bytes', () => {
   const key = address(v.owner);
@@ -49,6 +134,35 @@ test('every setup message is byte for byte the message of the crate', () => {
   assert.throws(() => setupMessage({...roles, allowance: 1n, decimals: 6, token: 'ready', delegate: 'ready', tag: '', blockhash: v.blockhash}), /tag/);
 });
 
+test('every funded setup message is byte for byte the message of the crate, and reads back with its funding', () => {
+  assert.equal(associatedTokenAccount(v.owner, v.mint), v.ownerTokenAccount);
+  assert.ok(v.fundedSetups.length > 0);
+  for (const vector of v.fundedSetups) {
+    const terms = {...roles, allowance: BigInt(v.allowance), funding: BigInt(vector.funding), decimals: 6, token: found(vector.token), delegate: found(vector.delegate), tag: v.tag, blockhash: v.blockhash};
+    const bytes = messageBytes(setupMessage(terms));
+    assert.equal(base64(bytes), vector.message, JSON.stringify([vector.token, vector.delegate]));
+    assert.equal(messageHash(bytes), vector.hash);
+    // The transfer moves the funding from the owner's associated token account into the wallet, right before the approval.
+    const ixs = instructionsOf(readMessage(bytes));
+    const transfer = ixs.at(-3);
+    assert.deepEqual(transfer.accounts.map(a => a.address), [v.ownerTokenAccount, v.mint, v.tokenAccount, v.owner]);
+    assert.equal(transfer.data[0], 12);
+  }
+  assert.throws(() => setupMessage({...roles, allowance: 1n, funding: -1n, decimals: 6, token: 'ready', delegate: 'ready', tag: v.tag, blockhash: v.blockhash}), /funding is out of range/);
+});
+
+test('a setup is refused before any signature when the owner holds less than it moves into the wallet', async () => {
+  const low = error => error.code === 'owner_balance_low' && /holds 4\.5 USDC, less than the 5 USDC/.test(error.message);
+  await assert.rejects(prepared({accounts: {[v.ownerTokenAccount]: ownerTokens(v.owner, v.mint, 4_500_000n).value}}), low);
+  await assert.rejects(prepared({accounts: {[v.ownerTokenAccount]: null}}), error => error.code === 'owner_balance_low' && /holds 0 USDC/.test(error.message));
+  // An account of another owner at that address holds nothing of the owner's.
+  await assert.rejects(prepared({accounts: {[v.ownerTokenAccount]: ownerTokens(v.agent).value}}), error => error.code === 'owner_balance_low');
+  // Exactly the amount is enough.
+  const {setup} = await prepared({accounts: {[v.ownerTokenAccount]: ownerTokens(v.owner, v.mint, 5_000_000n).value}});
+  const message = unbase64(setup.step.payload);
+  assert.equal(setupOf(message, readMessage(message)).funding, 5_000_000n);
+});
+
 test('message bytes that are cut, extended or versioned are no message', () => {
   const bytes = unbase64(v.setups[0].message);
   assert.equal(readMessage(bytes.subarray(0, bytes.length - 1)), null);
@@ -62,7 +176,8 @@ test('message bytes that are cut, extended or versioned are no message', () => {
 /** A setup as this package prepares it, with the given ledger state. */
 async function prepared(state = {}, now = 1_800_000_000_000) {
   const asked = [];
-  const accounts = state.accounts ?? {};
+  // The owner's associated token account holds what the setup moves, unless the state says otherwise.
+  const accounts = {[v.ownerTokenAccount]: ownerTokens(v.owner).value, ...state.accounts};
   const fetch = node({
     getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 1_488_440 : 2_810_840,
     getAccountInfo: ([at]) => ({context: {slot: 10}, value: accounts[at] ?? null}),
@@ -98,13 +213,13 @@ test('a prepared setup opens what the finalized bank lacks and is read back from
   const message = unbase64(setup.step.payload);
   assert.equal(messageHash(message), setup.step.hash);
   const facts = setupOf(message, readMessage(message));
-  assert.deepEqual({...facts, allowance: String(facts.allowance), deposits: String(facts.deposits)}, {
-    ...roles, wallet: v.tokenAccount, delegate: v.delegate, allowance: '5000000', decimals: 6, deposits: String(1_488_440 + 2_810_840),
+  assert.deepEqual({...facts, allowance: String(facts.allowance), funding: String(facts.funding), deposits: String(facts.deposits)}, {
+    ...roles, wallet: v.tokenAccount, delegate: v.delegate, allowance: '5000000', funding: '5000000', decimals: 6, deposits: String(1_488_440 + 2_810_840),
     opens: {token: {nothing: 1_488_440n}, delegate: {nothing: 2_810_840n}}, validUntil: 1_800_000_090, blockhash: v.blockhash,
   });
   // The same roles on the crate's tag and deposits give the crate's first message.
-  const same = setupMessage({...roles, allowance: 5_000_000n, decimals: 6, token: {nothing: 1_488_440n}, delegate: {nothing: 2_810_840n}, tag: v.tag, blockhash: v.blockhash});
-  assert.equal(base64(messageBytes(same)), v.setups[0].message);
+  const same = setupMessage({...roles, allowance: 5_000_000n, funding: 5_000_000n, decimals: 6, token: {nothing: 1_488_440n}, delegate: {nothing: 2_810_840n}, tag: v.tag, blockhash: v.blockhash});
+  assert.equal(base64(messageBytes(same)), v.fundedSetups[0].message);
 });
 
 test('a setup reuses accounts that are ready, tops up a funded address and refuses any other account', async () => {
@@ -197,7 +312,7 @@ test('an approval text of another form, network, route or hash is not read', () 
     message.replace('Allowit:', 'AllowIt:'), `${message} `, message.replace('{"', '{ "'), `Allowit: I approve this policy source for my wallet.\n[]`,
     // A key twice: the text is not the plain form of its own content.
     message.replace('{"agent"', '{"agent":"x","agent"'),
-    approvalOf({network: 'solana:other'}).message, approvalOf({route: 'policyWallet'}).message, approvalOf({revision: 0}).message,
+    approvalOf({network: 'solana:other'}).message, approvalOf({route: 'vault'}).message, approvalOf({revision: 0}).message,
     approvalOf({policyId: ''}).message, approvalOf({wallet: 'x'}).message, approvalOf({sourceHash: 'ab'.repeat(32)}).message,
     approvalOf({paramsHash: 'ab'.repeat(32)}).message, body, 7, null,
   ]) assert.equal(policyApproval(bad, v.network), null, String(bad).slice(0, 80));

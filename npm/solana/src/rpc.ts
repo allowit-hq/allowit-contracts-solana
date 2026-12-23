@@ -10,20 +10,71 @@ export type Send = typeof fetch;
 const object = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const count = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 
-/** One JSON-RPC call. Throws on a transport failure, an error reply or a reply without a result. */
+/** A call that the node limited (HTTP 429): the method, the attempt that it refused (1 for the first) and the wait before the next one. */
+export interface RateLimited {method: string; attempt: number; waitMs: number}
+/**
+ * The waits before each new attempt of a call that the node limited, in milliseconds. A node that names its own wait
+ * (`Retry-After`, in seconds) gets that wait instead, up to `MAX_RATE_LIMIT_WAIT_MS`. After the last wait the call fails
+ * with the code `rate_limited`.
+ */
+export const RATE_LIMIT_WAITS_MS: readonly number[] = Object.freeze([1_000, 2_000, 4_000, 8_000]);
+export const MAX_RATE_LIMIT_WAIT_MS = 30_000;
+const limitedListeners = new Set<(notice: RateLimited) => void>();
+/**
+ * Calls `listener` before each wait of a call that the node limited, so a page can tell the owner why nothing happens.
+ * The node limits the page, so every listener of the page hears every limited call. Returns the function that ends the
+ * listening.
+ */
+export function onRateLimited(listener: (notice: RateLimited) => void): () => void {
+  limitedListeners.add(listener);
+  return () => void limitedListeners.delete(listener);
+}
+let pause = (ms: number): Promise<void> => new Promise(done => setTimeout(done, ms));
+/** Replaces the wait between the attempts of a limited call, for a test; returns the wait that it replaces. */
+export function setRateLimitPause(next: (ms: number) => Promise<void>): (ms: number) => Promise<void> {
+  const previous = pause;
+  pause = next;
+  return previous;
+}
+/** The wait that a limited reply names: `Retry-After` in whole seconds, within the bound; otherwise null. */
+function namedWait(response: Response): number | null {
+  const text = typeof response.headers?.get === 'function' ? response.headers.get('Retry-After') : null;
+  return text !== null && /^[0-9]{1,6}$/.test(text.trim()) ? Math.min(Number(text.trim()) * 1_000, MAX_RATE_LIMIT_WAIT_MS) : null;
+}
+const rateLimited = (method: string) => Object.assign(
+  new Error(`The Solana RPC node limits the requests of this page and refused ${method} again after ${RATE_LIMIT_WAITS_MS.length} waits. Wait a minute, then try again.`),
+  {code: 'rate_limited', rpc: null});
+
+/**
+ * One JSON-RPC call. Throws on a transport failure, an error reply or a reply without a result. A call that the node
+ * limits (HTTP 429, or an error of code 429) is made again after the waits of `RATE_LIMIT_WAITS_MS`, and each wait is
+ * told to the listeners of `onRateLimited` first; once they are spent, it throws an error whose code is `rate_limited`.
+ */
 export async function call(network: string, method: string, params: unknown[], send: Send = fetch, timeoutMs = 15_000): Promise<unknown> {
   const url = rpcUrl(network);
   if (!url) throw new Error('Select a supported Solana network.');
-  const response = await send(url, {
-    method: 'POST', headers: {'Content-Type': 'application/json', Accept: 'application/json'},
-    body: JSON.stringify({jsonrpc: '2.0', id: 1, method, params}), signal: AbortSignal.timeout(timeoutMs),
-  });
-  const body: unknown = response.ok ? await response.json() : null;
-  if (!object(body) || body.error !== undefined || !('result' in body)) {
-    const reason = object(body) && object(body.error) && typeof body.error.message === 'string' ? `: ${body.error.message}` : '';
-    throw Object.assign(new Error(`The Solana RPC node refused ${method}${reason}`), {rpc: object(body) ? body.error : null});
+  for (let attempt = 0; ; attempt++) {
+    const response = await send(url, {
+      method: 'POST', headers: {'Content-Type': 'application/json', Accept: 'application/json'},
+      body: JSON.stringify({jsonrpc: '2.0', id: 1, method, params}), signal: AbortSignal.timeout(timeoutMs),
+    });
+    const body: unknown = response.ok || response.status === 429 ? await response.json().catch(() => null) : null;
+    const limited = response.status === 429 || (object(body) && object(body.error) && body.error.code === 429);
+    if (limited) {
+      if (attempt >= RATE_LIMIT_WAITS_MS.length) throw rateLimited(method);
+      const waitMs = namedWait(response) ?? RATE_LIMIT_WAITS_MS[attempt];
+      for (const listener of [...limitedListeners]) {
+        try {listener({method, attempt: attempt + 1, waitMs});} catch {/* a listener's failure stops no call */}
+      }
+      await pause(waitMs);
+      continue;
+    }
+    if (!object(body) || body.error !== undefined || !('result' in body)) {
+      const reason = object(body) && object(body.error) && typeof body.error.message === 'string' ? `: ${body.error.message}` : '';
+      throw Object.assign(new Error(`The Solana RPC node refused ${method}${reason}`), {rpc: object(body) ? body.error : null});
+    }
+    return body.result;
   }
-  return body.result;
 }
 
 const FINALIZED = {commitment: 'finalized'};
@@ -117,6 +168,17 @@ export async function status(network: string, signature: string, send?: Send): P
   if (value === null) return {at, status: null};
   if (!object(value) || !count(value.slot) || value.slot === 0) throw new Error('The Solana RPC node gave an unreadable signature status.');
   return {at, status: {slot: value.slot, finalized: value.confirmationStatus === 'finalized', failed: value.err !== null && value.err !== undefined}};
+}
+
+/**
+ * The block height of the finalized block at `slot`: the ledger of a transaction in that block, as the server's receipt
+ * names it. Heights count blocks and slots count leader turns, so the two differ wherever a slot was skipped.
+ */
+export async function blockHeight(network: string, slot: number, send?: Send): Promise<number> {
+  const result = await call(network, 'getBlock', [slot, {commitment: 'finalized', transactionDetails: 'none', rewards: false, maxSupportedTransactionVersion: 0}], send);
+  const height = object(result) ? result.blockHeight : null;
+  if (!count(height) || height === 0) throw new Error('The Solana RPC node gave no block height for the slot of the transaction.');
+  return height;
 }
 
 /** Whether `blockhash` can still carry a transaction into a block after the finalized bank, and that bank's slot. */

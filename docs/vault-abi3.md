@@ -28,6 +28,9 @@ params: the values of those rules, encoded as in section "Params".
   expires_at > now + 600; amount 0; destination equal to the vault's token account.
   Standard: Core's preflight for each stored rule in order. Custom: a CPI to check_program (below).
   Then the figures and the nonce move, and the program transfers with TransferChecked, signed by the PDA.
+  A Standard vault enforces its rules here, at settlement. A transaction that a rule refuses fails and
+  lapses, and no denial reaches the agent. So the server evaluates the stored rules before it co-signs,
+  and denies the payment then.
 2 SetPause { paused, version }        Signer: owner.
 3 Stop { version }                    Signer: owner. Pauses and moves the whole balance to an owner's token account.
 4 Recover { amount }                  Signer: owner. Moves amount to a token account owned by the owner.
@@ -65,27 +68,21 @@ Owner instructions never call the check program. Agent and server never act alon
 ## What the program does not bind, and how the rail's transactions bind it
 - Execute binds the destination token account by its address, in the signed message, and reads the account's
   owner when it runs. SPL Token lets the holder of a token account give it another owner, so the owner at
-  execution can differ from the owner that a policy evaluated before signing. The rail's payment therefore
-  carries, before Execute, the Associated Token Account program's idempotent creation for the payee's wallet
-  address and the mint. For an account that exists, that instruction moves nothing and fails unless the
-  account is the associated account of that address, of the mint, and owned by that address; the payment fails
-  with it. Its funder is the agent, whose key holds no lamports: a missing account is not opened, the payment
-  fails.
+  execution can differ from the owner that a policy evaluated before signing. The rail derives the payee's
+  associated token account and uses a Lighthouse assertion before Execute to check that the payee owns it.
+  Execute checks the mint. A missing account fails the assertion and the payee pays the deposit when opening
+  the account separately.
 - A deposit is an SPL Token transfer into the vault's token account, which the program does not see. The
-  rail's deposit therefore carries, before the transfer, `SetPause` with the vault's own pause at the version
-  after the one that the owner reviewed: the program loads the state of this owner and instance, takes the
-  owner's signature and moves the version. The deposit fails with it when the state is closed, and when another
-  step moved the version first: a change of the values, a pause, a close. So within one life of the vault the
-  funds land only under the values that the owner reviewed for the deposit. Like every move of the version, the
-  deposit refuses a payment that was prepared before it. A creation's first deposit follows Initialize in the same
+  rail's deposit therefore carries, before the transfer, `Recover { amount: 0 }` to the owner's token
+  account: the program loads the state of this owner and instance, takes the owner's signature and moves
+  nothing. The deposit fails with it when the state is closed. Lighthouse assertions of the state's data follow:
+  its head with the creation slot, the version and the roles, and its policy after the nonce and the figures,
+  as the owner reviewed them (`Vault::fund_step`); for a Custom wallet also the head and the values of its check
+  state. The deposit fails when another step changed any of them first: a change of the values or the roles, a
+  pause, a close, or a vault that its owner closed and created again at the address. So the funds land only under
+  the settings that the owner reviewed for the deposit. The assertions leave out the nonce, the figures and a
+  Custom wallet's kept state, which payments change. A creation's first deposit follows Initialize in the same
   transaction and needs no second check.
-- The check binds the version and no life of the vault: no owner instruction reads `created_slot`, and Initialize
-  starts every life at version 0. A vault that its owner closes and creates again at the same address, with other
-  values, while a deposit that the owner signed at the same version of the earlier life can still run (its blockhash
-  is valid, about a minute), takes that deposit under the new values. The close, the creation and the deposit are
-  each the owner's signature, and the owner can take the deposit back with `Recover`. Only a program that binds an
-  owner's step to the life of the vault, such as `SetPause` with the `created_slot`, closes this; the deployed
-  program does not.
 
 ## Account order
 
@@ -303,8 +300,13 @@ the check state with its instruction `4`.
 
 The rules plan (`custom_plan` of the rail crate, `allowit::plan` of the on-chain binding) is a pure function of the
 source: Core derives the on-chain part, and the rail reads it. A plan expresses canonical rules on the owner's params,
-typed reads of params (`i128`, `u64`, `u32`), assertions of comparisons joined by `&&` and `||` over such reads, integer
-literals and the request's `amount`, `amount_in`, `min_out` and `spent_units` (each an `i128`). Both sides of a
+typed reads of params (`i128`, `u64`, `u32`, as `ctx.params[KEY].ok()`, `allowit::param(ctx, KEY)` or
+`allowit::param::<T>(ctx, KEY)`), assertions of comparisons joined by `&&` and `||` over such reads, integer
+literals and the request's `amount`, `amount_in`, `min_out` and `spent_units` (each an `i128`). An `if` whose
+condition an assertion could take, with an empty body and no else (or an else of such branches or of an empty block),
+runs nothing and adds no step: Core's derivation leaves it of a branch on a call that only the server runs, such as
+the owner's decision, so a policy that asks its owner above a threshold has a plan of its checks and of the
+threshold's read. Both sides of a
 comparison have one type, as Rust requires. A literal needs a typed operand on the other side and must fit that
 operand's type. A plan can also express a `match` on the operation, whose
 arm for a transfer is the arm that Rust takes (the vault executes transfers only). The other arms add no step, but
@@ -375,8 +377,8 @@ slot) a write does not change the plan: a later write with another plan is refus
 do in a wallet of its own program. The plan changes only when the owner closes the check state (instruction `4`) and
 writes it again, and the program closes the check state only of a paused wallet. A paused wallet pays nothing, and its
 resume moves its version, so a payment that the agent and the server signed runs under the plan that they signed it
-under, or not at all. A typed read of another type or range and a false assertion stop the program, as `ok` and
-`assert!` of the compiled source stop it: the ledger gives the same error for both forms, and a rule's refusal is error
+under, or not at all. A typed read of another type or range and a false assertion stop the program, as `ok`,
+`param` and `assert!` of the compiled source stop it: the ledger gives the same error for both forms, and a rule's refusal is error
 3001 in both. A rule answers from the request and its value alone, and no step changes either, so the program runs a
 rule that an earlier step of the same rule and key passed only once: the answer is the same, and a plan that repeats
 a rule on a long list (32 `operations` steps on one list of 23 custom calls with 32-character function names and
@@ -417,15 +419,18 @@ constant of the keys in key order, each with whether it is daily. Core derives b
 build hook (`custom_wallet_build`, `crates/allowit-solana/src/custom_build.rs`) writes the crate, the rail's
 on-chain policy binding (`crates/policy`), the root manifest, the toolchain file and those two files to a
 folder, at the paths that they have in this repository, with the manifests of the other workspace members and an
-empty library for each, and runs `cargo build-sbf` there in the pinned image of `scripts/build-sbf.sh`. The
+empty library for each, and runs `cargo build-sbf` on it in the pinned image of `scripts/build-sbf.sh`. The
 image fixes the operating system, the tools and the paths, so the owner's device and the server build the same
-bytes from the same source. The hash of a check program is the SHA-256 of those bytes; an installation names it,
+bytes from the same source. The hook mounts no folder of the caller: it creates the container (`docker create`),
+copies the folder into it at `/build` (`docker cp`), runs it (`docker start -a`), copies
+`target/check/allowit_check.so` out of it, and removes it (`docker rm -f`) in every case. The Docker client streams
+both copies, so a client that runs in a container and drives the Docker of its host builds as well. The hash of a check program is the SHA-256 of those bytes; an installation names it,
 and the rail compares it with the program on the ledger before every payment.
 
 The build needs Docker and the network (crates.io, GitHub and the image's registry). `ALLOWIT_DOCKER_BIN` names
-the Docker binary; `SBF_TOOLS_CACHE` names a host folder that keeps the downloaded platform tools between
-builds. A build is stopped after one hour, and its refusal says so. The image builds as root; before it leaves,
-it opens the files that it wrote to every user, so that the caller can remove the folder. The build refuses,
+the Docker binary; `SBF_TOOLS_CACHE` names a folder or a volume of the Docker host (as `docker create -v` takes it:
+a path as the Docker host names it, or a volume's name) that keeps the downloaded platform tools between builds. A
+build is stopped after one hour, and its refusal says so. The build refuses,
 before it runs, a source over 262,144 bytes, a source whose on-chain part does not pass Core's portable gate or
 holds `unsafe`, `include!`, `include_str!`, `include_bytes!` or `#[path`, and a source that keeps more than 8
 state keys on chain. The five texts are matched as plain text, anywhere in the part, a name or a comment
@@ -546,14 +551,20 @@ admin `FEEfPYaQ31HwrcAdoDtXg9SUVpMTbT7JotQDSkYivwuA`, in this order: `devnet-usd
 `523htaHskBWTA2r8pY6TcA99HTr71sdGiXHQEfkkcicM`, `devnet-usdc-b` `6F2a6aqKjhDdDCwxqHdvsxz3gm1DDBF7EnGGRZqt7RJS` and
 `devnet-usdc-c` `FffGEDRw6kdT4WZbWR2nDcmr7yiZPFUCK52868UwfMPD`. A ledger test closes with all three in one packet.
 
-The close is one step for every kind (`Vault::close_step_with_recovery`; `vault.ts` of the browser package builds and reads exactly
-it). A Custom wallet of the new program recovers the shares too: RecoverShares has no kind, and anyone can send
+The close is one step for every kind (`Vault::close_step_with_recovery`; `vault.ts` of the browser package builds and
+reads exactly it). The first instruction asserts the vault's creation slot, so a close signed for one creation fails
+for a later creation at the same address, even when its revision matches. A Custom wallet of the new program recovers
+the shares too: RecoverShares has no kind, and anyone can send
 shares to the wallet's share account. A wallet of the shared rules program adds, between the owner's token account
 and Close, the pause of a wallet that is not paused (`SetPause` at the next version) and the rules program's
 instruction `4`, which closes the check state and the staging account of the creation slot; Close is then at the
-version after the pause. With the three listed vaults and the pause, the conditional close is eight instructions
-including the memo. A rules wallet of the earlier vault program has no recovery and its close is five
-instructions. Ledger tests build, sign and run both.
+version after the pause. With the three listed vaults and the pause, the conditional close is nine instructions
+including the creation's assertion and the memo. A rules wallet of the earlier vault program has no recovery and its
+close is six instructions. Ledger tests build, sign and run both.
+
+To test recovery with the earlier immutable Devnet pair, set `EARLIER_VAULT_SO` and `EARLIER_RULES_SO` to the archived
+executables and run `cargo test --locked -p allowit-solana --test vault_runtime_ledger legacy_shared_rules_vault_closes -- --ignored --exact`.
+The test verifies both executable digests before running the close and checking the returned tokens and deposits.
 
 The owner recovers the shares of another vault of the same program with a step of its own (`recover_shares`) before
 the close. A share account that a close leaves behind stays the associated account of the state's address, which the

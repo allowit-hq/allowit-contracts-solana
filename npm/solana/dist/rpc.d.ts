@@ -4,7 +4,32 @@
  */
 import { base58 } from './bytes.js';
 export type Send = typeof fetch;
-/** One JSON-RPC call. Throws on a transport failure, an error reply or a reply without a result. */
+/** A call that the node limited (HTTP 429): the method, the attempt that it refused (1 for the first) and the wait before the next one. */
+export interface RateLimited {
+    method: string;
+    attempt: number;
+    waitMs: number;
+}
+/**
+ * The waits before each new attempt of a call that the node limited, in milliseconds. A node that names its own wait
+ * (`Retry-After`, in seconds) gets that wait instead, up to `MAX_RATE_LIMIT_WAIT_MS`. After the last wait the call fails
+ * with the code `rate_limited`.
+ */
+export declare const RATE_LIMIT_WAITS_MS: readonly number[];
+export declare const MAX_RATE_LIMIT_WAIT_MS = 30000;
+/**
+ * Calls `listener` before each wait of a call that the node limited, so a page can tell the owner why nothing happens.
+ * The node limits the page, so every listener of the page hears every limited call. Returns the function that ends the
+ * listening.
+ */
+export declare function onRateLimited(listener: (notice: RateLimited) => void): () => void;
+/** Replaces the wait between the attempts of a limited call, for a test; returns the wait that it replaces. */
+export declare function setRateLimitPause(next: (ms: number) => Promise<void>): (ms: number) => Promise<void>;
+/**
+ * One JSON-RPC call. Throws on a transport failure, an error reply or a reply without a result. A call that the node
+ * limits (HTTP 429, or an error of code 429) is made again after the waits of `RATE_LIMIT_WAITS_MS`, and each wait is
+ * told to the listeners of `onRateLimited` first; once they are spent, it throws an error whose code is `rate_limited`.
+ */
 export declare function call(network: string, method: string, params: unknown[], send?: Send, timeoutMs?: number): Promise<unknown>;
 export interface Account {
     lamports: bigint;
@@ -46,6 +71,11 @@ export declare function status(network: string, signature: string, send?: Send):
     at: number;
     status: Status | null;
 }>;
+/**
+ * The block height of the finalized block at `slot`: the ledger of a transaction in that block, as the server's receipt
+ * names it. Heights count blocks and slots count leader turns, so the two differ wherever a slot was skipped.
+ */
+export declare function blockHeight(network: string, slot: number, send?: Send): Promise<number>;
 /** Whether `blockhash` can still carry a transaction into a block after the finalized bank, and that bank's slot. */
 export declare function blockhashValid(network: string, blockhash: string, send?: Send): Promise<{
     at: number;

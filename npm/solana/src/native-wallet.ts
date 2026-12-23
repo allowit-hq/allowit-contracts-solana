@@ -1,10 +1,14 @@
 /**
  * The Native wallet of an agent on Solana: the owner's token account of one mint for one agent, with an SPL Token
- * multisig of the agent and the server, two of two, as its delegate. The owner opens both accounts from its own key
- * and approves the delegate for an allowance with one signed transaction. No Allowit program runs.
+ * multisig of the agent and the server, two of two, as its delegate. The owner opens both accounts from its own key,
+ * funds the wallet from its associated token account of the mint and approves the delegate for an allowance, with one
+ * signed transaction. No Allowit program runs.
  *
- * The setup approves and moves no tokens. The wallet pays from what its token account holds, up to the allowance; the
- * owner sends tokens to the wallet address. Only the owner stops, refills, recovers and closes it.
+ * The setup moves the amount of the request into the wallet and approves the same amount, and a refill moves its amount
+ * into the wallet and raises the allowance by it. The wallet pays from what its token account holds, up to the
+ * allowance. Only the owner stops, refills, recovers and closes it. SPL Token closes
+ * no multisig: the delegate's deposit stays when the wallet is closed, and a later wallet of the same agent and server
+ * reuses the delegate.
  *
  * This module builds the setup exactly as the rail crate does (`crates/allowit-solana/src/native.rs`), reads signed
  * setup bytes back, and returns the installation document that the server registers. `tests/vectors.json` holds what
@@ -13,9 +17,9 @@
  */
 import type {ReviewedPolicy, WalletAsset} from '@allowit/core';
 import {base58, base64, concat, equal, hex, readU64, sha256, u32, u64, unbase64, utf8} from './bytes.js';
-import {MAX_TRANSACTION_BYTES, address, canSign, compile, instructionsOf, messageBytes, readMessage, readWire, verify, withSeed, type Instruction, type Message} from './message.js';
+import {MAX_TRANSACTION_BYTES, address, canSign, compile, instructionsOf, messageBytes, programAddress, readMessage, readWire, verify, withSeed, type Instruction, type Message} from './message.js';
 import {assets, canonicalNetwork} from './networks.js';
-import {account, accountAt, deposit, recentBlockhashContext, sendRaw, status, type Send} from './rpc.js';
+import {account, accountAt, blockHeight, deposit, recentBlockhashContext, sendRaw, status, type Send} from './rpc.js';
 import {approvalFinalizedAt, approving} from './approvals.js';
 import {remember} from './signatures.js';
 
@@ -28,8 +32,20 @@ export const SET_UP_WALLET = 'set_up_wallet';
 export const APPROVE_POLICY = 'approve_policy';
 export const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 export const SYSTEM_PROGRAM = '11111111111111111111111111111111';
+export const ASSOCIATED_TOKEN_PROGRAM = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL';
+export function associatedTokenAccount(holder: string, mint: string): string {
+  const owner = address(holder), token = address(TOKEN_PROGRAM)!, asset = address(mint);
+  if (!owner || !asset) throw new Error('An associated token account needs a holder and mint.');
+  return programAddress([owner, token, asset], ASSOCIATED_TOKEN_PROGRAM).address;
+}
+
+export function openOwnerTokenAccount(owner: string, mint: string): Instruction {
+  return {program: ASSOCIATED_TOKEN_PROGRAM, data: Uint8Array.of(1),
+    accounts: [ws(owner), w(associatedTokenAccount(owner, mint)), r(owner), r(mint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)]};
+}
 /** SPL Memo, the version that x402 facilitators accept. */
 export const MEMO_PROGRAM = 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr';
+export const LIGHTHOUSE_PROGRAM = 'L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95';
 /** The size of an SPL Token account and of an SPL Token multisig. */
 export const TOKEN_ACCOUNT_LEN = 165;
 export const MULTISIG_LEN = 355;
@@ -51,6 +67,11 @@ const object = (v: unknown): v is Record<string, unknown> => v !== null && typeo
 export interface Roles {owner: string; mint: string; agent: string; server: string}
 /** The addresses that the roles give: the wallet's token account and its delegate, each with its seed. */
 export interface WalletAddresses {tokenSeed: string; delegateSeed: string; tokenAccount: string; delegate: string}
+
+/** The off-curve delegate marker that binds a paused allowance to its installation. */
+export function pausedDelegateOf({owner, mint, agent, server}: Roles): string {
+  return programAddress([utf8('allowit-native-paused-v1'), ...[owner, mint, agent, server].map(key => address(key)!)], TOKEN_PROGRAM).address;
+}
 
 /** A `createAccountWithSeed` seed: 32 characters, from a domain tag and the parts that it binds. */
 function seed(tag: string, parts: string[]): string {
@@ -113,17 +134,25 @@ function open(owner: string, at: string, seedText: string, space: number, found:
   return out;
 }
 
-/** The terms of one setup: the roles, the allowance in base units, what the ledger holds, the memo and the blockhash. */
-export interface SetupTerms extends Roles {allowance: bigint; decimals: number; token: Found; delegate: Found; tag: string; blockhash: string}
+/**
+ * The terms of one setup: the roles, the allowance in base units, what the ledger holds, the memo and the blockhash.
+ * `funding`, in base units, moves from the owner's associated token account of the mint into the wallet: 0 or absent
+ * moves nothing.
+ */
+export interface SetupTerms extends Roles {allowance: bigint; decimals: number; token: Found; delegate: Found; tag: string; blockhash: string; funding?: bigint}
 
 /**
- * The setup message: each account that is not ready, with its deposit, then the approval of the allowance to the
- * delegate, then the memo. Only the owner signs, and the owner pays the fee and the deposits.
+ * The setup message: each account that is not ready, with its deposit, then the funding of the wallet from the owner's
+ * associated token account, then the approval of the allowance to the delegate, then the memo (the crate's
+ * `funded_setup_tagged`, or `setup_tagged` without funding). Only the owner signs, and the owner pays the fee and the
+ * deposits.
  */
 export function setupMessage(terms: SetupTerms): Message {
   const {owner, mint, agent, server, allowance, decimals} = terms;
   const own = walletOf(terms);
   if (allowance < 0n || allowance > MAX_ALLOWANCE || !Number.isInteger(decimals) || decimals < 0 || decimals > 255) throw new Error('The allowance is out of range.');
+  const funding = terms.funding ?? 0n;
+  if (funding < 0n || funding > MAX_ALLOWANCE) throw new Error('The funding is out of range.');
   const memo = utf8(terms.tag);
   if (memo.length === 0 || memo.length > 256) throw new Error('A transaction tag has 1 to 256 bytes.');
   const ixs = open(owner, own.tokenAccount, own.tokenSeed, TOKEN_ACCOUNT_LEN, terms.token);
@@ -133,6 +162,8 @@ export function setupMessage(terms: SetupTerms): Message {
   // InitializeMultisig2: the agent and the server, two of two.
   if (terms.delegate !== 'ready') ixs.push(token(19, [w(own.delegate), r(agent), r(server)], [2]));
   // ApproveChecked: the allowance replaces an earlier one.
+  // TransferChecked: the wallet's first tokens, from the owner's associated token account.
+  if (funding > 0n) ixs.push(token(12, [w(associatedTokenAccount(owner, mint)), r(mint), w(own.tokenAccount), rs(owner)], concat(u64(funding), [decimals])));
   ixs.push(token(13, [w(own.tokenAccount), r(mint), r(own.delegate), rs(owner)], concat(u64(allowance), [decimals])));
   ixs.push({program: MEMO_PROGRAM, accounts: [], data: memo});
   const message = compile(ixs, owner, terms.blockhash);
@@ -151,6 +182,8 @@ export interface SetupFacts extends Roles {
   delegate: string;
   /** What the delegate may spend, in base units of the token. */
   allowance: bigint;
+  /** What the setup moves from the owner's associated token account into the wallet, in base units: 0 for none. */
+  funding: bigint;
   decimals: number;
   /** The deposits that the owner pays for accounts that the setup opens, in lamports. */
   deposits: bigint;
@@ -192,10 +225,13 @@ export function setupOf(messageBytesIn: Uint8Array, parsed: Message): SetupFacts
     };
     const [tokenFound, delegateFound] = [found(wallet), found(delegate)];
     const allowance = readU64(approve.data, 1), decimals = approve.data[9];
-    const rebuilt = setupMessage({...roles, allowance, decimals, token: tokenFound, delegate: delegateFound, tag, blockhash: parsed.blockhash});
+    // The funding, when the instruction before the approval is a token transfer; the rebuilt bytes decide its accounts.
+    const fund = ixs.at(-3);
+    const funding = fund && fund.program === TOKEN_PROGRAM && fund.data.length === 10 && fund.data[0] === 12 ? readU64(fund.data, 1) : 0n;
+    const rebuilt = setupMessage({...roles, allowance, decimals, token: tokenFound, delegate: delegateFound, tag, blockhash: parsed.blockhash, funding});
     if (!equal(messageBytes(rebuilt), messageBytesIn)) return null;
     const lamports = (f: Found) => f === 'ready' ? 0n : 'nothing' in f ? f.nothing : f.funded;
-    return {...roles, wallet, delegate, allowance, decimals, deposits: lamports(tokenFound) + lamports(delegateFound), opens: {token: tokenFound, delegate: delegateFound},
+    return {...roles, wallet, delegate, allowance, funding, decimals, deposits: lamports(tokenFound) + lamports(delegateFound), opens: {token: tokenFound, delegate: delegateFound},
       validUntil: Number(until), blockhash: parsed.blockhash};
   } catch {
     return null;
@@ -204,18 +240,38 @@ export function setupOf(messageBytesIn: Uint8Array, parsed: Message): SetupFacts
 
 /** One step that the owner takes alone: the crate's `OwnerStep`. */
 export type OwnerStepFact =
-  /** Approve `allowance` to the wallet's delegate: the refill, which replaces the earlier allowance. */
+  /** Approve `allowance` to the wallet's delegate, which replaces the earlier allowance. */
   | {kind: 'approve'; allowance: bigint; decimals: number}
+  /**
+   * The refill: move `amount` from the owner's associated token account into the wallet and approve the wallet's own
+   * delegate for `allowance + amount`. The approval asserts at execution that the wallet names the delegate that it
+   * named when the step was prepared (its own multisig, or the address of a pause when `paused`) with `allowance`
+   * left. A refill of a paused wallet resumes it.
+   */
+  | {kind: 'fund'; amount: bigint; allowance: bigint; decimals: number; paused: boolean}
+  /** Park the remaining allowance with the owner while the multisig is paused. */
+  | {kind: 'pause' | 'resume'; allowance: bigint; decimals: number}
   /** Revoke the delegate: no payment can follow. */
   | {kind: 'stop'}
+  | {kind: 'open_owner_token_account'}
   /** Move `amount` from the wallet to the token account `to`. */
-  | {kind: 'recover'; to: string; amount: bigint; decimals: number}
+  | {kind: 'recover'; to: string; amount: bigint; decimals: number; all?: true}
   /** Close the empty wallet; its deposit returns to the owner. */
   | {kind: 'close'};
 /** The most owner steps in one transaction. */
 const MAX_OWNER_STEPS = 4;
 /** The memo of owner steps: it names the agent and the server of the wallet, then the step's own tag. */
 const STEPS_TAG = /^allowit:steps:([1-9A-HJ-NP-Za-km-z]{32,44}):([1-9A-HJ-NP-Za-km-z]{32,44}):([\s\S]+)$/;
+
+/** Require the token balance to equal the quoted amount in the transaction's execution bank. */
+export function tokenBalanceGuard(account: string, amount: bigint): Instruction {
+  return {program: LIGHTHOUSE_PROGRAM, accounts: [r(account)], data: concat([9, 0, 2], u64(amount), [0])};
+}
+
+export function isTokenBalanceGuard(ix: Instruction | undefined): boolean {
+  return !!ix && ix.program === LIGHTHOUSE_PROGRAM && ix.data.length === 12
+    && ix.data[0] === 9 && ix.data[1] === 0 && ix.data[2] === 2 && ix.data[11] === 0;
+}
 
 /**
  * The message of owner steps, as the crate's `Wallet::owner_steps_tagged` makes it: each step on the wallet of
@@ -228,14 +284,43 @@ export function ownerStepsMessage(roles: Roles, steps: readonly OwnerStepFact[],
     if (value < 0n || value > MAX_ALLOWANCE || !Number.isInteger(decimals) || decimals < 0 || decimals > 255) throw new Error('The amount is out of range.');
     return concat(u64(value), [decimals]);
   };
-  const ixs = steps.map((step): Instruction => {
+  const ixs = steps.flatMap((step): Instruction | Instruction[] => {
     switch (step.kind) {
       case 'approve': return token(13, [w(own.tokenAccount), r(roles.mint), r(own.delegate), rs(roles.owner)], checked(step.allowance, step.decimals));
+      case 'fund': {
+        if (step.amount <= 0n) throw new Error('A refill moves a positive amount.');
+        const from = step.paused ? pausedDelegateOf(roles) : own.delegate;
+        checked(step.allowance, step.decimals);
+        return [
+          token(12, [w(associatedTokenAccount(roles.owner, roles.mint)), r(roles.mint), w(own.tokenAccount), rs(roles.owner)], checked(step.amount, step.decimals)),
+          {program: LIGHTHOUSE_PROGRAM, accounts: [r(own.tokenAccount)], data: concat([9, 0, 3, 1], address(from)!, [0])},
+          {program: LIGHTHOUSE_PROGRAM, accounts: [r(own.tokenAccount)], data: concat([9, 0, 6], u64(step.allowance), [0])},
+          token(13, [w(own.tokenAccount), r(roles.mint), r(own.delegate), rs(roles.owner)], checked(step.allowance + step.amount, step.decimals)),
+        ];
+      }
+      case 'pause': case 'resume': {
+        const paused = pausedDelegateOf(roles);
+        const [from, to] = step.kind === 'pause' ? [own.delegate, paused] : [paused, own.delegate];
+        const value = checked(step.allowance, step.decimals);
+        // AssertTokenAccount compares the delegate and allowance before the approval that replaces them.
+        return [
+          {program: LIGHTHOUSE_PROGRAM, accounts: [r(own.tokenAccount)], data: concat([9, 0, 3, 1], address(from)!, [0])},
+          {program: LIGHTHOUSE_PROGRAM, accounts: [r(own.tokenAccount)], data: concat([9, 0, 6], u64(step.allowance), [0])},
+          token(13, [w(own.tokenAccount), r(roles.mint), r(to), rs(roles.owner)], value),
+        ];
+      }
       case 'stop': return token(5, [w(own.tokenAccount), rs(roles.owner)]);
-      case 'recover':
+      case 'open_owner_token_account': return openOwnerTokenAccount(roles.owner, roles.mint);
+      case 'recover': {
         if (!address(step.to) || step.to === own.tokenAccount) throw new Error("A recovery goes to another account than the wallet's own.");
+        const toAta = step.to === associatedTokenAccount(roles.owner, roles.mint);
+        if (step.all && !toAta) throw new Error("The full balance returns to the owner's associated token account.");
         if (step.amount <= 0n) throw new Error('A recovery moves a positive amount.');
-        return token(12, [w(own.tokenAccount), r(roles.mint), w(step.to), rs(roles.owner)], checked(step.amount, step.decimals));
+        const transfer = token(12, [w(own.tokenAccount), r(roles.mint), w(step.to), rs(roles.owner)], checked(step.amount, step.decimals));
+        if (step.all) return [tokenBalanceGuard(own.tokenAccount, step.amount), transfer];
+        if (toAta) return transfer;
+        return [{program: LIGHTHOUSE_PROGRAM, accounts: [r(step.to)], data: concat([9, 0, 1], address(roles.owner)!, [0])}, transfer];
+      }
       case 'close': return token(9, [w(own.tokenAccount), w(roles.owner), rs(roles.owner)]);
     }
   });
@@ -265,26 +350,51 @@ export function ownerStepsOf(messageBytesIn: Uint8Array, parsed: Message, networ
     const ixs = instructionsOf(parsed);
     const memo = ixs.at(-1), body = ixs.slice(0, -1);
     if (!id || parsed.signers !== 1 || !memo || memo.program !== MEMO_PROGRAM || memo.accounts.length !== 0
-      || body.length === 0 || body.some(ix => ix.program !== TOKEN_PROGRAM || ix.accounts.length === 0)) return null;
+      || body.length === 0 || body.some(ix => ix.accounts.length === 0)) return null;
     const named = STEPS_TAG.exec(new TextDecoder('utf-8', {fatal: true}).decode(memo.data));
     if (!named) return null;
     const [, agent, server, tag] = named;
     const owner = parsed.keys[0];
-    const steps = body.map((ix): OwnerStepFact | null => {
-      const [kind, length] = [ix.data[0], ix.data.length];
-      if (kind === 13 && length === 10) return {kind: 'approve', allowance: readU64(ix.data, 1), decimals: ix.data[9]};
-      if (kind === 5 && length === 1) return {kind: 'stop'};
-      if (kind === 12 && length === 10 && ix.accounts.length === 4) return {kind: 'recover', to: ix.accounts[2].address, amount: readU64(ix.data, 1), decimals: ix.data[9]};
-      if (kind === 9 && length === 1) return {kind: 'close'};
-      return null;
-    });
-    if (steps.some(step => step === null)) return null;
-    // The mint that a step names, or the listed token whose wallet the first step acts on.
-    const naming = body.find(ix => ix.data[0] === 13 || ix.data[0] === 12);
+    const naming = body.find(ix => ix.program === TOKEN_PROGRAM && (ix.data[0] === 13 || ix.data[0] === 12));
     const mint = naming ? naming.accounts[1]?.address
       : assets(id).find(item => item.symbol !== 'SOL' && walletOf({owner, mint: item.id, agent, server}).tokenAccount === body[0].accounts[0].address)?.id;
     if (!mint) return null;
     const roles = {owner, mint, agent, server};
+    const paused = pausedDelegateOf(roles);
+    const guarded = body.length === 3 && body[0].program === LIGHTHOUSE_PROGRAM && body[1].program === LIGHTHOUSE_PROGRAM
+      && body[2].program === TOKEN_PROGRAM && body[2].data[0] === 13;
+    const recoveryGuard = body.findIndex(isTokenBalanceGuard);
+    if (recoveryGuard >= 0 && (recoveryGuard > 1 || body.length !== recoveryGuard + 2)) return null;
+    const ownerGuard = body.findIndex(ix => ix.program === LIGHTHOUSE_PROGRAM && ix.data[0] === 9 && ix.data[2] === 1);
+    // A refill: the transfer from the owner's associated token account, the assertions of the delegate and the
+    // allowance that it raises, and the approval. The rebuilt bytes decide every account and value.
+    const [fund, delegateGuard, allowanceGuard, approval] = body;
+    if (body.length === 4 && fund.program === TOKEN_PROGRAM && fund.data.length === 10 && fund.data[0] === 12
+      && delegateGuard.program === LIGHTHOUSE_PROGRAM && delegateGuard.data.length === 37
+      && allowanceGuard.program === LIGHTHOUSE_PROGRAM && allowanceGuard.data.length === 12
+      && approval.program === TOKEN_PROGRAM && approval.data[0] === 13) {
+      const step: OwnerStepFact = {kind: 'fund', amount: readU64(fund.data, 1), allowance: readU64(allowanceGuard.data, 3), decimals: fund.data[9],
+        paused: base58(delegateGuard.data.subarray(4, 36)) === paused};
+      const rebuilt = ownerStepsMessage(roles, [step], tag, parsed.blockhash);
+      if (!equal(messageBytes(rebuilt), messageBytesIn)) return null;
+      const own = walletOf(roles);
+      return {...roles, wallet: own.tokenAccount, delegate: own.delegate, steps: [step]};
+    }
+    const steps = (guarded ? body.slice(2) : body.filter((_, i) => i !== recoveryGuard && i !== ownerGuard)).map((ix, index, steps): OwnerStepFact | null => {
+      const [kind, length] = [ix.data[0], ix.data.length];
+      if (ix.program === ASSOCIATED_TOKEN_PROGRAM && index === 0 && steps[1]?.data[0] === 12) return {kind: 'open_owner_token_account'};
+      if (ix.program !== TOKEN_PROGRAM) return null;
+      if (kind === 13 && length === 10) {
+        const approval = ix.accounts[2]?.address === paused ? 'pause' : guarded ? 'resume' : 'approve';
+        return {kind: approval, allowance: readU64(ix.data, 1), decimals: ix.data[9]};
+      }
+      if (kind === 5 && length === 1) return {kind: 'stop'};
+      if (kind === 12 && length === 10 && ix.accounts.length === 4) return {kind: 'recover', to: ix.accounts[2].address,
+        amount: readU64(ix.data, 1), decimals: ix.data[9], ...(recoveryGuard === index ? {all: true as const} : {})};
+      if (kind === 9 && length === 1) return {kind: 'close'};
+      return null;
+    });
+    if (steps.some(step => step === null)) return null;
     const rebuilt = ownerStepsMessage(roles, steps as OwnerStepFact[], tag, parsed.blockhash);
     if (!equal(messageBytes(rebuilt), messageBytesIn)) return null;
     const own = walletOf(roles);
@@ -346,12 +456,18 @@ export function sameFound(a: Found | null, b: Found | null): boolean {
   if (a === null || b === null || a === 'ready' || b === 'ready') return a !== null && a === b;
   return 'nothing' in a ? 'nothing' in b && a.nothing === b.nothing : 'funded' in b && a.funded === b.funded;
 }
-/** Whether `data` is the wallet's token account: the mint, the owner, initialized, not frozen, closable by the owner. */
+/** Whether this initialized, unfrozen account holds the mint under the owner's token authority. */
+export function ownerTokenAccount(data: Uint8Array, mint: string, owner: string): boolean {
+  return data.length === TOKEN_ACCOUNT_LEN && data[108] === 1
+    && equal(data.subarray(0, 32), address(mint)!) && equal(data.subarray(32, 64), address(owner)!);
+}
+
+/** Whether `data` is the wallet's token account, which the owner must also be able to close. */
 export function isTokenAccount(data: Uint8Array, mint: string, owner: string): boolean {
-  const [m, o] = [address(mint)!, address(owner)!];
-  const none = data.length === TOKEN_ACCOUNT_LEN && equal(data.subarray(129, 133), Uint8Array.of(0, 0, 0, 0));
-  const own = data.length === TOKEN_ACCOUNT_LEN && equal(data.subarray(129, 133), Uint8Array.of(1, 0, 0, 0)) && equal(data.subarray(133, 165), o);
-  return data.length === TOKEN_ACCOUNT_LEN && equal(data.subarray(0, 32), m) && equal(data.subarray(32, 64), o) && data[108] === 1 && (none || own);
+  if (!ownerTokenAccount(data, mint, owner)) return false;
+  const close = data.subarray(129, 133);
+  return equal(close, Uint8Array.of(0, 0, 0, 0))
+    || (equal(close, Uint8Array.of(1, 0, 0, 0)) && equal(data.subarray(133, 165), address(owner)!));
 }
 /** Whether `data` is the wallet's delegate: an initialized multisig of exactly the agent and the server, two of two. */
 function isDelegate(data: Uint8Array, agent: string, server: string): boolean {
@@ -387,9 +503,25 @@ export interface PreparedSetup {
 /** The hash of a step: the SHA-256 of the message that the owner signs, as lowercase hexadecimal. */
 export const messageHash = (message: Uint8Array): string => hex(sha256(message));
 
+/** The refusal of a setup or a refill whose owner holds less of the wallet's token than the amount: Core's `OWNER_BALANCE_LOW`. */
+export const OWNER_BALANCE_LOW = 'owner_balance_low';
+
+/**
+ * What the owner's associated token account of `mint` holds, in base units: 0 when it is not open, or holds another
+ * account than a token account of the owner and the mint. A setup and a refill move their tokens from it. An
+ * unreadable node throws.
+ */
+export async function ownerTokensOf(network: string, owner: string, mint: string, send?: Send): Promise<bigint> {
+  const tokens = await account(network, associatedTokenAccount(owner, mint), send);
+  return tokens && tokens.owner === TOKEN_PROGRAM && ownerTokenAccount(tokens.data, mint, owner) ? readU64(tokens.data, 64) : 0n;
+}
+
 /**
  * Prepares the setup of the wallet of an agent: one transaction on a finalized blockhash, built from what the
- * finalized bank holds at the wallet's two addresses. Only the owner signs it.
+ * finalized bank holds at the wallet's two addresses. It funds the wallet with `amount` from the owner's associated
+ * token account of the token and approves the same amount to the delegate, so the wallet can pay once it is set up.
+ * An owner whose associated token account holds less is refused with `OWNER_BALANCE_LOW` before anything is signed.
+ * Only the owner signs it.
  */
 export async function prepareSetup({network, owner, agent, server, amount, asset, fetch: send, now = Date.now}: SetupInput): Promise<PreparedSetup> {
   const id = canonicalNetwork(network);
@@ -401,9 +533,15 @@ export async function prepareSetup({network, owner, agent, server, amount, asset
   const own = walletOf(roles);
   const tokenFound = await find(id, own.tokenAccount, TOKEN_ACCOUNT_LEN, data => isTokenAccount(data, held.mint, owner), 'wallet', send);
   const delegateFound = await find(id, own.delegate, MULTISIG_LEN, data => isDelegate(data, agent, server), 'delegate', send);
+  if (allowance > 0n) {
+    const balance = await ownerTokensOf(id, owner, held.mint, send);
+    if (balance < allowance)
+      throw Object.assign(new Error(`Your account holds ${plainDecimal(balance, held.decimals)} ${held.symbol}, less than the ${plainDecimal(allowance, held.decimals)} ${held.symbol} that the setup moves into the wallet. Add ${held.symbol} to your account and try again. Nothing was signed.`),
+        {code: OWNER_BALANCE_LOW});
+  }
   const {blockhash, at: validAt} = await recentBlockhashContext(id, send);
   const validUntil = Math.floor(now() / 1000) + SETUP_WINDOW_SECS;
-  const message = messageBytes(setupMessage({...roles, allowance, decimals: held.decimals, token: tokenFound, delegate: delegateFound, tag: setupTag(agent, server, validUntil), blockhash}));
+  const message = messageBytes(setupMessage({...roles, allowance, funding: allowance, decimals: held.decimals, token: tokenFound, delegate: delegateFound, tag: setupTag(agent, server, validUntil), blockhash}));
   const hash = messageHash(message);
   return {
     wallet: own.tokenAccount,
@@ -423,8 +561,9 @@ export async function prepareSetup({network, owner, agent, server, amount, asset
 }
 
 /**
- * What signed setup bytes are: their hash, their roles, the token of their wallet, the allowance that they approve,
- * as decimal text, and the time until which they are sent again. Null for bytes that are no setup of this network
+ * What signed setup bytes are: their hash, their roles, the token of their wallet, the amount that they move into the
+ * wallet (`amount`, the funding: "0" for a setup that funds nothing), as decimal text, and the time until which they
+ * are sent again. Null for bytes that are no setup of this network
  * with its owner's signature. The signed bytes decide; saved metadata is unsigned.
  */
 export function signedSetupOf(signedPayload: string, network: string): {hash: string; owner: string; wallet: string; agent: string; server: string; validUntil: number; asset: WalletAsset; amount: string; signature: Uint8Array; blockhash: string} | null {
@@ -437,7 +576,7 @@ export function signedSetupOf(signedPayload: string, network: string): {hash: st
   const hash = messageHash(signed.message);
   remember(hash, signed.signatures[0]);
   return {hash, owner: setup.owner, wallet: setup.wallet, agent: setup.agent, server: setup.server, validUntil: setup.validUntil,
-    asset: {symbol: listed.symbol, issuer: listed.id}, amount: plainDecimal(setup.allowance, listed.decimals), signature: signed.signatures[0], blockhash: setup.blockhash};
+    asset: {symbol: listed.symbol, issuer: listed.id}, amount: plainDecimal(setup.funding, listed.decimals), signature: signed.signatures[0], blockhash: setup.blockhash};
 }
 
 /**
@@ -482,7 +621,7 @@ export async function installationOnChain(network: string, wallet: string, send?
  * multisig of an agent and a server establishes none: `delegated` is then true and `installation` null.
  * An unreadable node throws.
  */
-export type HeldWallet = 'absent' | 'foreign' | {owner: string; mint: string; delegated: boolean; installation: HeldInstallation | null;
+export type HeldWallet = 'absent' | 'foreign' | {owner: string; mint: string; delegated: boolean; installation: HeldInstallation | null; delegateAddress?: string;
   /** What the named delegate may still spend, in base units: 0 without a delegate. */
   allowance: bigint;
   /** What the token account holds, in base units. */
@@ -505,18 +644,55 @@ export async function delegateIsSetUp(network: string, roles: Roles, send?: Send
   const held = await account(network, walletOf(roles).delegate, send);
   return !!held && held.owner === TOKEN_PROGRAM && isDelegate(held.data, roles.agent, roles.server);
 }
-/**
- * The owner steps that each action of the rail's runtime makes: one step, of one kind. A pause approves nothing to the
- * wallet's own delegate, so the network still names the wallet's server; a refill approves a positive allowance. A
- * transaction under one of these actions that does anything else is not that action.
- */
-const NATIVE_ACTIONS: Readonly<Record<string, (step: OwnerStepFact) => boolean>> = {
-  fund: step => step.kind === 'approve' && step.allowance > 0n, pause: step => step.kind === 'approve' && step.allowance === 0n,
-  withdraw: step => step.kind === 'recover', close: step => step.kind === 'close',
-};
 /** Whether `facts` are the owner steps of the action `action` of the request. */
 export function stepsAre(facts: OwnerStepsFacts, action: string): boolean {
-  return Object.hasOwn(NATIVE_ACTIONS, action) && facts.steps.length === 1 && NATIVE_ACTIONS[action](facts.steps[0]);
+  const [first, second, third] = facts.steps;
+  const toOwner = (step: OwnerStepFact | undefined) =>
+    step?.kind === 'recover' && step.to === associatedTokenAccount(facts.owner, facts.mint);
+  const guardedReturn = facts.steps.length >= 2 && first.kind === 'open_owner_token_account' && toOwner(second);
+  switch (action) {
+    // A refill moves a positive amount into the wallet and raises the allowance by it.
+    case 'fund': return facts.steps.length === 1 && first.kind === 'fund' && first.amount > 0n;
+    case 'pause': case 'resume': return facts.steps.length === 1 && first.kind === action;
+    // Idempotent ATA creation also checks its existing authority and mint at execution.
+    case 'return': return facts.steps.length === 2 && guardedReturn;
+    case 'withdraw': return facts.steps.length === 1 && first.kind === 'recover' && !toOwner(first)
+      || facts.steps.length === 2 && guardedReturn;
+    case 'close': return facts.steps.length === 1 && first.kind === 'close'
+      || facts.steps.length === 3 && guardedReturn && third.kind === 'close';
+    default: return false;
+  }
+}
+
+/** Check the token authority of the recovery destination. A guarded return may create the owner's ATA. */
+export async function checkReturnAccount(network: string, facts: OwnerStepsFacts, send?: Send): Promise<void> {
+  const recover = facts.steps.find(step => step.kind === 'recover');
+  if (!recover) return;
+  const held = await account(network, recover.to, send);
+  if (facts.steps[0].kind === 'open_owner_token_account'
+    && (!held || (held.owner === SYSTEM_PROGRAM && held.data.length === 0))) return;
+  if (!held || held.owner !== TOKEN_PROGRAM || !ownerTokenAccount(held.data, facts.mint, facts.owner)) {
+    throw Object.assign(new Error("The destination token account does not belong to this owner. Nothing was signed."), {code: 'wallet_mismatch'});
+  }
+}
+
+/** Check the allowance on the owner's endpoint just before a pause or resume signature. */
+export async function checkPauseAllowance(network: string, facts: OwnerStepsFacts, action: string, send?: Send): Promise<void> {
+  const step = facts.steps[0];
+  if (action !== 'pause' && action !== 'resume') return;
+  if (step.kind !== action) throw new Error('This step does not preserve the allowance.');
+  const held = await account(network, facts.wallet, send);
+  const delegate = action === 'pause' ? facts.delegate : pausedDelegateOf(facts);
+  if (!held || held.owner !== TOKEN_PROGRAM || !isTokenAccount(held.data, facts.mint, facts.owner)
+    || !equal(held.data.subarray(72, 76), Uint8Array.of(1, 0, 0, 0))
+    || base58(held.data.subarray(76, 108)) !== delegate || readU64(held.data, 121) !== step.allowance) {
+    throw new Error("The wallet's saved allowance changed. Prepare this step again.");
+  }
+  if (action === 'pause') return;
+  const multisig = await account(network, facts.delegate, send);
+  if (!multisig || multisig.owner !== TOKEN_PROGRAM || !isDelegate(multisig.data, facts.agent, facts.server)) {
+    throw new Error("The wallet's multisig differs from its installed roles.");
+  }
 }
 export async function walletOnChain(network: string, wallet: string, send?: Send): Promise<HeldWallet> {
   if (!address(wallet)) return 'foreign';
@@ -531,7 +707,7 @@ export async function walletOnChain(network: string, wallet: string, send?: Send
   if (!delegated) return none;
   const signers = await account(network, delegate, send);
   if (!signers || signers.owner !== TOKEN_PROGRAM || signers.data.length !== MULTISIG_LEN
-    || signers.data[0] !== 2 || signers.data[1] !== 2 || signers.data[2] !== 1) return none;
+    || signers.data[0] !== 2 || signers.data[1] !== 2 || signers.data[2] !== 1) return {...none, delegateAddress: delegate};
   const [agent, server] = [base58(signers.data.subarray(3, 35)), base58(signers.data.subarray(35, 67))];
   if (!canSign(agent) || !canSign(server) || agent === server) return none;
   const own = walletOf({owner, mint, agent, server});
@@ -545,15 +721,16 @@ export function stepsHold(facts: OwnerStepsFacts, installation: unknown): boolea
 }
 
 /**
- * The refill step of a wallet, as the server builds it: owner steps of one approval of the wallet's own delegate, on
- * the wallet that the memo's roles name. Null for any other payload, an approval of another delegate or of another
- * token account among them. The payload is the base64 text of the message.
+ * The refill step of a wallet, as the server builds it: owner steps of one refill, which moves tokens from the owner's
+ * associated token account into the wallet that the memo's roles name and raises the allowance of its own delegate.
+ * Null for any other payload, an approval of another delegate or of another token account among them. The payload is
+ * the base64 text of the message.
  */
 function refillOf(payload: string, network: string): OwnerStepsFacts | null {
   const bytes = unbase64(payload);
   const parsed = bytes ? readMessage(bytes) : null;
   const facts = bytes && parsed ? ownerStepsOf(bytes, parsed, network) : null;
-  return facts && facts.steps.length === 1 && facts.steps[0].kind === 'approve' ? facts : null;
+  return facts && facts.steps.length === 1 && facts.steps[0].kind === 'fund' ? facts : null;
 }
 const assetLabel = (asset: {symbol: string; issuer: string | null}) => asset.issuer === null ? asset.symbol : `${asset.symbol} (mint ${asset.issuer})`;
 
@@ -588,11 +765,12 @@ export function checkAsset(payload: string, network: string, asset?: WalletAsset
     throw refused('The installation of this policy (its wallet, agent and server) was not given, so the refill step that the Allowit server prepared cannot be checked against it. Nothing was signed.');
   if (!stepsHold(refill, installation))
     throw refused(`The refill step that the Allowit server prepared names the wallet ${refill.wallet} with the agent ${refill.agent} and the server ${refill.server}, which is not the installation of this policy. Nothing was signed; prepare the refill again.`);
-  if (refill.mint !== expected.mint) throw refused(`The refill step approves the token ${refill.mint}, and the reviewed policy pays in ${assetLabel(want)}. Nothing was signed.`);
+  if (refill.mint !== expected.mint) throw refused(`The refill step moves the token ${refill.mint}, and the reviewed policy pays in ${assetLabel(want)}. Nothing was signed.`);
 }
 
 /**
- * Sends signed setup bytes and waits until the finalized bank holds them. The slot of the successful transaction, or
+ * Sends signed setup bytes and waits until the finalized bank holds them. The ledger of the successful transaction (the
+ * block height of its block), or
  * null without a certain answer: a refused send, a failed transaction and a wait that ends early are all null, and the
  * workflow settles them from the saved bytes.
  */
@@ -604,7 +782,12 @@ export async function sendSetup(network: string, signedPayload: string, hash: st
   await sendRaw(network, signedPayload, send).catch(() => null);
   for (let attempt = 0; attempt < 30; attempt++) {
     const seen = await status(network, signature, send).catch(() => null);
-    if (seen?.status?.finalized) return seen.status.failed ? null : seen.status.slot;
+    if (seen?.status?.finalized) {
+      if (seen.status.failed) return null;
+      // The ledger of the setup is the block height of its block, as the server's receipts name a ledger.
+      const ledger = await blockHeight(network, seen.status.slot, send).catch(() => null);
+      if (ledger !== null) return ledger;
+    }
     await wait(2_000);
   }
   return null;

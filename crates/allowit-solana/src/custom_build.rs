@@ -11,7 +11,13 @@
 //!
 //! The build runs `cargo build-sbf` in the pinned image of `scripts/build-sbf.sh`, with the
 //! tree at the same path. The image fixes the operating system, the tools and the paths, so
-//! every host gives the same bytes for the same source.
+//! every host gives the same bytes for the same source. The tree goes into the container and the
+//! program comes out of it by `docker cp`, which the Docker client streams: no folder of the
+//! caller is mounted, so a client in a container that drives the Docker of its host builds as
+//! well.
+//!
+//! A policy whose on-chain part a rules plan expresses builds nothing: its wallet runs in the
+//! shared rules program of the network ([`plan_code`]).
 use allowit_core::vendor::custom_build::{CustomWalletBuild, WalletCode, code, refusal};
 use allowit_core::vendor::error::{Error, Result};
 use sha2::{Digest as _, Sha256};
@@ -29,8 +35,10 @@ pub const BUILD_IMAGE: &str = "solanafoundation/solana-verifiable-build:4.3.0@sh
 pub const PLATFORM_TOOLS: &str = "v1.57";
 /// The environment variable that names the Docker binary. The default is `docker` on `PATH`.
 pub const DOCKER_BIN: &str = "ALLOWIT_DOCKER_BIN";
-/// The environment variable that names a host folder which keeps the downloaded platform tools
-/// between builds. It only saves the download: the tools sit at the same path in the image.
+/// The environment variable that names a folder or a volume of the Docker host which keeps the
+/// downloaded platform tools between builds, as `docker create -v` takes it: a path as the
+/// Docker host names it, or a volume's name. It only saves the download: the tools sit at the
+/// same path in the image.
 pub const TOOLS_CACHE: &str = "SBF_TOOLS_CACHE";
 /// The file of the build tree that holds the on-chain part of the owner's policy source.
 const POLICY_FILE: &str = "programs/check/policy/policy.rs";
@@ -228,14 +236,14 @@ fn tail(bytes: &[u8]) -> String {
     lines[lines.len().saturating_sub(12)..].join("\n")
 }
 
-/// A host folder as Docker takes it in `-v`: Windows gives a canonical path its verbatim prefix,
-/// which Docker does not read.
+/// A local folder as the Docker client takes it in `docker cp`: Windows gives a canonical path its
+/// verbatim prefix, which Docker does not read.
 fn mount(path: &Path) -> String {
     let text = path.display().to_string();
     text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
 }
 
-/// Whether the output of a failed `docker run` says that Docker itself did not run the build:
+/// Whether the output of a failed Docker command says that Docker itself did not run the build:
 /// its engine is not running, or it could not get the image.
 fn docker_unavailable(stderr: &str) -> bool {
     [
@@ -254,7 +262,7 @@ fn docker_unavailable(stderr: &str) -> bool {
 /// does a system that has no memory left for the container.
 const KILLED: i32 = 137;
 
-/// The refusal of a `docker run` that ended with the exit code `code` and wrote `stderr`.
+/// The refusal of a Docker command that ended with the exit code `code` and wrote `stderr`.
 fn build_refusal(code: Option<i32>, stderr: &[u8]) -> Error {
     let log = tail(stderr);
     if docker_unavailable(&String::from_utf8_lossy(stderr)) {
@@ -271,6 +279,31 @@ fn build_refusal(code: Option<i32>, stderr: &[u8]) -> Error {
     build_failed(format!(
         "The wallet code did not build. Check the network access to crates.io and GitHub, then build again.\n{log}"
     ))
+}
+
+/// Copy `tree` into the created `container`, run its build, and copy the program that it wrote
+/// to `built`.
+fn run_in(docker: &Path, container: &str, tree: &Path, built: &Path) -> Result<Vec<u8>> {
+    let step = |args: &[&str]| -> Result<()> {
+        let output = Command::new(docker)
+            .args(args)
+            .output()
+            .map_err(|_| toolchain_missing("Docker did not start. Install it again."))?;
+        if !output.status.success() {
+            return Err(build_refusal(output.status.code(), &output.stderr));
+        }
+        Ok(())
+    };
+    let into = format!("{container}:/build");
+    step(&["cp", &format!("{}/.", mount(tree)), &into])?;
+    step(&["start", "-a", container])?;
+    if built.exists() {
+        std::fs::remove_file(built)
+            .map_err(|_| Error::config("Cannot prepare the custom wallet build folder"))?;
+    }
+    step(&["cp", &format!("{container}:/build/{BUILT}"), &mount(built)])
+        .map_err(|_| build_failed("The build wrote no wallet code. Build again."))?;
+    std::fs::read(built).map_err(|_| build_failed("The build wrote no wallet code. Build again."))
 }
 
 /// Build the check program of `source` with the Docker binary `docker`.
@@ -299,32 +332,38 @@ pub(crate) fn build_with(docker: &Path, source: &str, work: &Path) -> Result<Wal
     allowit_core::client::progress::report(
         "Building the wallet code in the pinned image; a first build downloads the tools and takes some minutes",
     );
-    let mut run = Command::new(docker);
-    run.args(["run", "--rm", "--platform", "linux/amd64", "-v"])
-        .arg(format!("{}:/build", mount(&tree)));
+    // The container is created with the build's command, the tree is copied into it, the build
+    // runs, and the program is copied out of it. The container is removed in every case.
+    let mut create = Command::new(docker);
+    create.args(["create", "--platform", "linux/amd64"]);
     if let Some(cache) = std::env::var_os(TOOLS_CACHE).filter(|value| !value.is_empty()) {
-        run.arg("-v").arg(format!(
-            "{}:/root/.cache/solana",
-            mount(&PathBuf::from(cache))
-        ));
+        create
+            .arg("-v")
+            .arg(format!("{}:/root/.cache/solana", cache.to_string_lossy()));
     }
-    let output = run
+    let created = create
         .args(["-w", "/build", "-e", "CARGO_TARGET_DIR=/build/target"])
         .arg(BUILD_IMAGE)
-        // The image builds as root. On leaving, it opens what it wrote to every user, so that
-        // the caller, who owns the folder, can remove the tree and build there again. The
-        // command is fixed text: nothing of the source or of a path is in it.
+        // The command is fixed text: nothing of the source or of a path is in it.
         .args(["bash", "-euc"])
         .arg(format!(
-            "trap 'chmod -R a+rwX /build' EXIT; timeout --signal=KILL {BUILD_SECONDS} cargo build-sbf --manifest-path programs/check/Cargo.toml --arch v3 --optimize-size --tools-version {PLATFORM_TOOLS} --sbf-out-dir target/check -- --locked"
+            "timeout --signal=KILL {BUILD_SECONDS} cargo build-sbf --manifest-path programs/check/Cargo.toml --arch v3 --optimize-size --tools-version {PLATFORM_TOOLS} --sbf-out-dir target/check -- --locked"
         ))
         .output()
         .map_err(|_| toolchain_missing("Docker did not start. Install it again."))?;
-    if !output.status.success() {
-        return Err(build_refusal(output.status.code(), &output.stderr));
+    if !created.status.success() {
+        return Err(build_refusal(created.status.code(), &created.stderr));
     }
-    let program = std::fs::read(tree.join(BUILT))
-        .map_err(|_| build_failed("The build wrote no wallet code. Build again."))?;
+    let container = String::from_utf8(created.stdout)
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .ok_or_else(|| build_failed("Docker did not name the build's container. Build again."))?;
+    let built = work.join("allowit_check.so");
+    let program = run_in(docker, &container, &tree, &built);
+    // The container goes in every case; a removal that fails leaves only a stopped container.
+    let _ = Command::new(docker).args(["rm", "-f", &container]).output();
+    let program = program?;
     let code_hash = check_program_hash(&program)
         .map_err(|reason| build_failed(format!("The built wallet code is invalid: {reason}")))?;
     Ok(WalletCode {
@@ -394,6 +433,100 @@ mod tests {
         assert_eq!(plan_code(SOURCE).unwrap(), None);
         assert!(CUSTOM_BUILD.code_hash(NETWORK, PLAN_CODE).is_err());
         assert!(CUSTOM_BUILD.code_hash(NETWORK, b"not a program").is_err());
+    }
+
+    /// The Custom draft of the second live run on Devnet asks its owner above a threshold. Its
+    /// on-chain part keeps the canonical checks and the threshold's read, which a rules plan
+    /// expresses: the build is the plan, for the shared rules program, and runs no Docker.
+    #[test]
+    fn a_policy_that_asks_its_owner_is_built_as_its_plan_without_docker() {
+        const OWNER_DECISION: &str = include_str!("../tests/fixtures/owner-decision.rs");
+        let work = std::env::temp_dir().join("allowit-solana-custom-build-owner-decision");
+        let _ = std::fs::remove_dir_all(&work);
+        let built = CUSTOM_BUILD.build(NETWORK, OWNER_DECISION, &work).unwrap();
+        assert!(built.code.starts_with(PLAN_CODE));
+        assert_eq!(
+            built.code[PLAN_CODE.len()..],
+            crate::custom_plan::encode(&crate::custom_plan::plan(OWNER_DECISION).unwrap().unwrap())
+                .unwrap()
+        );
+        assert_eq!(built.code_hash, crate::vault::RULES_DEVNET_SHA256);
+        // Nothing was written for a build.
+        assert!(!work.join("tree").exists());
+    }
+
+    /// A fake Docker binary that records each call's arguments, one line each, in `log`. It
+    /// names its container `fakecontainer` and succeeds; it copies no program out.
+    fn fake_docker(dir: &Path) -> (PathBuf, PathBuf) {
+        std::fs::create_dir_all(dir).unwrap();
+        let log = dir.join("calls.log");
+        let _ = std::fs::remove_file(&log);
+        #[cfg(windows)]
+        let (docker, script) = (
+            dir.join("docker.cmd"),
+            format!(
+                "@echo off\r\necho %*>>\"{}\"\r\nif \"%1\"==\"--version\" echo Docker version fake\r\nif \"%1\"==\"create\" echo fakecontainer\r\nexit /b 0\r\n",
+                log.display()
+            ),
+        );
+        #[cfg(not(windows))]
+        let (docker, script) = (
+            dir.join("docker"),
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$1\" = --version ] && echo 'Docker version fake'\n[ \"$1\" = create ] && echo fakecontainer\nexit 0\n",
+                log.display()
+            ),
+        );
+        std::fs::write(&docker, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (docker, log)
+    }
+
+    /// The build mounts no folder of the caller: the tree goes into the container by `docker
+    /// cp`, the program comes out the same way, and the container is removed even when the
+    /// build wrote nothing.
+    #[test]
+    fn the_build_copies_its_tree_into_the_container_and_mounts_none() {
+        let dir = std::env::temp_dir().join("allowit-solana-custom-build-fake-docker");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (docker, log) = fake_docker(&dir.join("bin"));
+        let work = dir.join("work");
+        let error = build_with(&docker, SOURCE, &work).unwrap_err();
+        // The fake copies no program out.
+        assert_eq!(refused(error), code::BUILD_FAILED);
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = calls.lines().map(str::trim).collect();
+        let tree = mount(&work.canonicalize().unwrap().join("tree"));
+        // No call mounts the tree, and no call runs a container with a mount.
+        assert!(
+            calls
+                .iter()
+                .all(|call| !call.contains(&format!("{tree}:")) && !call.starts_with("run")),
+            "{calls:?}"
+        );
+        let verbs: Vec<&str> = calls
+            .iter()
+            .map(|call| call.split_whitespace().next().unwrap_or_default())
+            .collect();
+        assert_eq!(verbs, ["--version", "create", "cp", "start", "cp", "rm"]);
+        assert!(calls[1].contains(BUILD_IMAGE), "{}", calls[1]);
+        assert!(
+            calls[2].contains(&tree) && calls[2].contains("fakecontainer:/build"),
+            "{}",
+            calls[2]
+        );
+        assert_eq!(calls[3].replace('"', ""), "start -a fakecontainer");
+        assert!(
+            calls[4].contains("fakecontainer:/build/target/check/allowit_check.so"),
+            "{}",
+            calls[4]
+        );
+        assert_eq!(calls[5].replace('"', ""), "rm -f fakecontainer");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

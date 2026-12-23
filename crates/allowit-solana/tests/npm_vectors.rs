@@ -66,6 +66,27 @@ fn vectors() -> Value {
         vector
     })
     .collect();
+    // Funded setups: the same openings, and the wallet's first tokens from the owner's
+    // associated token account.
+    let funded_setups: Vec<Value> = [
+        (
+            Found::Nothing { deposit: 1_488_440 },
+            Found::Nothing { deposit: 2_810_840 },
+        ),
+        (Found::Ready, Found::Ready),
+    ]
+    .into_iter()
+    .map(|(token, delegate)| {
+        let prepared = wallet
+            .funded_setup_tagged(5_000_000, 6, 5_000_000, token, delegate, tag, blockhash)
+            .unwrap();
+        let mut vector = message(prepared.message_bytes());
+        vector["token"] = found(token);
+        vector["delegate"] = found(delegate);
+        vector["funding"] = json!("5000000");
+        vector
+    })
+    .collect();
     // The signed setup of the first case, as the owner's wallet returns it.
     let first = wallet
         .setup_tagged(
@@ -78,11 +99,28 @@ fn vectors() -> Value {
         )
         .unwrap();
     let signed = first.wire(&[first.sign(&owner).unwrap()]).unwrap();
+    // The refill: 7 USDC from the owner's associated token account into the wallet, and the
+    // allowance of 2.5 USDC that the delegate may still spend raised by them.
     let refill = wallet
         .owner_steps_tagged(
-            &[OwnerStep::Approve {
-                allowance: 7_000_000,
+            &[OwnerStep::Fund {
+                amount: 7_000_000,
+                allowance: 2_500_000,
                 decimals: 6,
+                paused: false,
+            }],
+            "allowit:owner:fund",
+            blockhash,
+        )
+        .unwrap();
+    // A refill of a paused wallet, which resumes it with the kept allowance and the amount.
+    let paused_refill = wallet
+        .owner_steps_tagged(
+            &[OwnerStep::Fund {
+                amount: 1_000_000,
+                allowance: 2_500_000,
+                decimals: 6,
+                paused: true,
             }],
             "allowit:owner:fund",
             blockhash,
@@ -100,6 +138,14 @@ fn vectors() -> Value {
         vec![recover],
         vec![OwnerStep::Close],
         vec![OwnerStep::Stop, recover, OwnerStep::Close],
+        vec![OwnerStep::Pause {
+            allowance: 2_500_000,
+            decimals: 6,
+        }],
+        vec![OwnerStep::Resume {
+            allowance: 2_500_000,
+            decimals: 6,
+        }],
     ]
     .iter()
     .map(|steps| {
@@ -175,6 +221,25 @@ fn vectors() -> Value {
         rules: vec![],
         params: vec![],
     };
+    let standard_state = vault::VaultState {
+        abi: vault::ABI,
+        bump: held.state_and_bump().1,
+        kind: vault::STANDARD,
+        paused: false,
+        version: 1,
+        owner: held.owner.to_bytes(),
+        agent: address(&agent).to_bytes(),
+        server: address(&server).to_bytes(),
+        mint: held.mint.to_bytes(),
+        instance_id: held.instance,
+        created_slot: 0,
+        source_hash: standard.source_hash,
+        check_program: standard.check_program,
+        nonce: 0,
+        figures: vault::Figures::default(),
+        rules: standard.rules.clone(),
+        params: standard.params.clone(),
+    };
     let create = |kind, policy: &StoredPolicy| {
         held.initialize(kind, &address(&agent), &address(&server), policy)
             .unwrap()
@@ -204,8 +269,17 @@ fn vectors() -> Value {
             "close",
             earlier.close_step(4, CREATED, false, &known).unwrap(),
         ),
-        earlier_step("pause", vec![earlier.set_pause(true, 2)]),
-        earlier_step("withdraw", vec![earlier.recover(2_500_000, &recipient)]),
+        earlier_step(
+            "pause",
+            vec![earlier.creation_guard(CREATED), earlier.set_pause(true, 2)],
+        ),
+        earlier_step(
+            "withdraw",
+            vec![
+                earlier.creation_guard(CREATED),
+                earlier.recover(2_500_000, &recipient),
+            ],
+        ),
     ];
     let vault_steps = vec![
         step(
@@ -218,17 +292,43 @@ fn vectors() -> Value {
         step("create_wallet", vec![create(WalletKind::Simple, &simple)]),
         step(
             "fund",
-            vec![held.holds_version(false, 2), held.deposit(1_500_000)],
+            held.fund_step(&standard_state, None, 1_500_000).unwrap(),
         ),
-        step("pause", vec![held.set_pause(true, 2)]),
-        step("resume", vec![held.set_pause(false, 3)]),
-        step("withdraw", vec![held.recover(2_500_000, &recipient)]),
+        // Pause and a withdrawal are bound to the vault's creation.
+        step(
+            "pause",
+            vec![held.creation_guard(CREATED), held.set_pause(true, 2)],
+        ),
+        step(
+            "resume",
+            held.resume_step(
+                &vault::VaultState {
+                    version: 2,
+                    paused: true,
+                    ..standard_state.clone()
+                },
+                None,
+                3,
+            )
+            .unwrap(),
+        ),
+        step(
+            "withdraw",
+            vec![
+                held.creation_guard(CREATED),
+                held.recover(2_500_000, &recipient),
+            ],
+        ),
         // The close of a wallet of the current program recovers the shares of the vaults that
         // the rail knows first.
         step("close", held.close_step(4, CREATED, false, &known).unwrap()),
+        // A Standard update is bound to the vault's creation.
         step(
             "update_params",
-            vec![held.update_policy(5, &address(&agent), &address(&server), &updated)],
+            vec![
+                held.creation_guard(CREATED),
+                held.update_policy(5, &address(&agent), &address(&server), &updated),
+            ],
         ),
     ];
     // The owner's steps of a Custom vault: the creation with the deployment of its check program
@@ -339,13 +439,17 @@ fn vectors() -> Value {
         step(
             "create_wallet",
             vec![
+                held.first_values_guard(None),
                 lamports(&held.owner, &held.check_state(), 1_500_000),
                 held.set_check_values(CREATED, VERSION, &stored),
             ],
         ),
         step(
             "create_wallet",
+            // The creation's first part is bound as its own write is: to a check state that
+            // holds no values of this creation.
             vec![
+                held.first_values_guard(None),
                 lamports(&held.owner, &held.check_staging(), 2_000_000),
                 held.stage_check_values(CREATED, &id, total, 0, &stored[..half]),
             ],
@@ -357,6 +461,7 @@ fn vectors() -> Value {
         step(
             "create_wallet",
             vec![
+                held.first_values_guard(Some(CREATED - 1)),
                 lamports(&held.owner, &held.check_state(), 1_500_000),
                 held.commit_check_values(CREATED, VERSION, &id),
             ],
@@ -443,6 +548,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         step(
             "create_wallet",
             vec![
+                shared.first_values_guard(None),
                 lamports(&shared.owner, &shared.check_state(), 1_500_000),
                 shared.set_check_values(CREATED, VERSION, &blob),
             ],
@@ -466,6 +572,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         earlier_step(
             "create_wallet",
             vec![
+                shared_earlier.first_values_guard(None),
                 lamports(
                     &shared_earlier.owner,
                     &shared_earlier.check_state(),
@@ -485,7 +592,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                 .unwrap(),
         ),
     ];
-    json!({
+    let mut out = json!({
         "network": DEVNET,
         "owner": owner.identity(),
         "agent": agent.identity(),
@@ -590,7 +697,12 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                 "steps": earlier_rules_steps,
             },
         },
-    })
+    });
+    out["fundedSetups"] = json!(funded_setups);
+    out["pausedRefill"] = message(paused_refill.message_bytes());
+    out["ownerTokenAccount"] =
+        json!(vault::associated_token_account(&wallet.owner, &wallet.mint).to_string());
+    out
 }
 
 #[test]

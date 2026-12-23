@@ -12,13 +12,17 @@ import {readWire} from './message.js';
 import {canonicalNetwork} from './networks.js';
 import {approvalHolds, approvalSignedBy, approvalStep, checkAsset, messageHash, policyApproval, prepareSetup, sendSetup,
   signedSetupOf, walletConfiguration, walletOwner, type PolicyApproval} from './native-wallet.js';
-import {blockhashValid, status, type Send} from './rpc.js';
+import {blockHeight, blockhashValid, status, type Send} from './rpc.js';
 import {remember, signatureOf} from './signatures.js';
 
 /**
- * The record of the step with `hash`: its slot and whether it succeeded once the finalized bank holds it, `'missing'`
+ * The record of the step with `hash`: its ledger and whether it succeeded once the finalized bank holds it, `'missing'`
  * when the node holds no transaction of its signature, and null without a clear answer: a transaction that is not
  * finalized yet, a node that cannot be read, or a hash whose signed bytes this browser never saw.
+ *
+ * The ledger of a transaction on this rail is the block height of the block that holds it: the height that the
+ * server's receipt names (`ReceiptInfo::observed_height` of the crate) and that the rail's reads of the bank count in.
+ * The slot that the signature's status names is another count: the rail reads the height of that slot's block.
  */
 export async function transaction(network: string, hash: string, send?: Send): ReturnType<OwnerChain['transaction']> {
   const signature = canonicalNetwork(network) ? signatureOf(hash) : null;
@@ -26,11 +30,14 @@ export async function transaction(network: string, hash: string, send?: Send): R
   const seen = await status(network, signature, send).catch(() => null);
   if (!seen) return null;
   if (!seen.status) return 'missing';
-  return seen.status.finalized ? {hash, ledger: seen.status.slot, successful: !seen.status.failed} : null;
+  if (!seen.status.finalized) return null;
+  const ledger = await blockHeight(network, seen.status.slot, send).catch(() => null);
+  return ledger === null ? null : {hash, ledger, successful: !seen.status.failed};
 }
 
 /**
- * For signed bytes past their time bound: the slot when they ran successfully, or null when they can never take
+ * For signed bytes past their time bound: the ledger (the block height, as `transaction` reads it) when they ran
+ * successfully, or null when they can never take
  * effect. They can never take effect when the finalized bank holds them as failed, or when their blockhash is no
  * longer valid at the finalized bank and a node at that bank or past it holds no transaction of their signature.
  * Anything else throws, and the SDK keeps the step: a transaction that is not finalized, a blockhash that is still
@@ -45,7 +52,7 @@ export async function expiredRecord(network: string, hash: string, signedPayload
   const seen = await status(network, base58(signed.signatures[0]), send);
   if (seen.status) {
     if (!seen.status.finalized) throw new Error('The transaction is not finalized yet.');
-    return seen.status.failed ? null : {ledger: seen.status.slot};
+    return seen.status.failed ? null : {ledger: await blockHeight(network, seen.status.slot, send)};
   }
   if (lapsed.valid) throw new Error('The transaction can still run: its blockhash is valid.');
   if (seen.at < lapsed.at) throw new Error('The node that read the signature is behind the finalized bank.');
@@ -73,9 +80,19 @@ export const ownerChain: OwnerChain = Object.freeze({
   /** The owner's approval of a Native policy: one message signature, and no transaction. */
   approval: Object.freeze({
     read: (message: unknown, network: string): PolicyApproval | null => policyApproval(message, network),
-    /** `installation` is the installation of `wallet` that the host states: its agent and server. Without it, no approval holds. */
-    holds: (fields: unknown, wallet: string, reviewed: Parameters<typeof approvalHolds>[2], installation?: Parameters<typeof approvalHolds>[3]): boolean =>
-      approvalHolds(fields as PolicyApproval, wallet, reviewed, installation),
+    /**
+     * `installation` is the installation of `wallet` that the host states: its agent and server. Without it, no approval
+     * holds. The approval's `policyInstance` is the server's name of the installation, which the policy's own record
+     * holds (Core's `OwnerIntent.installation`), not a value that the owner reviews: it is held to the one that
+     * `installation.policyInstance` states, and else only to its form. The owner-sign element holds it to the intent's
+     * `installation` before the wallet signs the approval.
+     */
+    holds: (fields: unknown, wallet: string, reviewed: Parameters<typeof approvalHolds>[2], installation?: Parameters<typeof approvalHolds>[3] & {policyInstance?: unknown}): boolean => {
+      const approval = fields as PolicyApproval;
+      const stated = installation?.policyInstance, own = approval?.fields?.policyInstance;
+      return approvalHolds(approval, wallet, reviewed, installation,
+        typeof stated === 'string' ? stated : stated === undefined && typeof own === 'string' ? own : '');
+    },
     step: (message: string) => approvalStep(message),
     walletOwner: (network: string, wallet: string) => walletOwner(network, wallet),
     signedBy: approvalSignedBy,

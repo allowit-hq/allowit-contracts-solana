@@ -9,13 +9,18 @@
 import type { OwnerChain } from '@allowit/core';
 import { type Send } from './rpc.js';
 /**
- * The record of the step with `hash`: its slot and whether it succeeded once the finalized bank holds it, `'missing'`
+ * The record of the step with `hash`: its ledger and whether it succeeded once the finalized bank holds it, `'missing'`
  * when the node holds no transaction of its signature, and null without a clear answer: a transaction that is not
  * finalized yet, a node that cannot be read, or a hash whose signed bytes this browser never saw.
+ *
+ * The ledger of a transaction on this rail is the block height of the block that holds it: the height that the
+ * server's receipt names (`ReceiptInfo::observed_height` of the crate) and that the rail's reads of the bank count in.
+ * The slot that the signature's status names is another count: the rail reads the height of that slot's block.
  */
 export declare function transaction(network: string, hash: string, send?: Send): ReturnType<OwnerChain['transaction']>;
 /**
- * For signed bytes past their time bound: the slot when they ran successfully, or null when they can never take
+ * For signed bytes past their time bound: the ledger (the block height, as `transaction` reads it) when they ran
+ * successfully, or null when they can never take
  * effect. They can never take effect when the finalized bank holds them as failed, or when their blockhash is no
  * longer valid at the finalized bank and a node at that bank or past it holds no transaction of their signature.
  * Anything else throws, and the SDK keeps the step: a transaction that is not finalized, a blockhash that is still

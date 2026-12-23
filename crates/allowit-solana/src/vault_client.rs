@@ -4,7 +4,7 @@
 //! next writes the owner's values to the wallet's check state; values that do not fit one
 //! transaction are staged in parts and committed ([`check_custom_values`] checks each). The
 //! client reads the ledger of the owner's own endpoint for all of them.
-//! [`check_custom_update`] checks an update of the values; nothing calls it yet.
+//! The installed params workflow holds each prepared update to the reviewed ledger revision.
 //!
 //! A vault does not exist before its policy: the server drafts it from the network's template
 //! of the vault program, and the deployment creates it. The owner's client trusts the draft it
@@ -27,7 +27,7 @@ use allowit_core::{
         owner::{Context, Deploy},
         owner_session,
         profiles::Description,
-        runtime::{PolicyInstallation, Tier},
+        runtime::{ParamsUpdate, PolicyInstallation, Tier},
         wallet::Signer,
     },
 };
@@ -141,7 +141,7 @@ pub fn check_draft(
     let mint = binding["assetIssuer"]
         .as_str()
         .or_else(|| binding["asset"].as_str());
-    if binding["route"] != "policyWallet"
+    if binding["route"] != config::VAULT_ROUTE
         || binding["template"] != true
         || binding["tier"] != tier
         || mint != Some(template.mint.as_str())
@@ -184,7 +184,7 @@ pub fn installation(
 ) -> Result<WalletConfig> {
     let invalid = |what: &str| Error::usage(format!("The draft is not a vault draft: {what}"));
     let binding = &draft["runtime"]["instanceBinding"];
-    if binding["route"] != "policyWallet" || binding["template"] != true {
+    if binding["route"] != config::VAULT_ROUTE || binding["template"] != true {
         return Err(invalid("it binds no new policy wallet"));
     }
     let unresolved: Vec<String> = serde_json::from_value(binding["portable"]["unresolved"].clone())
@@ -353,6 +353,22 @@ pub fn check_custom_update(
             "The update changes more of the installation than its params. Nothing was signed.",
         ));
     }
+    if !config.params.keys().eq(updated.params.keys()) {
+        return Err(Error::usage(
+            "The update must preserve the installed param keys. Nothing was signed.",
+        ));
+    }
+    ParamsUpdate {
+        policy_id: String::new(),
+        expected_revision: None,
+        changes: updated
+            .params
+            .iter()
+            .filter(|(key, value)| config.params.get(*key) != Some(*value))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    }
+    .apply(&config.params)?;
     let held = runtime
         .vault_held(config)?
         .ok_or_else(|| Error::usage("The wallet's vault is closed"))?;
@@ -392,7 +408,7 @@ fn creation_is(
 
 /// `message` is the owner's step `what` of exactly the instructions `ixs`, then the server's
 /// tag memo, on the message's own blockhash: the owner of `config` pays and signs alone.
-fn message_is(
+pub(crate) fn message_is(
     config: &WalletConfig,
     message: &[u8],
     mut ixs: Vec<Instruction>,
@@ -613,6 +629,7 @@ pub fn deploy_with(
         network,
         config: &config,
         policy_id: draft["id"].as_str().unwrap_or_default(),
+        draft: &draft,
         agent: r.agent,
         amount: r.amount,
         units,
@@ -629,14 +646,14 @@ pub fn deploy_with(
         }
         None => match deployment.prepare()? {
             // The ledger holds the vault already: the server says that it installed it.
-            Step::Installed(reply) => return installed(reply, &config),
+            Step::Installed(reply) => return installed(reply, &config, &draft),
             Step::Sign(message) => {
                 check_creation(&config, units, &message)?;
                 deployment.sign(&creation, &message)?
             }
         },
     };
-    installed(deployment.submit(&signed)?, &config)
+    installed(deployment.submit(&signed)?, &config, &draft)
 }
 
 /// What the server answers to the preparation of a deployment.
@@ -653,6 +670,8 @@ struct Deployment<'a> {
     network: &'a str,
     config: &'a WalletConfig,
     policy_id: &'a str,
+    /// The reviewed policy document: the outcome names it under `selection`.
+    draft: &'a Value,
     agent: &'a str,
     amount: Option<&'a str>,
     units: u64,
@@ -844,7 +863,7 @@ impl Deployment<'_> {
             // The transaction that completes the values is the last one: the server installs
             // the wallet with it. Before it the server installs nothing.
             if runtime.check_values_held(config)?.is_some() {
-                return installed(sent?, config);
+                return installed(sent?, config, self.draft);
             }
             last = Some((name, sent.err()));
         }
@@ -855,7 +874,7 @@ impl Deployment<'_> {
         }
         // The ledger holds the vault and its values: the server installs it on a preparation.
         match self.prepare()? {
-            Step::Installed(reply) => installed(reply, config),
+            Step::Installed(reply) => installed(reply, config, self.draft),
             Step::Sign(_) => Err(Error::usage(
                 "The server prepared another step, and the ledger holds the wallet and its values already. Nothing was signed.",
             )),
@@ -875,8 +894,10 @@ impl Deployment<'_> {
 /// leaves the deployment uncertain: the creation may be on the ledger. The answer to a
 /// preparation states the installation itself. The answer to a signed step that the server
 /// sent states the step's receipt, and the same statement of the installation under
-/// `installation`.
-fn installed(mut reply: Value, config: &WalletConfig) -> Result<Value> {
+/// `installation`. The outcome holds the installation under `configuration` and the reviewed
+/// policy document `draft` under `selection.policy`, as the SDK reads an owner step's outcome:
+/// a later params update reads the policy's source and param kinds there.
+fn installed(mut reply: Value, config: &WalletConfig, draft: &Value) -> Result<Value> {
     let said = if reply.get("installed").is_some() {
         &reply
     } else {
@@ -893,6 +914,7 @@ fn installed(mut reply: Value, config: &WalletConfig) -> Result<Value> {
     reply["wallet"] = json!(config.wallet);
     reply["configuration"] = serde_json::to_value(config)
         .map_err(|_| Error::config("Cannot encode the installation"))?;
+    reply["selection"] = json!({"policy": draft});
     Ok(reply)
 }
 
@@ -970,7 +992,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         let hash = hex32::encode(&config::source_hash(SOURCE));
         json!({"id": "policy-1", "revision": 1, "network": DEVNET, "code": SOURCE,
             "sourceHash": hash, "walletKind": "standard",
-            "runtime": {"instanceBinding": {"route": "policyWallet", "template": true,
+            "runtime": {"instanceBinding": {"route": "vault", "template": true,
                 "tier": tier, "policyInstance": "07".repeat(32), "asset": USDC_DEVNET,
                 "assetIssuer": USDC_DEVNET, "assetSymbol": "USDC", "maxFeeUnits": 20_000,
                 "portable": {"sourceHash": hash, "unresolved": [],
@@ -1014,18 +1036,72 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         assert!(check_draft(&draft("common"), DEVNET, &t, WalletKind::Custom).is_err());
     }
 
+    /// A new vault's draft as the server writes it: every key of its binding, with the route
+    /// and the tier in this rail's own encodings of the custody and the tier.
+    fn server_draft(tier: Tier) -> Value {
+        use allowit_core::vendor::runtime::owner::Custody;
+        let hash = hex32::encode(&config::source_hash(SOURCE));
+        let instance = "07".repeat(32);
+        json!({"id": "policy-1", "revision": 1, "network": DEVNET, "code": SOURCE,
+            "sourceHash": hash, "walletKind": WalletKind::from_binding(Custody::Policy, Some(tier)),
+            "runtime": {"fundingMode": "installed", "instanceBinding": {
+                "profile": crate::server::VAULT_PROFILE, "language": "allowit-portable-v1",
+                "deploymentId": instance, "policyInstance": instance, "moduleDigest": "",
+                "wallet": "", "route": config::custody_encoding(Custody::Policy).unwrap(),
+                "tier": config::tier_encoding(Some(tier)).unwrap(), "template": true,
+                "asset": USDC_DEVNET, "assetSymbol": "USDC", "assetIssuer": USDC_DEVNET,
+                "maxFeeUnits": 20_000,
+                "portable": {"language": "allowit-portable-v1", "sourceHash": hash,
+                    "tier": "standard", "unresolved": [], "rules": ["payment_limit"],
+                    "params": {"payment_limit": {"Int": "5000000"}}}}}})
+    }
+
+    #[test]
+    fn a_new_vault_draft_of_the_server_is_checked_and_deployed_in_the_route_it_is_written_with() {
+        let t = template(&templates(), DEVNET, crate::server::VAULT_PROFILE).unwrap();
+        for (tier, kind) in [
+            (Tier::Simple, WalletKind::Simple),
+            (Tier::Standard, WalletKind::Standard),
+            (Tier::Custom, WalletKind::Custom),
+        ] {
+            let draft = server_draft(tier);
+            assert_eq!(draft["runtime"]["instanceBinding"]["route"], "vault");
+            assert!(check_draft(&draft, DEVNET, &t, kind).unwrap().is_empty());
+            let code: &[u8] = if tier == Tier::Custom { b"code" } else { &[] };
+            if tier != Tier::Custom {
+                let config =
+                    installation(&draft, &address(1), &address(2), &address(3), code).unwrap();
+                assert_eq!(config.tier, Some(tier));
+            }
+            // Another route is no new vault of this rail.
+            for route in ["policyWallet", "native"] {
+                let mut other = draft.clone();
+                other["runtime"]["instanceBinding"]["route"] = json!(route);
+                let error = check_draft(&other, DEVNET, &t, kind).unwrap_err();
+                assert_eq!(error.code, Error::uncertain("").code);
+                assert!(installation(&other, &address(1), &address(2), &address(3), code).is_err());
+            }
+        }
+    }
+
     #[test]
     fn only_the_servers_installation_of_this_vault_is_a_deployment() {
         let config =
             installation(&draft("common"), &address(1), &address(2), &address(3), &[]).unwrap();
         let reply = json!({"installed": true, "policyId": "policy-1",
             "installation": {"wallet": config.wallet, "policyInstance": "07".repeat(32)}});
-        let done = installed(reply.clone(), &config).unwrap();
+        let done = installed(reply.clone(), &config, &draft("common")).unwrap();
         assert_eq!(done["configuration"]["wallet"], json!(config.wallet));
+        // The outcome names the reviewed policy, whose source the installation holds.
+        assert_eq!(done["selection"]["policy"], draft("common"));
+        assert_eq!(
+            done["selection"]["policy"]["code"],
+            done["configuration"]["policySource"]
+        );
         // The answer to a signed step that the server sent: the receipt, and the installation
         // under `installation`.
         let sent = json!({"policyId": "policy-1", "transactionHash": "ab", "installation": reply});
-        let done = installed(sent.clone(), &config).unwrap();
+        let done = installed(sent.clone(), &config, &draft("common")).unwrap();
         assert_eq!(done["wallet"], json!(config.wallet));
         for other in [
             json!({}),
@@ -1038,7 +1114,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
             json!({"installed": true, "installation": {"wallet": address(9), "policyInstance": "07".repeat(32)}}),
             json!({"installed": true, "wallet": config.wallet}),
         ] {
-            let refused = installed(other, &config).unwrap_err();
+            let refused = installed(other, &config, &draft("common")).unwrap_err();
             assert_eq!(refused.code, Error::uncertain("").code);
         }
     }

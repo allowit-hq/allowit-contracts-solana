@@ -12,25 +12,25 @@
  * every deposit with what the network asks. `tests/vectors.json` holds what the crate makes.
  */
 import { canonicalFunctions } from '@allowit/core';
-import { Reader, base58, concat, equal, hex, readU32, readU64, sha256, u32, u64, utf8 } from './bytes.js';
+import { Reader, base58, concat, equal, hex, readU32, readU64, sha256, statedUnits, u32, u64, utf8 } from './bytes.js';
 import { address, compile, instructionsOf, messageBytes, withSeed } from './message.js';
-import { MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM } from './native-wallet.js';
+import { LIGHTHOUSE_PROGRAM, MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM } from './native-wallet.js';
 import { assets } from './networks.js';
 import { account, accountAt, accounts, deposit as rentOf } from './rpc.js';
-import { ASSOCIATED_TOKEN_PROGRAM, MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER, VAULT_DECIMALS, associatedTokenAccount, isRulesCode, isRulesProgram, isVaultCode, programAddress, programDataOf, rulesCodeOf, rulesServe, vaultInitializationRefusal, vaultProgram, vaultPrograms, vaultRolesCanSign, vaultState } from './vault.js';
-export { RULES_CODES, RULES_PROGRAMS, UPGRADEABLE_LOADER, isRulesProgram, rulesCodeOf, rulesServe } from './vault.js';
+import { BUFFER_HEAD, MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER, checkProgramDigest, checkProgramOf, wholeAccount } from './check-program.js';
+export { UPGRADEABLE_LOADER, checkProgramOf } from './check-program.js';
+import { ASSOCIATED_TOKEN_PROGRAM, VAULT_DECIMALS, associatedTokenAccount, dataGuardHolds, dataGuardInstruction, isRulesCode, isRulesProgram, isVaultCode, programAddress, programDataOf, readDataGuard, rulesCodeOf, rulesServe, vaultInitializationRefusal, vaultProgram, vaultPrograms, vaultRolesCanSign, vaultState } from './vault.js';
+export { RULES_CODES, RULES_PROGRAMS, isRulesProgram, rulesCodeOf, rulesServe } from './vault.js';
 const RENT_SYSVAR = 'SysvarRent111111111111111111111111111111111';
 const CLOCK_SYSVAR = 'SysvarC1ock11111111111111111111111111111111';
 const INSTRUCTIONS_SYSVAR = 'Sysvar1nstructions1111111111111111111111111';
-/** The bytes of a buffer before its code. */
-const BUFFER_HEAD = 37;
 /** The most bytes of a check state, and of the stored values that one instruction writes and that one part stages. */
-const MAX_CHECK_STATE = 2_048, DIRECT_VALUES = 600, STAGED_PART = 760;
+const MAX_CHECK_STATE = 2_048, DIRECT_VALUES = 600, STAGED_PART = 760, FIRST_STAGED_PART = STAGED_PART - 128;
 /**
  * The layout byte of a check state, and its bytes before the values: the layout, the vault, its creation slot, the
  * vault's version at the last write of the values (`u32`) and the length.
  */
-const CHECK_STATE_LAYOUT = 4, CHECK_STATE_HEAD = 47, EARLIER_CHECK_STATE_LAYOUT = 3;
+const CHECK_STATE_LAYOUT = 4, CHECK_STATE_HEAD = 47, EARLIER_CHECK_STATE_LAYOUT = 3, EARLIER_CHECK_STATE_HEAD = 43;
 /** The fewest bytes of a check state after the values: the kept state's length and its count of keys, both `u16`. */
 const KEPT_MIN = 4;
 /** The most state keys that a check program keeps, and the most bytes of the stored form of one kept value. */
@@ -60,8 +60,6 @@ const u16 = (value) => {
     return Uint8Array.of(value & 0xff, value >> 8);
 };
 const seedOf = (label, ...parts) => hex(sha256(concat(utf8(label), [0], ...parts)).subarray(0, 16));
-/** The check program of the Custom wallet of `owner` and `instance`: an account of the owner's key and a seed of the instance. */
-export const checkProgramOf = (owner, instance) => withSeed(owner, seedOf('allowit-check-v1', instance), UPGRADEABLE_LOADER);
 /** The buffer that holds the check program's code before the owner deploys it: an account of the server's key. */
 export const checkBufferOf = (owner, server, instance) => withSeed(server, seedOf('allowit-check-buffer-v1', key(owner), instance), UPGRADEABLE_LOADER);
 /** The check state of a wallet, which holds the owner's values, and its staging account. */
@@ -86,6 +84,64 @@ const MAX_PARAMS = 32, MAX_TEXT = 256, MAX_ITEMS = 64;
 const MAX_PARAM_BYTES = 16 * 1024, KEY_BYTES = 40, VALUE_BYTES = 80;
 /** A key of the values: 1 to 32 ASCII letters, digits or underscores, as Core and the check program read it. */
 const KEY = /^[A-Za-z0-9_]{1,32}$/;
+/** The type byte of each type of a value in its stored form. */
+const TYPE_BYTES = { Int: 0, Bool: 1, Str: 2, Addr: 3, List: 4 };
+/**
+ * Read the keys of installed values and the type byte of each, without interpreting the values as policy inputs, into
+ * `ints` each value that is a whole number, and into `addressLists` the key of each list that holds addresses only, an
+ * empty list among them: a `Vec<Address>` takes an empty list.
+ */
+function storedKeys(bytes, ints, addressLists) {
+    const reader = new Reader(bytes);
+    let key = '';
+    const word = () => reader.byte() | reader.byte() << 8;
+    // Skip one value and give its type byte.
+    const skipValue = (depth) => {
+        const type = reader.byte();
+        switch (type) {
+            case 0: {
+                const body = reader.take(16);
+                if (depth === 0 && ints)
+                    ints.set(key, BigInt.asIntN(128, body.reduceRight((n, b) => n << 8n | BigInt(b), 0n)));
+                break;
+            }
+            case 1:
+                reader.take(1);
+                break;
+            case 2:
+                reader.take(word());
+                break;
+            case 3:
+                reader.take(reader.byte());
+                break;
+            case 4: {
+                const count = word();
+                if (depth === 4 || count > MAX_ITEMS)
+                    throw new Error('Invalid installed list.');
+                let addresses = true;
+                for (let i = 0; i < count; i++)
+                    addresses = skipValue(depth + 1) === 3 && addresses;
+                if (depth === 0 && addresses && addressLists)
+                    addressLists.add(key);
+                break;
+            }
+            default: throw new Error('Invalid installed value.');
+        }
+        return type;
+    };
+    const count = word(), keys = new Map();
+    if (count > MAX_PARAMS)
+        throw new Error('Too many installed parameters.');
+    for (let i = 0; i < count; i++) {
+        key = String.fromCharCode(...reader.take(reader.byte()));
+        if (!KEY.test(key) || keys.has(key))
+            throw new Error('Invalid installed parameter key.');
+        keys.set(key, skipValue(0));
+    }
+    if (!reader.done)
+        throw new Error('Unexpected bytes after installed values.');
+    return keys;
+}
 /** One value in its stored form: a tag and its body, as the check program reads it. */
 function storedValue(value, depth, items) {
     if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 1)
@@ -245,6 +301,9 @@ function stepInstructions(ids, step) {
     const checkState = checkStateOf(ids.wallet, ids.checkProgram), staging = checkStagingOf(ids.wallet, ids.checkProgram);
     const check = (data, accounts) => ({ program: ids.checkProgram, accounts, data });
     const funded = (to, lamports, ixs) => lamports === 0n ? ixs : [transfer(ids.owner, to, lamports), ...ixs];
+    const firstGuard = (first) => 'notOwned' in first
+        ? { program: LIGHTHOUSE_PROGRAM, accounts: [r(checkState)], data: concat([5, 0, 2], key(ids.checkProgram), [1]) }
+        : dataGuardInstruction({ account: checkState, start: 33, length: 8, digest: first.slot });
     const write = (created, version, how, programAccount = SYSTEM_PROGRAM) => {
         if (!Number.isInteger(version) || version < 0 || version > 0xffff_ffff)
             throw new Error('The version is out of range.');
@@ -286,11 +345,11 @@ function stepInstructions(ids, step) {
             }
             return ixs;
         }
-        case 'write_values': return funded(checkState, step.funding, [write(step.created, step.version, { values: step.values })]);
-        case 'stage_values': return funded(staging, step.funding, [
-            check(concat([1], u64(step.created), hash32(step.id), u16(step.total), u16(step.offset), step.part), [r(ids.wallet), ws(ids.owner), w(staging), r(SYSTEM_PROGRAM)])
-        ]);
-        case 'commit_values': return funded(checkState, step.funding, [write(step.created, step.version, { commit: step.id })]);
+        case 'write_values': return [firstGuard(step.first), ...funded(checkState, step.funding, [write(step.created, step.version, { values: step.values })])];
+        case 'stage_values': return [...(step.first ? [firstGuard(step.first)] : []), ...funded(staging, step.funding, [
+                check(concat([1], u64(step.created), hash32(step.id), u16(step.total), u16(step.offset), step.part), [r(ids.wallet), ws(ids.owner), w(staging), r(SYSTEM_PROGRAM)])
+            ])];
+        case 'commit_values': return [firstGuard(step.first), ...funded(checkState, step.funding, [write(step.created, step.version, { commit: step.id })])];
         case 'update_params': {
             if (!Number.isInteger(step.version) || step.version < 0 || step.version > 0xffff_ffff)
                 throw new Error('The version is out of range.');
@@ -328,6 +387,7 @@ function readCustomPolicy(reader) {
 }
 /** The step that the instructions before the memo state, with the check program that they name, or null. The caller rebuilds and compares. */
 function readStep(body, program) {
+    // The creation reads its body whole; the other steps take the assertion of a first write off the front.
     const vaultAt = body.findIndex(ix => ix.program === program);
     const first = body[vaultAt];
     if (vaultAt >= 0 && first.data[0] === 0) {
@@ -355,10 +415,26 @@ function readStep(body, program) {
         return { step: { kind: 'create_wallet', instance: hex(instance), agent, server, sourceHash: policy.sourceHash, deposit: paid ? readU64(paid.data, 1) : 0n, deployment },
             checkProgram: policy.checkProgram, mint: first.accounts[2].address };
     }
+    // The creation's own write of the values: the assertion of the check state first.
+    let firstWrite = null;
+    if (body[0]?.program === LIGHTHOUSE_PROGRAM) {
+        const guard = body[0];
+        if (guard.accounts.length !== 1)
+            return null;
+        if (guard.data.length === 36 && guard.data[0] === 5 && guard.data[1] === 0 && guard.data[2] === 2 && guard.data[35] === 1)
+            firstWrite = { notOwned: true };
+        else {
+            const read = readDataGuard(guard);
+            if (read.start !== 33 || read.length !== 8)
+                return null;
+            firstWrite = { slot: read.digest };
+        }
+        body = body.slice(1);
+    }
     // Every other step: the owner's lamports for the account that the step writes, or none; then the step.
     const funding = isTransfer(body[0]) ? readU64(body[0].data, 4) : 0n;
     const rest = isTransfer(body[0]) ? body.slice(1) : body;
-    if (rest.length === 2 && rest[0].program === program && rest[0].data[0] === 5) {
+    if (firstWrite === null && rest.length === 2 && rest[0].program === program && rest[0].data[0] === 5) {
         const reader = new Reader(rest[0].data.subarray(1));
         const version = readU32(reader.take(4), 0), agent = base58(reader.take(32)), server = base58(reader.take(32)), policy = readCustomPolicy(reader);
         const named = writeOf(rest[1]);
@@ -371,13 +447,14 @@ function readStep(body, program) {
     const [ix] = rest;
     if (ix.data[0] === 1 && ix.data.length > 1 + STAGING_HEAD) {
         const total = ix.data[41] | ix.data[42] << 8, offset = ix.data[43] | ix.data[44] << 8;
-        return { step: { kind: 'stage_values', funding, created: readU64(ix.data, 1), id: hex(ix.data.subarray(9, 41)), total, offset, part: ix.data.subarray(45) }, checkProgram: ix.program, mint: null };
+        return { step: { kind: 'stage_values', ...(firstWrite ? { first: firstWrite } : {}), funding, created: readU64(ix.data, 1), id: hex(ix.data.subarray(9, 41)), total, offset, part: ix.data.subarray(45) }, checkProgram: ix.program, mint: null };
     }
     const named = writeOf(ix);
-    if (!named)
+    if (!named || firstWrite === null)
         return null;
     const { created, version, write } = named;
-    return { step: 'values' in write ? { kind: 'write_values', funding, created, version, values: write.values } : { kind: 'commit_values', funding, created, version, id: write.commit }, checkProgram: ix.program, mint: null };
+    return { step: 'values' in write ? { kind: 'write_values', first: firstWrite, funding, created, version, values: write.values }
+            : { kind: 'commit_values', first: firstWrite, funding, created, version, id: write.commit }, checkProgram: ix.program, mint: null };
 }
 /**
  * Reads the step of the Custom wallet `wallet` on `network`. The fee payer is the owner. A step that names no mint
@@ -421,9 +498,6 @@ function stepOfProgram(messageBytesIn, parsed, network, program, wallet, mint) {
         return null;
     }
 }
-const statedUnits = (value) => typeof value === 'bigint' ? (value >= 0n ? value : null)
-    : typeof value === 'number' ? (Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null)
-        : typeof value === 'string' && /^(0|[1-9][0-9]{0,38})$/.test(value) ? BigInt(value) : null;
 /** The most bytes of a rules plan's stored form. */
 const MAX_PLAN = 768;
 /**
@@ -431,23 +505,33 @@ const MAX_PLAN = 768;
  * the crate: version, step count, then each step; at most 32 steps, conditions 8 deep and 64 in all).
  */
 export function planKeys(plan) {
+    return planReads(plan)?.map(read => read.key) ?? null;
+}
+function planReads(plan) {
     let at = 2;
-    const keys = [];
+    const reads = [];
     const byte = () => {
         if (at >= plan.length)
             throw new Error('short');
         return plan[at++];
     };
     // A key is 1 to 32 ASCII letters, digits or underscores, as the rules program reads it.
-    const key = () => {
+    const key = (integer, rule) => {
         const length = byte();
         if (length < 1 || length > 32 || at + length > plan.length)
             throw new Error('key');
         const text = String.fromCharCode(...plan.subarray(at, at + length));
         if (!/^[A-Za-z0-9_]+$/.test(text))
             throw new Error('key');
-        keys.push(text);
+        reads.push({ key: text, integer, rule });
         at += length;
+    };
+    const typedKey = () => {
+        const integer = byte();
+        if (integer > 2)
+            throw new Error('type');
+        key(integer);
+        return integer;
     };
     let conds = 64;
     // Numeric operands return their encoded type or the literal that must fit the other operand's type.
@@ -465,13 +549,7 @@ export function planKeys(plan) {
                 at += 16;
                 return BigInt.asIntN(128, value);
             }
-            case 1: {
-                const type = byte();
-                if (type > 2)
-                    throw new Error('type');
-                key();
-                return type;
-            }
+            case 1: return typedKey();
             case 2:
                 if (byte() > 3)
                     throw new Error('field');
@@ -500,15 +578,15 @@ export function planKeys(plan) {
             return null;
         for (let step = 0; step < plan[1]; step++) {
             switch (byte()) {
-                case 0:
-                    if (byte() > 8)
+                case 0: {
+                    const rule = byte();
+                    if (rule > 8)
                         return null;
-                    key();
+                    key(undefined, rule);
                     break;
+                }
                 case 1:
-                    if (byte() > 2)
-                        return null;
-                    key();
+                    typedKey();
                     break;
                 case 2:
                     cond(0, true);
@@ -516,11 +594,114 @@ export function planKeys(plan) {
                 default: return null;
             }
         }
-        return at === plan.length ? keys : null;
+        return at === plan.length ? reads : null;
     }
     catch {
         return null;
     }
+}
+/** Whether a whole number of the decimal text `value` lies from `low` below `high`. */
+function intWithin(value, low, high) {
+    if (typeof value !== 'string' || !/^-?(0|[1-9][0-9]*)$/.test(value))
+        return false;
+    const units = BigInt(value);
+    return units >= low && units < high;
+}
+/** Whether an entry of an `operations` value names an operation, as Core's `op_name_ok` reads it. */
+function opNameOk(name) {
+    const symbol = (text) => /^[A-Za-z0-9_]{1,32}$/.test(text);
+    if (name.startsWith('custom.'))
+        return symbol(name.slice(7));
+    if (name.startsWith('custom:')) {
+        const call = name.slice(7), dot = call.lastIndexOf('.');
+        return dot >= 0 && /^[A-Za-z0-9]+$/.test(call.slice(0, dot)) && symbol(call.slice(dot + 1));
+    }
+    return ['transfer', 'swap', 'deposit', 'redeem', 'custom'].includes(name);
+}
+/**
+ * Whether the canonical rule of index `rule` (the order of `custom_plan::RULES` of the crate) decodes `value`, as Core's
+ * rule does before it checks the request: a limit a whole number from 0, a call limit or an expiry one of a u64, the
+ * destinations or tokens a list of addresses only, and the operations `*` or a list of operation names. A value that the
+ * rule cannot decode stops every payment at the rule.
+ */
+function ruleTakes(rule, value) {
+    if (!value || typeof value !== 'object')
+        return false;
+    const held = value;
+    const list = Array.isArray(held.List) ? Array.from(held.List) : null;
+    const item = (entry, tag) => !!entry && typeof entry === 'object' && Object.hasOwn(entry, tag);
+    switch (rule) {
+        case 0:
+        case 1:
+        case 2:
+        case 3: return intWithin(held.Int, 0n, 1n << 127n);
+        case 4:
+        case 7: return intWithin(held.Int, 0n, 1n << 64n);
+        case 5:
+        case 6: return !!list && list.every(entry => item(entry, 'Addr'));
+        case 8: return held.Str === '*' || !!list && list.every(entry => item(entry, 'Str')
+            && typeof entry.Str === 'string' && utf8(entry.Str).length <= MAX_TEXT
+            && opNameOk(entry.Str));
+        default: return false;
+    }
+}
+/** The canonical rules by their index in a plan's stored form: `custom_plan::RULES` of the crate. */
+const RULES = ['payment_limit', 'lifetime_spending_limit', 'daily_spending_limit', 'daily_volume_limit', 'call_limit',
+    'destinations', 'tokens', 'expires_at', 'operations'];
+/** The value that each read of another type than an integer takes. */
+const SHAPES = {
+    bool: value => Object.hasOwn(value, 'Bool'),
+    text: value => Object.hasOwn(value, 'Str'),
+    address: value => Object.hasOwn(value, 'Addr'),
+    list: value => Object.hasOwn(value, 'List'),
+    addresses: value => Array.isArray(value.List) && Array.from(value.List).every(item => !!item && typeof item === 'object' && Object.hasOwn(item, 'Addr')),
+    any: () => true,
+};
+/** The reviewed reads of a wallet of its own check program: undefined when the host states none, null when unreadable. */
+function statedReads(expected) {
+    const reads = expected?.reads;
+    if (reads === undefined || reads === null)
+        return undefined;
+    if (!Array.isArray(reads))
+        return null;
+    const known = ['i128', 'u64', 'u32', 'unnamed', ...Object.keys(SHAPES)];
+    return reads.every(read => read && typeof read === 'object' && typeof read.key === 'string'
+        && (read.type === 'rule' ? RULES.includes(read.rule) : known.includes(read.type) && read.rule === undefined))
+        ? reads : null;
+}
+/**
+ * Whether every read of `reads` takes its value of `params`: a named integer type its whole number, `unnamed` a value of
+ * any type and a whole number only from 0 to 4294967295, and a read of another type a value of that type, `addresses` a
+ * list of addresses only. Every read needs its value: the program stops a payment at a read of a param that it lacks.
+ * The `first` values of a wallet hold no `unnamed` read: Rust infers its type from a later use, a `String` or a `u32`
+ * alike, which nothing here tells. An update keeps the kind of the installed value instead. A canonical rule's read
+ * takes a value that the rule decodes, on the first write and on every update: a call limit below zero, say, stops every
+ * payment at the rule.
+ */
+function readsHold(reads, params, first = false) {
+    if (!params || typeof params !== 'object')
+        return false;
+    const values = params;
+    return reads.every(({ key, type, rule }) => {
+        if (!Object.hasOwn(values, key))
+            return false;
+        if (type === 'rule')
+            return ruleTakes(RULES.indexOf(rule), values[key]);
+        // Rust infers the type of an `unnamed` read from a later use, which nothing here tells: no first value is one that the
+        // compiled read is known to decode.
+        if (type === 'unnamed' && first)
+            return false;
+        if (Object.hasOwn(SHAPES, type)) {
+            const value = Object.hasOwn(values, key) ? values[key] : undefined;
+            return !!value && typeof value === 'object' && SHAPES[type](value);
+        }
+        const value = Object.hasOwn(values, key) ? values[key]?.Int : undefined;
+        if (typeof value !== 'string' || !/^-?(0|[1-9][0-9]*)$/.test(value))
+            return type === 'unnamed';
+        const units = BigInt(value);
+        return type === 'i128' ? units >= -(1n << 127n) && units < 1n << 127n
+            : units >= 0n && units < 1n << (type === 'u64' ? 64n : 32n);
+    });
 }
 /** The reviewed rules plan, or null when the host states none or its bytes are no plan. */
 function reviewedPlan(expected) {
@@ -533,25 +714,96 @@ function reviewedPlan(expected) {
 /**
  * The bytes that the owner writes to the check state for the review, or null when the host states none that this module
  * reads: the stored form of the params, and for a wallet of the shared rules program the plan's length and the plan before it.
+ * The `first` values of a wallet are held to the reads as `readsHold` holds a first write.
  */
-function reviewedValues(expected) {
+function reviewedValues(expected, first = false) {
     try {
         if (expected?.params === undefined || expected.params === null)
             return null;
         const values = storedValues(expected.params);
-        if (expected.plan === undefined || expected.plan === null)
-            return values;
+        if (expected.plan === undefined || expected.plan === null) {
+            // A wallet of its own check program: values that a stated read of the program cannot take stop every payment that
+            // runs the read.
+            const reads = statedReads(expected);
+            return reads === null || (reads && !readsHold(reads, expected.params, first)) ? null : values;
+        }
         const plan = reviewedPlan(expected);
         // Values that lack a param that the plan reads stop every payment at that step: the crate refuses to prepare them.
         // The keys of the values are those that `storedValues` writes: the object's own enumerable ones.
-        const keys = Object.keys(expected.params);
-        if (!plan || !planKeys(plan).every(key => keys.includes(key)))
+        const params = expected.params;
+        const keys = Object.keys(params);
+        if (!plan || !planReads(plan).every(({ key, integer, rule }) => {
+            if (!keys.includes(key))
+                return false;
+            // A canonical rule decodes its value first: one that it cannot decode stops every payment at the rule.
+            if (rule !== undefined)
+                return ruleTakes(rule, params[key]);
+            if (integer === undefined)
+                return true;
+            const value = params[key]?.Int;
+            if (typeof value !== 'string')
+                return false;
+            const units = BigInt(value);
+            return integer === 0 || (units >= 0n && units < (1n << (integer === 1 ? 64n : 32n)));
+        }))
             return null;
         return concat(u16(plan.length), plan, values);
     }
     catch {
         return null;
     }
+}
+/**
+ * The bytes of a check state before its values, as its layout byte says: this build's layout, which records the
+ * vault's version at the last write, or the earlier layout without it. Null for another layout.
+ */
+function checkStateHead(data) {
+    return data[0] === CHECK_STATE_LAYOUT ? CHECK_STATE_HEAD : data[0] === EARLIER_CHECK_STATE_LAYOUT ? EARLIER_CHECK_STATE_HEAD : null;
+}
+/** The end of the stored values of a check state whose head `checkStateHead` reads. */
+function checkStateValuesEnd(data, head) {
+    return head + (data[head - 2] | data[head - 1] << 8);
+}
+function checkStateNamesVault(data, wallet, creation) {
+    const head = checkStateHead(data);
+    return head !== null && data.length >= head
+        && base58(data.subarray(1, 33)) === wallet && equal(data.subarray(33, 41), creation);
+}
+/** Check the reviewed executable and values before resuming or funding a Custom vault. */
+export async function customInstalledPolicyRefusal(network, facts, state, expected, send, bindsValues) {
+    if (state.length < 240)
+        return 'The Custom wallet state is unreadable.';
+    if (expected?.sourceHash !== hex(state.subarray(176, 208)))
+        return 'This wallet runs another policy than the one that was reviewed.';
+    const program = base58(state.subarray(208, 240)), shared = isRulesProgram(program);
+    if (shared ? !rulesServe(program, facts.program) : checkProgramOf(facts.owner, state.subarray(136, 168)) !== program) {
+        return 'This wallet pins another check program than the one that was reviewed.';
+    }
+    const executable = await checkProgramDigest(network, program, send);
+    if (executable === 'absent' || executable === 'unreadable')
+        return 'The check program of this wallet is not on the network.';
+    if (executable === 'mutable')
+        return 'The code of the check program can still change: it has an upgrade authority.';
+    if (executable.digest !== expected?.codeHash)
+        return 'The check program on the network is not the code that was reviewed.';
+    const reviewed = reviewedValues(expected);
+    const checkAccount = checkStateOf(facts.wallet, program);
+    const held = await wholeAccount(network, checkAccount, send);
+    if (!held || held.owner !== program || !checkStateNamesVault(held.data, facts.wallet, state.subarray(168, 176))) {
+        return 'The wallet has no installed values for this creation.';
+    }
+    const { data } = held;
+    // A wallet of an earlier rules deployment keeps the earlier layout: its deposit and its resume assert that layout.
+    const head = checkStateHead(data), end = checkStateValuesEnd(data, head);
+    if (!reviewed || shared !== (expected?.plan != null) || end + 2 > data.length
+        || end + 2 + (data[end] | data[end + 1] << 8) > data.length || !equal(data.subarray(head, end), reviewed)) {
+        return 'The installed values are not the values that were reviewed.';
+    }
+    if (bindsValues && !bindsValues(checkAccount, data.subarray(0, end))) {
+        const operation = facts.step.kind === 'resume' ? 'resume' : 'deposit';
+        return `This ${operation} was prepared for different Custom values. Prepare it again.`;
+    }
+    return null;
 }
 /** Both maps have been encoded by `reviewedValues`. An update keeps the installed keys and their storage types. */
 function keepsParamTypes(current, next) {
@@ -624,7 +876,8 @@ export function customStepHolds(facts, action, installation, expected) {
         return false;
     if (typeof expected.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(expected.codeHash))
         return false;
-    const step = facts.step, reviewed = reviewedValues(expected), kept = keptBytes(expected, planned);
+    // The creation's steps write the wallet's first values.
+    const step = facts.step, reviewed = reviewedValues(expected, action === 'create_wallet'), kept = keptBytes(expected, planned);
     if (action === 'update_params' || action === 'stage_params') {
         const current = reviewedValues({ ...expected, params: expected.currentParams });
         if (!reviewed || !current || equal(current, reviewed)
@@ -636,7 +889,8 @@ export function customStepHolds(facts, action, installation, expected) {
     const stored = reviewed && kept !== null && CHECK_STATE_HEAD + reviewed.length + kept <= MAX_CHECK_STATE ? reviewed : null;
     const part = (staged) => !!stored && stored.length > DIRECT_VALUES && staged.total === stored.length
         && staged.id === hex(sha256(stored)) && staged.offset >= 0 && staged.offset < stored.length
-        && staged.part.length === Math.min(STAGED_PART, stored.length - staged.offset)
+        // The creation's first part carries the assertion of its own write, which takes room: it is shorter.
+        && staged.part.length === Math.min(staged.first ? FIRST_STAGED_PART : STAGED_PART, stored.length - staged.offset)
         && equal(staged.part, stored.subarray(staged.offset, staged.offset + staged.part.length));
     switch (step.kind) {
         case 'create_wallet':
@@ -650,14 +904,14 @@ export function customStepHolds(facts, action, installation, expected) {
                 && typeof expected.sourceHash === 'string' && expected.sourceHash === step.sourceHash && statedUnits(expected.amount) === step.deposit;
         case 'write_values': return action === 'create_wallet' && !!stored && writes({ values: step.values }, stored);
         case 'commit_values': return action === 'create_wallet' && !!stored && writes({ commit: step.id }, stored);
-        case 'stage_values': return (action === 'create_wallet' || action === 'stage_params') && part(step);
+        // The creation's first part carries the assertion of its own write, and no other part does.
+        case 'stage_values': return (action === 'create_wallet' ? (step.first !== undefined) === (step.offset === 0)
+            : action === 'stage_params' && step.first === undefined) && part(step);
         case 'update_params':
             return action === 'update_params' && step.agent === installation.agent && step.server === installation.server
                 && typeof expected.sourceHash === 'string' && expected.sourceHash === step.sourceHash && !!stored && writes(step.write, stored);
     }
 }
-/** The account at `at` in the finalized bank, whole: a buffer and a program's code are far larger than a wallet's accounts. */
-const wholeAccount = (network, at, send) => account(network, at, send, 4 * (PROGRAM_DATA_HEAD + MAX_CODE), 30_000);
 /**
  * Why a step of a Custom wallet must not be signed, or null: read from the finalized bank right before the wallet
  * signs. An unreadable node throws: nothing is signed then.
@@ -696,6 +950,15 @@ export async function customStepRefusal(network, facts, installation, expected, 
         const refusal = await vaultInitializationRefusal(network, facts.wallet, send);
         if (refusal)
             return refusal;
+    }
+    // Before any step that writes or stages the values of a wallet of its own program, a staged part included: values that
+    // a read of the program cannot take would stop every payment, and the owner would pay for the steps before the last.
+    if (step.kind !== 'create_wallet' && !isRulesProgram(facts.checkProgram)) {
+        const reads = statedReads(expected);
+        if (reads === null)
+            return 'The reviewed reads of the check program are unreadable.';
+        if (reads && !readsHold(reads, expected.params, action === 'create_wallet' && step.kind !== 'update_params'))
+            return 'A reviewed value does not fit a read of the check program of this wallet: every payment that runs the read would stop.';
     }
     if (step.kind === 'create_wallet' && step.deployment) {
         const instance = hash32(step.instance);
@@ -780,20 +1043,89 @@ export async function customStepRefusal(network, facts, installation, expected, 
         // It names the vault and the slot of the vault's creation (layout 4: the layout byte, the
         // vault's address, the slot). The check state of a vault at this address that its owner
         // closed names another slot: it is not this wallet's, and the check program refuses it.
-        const written = !!values && values.owner === facts.checkProgram && values.data.length >= CHECK_STATE_HEAD
-            && values.data[0] === CHECK_STATE_LAYOUT && base58(values.data.subarray(1, 33)) === facts.wallet
-            && equal(values.data.subarray(33, 41), state.data.subarray(168, 176));
+        const written = !!values && values.owner === facts.checkProgram
+            && checkStateNamesVault(values.data, facts.wallet, state.data.subarray(168, 176));
         // An update needs them as a part under `stage_params` does: before the creation's own write there is nothing to update.
         if (step.kind !== 'update_params' && action === 'create_wallet' && written)
             return 'This wallet has its values already: they change only by an update.';
         if ((step.kind === 'update_params' || action !== 'create_wallet') && !written)
             return 'The creation of this wallet is not complete: it has no values to update yet.';
-        // The shared rules program keeps a wallet's plan for its life: a write with another plan fails.
-        if (written && shared) {
-            const plan = reviewedPlan(expected), at = CHECK_STATE_HEAD + 2;
-            const held = values.data.length >= at ? values.data.subarray(at, at + (values.data[CHECK_STATE_HEAD] | values.data[CHECK_STATE_HEAD + 1] << 8)) : null;
-            if (!plan || !held || !equal(held, plan))
-                return 'This wallet holds another rules plan than the one that was reviewed: a plan does not change.';
+        // The creation's own write is bound to the check state as the network holds it now, which has no values of this
+        // creation: its assertion holds now, and values written for this creation before the step runs make it fail.
+        // The creation's first staged part is bound alike: it locks the staging account's deposit.
+        const first = step.kind === 'write_values' || step.kind === 'commit_values' || step.kind === 'stage_values' ? step.first : undefined;
+        if (first) {
+            if (action !== 'create_wallet')
+                return 'The values of a wallet change only by an update.';
+            const at = checkStateOf(facts.wallet, facts.checkProgram);
+            const held = !!values && values.owner === facts.checkProgram;
+            const holds = 'notOwned' in first ? !held
+                : held && values.data.length >= 41 && readU64(values.data, 33) !== step.created
+                    && dataGuardHolds({ account: at, start: 33, length: 8, digest: first.slot }, at, 33, values.data.subarray(33, 41));
+            if (!holds)
+                return 'This write was prepared for another state of the check state of the wallet than the network holds now.';
+        }
+        if (written) {
+            const end = checkStateValuesEnd(values.data, CHECK_STATE_HEAD);
+            if (end > values.data.length)
+                return 'The installed parameter keys are unreadable.';
+            let at = CHECK_STATE_HEAD;
+            // The shared rules program keeps a wallet's plan for its life: a write with another plan fails.
+            if (isRulesProgram(facts.checkProgram)) {
+                const plan = reviewedPlan(expected);
+                const planEnd = at + 2 + (values.data[at] | values.data[at + 1] << 8);
+                if (!plan || at + 2 > end || planEnd > end || !equal(values.data.subarray(at + 2, planEnd), plan)) {
+                    return 'This wallet holds another rules plan than the one that was reviewed: a plan does not change.';
+                }
+                at = planEnd;
+            }
+            try {
+                const ints = new Map(), addressLists = new Set();
+                const keys = storedKeys(values.data.subarray(at, end), ints, addressLists);
+                const next = Object.entries(expected.params);
+                if (next.length !== keys.size || next.some(([key]) => !keys.has(key)))
+                    return 'An update must preserve the installed parameter keys.';
+                // Without the reviewed reads, and for a reviewed read whose type Rust infers (`unnamed`), the program may read a
+                // param with the type of its installed value and no other.
+                const stated = statedReads(expected);
+                const inferred = (key) => stated === undefined || !!stated?.some(read => read.key === key && read.type === 'unnamed');
+                // Each value keeps its type, as Core's update keeps it: `operations`, which Core declares as a text (`*`) or
+                // a list, keeps either of the two where the rules program or the reviewed reads take either; a read whose type
+                // is inferred takes the installed one only.
+                const typeOf = (value) => value && typeof value === 'object' && !Array.isArray(value)
+                    && Object.keys(value).length === 1 && Object.hasOwn(TYPE_BYTES, Object.keys(value)[0]) ? TYPE_BYTES[Object.keys(value)[0]] : undefined;
+                const declared = (key, type) => key === 'operations'
+                    && (isRulesProgram(facts.checkProgram) || !inferred(key)) ? type === 2 || type === 4 : false;
+                if (next.some(([key, value]) => {
+                    const installedType = keys.get(key), type = typeOf(value);
+                    return type !== installedType && !(declared(key, installedType) && declared(key, type));
+                }))
+                    return 'An update must preserve the type of each installed parameter.';
+                // Without the reviewed reads, a wallet's own check program may read a whole number as an i128, a u64 or a u32, each
+                // range inside the next, with a type that nothing here reads. The installed number fits that type, so an update and
+                // each of its staged parts keep each number in the narrowest of these ranges that holds the installed one.
+                const outOfRange = ([key, value]) => {
+                    const held = ints.get(key), body = value.Int;
+                    if (held === undefined || typeof body !== 'string')
+                        return false;
+                    const bits = held < 0n ? null : held < 1n << 32n ? 32n : held < 1n << 64n ? 64n : null;
+                    const units = BigInt(body);
+                    return bits !== null && (units < 0n || units >= 1n << bits);
+                };
+                if (!isRulesProgram(facts.checkProgram) && statedReads(expected) === undefined && next.some(outOfRange)) {
+                    return 'An update keeps each number of a wallet with its own check program in the range that holds its installed value: the program may read it only in that range.';
+                }
+                // Without the reviewed reads, and for a reviewed read whose type Rust infers (`unnamed`), a list that holds addresses
+                // only may be read as a `Vec<Address>`, which takes no other item: an update keeps such a list a list of addresses only.
+                const addressesOnly = SHAPES.addresses;
+                if (!isRulesProgram(facts.checkProgram)
+                    && next.some(([key, value]) => inferred(key) && addressLists.has(key) && !addressesOnly(value))) {
+                    return 'An update keeps each list of addresses of a wallet with its own check program a list of addresses only: the program may read it as a list of addresses.';
+                }
+            }
+            catch {
+                return 'The installed parameter keys are unreadable.';
+            }
         }
         if (written && (step.kind === 'update_params' || action === 'stage_params')) {
             const current = reviewedValues({ ...expected, params: expected.currentParams });
@@ -847,6 +1179,8 @@ export async function customStepRefusal(network, facts, installation, expected, 
  */
 export async function checkCodeRefusal(network, program, code, send) {
     const absent = 'The check program of this wallet is not on the network.';
+    // The node's own reading, with whether the account is executable.
+    const wholeAccount = (network, at, send) => account(network, at, send, 4 * (PROGRAM_DATA_HEAD + MAX_CODE), 30_000);
     const held = await wholeAccount(network, program, send);
     if (!held || held.owner !== UPGRADEABLE_LOADER || held.data.length !== PROGRAM_LEN || readU32(held.data, 0) !== 2 || !held.executable)
         return absent;

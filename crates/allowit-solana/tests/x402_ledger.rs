@@ -18,6 +18,9 @@ use solana_message::Message;
 use solana_signature::Signature;
 use solana_transaction::Transaction;
 
+#[path = "common/lighthouse.rs"]
+mod lighthouse;
+
 const TOKEN: u64 = 1_000_000;
 const RESOURCE: &str = "https://seller.example/report?id=7";
 
@@ -51,6 +54,7 @@ fn fixture_send(svm: &mut LiteSVM, ixs: &[Instruction], payer: &KeySigner) {
 #[test]
 fn an_exact_payment_from_a_native_wallet_settles_through_a_three_signature_facilitator() {
     let mut svm = LiteSVM::new();
+    lighthouse::install(&mut svm);
     let (owner, agent, server, facilitator, seller) =
         (signer(1), signer(2), signer(3), signer(4), signer(5));
     for s in [&owner, &facilitator] {
@@ -135,7 +139,7 @@ fn an_exact_payment_from_a_native_wallet_settles_through_a_three_signature_facil
     // The seller's 402 with an exact requirement of 2.5 USDC whose facilitator is `facilitator`.
     let accepted = json!({
         "scheme": "exact", "network": DEVNET, "amount": "2500000", "asset": USDC_DEVNET,
-        "payTo": address(&seller).to_string(), "maxTimeoutSeconds": 60,
+        "payTo": address(&seller).to_string(), "maxTimeoutSeconds": 75,
         "extra": {"feePayer": address(&facilitator).to_string()},
     });
     let document = json!({"x402Version": 2, "resource": {"url": RESOURCE}, "accepts": [accepted]});
@@ -155,15 +159,14 @@ fn an_exact_payment_from_a_native_wallet_settles_through_a_three_signature_facil
     .unwrap();
 
     // The wallet's payment for request `pay-0001`: the agent and the server sign; the
-    // facilitator's place stays empty. Fixture heights: LiteSVM keeps no block height, and a
-    // blockhash with 120 blocks to go is what the seller's 60 seconds admit.
+    // facilitator's place stays empty. The fixture gives the blockhash 150 blocks of validity.
     let recent = x402::Recent {
         blockhash: svm.latest_blockhash(),
-        last_valid_block_height: 1_120,
+        last_valid_block_height: 1_150,
         block_height: 1_000,
     };
     let payment = x402::payment(&wallet, &challenge, "pay-0001", Budget::PAYMENT, recent).unwrap();
-    assert_eq!(payment.expires_height, 1_120);
+    assert_eq!(payment.expires_height, 1_150);
     let prepared = payment.prepared;
     assert_eq!(prepared.signers()[0], address(&facilitator));
     let client = [

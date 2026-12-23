@@ -13,7 +13,9 @@ crate-type = ["rlib"]
 [build-dependencies]
 # The exact shared rule source of the pinned Core release. Only the build script reads it: the
 # library itself depends on nothing, so a check program links no host code of Core.
-allowit-core = { workspace = true, features = ["std"] }
+# The revision is this crate's own, not the workspace's: it enters the bytes of the shared rules
+# program, which is deployed and immutable. It changes only with a new deployment of that program.
+allowit-core = { git = "https://github.com/allowit-hq/allowit-core.git", rev = "6965d415347d4088a6c6f524137ff2e8ca19924a", default-features = false, features = ["vendor", "std"] }
 
 [package.metadata.allowit-core-source]
 repository = "https://github.com/allowit-hq/allowit-core"
@@ -23,4 +25,4 @@ resource = "allowit_core::SOURCE_CORE_RS"
 
 [dev-dependencies]
 # Core's host evaluator, to hold this binding's answers to the host's on the same source.
-allowit-core = { workspace = true, features = ["std"] }
+allowit-core = { git = "https://github.com/allowit-hq/allowit-core.git", rev = "6965d415347d4088a6c6f524137ff2e8ca19924a", default-features = false, features = ["vendor", "std"] }

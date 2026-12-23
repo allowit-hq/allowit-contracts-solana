@@ -10,7 +10,7 @@ use crate::owner::{
     Account, BLOCKHASH_LIFE_BLOCKS, Journal, Ledger, Observation, Recent, Retained, Status,
 };
 use crate::payment::{Finalized, Receipts, TokenBalance};
-use crate::runtime::{Bank, Chain, Program};
+use crate::runtime::{Bank, BlockhashRead, Chain, History, HistoryStart, Program};
 use crate::vault::UPGRADEABLE_LOADER;
 use allowit_core::{
     client::store::Store,
@@ -23,6 +23,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use solana_address::Address;
 use solana_hash::Hash;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 /// The largest account that the rail reads: a multisig is 355 bytes, a token account 165, and
@@ -34,6 +35,8 @@ const _: () = assert!(
 );
 /// The most bytes of a program's data account that the rail reads to hash its code.
 const MAX_PROGRAM_BYTES: usize = 400_000;
+/// The maximum wire size of a version 1 transaction, before base64 encoding.
+const MAX_V1_TRANSACTION_BYTES: usize = 4_096;
 const _: () = assert!(
     loader::MAX_CODE_LEN as usize + loader::PROGRAM_DATA_HEAD <= MAX_PROGRAM_BYTES,
     "the rail reads every program that it deploys"
@@ -112,39 +115,316 @@ impl Rpc {
             .ok_or_else(bad)?;
         let accounts = values
             .iter()
-            .map(|value| account_of(value, method))
+            .map(|value| account_of(value, method, true))
             .collect::<Result<_>>()?;
         Ok((slot, accounts))
+    }
+
+    fn account_read_height(&self, slot: u64) -> Result<u64> {
+        let block = self
+            .call(
+                "getBlock",
+                json!([slot, {"commitment":"finalized","transactionDetails":"none",
+                    "rewards":false,"maxSupportedTransactionVersion":1}]),
+            )
+            .map_err(uncertain)?;
+        block["blockHeight"].as_u64().ok_or_else(|| {
+            Error::uncertain(
+                "The Solana RPC answered getBlock in a form that dates no account read; read again",
+            )
+        })
     }
 
     /// The time of the block of `slot`, when the node has it.
     pub fn block_time(&self, slot: u64) -> Result<Option<u64>> {
         Ok(self.call("getBlockTime", json!([slot]))?.as_u64())
     }
+
+    /// Locate a finalized block by height even when intervening slots were skipped. The slot
+    /// index only guides the search. The block itself must report the requested height.
+    fn finalized_slot_at_height(&self, height: u64, bank: &History) -> Result<Option<u64>> {
+        let mut low = height;
+        // A block height advances by at most one per slot.
+        let mut high = bank.slot.saturating_sub(bank.height - height);
+        while low <= high {
+            let probe = low + (high - low) / 2;
+            let reply = self.call(
+                "getBlocksWithLimit",
+                json!([probe, 1, {"commitment":"finalized","minContextSlot":bank.slot}]),
+            )?;
+            let Some(slot) = reply[0].as_u64().filter(|slot| *slot >= probe) else {
+                return Ok(None);
+            };
+            if slot <= high {
+                let block = self.call(
+                    "getBlock",
+                    json!([slot, {"commitment":"finalized","transactionDetails":"none",
+                        "rewards":false,"maxSupportedTransactionVersion":1}]),
+                )?;
+                match block["blockHeight"].as_u64() {
+                    Some(found) if found == height => return Ok(Some(slot)),
+                    Some(found) if found < height => {
+                        low = slot + 1;
+                        continue;
+                    }
+                    Some(_) => {}
+                    None => return Ok(None),
+                }
+            }
+            high = probe - 1;
+        }
+        Ok(None)
+    }
+
+    /// Read finalized blocks by parent slot and hash. Once the issuing hash establishes
+    /// the validity window, only transaction accounts within that window matter for
+    /// coverage. The finalized bank must be past the window to prove absence.
+    ///
+    /// A transaction whose account keys are exactly those of `message` and whose first
+    /// signature is the fee payer's signature of `message` is listed before the others, and
+    /// the third value holds those signatures: the block holds only transactions that their
+    /// signers signed, so such a transaction carries `message`, and its lookup comes first
+    /// however busy the window is, even among transactions with the same keys. A row that
+    /// lists no account key, a key that is no address, no signature, or more signatures than
+    /// keys is no block's transaction: its block is not covered, and its other rows still count.
+    fn authorization_block_scan(
+        &self,
+        address: &Address,
+        message: &[u8],
+        hash: Hash,
+        (mut slot, mut height): (u64, u64),
+        mut history: History,
+    ) -> (History, bool, HashSet<[u8; 64]>) {
+        let bad = || malformed("getBlock");
+        let scan_height = height;
+        let mut expected_hash = None;
+        let mut candidates = Vec::new();
+        let mut oldest_unreadable = None;
+        let address = address.to_string();
+        let message_keys = crate::payment::account_keys(message).unwrap_or_default();
+        let payer = message_keys.first().copied();
+        let keys: Vec<String> = message_keys.iter().map(Address::to_string).collect();
+        let hash = hash.to_string();
+        let issuing_height = (|| -> Result<Option<u64>> {
+            for _ in 0..HISTORY_BLOCKS {
+                let accounts = self
+                    .call(
+                        "getBlock",
+                        json!([slot, {"commitment":"finalized","transactionDetails":"accounts",
+                            "rewards":false,"maxSupportedTransactionVersion":1}]),
+                    )
+                    .ok()
+                    .filter(|block| {
+                        block["blockhash"].is_string() && block["blockHeight"].is_u64()
+                    });
+                // A header can establish issuance and link its parents even when the node
+                // cannot serve transaction accounts for this block.
+                let header;
+                let block = if let Some(block) = &accounts {
+                    block
+                } else {
+                    header = self.call(
+                        "getBlock",
+                        json!([slot, {"commitment":"finalized","transactionDetails":"none",
+                            "rewards":false,"maxSupportedTransactionVersion":1}]),
+                    )?;
+                    &header
+                };
+                let blockhash = block["blockhash"].as_str().ok_or_else(bad)?;
+                if block["blockHeight"].as_u64() != Some(height)
+                    || expected_hash
+                        .as_deref()
+                        .is_some_and(|expected| expected != blockhash)
+                {
+                    return Ok(None);
+                }
+                // A transaction can use this blockhash only after this block was produced.
+                if blockhash == hash {
+                    return Ok(Some(height));
+                }
+                // Each row is read on its own: a malformed row leaves its block uncovered, and
+                // the carriers in the other rows of that block are still found.
+                let read_row = |row: &Value| -> Result<Option<(bool, [u8; 64])>> {
+                    let transaction = &row["transaction"];
+                    let listed = transaction["accountKeys"]
+                        .as_array()
+                        .filter(|listed| !listed.is_empty())
+                        .ok_or_else(bad)?
+                        .iter()
+                        .map(|key| {
+                            key["pubkey"]
+                                .as_str()
+                                .filter(|text| text.parse::<Address>().is_ok())
+                                .ok_or_else(bad)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let signatures = transaction["signatures"]
+                        .as_array()
+                        .filter(|signatures| {
+                            !signatures.is_empty() && signatures.len() <= listed.len()
+                        })
+                        .ok_or_else(bad)?;
+                    if !listed.contains(&address.as_str()) {
+                        return Ok(None);
+                    }
+                    let signature = signatures[0]
+                        .as_str()
+                        .and_then(decode_signature)
+                        .ok_or_else(bad)?;
+                    let carries = listed == keys
+                        && payer.is_some_and(|payer| {
+                            crate::payment::verify(&payer, message, &signature).is_ok()
+                        });
+                    Ok(Some((carries, signature)))
+                };
+                let rows = accounts
+                    .as_ref()
+                    .and_then(|block| block["transactions"].as_array());
+                let mut covered = rows.is_some();
+                for row in rows.into_iter().flatten() {
+                    match read_row(row) {
+                        Ok(Some((exact, signature))) => candidates.push((height, exact, signature)),
+                        Ok(None) => {}
+                        Err(_) => covered = false,
+                    }
+                }
+                if !covered {
+                    oldest_unreadable = Some(height);
+                }
+                let (Some(parent), Some(parent_hash), Some(parent_height)) = (
+                    block["parentSlot"].as_u64().filter(|&parent| parent < slot),
+                    block["previousBlockhash"].as_str(),
+                    height.checked_sub(1),
+                ) else {
+                    return Ok(None);
+                };
+                (slot, height) = (parent, parent_height);
+                expected_hash = Some(parent_hash.to_owned());
+            }
+            Ok(None)
+        })()
+        .ok()
+        .flatten();
+        let end = issuing_height.map(|height| height.saturating_add(BLOCKHASH_LIFE_BLOCKS));
+        history.complete = end.is_some_and(|end| {
+            scan_height >= end
+                && history.height > end
+                && oldest_unreadable.is_none_or(|height| height > end)
+        });
+        candidates.retain(|(height, _, _)| end.is_none_or(|end| *height <= end));
+        let exact: HashSet<_> = candidates
+            .iter()
+            .filter(|(_, exact, _)| *exact)
+            .map(|(_, _, signature)| *signature)
+            .collect();
+        history
+            .signatures
+            .extend(candidates.into_iter().map(|(_, _, signature)| signature));
+        carriers_first(&mut history.signatures, &exact);
+        (history, issuing_height.is_some(), exact)
+    }
+
+    /// Find the signed hash in finalized headers, retaining just the slots needed to cover
+    /// its lifetime. The ancestry must be continuous even if the archive serves skipped slots.
+    fn archived_authorization_start(
+        &self,
+        hash: Hash,
+        bank: &History,
+    ) -> Result<Option<(u64, u64)>> {
+        let bad = || malformed("getBlock");
+        let hash = hash.to_string();
+        let (mut slot, mut height) = (bank.slot, bank.height);
+        let mut expected_hash = None;
+        let mut window = VecDeque::new();
+        loop {
+            let block = self.call(
+                "getBlock",
+                json!([slot, {"commitment":"finalized","transactionDetails":"none",
+                    "rewards":false,"maxSupportedTransactionVersion":1}]),
+            )?;
+            let blockhash = block["blockhash"].as_str().ok_or_else(bad)?;
+            if block["blockHeight"].as_u64() != Some(height)
+                || expected_hash
+                    .as_deref()
+                    .is_some_and(|expected| expected != blockhash)
+            {
+                return Ok(None);
+            }
+            window.push_back((slot, height));
+            if window.len() as u64 > BLOCKHASH_LIFE_BLOCKS + 1 {
+                window.pop_front();
+            }
+            if blockhash == hash {
+                return Ok(window.front().copied());
+            }
+            let (Some(parent), Some(parent_hash), Some(parent_height)) = (
+                block["parentSlot"].as_u64().filter(|&parent| parent < slot),
+                block["previousBlockhash"].as_str(),
+                height.checked_sub(1),
+            ) else {
+                return Ok(None);
+            };
+            (slot, height) = (parent, parent_height);
+            expected_hash = Some(parent_hash.to_owned());
+        }
+    }
+
+    /// A finalized bank that can date a history read.
+    fn history_bank(&self, min_slot: u64) -> Result<History> {
+        let bank = self.call(
+            "getEpochInfo",
+            json!([{"commitment":"finalized","minContextSlot":min_slot}]),
+        )?;
+        let (Some(slot), Some(height)) =
+            (bank["absoluteSlot"].as_u64(), bank["blockHeight"].as_u64())
+        else {
+            return Err(malformed("getEpochInfo"));
+        };
+        if slot < min_slot {
+            return Err(Error::uncertain(
+                "The Solana RPC answered from a bank before the one that the read needs; read again",
+            ));
+        }
+        Ok(History {
+            slot,
+            height,
+            ..History::default()
+        })
+    }
 }
 
 /// One account of an RPC answer; `None` for a null value.
-fn account_of(value: &Value, method: &str) -> Result<Option<Account>> {
+fn account_of(value: &Value, method: &str, include_program_data: bool) -> Result<Option<Account>> {
     let bad = || malformed(method);
     if value.is_null() {
         return Ok(None);
     }
+    let owner = value["owner"]
+        .as_str()
+        .and_then(|owner| owner.parse().ok())
+        .ok_or_else(bad)?;
+    let max_bytes = if include_program_data && owner == UPGRADEABLE_LOADER {
+        MAX_PROGRAM_BYTES
+    } else {
+        MAX_ACCOUNT_BYTES
+    };
     let data = value["data"].as_array().ok_or_else(bad)?;
     let encoded = data
         .first()
         .and_then(Value::as_str)
-        .filter(|text| text.len() <= MAX_ACCOUNT_BYTES.div_ceil(3) * 4)
+        .filter(|text| text.len() <= max_bytes.div_ceil(3) * 4)
         .ok_or_else(bad)?;
     if data.get(1).and_then(Value::as_str) != Some("base64") {
         return Err(bad());
     }
+    let bytes = STANDARD.decode(encoded).map_err(|_| bad())?;
+    if bytes.len() > max_bytes {
+        return Err(bad());
+    }
     Ok(Some(Account {
         lamports: value["lamports"].as_u64().ok_or_else(bad)?,
-        owner: value["owner"]
-            .as_str()
-            .and_then(|owner| owner.parse().ok())
-            .ok_or_else(bad)?,
-        data: STANDARD.decode(encoded).map_err(|_| bad())?,
+        owner,
+        data: bytes,
     }))
 }
 
@@ -157,7 +437,7 @@ impl Rpc {
             "getAccountInfo",
             json!([address.to_string(), {"encoding":"base64","commitment":"finalized"}]),
         )?;
-        let account = account_of(reply.get("value").ok_or_else(bad)?, "getAccountInfo")?;
+        let account = account_of(reply.get("value").ok_or_else(bad)?, "getAccountInfo", false)?;
         Ok((reply, account))
     }
 }
@@ -394,16 +674,26 @@ impl Receipts for Rpc {
         let reply = self.call(
             "getTransaction",
             json!([bs58::encode(signature).into_string(), {"encoding":"base64",
-                "commitment":"finalized","maxSupportedTransactionVersion":0}]),
+                "commitment":"finalized","maxSupportedTransactionVersion":1}]),
         )?;
         if reply.is_null() {
             return Ok(None);
         }
         let meta = reply["meta"].as_object().ok_or_else(bad)?;
+        let max_wire = if reply["version"] == 1 {
+            MAX_V1_TRANSACTION_BYTES
+        } else {
+            crate::native::MAX_TRANSACTION_BYTES
+        };
         let wire = reply["transaction"][0]
             .as_str()
-            .filter(|text| text.len() <= 1_644 && reply["transaction"][1] == "base64")
+            .filter(|text| {
+                text.len() <= max_wire.div_ceil(3) * 4 && reply["transaction"][1] == "base64"
+            })
             .and_then(|text| STANDARD.decode(text).ok())
+            .filter(|bytes| {
+                bytes.len() <= max_wire && (bytes.first() == Some(&0x81)) == (reply["version"] == 1)
+            })
             .ok_or_else(bad)?;
         Ok(Some(Finalized {
             wire,
@@ -438,12 +728,53 @@ impl Chain for Rpc {
             .map(|(immutable, digest)| Program { immutable, digest }))
     }
 
+    fn supports_check_cleanup(&self, probe: &crate::native::Prepared) -> Result<bool> {
+        let method = "simulateTransaction";
+        let cleanup = probe
+            .message()
+            .instructions
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| Error::config("The Custom cleanup probe is empty"))?;
+        let wire = STANDARD.encode(probe.wire(&[])?);
+        let reply = self.call(
+            method,
+            json!([wire, {"encoding": "base64", "commitment": "finalized", "sigVerify": false}]),
+        )?;
+        let error = reply["value"].get("err").ok_or_else(|| malformed(method))?;
+        if error.is_null() {
+            return Ok(true);
+        }
+        if *error == json!({"InstructionError": [cleanup, "NotEnoughAccountKeys"]}) {
+            return Ok(false);
+        }
+        Err(
+            Error::uncertain("Custom check cleanup could not be verified")
+                .with_details(error.clone()),
+        )
+    }
+
     fn loader_account(&self, address: &Address) -> Result<Option<loader::Held>> {
         self.loader_held(address)
     }
 
     /// The finalized bank's block height, and the time of its slot's block where the node
     /// states one. A node that cannot say the time still gives the height.
+    fn block_height(&self, slot: u64) -> Result<u64> {
+        let block = self
+            .call(
+                "getBlock",
+                json!([slot, {"commitment":"finalized","transactionDetails":"none",
+                    "rewards":false,"maxSupportedTransactionVersion":1}]),
+            )
+            .map_err(uncertain)?;
+        block["blockHeight"].as_u64().ok_or_else(|| {
+            Error::uncertain(
+                "The Solana RPC answered getBlock without the height of the block of a transaction; read again",
+            )
+        })
+    }
+
     fn bank(&self) -> Result<Bank> {
         let bad = || malformed("getEpochInfo");
         let bank = self.call("getEpochInfo", json!([{"commitment":"finalized"}]))?;
@@ -471,66 +802,226 @@ impl Chain for Rpc {
         let slot = reply["context"]["slot"]
             .as_u64()
             .ok_or_else(|| undated("getAccountInfo"))?;
-        let block = self
-            .call(
-                "getBlock",
-                json!([slot, {"commitment":"finalized","transactionDetails":"none",
-                    "rewards":false,"maxSupportedTransactionVersion":0}]),
-            )
-            .map_err(uncertain)?;
-        let height = block["blockHeight"]
-            .as_u64()
-            .ok_or_else(|| undated("getBlock"))?;
-        Ok((height, account))
+        Ok((self.account_read_height(slot)?, account))
+    }
+
+    fn accounts_at(&self, addresses: &[Address]) -> Result<(u64, Vec<Option<Account>>)> {
+        let (slot, accounts) = self.accounts_of_one_bank(addresses).map_err(uncertain)?;
+        Ok((self.account_read_height(slot)?, accounts))
     }
 
     /// Pages of `getSignaturesForAddress`, newest first, from a node that has finalized the slot
-    /// of the bank read just before. The read ends at the first row older than `since`, or at a
-    /// short page; more pages than `HISTORY_PAGES` are an error, not a partial answer.
-    fn history(&self, address: &Address, since: u64) -> Result<Vec<[u8; 64]>> {
+    /// of the bank read just before, which is at `min_slot` or past it. That bank is the one
+    /// that the history states. The scan ends at the first row older than `start`, or at a
+    /// short page. This finds candidate transactions. A failed continuation or a page limit
+    /// leaves the history incomplete and preserves the signatures already read. A row without
+    /// a slot or a valid signature is passed over: the other rows of its page still count, and
+    /// the history is not complete.
+    ///
+    /// A page after the first may come from another node, which may order the rows of one slot
+    /// otherwise: a cursor in that slot could pass over a row that the first node listed after
+    /// it. So the next page starts after the last row with a slot newer than the page's oldest
+    /// slot. Every node lists all rows in older slots after that cursor. The page already
+    /// includes all rows in the cursor's own slot. A row read twice is listed once. A
+    /// full page of one slot leaves no such row, and the read ends there, not complete; so does
+    /// a page whose rows are not newest first.
+    fn history(&self, address: &Address, start: HistoryStart, min_slot: u64) -> Result<History> {
+        self.history_pages(address, start, min_slot, &mut |_| false)
+    }
+
+    /// [`Self::history`], passing each page's new signatures to `page_read` before the next page is
+    /// read: a caller that finds what it searches for there stops the read.
+    fn history_pages(
+        &self,
+        address: &Address,
+        start: HistoryStart,
+        min_slot: u64,
+        page_read: &mut dyn FnMut(&[[u8; 64]]) -> bool,
+    ) -> Result<History> {
         let bad = || malformed("getSignaturesForAddress");
-        let slot = self.call("getEpochInfo", json!([{"commitment":"finalized"}]))?["absoluteSlot"]
-            .as_u64()
-            .ok_or_else(|| malformed("getEpochInfo"))?;
-        let mut found = Vec::new();
-        let mut before: Option<String> = None;
-        for _ in 0..HISTORY_PAGES {
-            let mut config =
-                json!({"limit":HISTORY_PAGE,"commitment":"finalized","minContextSlot":slot});
-            if let Some(before) = &before {
-                config["before"] = json!(before);
+        let mut history = self.history_bank(min_slot)?;
+        let slot = history.slot;
+        let since = match start {
+            HistoryStart::Time(since) => since,
+            HistoryStart::Blockhash(hash) => {
+                return Ok(self
+                    .authorization_block_scan(address, &[], hash, (slot, history.height), history)
+                    .0);
             }
-            let reply = self.call(
-                "getSignaturesForAddress",
-                json!([address.to_string(), config]),
-            )?;
-            let rows = reply.as_array().ok_or_else(bad)?;
-            for row in rows {
-                let text = row["signature"].as_str().ok_or_else(bad)?;
-                if row["blockTime"].as_u64().is_some_and(|time| time < since) {
-                    return Ok(found);
+        };
+        let mut found: Vec<[u8; 64]> = Vec::new();
+        let mut listed = HashSet::new();
+        let mut before: Option<(String, u64)> = None;
+        let mut passed = 0;
+        // A row without a slot or a signature names no transaction that a lookup could read:
+        // the read passes over it and the other rows of its page, and it is not complete.
+        let mut skipped = false;
+        let scanned = (|| -> Result<bool> {
+            loop {
+                let mut config =
+                    json!({"limit":HISTORY_PAGE,"commitment":"finalized","minContextSlot":slot});
+                if let Some((cursor, _)) = &before {
+                    config["before"] = json!(cursor);
                 }
-                let signature: [u8; 64] = Some(text)
-                    .filter(|text| text.len() <= 88)
-                    .and_then(|text| bs58::decode(text).into_vec().ok())
-                    .and_then(|bytes| bytes.try_into().ok())
+                let reply = self.call(
+                    "getSignaturesForAddress",
+                    json!([address.to_string(), config]),
+                )?;
+                let rows = reply
+                    .as_array()
+                    .filter(|rows| rows.len() <= HISTORY_PAGE)
                     .ok_or_else(bad)?;
-                found.push(signature);
-                before = Some(text.into());
+                // The rows of the page with their slots: newest first, and none newer than the
+                // cursor's slot.
+                let mut page: Vec<(String, u64)> = Vec::with_capacity(rows.len());
+                let mut newest = before.as_ref().map_or(u64::MAX, |(_, at)| *at);
+                let mut reached = rows.len() < HISTORY_PAGE;
+                for row in rows {
+                    let Some(at) = row["slot"].as_u64() else {
+                        skipped = true;
+                        continue;
+                    };
+                    if at > newest {
+                        return Err(bad());
+                    }
+                    newest = at;
+                    if row["blockTime"].as_u64().is_some_and(|time| time < since) {
+                        reached = true;
+                        break;
+                    }
+                    let Some((text, signature)) = row["signature"]
+                        .as_str()
+                        .and_then(|text| Some((text, decode_signature(text)?)))
+                    else {
+                        skipped = true;
+                        continue;
+                    };
+                    if listed.insert(signature) {
+                        found.push(signature);
+                    }
+                    page.push((text.into(), at));
+                }
+                // The caller reads this page before the next one is requested.
+                if page_read(&found[passed..]) {
+                    return Ok(false);
+                }
+                passed = found.len();
+                if reached {
+                    return Ok(true);
+                }
+                let oldest = page.last().map_or(0, |(_, at)| *at);
+                let Some(cursor) = page.iter().rev().find(|(_, at)| *at > oldest).cloned() else {
+                    return Ok(false);
+                };
+                if before.as_ref().is_some_and(|(_, at)| cursor.1 >= *at) {
+                    return Ok(false);
+                }
+                before = Some(cursor);
             }
-            if rows.len() < HISTORY_PAGE {
-                return Ok(found);
+        })();
+        history.complete = match scanned {
+            Err(error) if before.is_none() => return Err(error),
+            Ok(true) => !skipped,
+            _ => false,
+        };
+        history.signatures = found;
+        Ok(history)
+    }
+
+    fn authorization_history(
+        &self,
+        address: &Address,
+        message: &[u8],
+        hash: Hash,
+        last_valid_hint: u64,
+        min_slot: u64,
+    ) -> Result<History> {
+        let bank = self.history_bank(min_slot)?;
+        let tip = (bank.slot, bank.height);
+        let end_hint = last_valid_hint;
+        let mut partial = Vec::new();
+        let mut exact = HashSet::new();
+        // A usable height hint locates the end of an archived window in a few requests.
+        if bank.height.saturating_sub(end_hint) >= HISTORY_BLOCKS - BLOCKHASH_LIFE_BLOCKS - 1
+            && let Ok(Some(slot)) = self.finalized_slot_at_height(end_hint, &bank)
+        {
+            let (archived, _, carriers) = self.authorization_block_scan(
+                address,
+                message,
+                hash,
+                (slot, end_hint),
+                bank.clone(),
+            );
+            if archived.complete {
+                return Ok(archived);
             }
+            partial = archived.signatures;
+            exact.extend(carriers);
         }
-        Err(Error::uncertain(
-            "The wallet's history is longer than the rail reads; the absence of a transaction is not proven",
-        ))
+        let (mut recent, found_hash, carriers) =
+            self.authorization_block_scan(address, message, hash, tip, bank.clone());
+        if recent.complete {
+            return Ok(recent);
+        }
+        exact.extend(carriers);
+        // When neither scan reached the issuing block with full coverage, use archived headers
+        // to locate the actual window. Only its linked transaction blocks can prove absence.
+        if !found_hash && let Ok(Some(start)) = self.archived_authorization_start(hash, &bank) {
+            let (archived, _, carriers) =
+                self.authorization_block_scan(address, message, hash, start, bank);
+            if archived.complete {
+                return Ok(archived);
+            }
+            partial.extend(archived.signatures);
+            exact.extend(carriers);
+        }
+        let mut seen: HashSet<_> = recent.signatures.iter().copied().collect();
+        recent
+            .signatures
+            .extend(partial.into_iter().filter(|id| seen.insert(*id)));
+        carriers_first(&mut recent.signatures, &exact);
+        Ok(recent)
+    }
+
+    /// `isBlockhashValid` at the finalized bank of a node at `min_slot` or past it, and the
+    /// slot of that bank, which the reply's context names.
+    fn blockhash_valid(&self, blockhash: &Hash, min_slot: u64) -> Result<BlockhashRead> {
+        let bad = || malformed("isBlockhashValid");
+        let reply = self.call(
+            "isBlockhashValid",
+            json!([blockhash.to_string(), {"commitment":"finalized","minContextSlot":min_slot}]),
+        )?;
+        let slot = reply["context"]["slot"].as_u64().ok_or_else(bad)?;
+        let valid = reply["value"].as_bool().ok_or_else(bad)?;
+        if slot < min_slot {
+            return Err(Error::uncertain(
+                "The Solana RPC answered from a bank before the one that the read needs; read again",
+            ));
+        }
+        Ok(BlockhashRead { slot, valid })
+    }
+
+    fn block_time(&self, slot: u64) -> Option<u64> {
+        Rpc::block_time(self, slot).ok().flatten()
     }
 }
 
-/// The rows of one page of an address's history, and the most pages that one read takes.
+/// Move the signatures in `exact` to the front of `signatures`, each part in its order.
+fn carriers_first(signatures: &mut [[u8; 64]], exact: &HashSet<[u8; 64]>) {
+    signatures.sort_by_key(|signature| !exact.contains(signature));
+}
+
+/// The RPC limit on the rows of one page of an address's history.
 const HISTORY_PAGE: usize = 1_000;
-const HISTORY_PAGES: usize = 4;
+/// How far to read transaction blocks directly before locating an archived window by headers.
+const HISTORY_BLOCKS: u64 = 512;
+fn decode_signature(text: &str) -> Option<[u8; 64]> {
+    if text.len() > 88 {
+        return None;
+    }
+    bs58::decode(text).into_vec().ok()?.try_into().ok()
+}
+
 /// The most blocks that one proof of absence reads to find a row's block height.
 const FLOOR_BLOCKS: usize = 8;
 
@@ -630,6 +1121,46 @@ mod tests {
         });
         (Rpc(node.clone()), node)
     }
+
+    #[test]
+    fn custom_cleanup_probe_requires_the_legacy_error_from_the_cleanup_instruction() {
+        let payer = Address::new_from_array([5; 32]);
+        let instruction = solana_instruction::Instruction::new_with_bytes(
+            Address::new_from_array([6; 32]),
+            &[4],
+            vec![],
+        );
+        let probe = crate::native::Prepared::new(
+            &[instruction.clone(), instruction],
+            &payer,
+            Hash::default(),
+        )
+        .unwrap();
+        for (error, supported) in [
+            (Value::Null, Some(true)),
+            (
+                json!({"InstructionError": [1, "NotEnoughAccountKeys"]}),
+                Some(false),
+            ),
+            (
+                json!({"InstructionError": [0, "NotEnoughAccountKeys"]}),
+                None,
+            ),
+            (json!({"InstructionError": [1, "InvalidAccountData"]}), None),
+            (json!("BlockhashNotFound"), None),
+        ] {
+            let (ledger, node) = rpc(vec![(
+                "simulateTransaction",
+                json!({"value": {"err": error}}),
+            )]);
+            assert_eq!(ledger.supports_check_cleanup(&probe).ok(), supported);
+            let asked = node.asked.lock().unwrap();
+            assert_eq!(asked[0].1[1]["sigVerify"], false);
+            let wire = STANDARD.decode(asked[0].1[0].as_str().unwrap()).unwrap();
+            assert_eq!(&wire[1..65], &[0; 64]);
+            assert_eq!(&wire[65..], probe.message_bytes());
+        }
+    }
     fn observed(height: u64, slot: u64, context: u64, row: Value) -> Result<Observation> {
         rpc(vec![
             (
@@ -643,6 +1174,28 @@ mod tests {
         ])
         .0
         .observe(&[7; 64])
+    }
+
+    /// The ledger of a transaction is the height of the finalized block of its slot, which
+    /// `getBlock` gives: a skipped slot makes the two differ. A reply without the height is an
+    /// uncertain error, and so is a node that refuses the call.
+    #[test]
+    fn the_height_of_a_transaction_is_the_height_of_its_finalized_block() {
+        let (ledger, node) = rpc(vec![(
+            "getBlock",
+            json!({"blockHeight": 3_870_112, "blockTime": 1_800_000_000, "parentSlot": 4_050_210}),
+        )]);
+        assert_eq!(ledger.block_height(4_050_211).unwrap(), 3_870_112);
+        let asked = node.asked.lock().unwrap();
+        assert_eq!(asked[0].1[0], 4_050_211);
+        assert_eq!(asked[0].1[1]["commitment"], "finalized");
+        assert_eq!(asked[0].1[1]["transactionDetails"], "none");
+        drop(asked);
+        let unknown = Error::uncertain("").code;
+        let (silent, _) = rpc(vec![("getBlock", json!({"blockTime": 1}))]);
+        assert_eq!(silent.block_height(4_050_211).unwrap_err().code, unknown);
+        let (refusing, _) = rpc(vec![]);
+        assert_eq!(refusing.block_height(4_050_211).unwrap_err().code, unknown);
     }
 
     /// The dated account read: the account of one reply, and the block height of that reply's
@@ -975,32 +1528,318 @@ mod tests {
             ),
         ]);
         // The read ends at the first row older than the floor; a row without a time is kept.
+        // The history states the bank that it is of.
         assert_eq!(
-            ledger.history(&address, 1_000).unwrap(),
-            vec![[1u8; 64], [2u8; 64]]
+            ledger
+                .history(&address, HistoryStart::Time(1_000), 310)
+                .unwrap(),
+            History {
+                signatures: vec![[1u8; 64], [2u8; 64]],
+                complete: true,
+                slot: 320,
+                height: 300,
+            }
         );
-        let asked = node.asked.lock().unwrap()[1].1.clone();
-        assert_eq!(asked[0], address.to_string());
-        assert_eq!(asked[1]["minContextSlot"], 320);
-        assert_eq!(asked[1]["commitment"], "finalized");
-        drop(asked);
-        // Full pages without an end are not an absence.
+        let asked = node.asked.lock().unwrap().clone();
+        assert_eq!(asked[0].1[0]["minContextSlot"], 310);
+        assert_eq!(asked[1].1[0], address.to_string());
+        assert_eq!(asked[1].1[1]["minContextSlot"], 320);
+        assert_eq!(asked[1].1[1]["commitment"], "finalized");
+        // A bank before the slot that the read needs dates nothing.
+        assert!(
+            ledger
+                .history(&address, HistoryStart::Time(1_000), 321)
+                .is_err()
+        );
+        // A full page of one slot leaves no cursor that every node orders alike: the rows read
+        // are kept, and the history is not complete.
         let full: Vec<Value> = (0..HISTORY_PAGE).map(|_| row(1, json!(2_000))).collect();
         let (ledger, node) = rpc(vec![
             epoch.clone(),
             ("getSignaturesForAddress", json!(full)),
         ]);
-        assert!(ledger.history(&address, 1_000).is_err());
-        assert_eq!(node.asked.lock().unwrap().len(), 1 + HISTORY_PAGES);
-        assert!(node.asked.lock().unwrap()[2].1[1]["before"].is_string());
+        let partial = ledger
+            .history(&address, HistoryStart::Time(1_000), 0)
+            .unwrap();
+        assert!(!partial.complete);
+        assert_eq!(partial.signatures, [[1u8; 64]]);
+        assert_eq!(node.asked.lock().unwrap().len(), 2);
+        // Full pages without an end are not the whole history either.
+        let numbered = |n: usize, slot: u64| {
+            let mut signature = [0u8; 64];
+            signature[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            json!({"signature":bs58::encode(signature).into_string(),"slot":slot,"err":null,
+                "blockTime":2_000})
+        };
+        let pages: Vec<Value> = (0..4)
+            .map(|page| {
+                let top = 1_000 - 10 * page as u64;
+                json!(
+                    (0..HISTORY_PAGE)
+                        .map(|n| numbered(page * HISTORY_PAGE + n, top - (n / 500) as u64))
+                        .collect::<Vec<_>>()
+                )
+            })
+            .collect();
+        let partial = Rpc(Arc::new(Pages::new(epoch.1.clone(), pages)))
+            .history(&address, HistoryStart::Time(1_000), 0)
+            .unwrap();
+        assert!(!partial.complete);
+        assert_eq!(partial.signatures.len(), HISTORY_PAGE * 4);
+        // A row without a slot or a valid signature names no transaction: the read passes
+        // over it, keeps the other rows, and is not complete.
+        for row_without in [
+            json!({"slot":10}),
+            json!({"slot":10,"signature":"short"}),
+            json!({"signature":bs58::encode([1u8; 64]).into_string()}),
+        ] {
+            let page = json!([row(3, json!(2_000)), row_without, row(4, json!(2_000))]);
+            let (ledger, _) = rpc(vec![epoch.clone(), ("getSignaturesForAddress", page)]);
+            let read = ledger
+                .history(&address, HistoryStart::Time(1_000), 0)
+                .unwrap();
+            assert!(!read.complete);
+            assert_eq!(read.signatures, [[3u8; 64], [4u8; 64]]);
+        }
         for bad in [
             json!(null),
-            json!([{"slot":1}]),
-            json!([{"signature":"short"}]),
+            // Rows that are not newest first.
+            json!([row(1, json!(2_000)), {"signature":bs58::encode([2u8; 64]).into_string(),
+                "slot":11,"err":null,"blockTime":2_000}]),
         ] {
             let (ledger, _) = rpc(vec![epoch.clone(), ("getSignaturesForAddress", bad)]);
-            assert!(ledger.history(&address, 1_000).is_err());
+            assert!(
+                ledger
+                    .history(&address, HistoryStart::Time(1_000), 0)
+                    .is_err()
+            );
         }
+    }
+
+    #[test]
+    fn authorization_history_requires_the_issuing_hash_and_linked_blocks() {
+        let address = Address::new_from_array([42; 32]);
+        let hash_at = |height| Hash::new_from_array([height; 32]).to_string();
+        struct Blocks<F>(F);
+        impl<F: Fn(u64) -> Value + Send + Sync> Transport for Blocks<F> {
+            fn call(&self, method: &str, params: Value) -> Result<Value> {
+                match method {
+                    "getEpochInfo" => Ok(json!({"absoluteSlot":352,"blockHeight":202})),
+                    "getBlock" => Ok(self.0(params[0].as_u64().unwrap())),
+                    _ => panic!("unexpected RPC call {method}"),
+                }
+            }
+        }
+        for (broken_link, authentic_hash, complete) in [
+            (false, true, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let ledger = Rpc(Arc::new(Blocks(move |slot| {
+                // There are skipped slots between consecutive blocks.
+                let height = u8::try_from(slot - if slot < 200 { 149 } else { 150 }).unwrap();
+                if height == 0 {
+                    return Value::Null;
+                }
+                let transactions = if height == 80 {
+                    json!([{"transaction": {
+                        "accountKeys": [{"pubkey": address.to_string()}],
+                        "signatures": [bs58::encode([1; 64]).into_string()],
+                    }}])
+                } else {
+                    json!([])
+                };
+                json!({
+                    "blockHeight": height,
+                    "blockhash": hash_at(height),
+                    "parentSlot": if height == 50 { 198 } else { slot - 1 },
+                    "previousBlockhash": hash_at(if broken_link && height == 80 { 1 } else { height - 1 }),
+                    "transactions": transactions,
+                    "blockTime": 1,
+                })
+            })));
+            let hash = Hash::new_from_array([if authentic_hash { 51 } else { 0 }; 32]);
+            let read = ledger
+                .history(&address, HistoryStart::Blockhash(hash), 352)
+                .unwrap();
+            assert_eq!(read.complete, complete);
+            assert_eq!(read.signatures, [[1; 64]]);
+        }
+    }
+
+    /// A malformed row leaves its block uncovered, so no absence is proven through it, and
+    /// the carrier in another row of that block is still found.
+    #[test]
+    fn a_malformed_block_row_proves_no_absence_and_hides_no_carrier() {
+        let address = Address::new_from_array([42; 32]);
+        let other = Address::new_from_array([9; 32]).to_string();
+        let hash_at = |height| Hash::new_from_array([height; 32]).to_string();
+        struct Blocks<F>(F);
+        impl<F: Fn(u64) -> Value + Send + Sync> Transport for Blocks<F> {
+            fn call(&self, method: &str, params: Value) -> Result<Value> {
+                match method {
+                    "getEpochInfo" => Ok(json!({"absoluteSlot":352,"blockHeight":202})),
+                    "getBlock" => Ok(self.0(params[0].as_u64().unwrap())),
+                    _ => panic!("unexpected RPC call {method}"),
+                }
+            }
+        }
+        let carrier = json!({"transaction": {
+            "accountKeys": [{"pubkey": address.to_string()}],
+            "signatures": [bs58::encode([1; 64]).into_string()],
+        }});
+        let unreadable_key = json!({"transaction": {
+            "accountKeys": [{"pubkey": other}, {"pubkey": ""}],
+            "signatures": [bs58::encode([2; 64]).into_string()],
+        }});
+        let no_keys = json!({"transaction": {
+            "accountKeys": [],
+            "signatures": [bs58::encode([3; 64]).into_string()],
+        }});
+        for (rows, found) in [
+            (json!([carrier]), vec![[1; 64]]),
+            // A key that is no address could be the wallet's token account.
+            (json!([unreadable_key]), vec![]),
+            // A malformed row before the carrier hides it from neither read.
+            (json!([no_keys, carrier]), vec![[1; 64]]),
+            (json!([unreadable_key, carrier]), vec![[1; 64]]),
+        ] {
+            let (malformed, shown) = (
+                rows.as_array().unwrap().len() > 1 || found.is_empty(),
+                rows.to_string(),
+            );
+            let ledger = Rpc(Arc::new(Blocks(move |slot| {
+                let height = u8::try_from(slot - 150).unwrap();
+                json!({
+                    "blockHeight": height,
+                    "blockhash": hash_at(height),
+                    "parentSlot": slot - 1,
+                    "previousBlockhash": hash_at(height - 1),
+                    "transactions": if height == 80 { rows.clone() } else { json!([]) },
+                    "blockTime": 1,
+                })
+            })));
+            let hash = Hash::new_from_array([51; 32]);
+            let read = ledger
+                .history(&address, HistoryStart::Blockhash(hash), 352)
+                .unwrap();
+            assert_eq!(read.complete, !malformed, "{shown}");
+            assert_eq!(read.signatures, found, "{shown}");
+        }
+    }
+
+    /// A transport that answers `getEpochInfo` with `epoch` and each `getSignaturesForAddress`
+    /// with the next of `pages`, as one node after another, and records the cursors asked for.
+    struct Pages {
+        epoch: Value,
+        pages: Mutex<Vec<Value>>,
+        cursors: Mutex<Vec<Value>>,
+    }
+    impl Pages {
+        fn new(epoch: Value, pages: Vec<Value>) -> Self {
+            Self {
+                epoch,
+                pages: Mutex::new(pages),
+                cursors: Mutex::default(),
+            }
+        }
+    }
+    impl Transport for Pages {
+        fn call(&self, method: &str, params: Value) -> Result<Value> {
+            if method == "getEpochInfo" {
+                return Ok(self.epoch.clone());
+            }
+            assert_eq!(method, "getSignaturesForAddress");
+            self.cursors
+                .lock()
+                .unwrap()
+                .push(params[1]["before"].clone());
+            let mut pages = self.pages.lock().unwrap();
+            if pages.is_empty() {
+                return Err(Error::config("refused"));
+            }
+            Ok(pages.remove(0))
+        }
+    }
+
+    /// The second page of a history may come from a node that orders the rows of one slot
+    /// otherwise. The cursor is the last row of the first page whose slot is newer than the
+    /// page's oldest slot, so a row of that oldest slot that the first node listed after the
+    /// page's end is read on the second page, whatever order the second node gives it.
+    #[test]
+    fn a_later_page_from_another_node_misses_no_row_of_a_slot_that_the_cursor_shares() {
+        let address = Address::new_from_array([4; 32]);
+        let signature = |n: u64| {
+            let mut bytes = [0u8; 64];
+            bytes[..8].copy_from_slice(&n.to_le_bytes());
+            bytes
+        };
+        let row = |n: u64, slot: u64| {
+            json!({"signature":bs58::encode(signature(n)).into_string(),"slot":slot,"err":null,
+                "blockTime":2_000})
+        };
+        // The first node: 998 rows of slot 50, then rows 1_000 and 1_001 of slot 40; it lists
+        // the carrier, row 1_002 of slot 40, after them, past the end of the page.
+        let mut first: Vec<Value> = (0..998).map(|n| row(n, 50)).collect();
+        first.extend([row(1_000, 40), row(1_001, 40)]);
+        // The second node orders slot 40 as the carrier, then 1_000 and 1_001, then one older
+        // row: a cursor at row 1_001 would have passed over the carrier.
+        let second = json!([
+            row(1_002, 40),
+            row(1_000, 40),
+            row(1_001, 40),
+            row(2_000, 30)
+        ]);
+        let pages = Arc::new(Pages::new(
+            json!({"blockHeight":300,"absoluteSlot":320}),
+            vec![json!(first), second],
+        ));
+        let read = Rpc(pages.clone())
+            .history(&address, HistoryStart::Time(1_000), 0)
+            .unwrap();
+        assert!(read.complete);
+        assert!(read.signatures.contains(&signature(1_002)));
+        assert!(read.signatures.contains(&signature(2_000)));
+        // Every row once, newest first as read.
+        assert_eq!(read.signatures.len(), 1_002);
+        assert_eq!(read.signatures[0], signature(0));
+        // The second page starts after the last row of slot 50.
+        assert_eq!(
+            *pages.cursors.lock().unwrap(),
+            [
+                Value::Null,
+                json!(bs58::encode(signature(997)).into_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_blockhash_is_read_at_a_bank_that_is_not_before_the_one_asked_for() {
+        let hash = Hash::new_from_array([9; 32]);
+        let (ledger, node) = rpc(vec![(
+            "isBlockhashValid",
+            json!({"context":{"slot":320},"value":false}),
+        )]);
+        assert_eq!(
+            ledger.blockhash_valid(&hash, 300).unwrap(),
+            BlockhashRead {
+                slot: 320,
+                valid: false,
+            }
+        );
+        let asked = node.asked.lock().unwrap()[0].1.clone();
+        assert_eq!(asked[0], hash.to_string());
+        assert_eq!(asked[1]["commitment"], "finalized");
+        assert_eq!(asked[1]["minContextSlot"], 300);
+        assert!(ledger.blockhash_valid(&hash, 321).is_err());
+        let (ledger, _) = rpc(vec![("isBlockhashValid", json!({"value":true}))]);
+        assert!(ledger.blockhash_valid(&hash, 0).is_err());
+        // The block time of the bank that answered, by its slot.
+        let (ledger, node) = rpc(vec![("getBlockTime", json!(1_800_000_700u64))]);
+        assert_eq!(Chain::block_time(&ledger, 320), Some(1_800_000_700));
+        assert_eq!(node.asked.lock().unwrap()[0].1, json!([320]));
+        let (ledger, _) = rpc(vec![("getBlockTime", Value::Null)]);
+        assert_eq!(Chain::block_time(&ledger, 320), None);
     }
 
     /// A lapsed transaction is proven absent only by a history that reaches a transaction no

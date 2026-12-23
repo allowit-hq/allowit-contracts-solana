@@ -4,7 +4,8 @@
 use crate::{keys, networks};
 use allowit_core::vendor::{
     error::{Error, Result},
-    plugin::{ProfileInfo, ServerHooks},
+    kinds::WalletKind,
+    plugin::{PaymentRules, ProfileInfo, ServerHooks},
     runtime::{ReceiptInfo, Tier, owner::Custody},
 };
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -98,6 +99,35 @@ impl ServerHooks for Hooks {
 
     fn profiles(&self) -> &'static [ProfileInfo] {
         PROFILES
+    }
+
+    fn payment_rules(&self, network: &str, custody: Custody) -> Result<PaymentRules> {
+        networks::network(network)?;
+        if custody == Custody::Retired {
+            return Err(Error::unsupported(
+                "A retired wallet has no active payment workflow",
+            ));
+        }
+        let policy = custody == Custody::Policy;
+        Ok(PaymentRules {
+            legacy_signed_envelope: false,
+            early_receipt_recovery: true,
+            reserve_direct_owner_payments: custody == Custody::Owner,
+            server_pays_direct_fee: true,
+            host_admission_snapshot: policy,
+            recheck_retained_fee: true,
+            require_admitted_signature: true,
+            use_installed_descriptor: policy,
+            recover_expired_receipts: policy,
+        })
+    }
+
+    fn closes_policy_wallet_in_one_step(&self, network: &str, kind: WalletKind) -> bool {
+        networks::network(network).is_ok()
+            && matches!(
+                kind,
+                WalletKind::Simple | WalletKind::Standard | WalletKind::Custom
+            )
     }
 
     /// An Ed25519 signature of the account's key over the exact bytes of the sign-in message:
@@ -218,6 +248,32 @@ mod tests {
     };
     use ed25519_dalek::{Signer as _, SigningKey};
     use serde_json::json;
+
+    #[test]
+    fn the_browser_close_fixture_matches_the_server_for_every_wallet_kind() {
+        let browser: std::collections::BTreeMap<String, Vec<WalletKind>> = serde_json::from_str(
+            include_str!("../../../npm/solana/tests/fixtures/one-step-policy-wallet-close.json"),
+        )
+        .unwrap();
+        for network in crate::networks::NETWORKS {
+            for kind in [
+                WalletKind::Native,
+                WalletKind::Simple,
+                WalletKind::Standard,
+                WalletKind::Custom,
+            ] {
+                let expected = browser
+                    .get(network.id)
+                    .is_some_and(|kinds| kinds.contains(&kind));
+                assert_eq!(
+                    HOOKS.closes_policy_wallet_in_one_step(network.id, kind),
+                    expected,
+                    "{} {kind:?}",
+                    network.id
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_server_offers_the_native_wallet_and_the_three_vaults() {

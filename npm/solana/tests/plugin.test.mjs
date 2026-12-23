@@ -1,13 +1,16 @@
 // The plugin object and its elements, with a minimal DOM and a wallet that registers through the Wallet Standard.
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {ed25519} from '@noble/curves/ed25519';
+import {keccak_256} from '@noble/hashes/sha3';
 import {base58, base64, unbase64, utf8} from '../dist/bytes.js';
-import {compile, messageBytes, readWire, verify, wire} from '../dist/message.js';
+import {compile, instructionsOf, messageBytes, readWire, verify, wire} from '../dist/message.js';
 import {approvalStep, canonical, installationOnChain, messageHash, ownerStepsMessage, ownerStepsOf, prepareSetup, walletOf} from '../dist/native-wallet.js';
 import {address} from '../dist/message.js';
 import {signatureOf} from '../dist/signatures.js';
-import {USDC, fixture, honest, installation, ledger as fixtureLedger, node, roles, v} from './helpers.mjs';
+import {associatedTokenAccount} from '../dist/vault.js';
+import {USDC, creationGuard, fixture, forgedRefill, honest, installation, ledger as fixtureLedger, node, roles, snapshot, v, withOwnerTokens} from './helpers.mjs';
 
 class FakeNode extends EventTarget {
   constructor(tag) {
@@ -41,6 +44,20 @@ const {describe, ownerStep, stepMessage} = await import('../dist/elements/signin
 const {formatUnits} = await import('../dist/elements/display.js');
 const {ownerIntentOf, readStep} = await import('../dist/owner-intent.js');
 const network = plugin.test.network, {fixtures} = plugin.test;
+
+test('the registered browser close capability matches the server wallet kinds', () => {
+  const server = JSON.parse(readFileSync(new URL('./fixtures/one-step-policy-wallet-close.json', import.meta.url)));
+  assert.deepEqual(fixtures.oneStepPolicyWalletClose, server);
+  for (const {id, aliases} of plugin.networks) {
+    for (const kind of plugin.walletKinds(id)) {
+      const expected = server[id]?.includes(kind) ?? false;
+      for (const network of [id, ...aliases]) {
+        assert.equal(plugin.closesPolicyWalletInOneStep(network, kind), expected, `${network} ${kind}`);
+      }
+    }
+  }
+  assert.equal(plugin.closesPolicyWalletInOneStep('unknown:none', 'simple'), false);
+});
 
 /** An element of `kind` with `data`, connected. */
 function element(kind, data) {
@@ -135,12 +152,13 @@ test('assets, units and wallet kinds', () => {
   assert.equal(plugin.walletKind({route: 'vault', tier: 'simple'}), 'simple');
   assert.equal(plugin.walletKind({config: {route: 'vault', tier: 'common'}}), 'standard');
   assert.equal(plugin.walletKind({route: 'vault'}), null);
-  // The draft of a new vault names its route as the crate's client requires it.
-  assert.equal(plugin.walletKind({runtime: {instanceBinding: {route: 'policyWallet', template: true, tier: 'common'}}}), 'standard');
-  assert.equal(plugin.walletKind({route: 'policyWallet', tier: 'simple'}), 'simple');
-  assert.equal(plugin.walletKind({route: 'policyWallet'}), null);
+  // The draft of a new vault names the route of a vault, as the server writes it.
+  assert.equal(plugin.walletKind({runtime: {instanceBinding: {route: 'vault', template: true, tier: 'common'}}}), 'standard');
   assert.equal(plugin.walletKind({route: 'vault', tier: 'custom'}), 'custom');
-  assert.equal(plugin.walletKind({runtime: {instanceBinding: {route: 'policyWallet', template: true, tier: 'custom'}}}), 'custom');
+  assert.equal(plugin.walletKind({runtime: {instanceBinding: {route: 'vault', template: true, tier: 'custom'}}}), 'custom');
+  // Another route is no vault of this rail.
+  assert.equal(plugin.walletKind({runtime: {instanceBinding: {route: 'policyWallet', template: true, tier: 'common'}}}), null);
+  assert.equal(plugin.walletKind({route: 'policyWallet', tier: 'simple'}), null);
   assert.equal(plugin.walletKind({route: 'vault', tier: 'other'}), null);
   assert.equal(plugin.walletKind({}), null);
   assert.equal(plugin.walletKind(null), null);
@@ -260,13 +278,13 @@ test('the sign-in element connects, then signs only the whole sign-in message of
   assert.equal(errors[0][1].code, 'wallet_unavailable');
 });
 
-/** The network of a setup: no account at the wallet's addresses yet. */
-const setupNode = node({
+/** The network of a setup: no account at the wallet's addresses yet, and the owner's USDC that the setup moves in. */
+const setupNode = node(withOwnerTokens({
   getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 1_488_440 : 2_810_840,
   getAccountInfo: {context: {slot: 10}, value: null},
   getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 400}},
   isBlockhashValid: {context: {slot: 10}, value: true},
-});
+}, owner));
 /** A setup of `owner` as the workflow prepares it. */
 async function setup(now = Date.now()) {
   return prepareSetup({network, owner, agent: v.agent, server: v.server, amount: '5', asset: USDC, fetch: setupNode, now: () => now});
@@ -415,6 +433,70 @@ test('owner-sign signs every honest step of the crate for its intent, and shows 
       assert.equal(signatureOf(entry.step.hash), entry.settled[0].body.params[0][0], entry.name);
     });
   }
+});
+
+test('the settled reads of each honest fixture step give its record, at the ledger that the fixture names', async () => {
+  const {ownerChain} = await import('../dist/owner-chain.js');
+  const settled = fixture.cases.filter(c => !c.refusal);
+  assert.ok(settled.length > 0);
+  for (const entry of settled) {
+    assert.ok(Number.isSafeInteger(entry.ledger) && entry.ledger !== entry.settled[0].reply.result.value[0].slot, entry.name);
+    await atFixture(entry.reads, async () => {
+      await click(ownerSign(entry), 'Sign in wallet');
+      // A host serves only these reads once the step settled.
+      globalThis.fetch = fixtureLedger(entry.settled);
+      const record = await ownerChain.transaction(network, entry.step.hash);
+      assert.deepEqual(record, {hash: entry.step.hash, ledger: entry.ledger, successful: true}, entry.name);
+    });
+  }
+});
+
+test('owner-sign tells the owner when the network node limits its reads, waits and asks again', async () => {
+  const {setRateLimitPause} = await import('../dist/rpc.js');
+  const entry = honest('standard pause');
+  await atFixture(entry.reads, async page => {
+    // The node refuses the first two reads of the check with HTTP 429; the element then shows why nothing happens.
+    const ledger = globalThis.fetch;
+    let limited = 0;
+    globalThis.fetch = async (url, init) => limited++ < 2
+      ? {ok: false, status: 429, headers: {get: () => null}, json: async () => ({jsonrpc: '2.0', id: 1, error: {code: 429, message: 'Too many requests'}})}
+      : ledger(url, init);
+    const made = ownerSign(entry);
+    const shown = [];
+    const previous = setRateLimitPause(async ms => void shown.push([ms, made.all('p').find(p => p.attributes.get('role') === 'status').textContent]));
+    try {
+      const seen = events(made, 'allowit-signed', 'allowit-error');
+      await click(made, 'Sign in wallet');
+      assert.deepEqual(shown.map(([ms]) => ms), [1_000, 2_000]);
+      for (const [ms, text] of shown)
+        assert.equal(text, `The Solana network node limits the requests of this page. The check tries again in ${ms / 1_000} s; nothing is signed yet.`);
+      assert.deepEqual(seen, [['allowit-signed', {signedPayload: entry.signed, hash: entry.step.hash}]]);
+      assert.deepEqual(page.asked, [entry.step.payload]);
+    } finally {
+      setRateLimitPause(previous);
+    }
+  });
+});
+
+test('owner-sign says that the network node limits its reads once the waits are spent, and signs nothing', async () => {
+  const {setRateLimitPause} = await import('../dist/rpc.js');
+  const entry = honest('standard pause');
+  await atFixture(entry.reads, async page => {
+    globalThis.fetch = async () => ({ok: false, status: 429, headers: {get: () => null}, json: async () => null});
+    const previous = setRateLimitPause(async () => {});
+    try {
+      const made = ownerSign(entry);
+      const seen = events(made, 'allowit-signed', 'allowit-error');
+      await click(made, 'Sign in wallet');
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0][0], 'allowit-error');
+      assert.match(seen[0][1].message, /limits the requests of this page/);
+      assert.match(made.textContent, /Wait a minute, then try again/);
+      assert.deepEqual(page.asked, []);
+    } finally {
+      setRateLimitPause(previous);
+    }
+  });
 });
 
 test('dedicated_custom_write_discloses_retained_check_state_deposit', async () => {
@@ -748,7 +830,7 @@ test('owner-sign signs the setup of a Native wallet for the intent of its creati
     const made = element('owner-sign', {network, step: prepared.step, summary: [{label: 'Policy', value: 'Pay for data'}], owner, intent});
     const text = made.textContent;
     assert.ok(text.includes(prepared.wallet) && text.includes(v.agent) && text.includes(v.server), text);
-    assert.match(text, /spend up to 5 USDC from it, only together\. This step moves no tokens/);
+    assert.match(text, /spend up to 5 USDC from it, only together\. This step moves 5 USDC from your account's token account \S+ into the wallet\./);
     assert.match(text, /0\.00429928 SOL that the network locks/);
     const seen = events(made, 'allowit-signed', 'allowit-error');
     await click(made, 'Sign in wallet');
@@ -833,7 +915,7 @@ test('owner-sign signs the approval of a Native policy for the intent, and refus
     for (let i = 0; i < 2_000 && (i < 2 || first.disabled); i++) await new Promise(done => setImmediate(done));
     assert.equal(prompt.asked.filter(([kind]) => kind === 'message').length, 1);
     assert.deepEqual(seen, [], JSON.stringify(seen));
-    assert.ok(made.textContent.includes('Stop the wallet'), made.textContent);
+    assert.ok(made.textContent.includes('Pause the wallet'), made.textContent);
   } finally {
     prompt.remove();
     globalThis.fetch = fetchBefore;

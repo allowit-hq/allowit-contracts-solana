@@ -65,7 +65,65 @@ pub struct Request {
     pub units: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<VaultOp>,
+    /// What a Native wallet's payment of a seller's challenge adds; `None` for every other
+    /// request, so their documents and hashes are those of a request before purchases existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purchase: Option<Purchase>,
 }
+
+impl Request {
+    /// The seller's facilitator, when it settles this request's payment.
+    pub fn facilitator(&self) -> Option<&Facilitator> {
+        self.purchase.as_ref()?.settled_by.as_ref()
+    }
+
+    /// The seller's deadline, when the request binds one.
+    pub(crate) fn purchase_deadline(&self) -> Option<u64> {
+        self.purchase.as_ref()?.guard?.expires_at
+    }
+}
+
+/// What a request adds when it pays a seller's challenge. The request's `recipient` is the
+/// seller's wallet address, and the payment credits that address's associated token account.
+/// A contract wallet uses its usual transfer and binds the seller's deadline in its expiry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Purchase {
+    /// The seller's facilitator, when it settles the payment (x402 `exact`): it signs the
+    /// transaction as fee payer and sends it, and the wallet's server sends nothing. `None`
+    /// when the server sends the payment and the client presents the settled transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_by: Option<Facilitator>,
+    /// Assertions carried by the signed transfer. Earlier purchase packets used an ATA
+    /// owner check and carried no expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<PurchaseGuard>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PurchaseGuard {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+}
+
+/// The seller's facilitator of an x402 `exact` payment, as the request of the payment names it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Facilitator {
+    /// The fee payer of the payment: the facilitator's key.
+    pub fee_payer: String,
+    /// The memo that names the purchase ([`crate::x402::purchase_memo`]).
+    pub memo: String,
+    /// The seller's bound on the time from the payment to its settlement, in seconds: the
+    /// payment's blockhash expires within it ([`crate::x402::check_expiry`]).
+    pub settle_within: u64,
+}
+
+/// The refusal of a contract wallet's payment of an x402 `exact` offer (plan decision D6): the
+/// facilitator settles such an offer from the payer's own token account, which only a Native
+/// wallet has.
+pub const EXACT_NEEDS_NATIVE: &str = "A Simple or Standard wallet pays only sellers that accept a settled payment as proof; this seller's x402 `exact` offer needs a Native wallet";
 
 /// A vault operation of a request: its kind and the fewest units that it must give back, the
 /// shares of a deposit or the assets of a redeem.
@@ -148,6 +206,9 @@ pub struct PreparedDoc {
     #[serde(with = "hex32")]
     pub transaction_hash: [u8; 32],
     pub last_valid_block_height: u64,
+    /// The finalized block height that the server read before it built the payment. For a
+    /// payment that the seller's facilitator settles it is read after the blockhash, so that
+    /// the two heights bound the payment's life as the seller's settlement time bounds it.
     pub observed_height: u64,
     pub created_at: u64,
     pub expires_at: u64,
@@ -156,7 +217,10 @@ pub struct PreparedDoc {
     pub vault: Option<VaultBinding>,
 }
 
-/// A payment with both signatures: the bytes that the ledger accepts.
+/// A payment with the agent's and the server's signatures. A payment that the server sends is
+/// the bytes that the ledger accepts. A payment that the seller's facilitator settles is a
+/// payment authorization: the fee payer's place, the first, is empty until the facilitator
+/// signs it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SignedDoc {
@@ -252,11 +316,18 @@ impl SignedPacket {
     pub fn read(packet: &Packet) -> Result<Self> {
         Self::parse(packet.document().get())
     }
-    /// Check the document by itself. Returns the transaction's signature.
-    pub fn validate(&self) -> Result<[u8; 64]> {
+    /// Check the document by itself. Returns the transaction's signature, or `None` for a
+    /// payment authorization, whose transaction the seller's facilitator signs.
+    pub fn validate(&self) -> Result<Option<[u8; 64]>> {
         match self {
             Self::Payment(doc) => doc.validate(),
-            Self::Code(doc) => doc.validate(),
+            Self::Code(doc) => doc.validate().map(Some),
+        }
+    }
+    pub(crate) fn validate_for_submission(&self) -> Result<()> {
+        match self {
+            Self::Payment(doc) => doc.validate_with(false).map(|_| ()),
+            Self::Code(doc) => doc.validate().map(|_| ()),
         }
     }
     pub fn network(&self) -> &str {
@@ -297,6 +368,9 @@ pub struct ReceiptDoc {
     pub failed: bool,
     pub slot: u64,
     pub block_time: Option<u64>,
+    /// The block height of the finalized block that holds the transaction: the ledger that the
+    /// receipt names ([`ReceiptInfo::observed_height`]), in the count of every height that the
+    /// rail reads of the bank. `slot` is that block's slot.
     pub observed_height: u64,
     pub fee_lamports: u64,
     /// The transfer that the transaction made, if it was a payment that succeeded. For a vault
@@ -396,11 +470,22 @@ pub fn message_hash(message: &[u8]) -> [u8; 32] {
     Sha256::digest(message).into()
 }
 
-/// The compute budget of a payment of this module: its transfer, the transfer of nothing that
-/// keeps the wallet's delegate ([`Wallet::payment_keeping_delegate`]) and its 72-byte memo, which
-/// the deployed Memo program takes about 27,000 units for ([`payment::memo_units`]). The priority
-/// fee stays one lamport, so the fee of a payment is the same as with a smaller limit.
+/// The compute budget of a Native transfer: its transfer, the transfer of nothing that keeps the
+/// wallet's delegate ([`Wallet::payment_keeping_delegate`]), the check that the payee owns the
+/// credited account ([`payment::GUARD_UNITS`]) and its 72-byte memo, which the deployed Memo
+/// program takes about 27,000 units for ([`payment::memo_units`]). The priority fee stays one
+/// lamport, so the fee of a payment is the same as with a smaller limit.
 pub const PAYMENT_BUDGET: Budget = Budget {
+    units: DIRECT_PAYMENT_BUDGET.units + payment::GUARD_UNITS,
+    micro_lamports_per_unit: 1,
+};
+
+/// The compute budget of a Native transfer that the rail made before a transfer named the
+/// payee's wallet address: the transfer to the token account that the request named, the
+/// transfer of nothing that keeps the wallet's delegate and the memo. Such a payment can be on
+/// the ledger, and its retained packet still reads ([`PreparedDoc::validate`]); the rail signs
+/// none any more ([`PreparedDoc::validate_signable`]).
+pub const DIRECT_PAYMENT_BUDGET: Budget = Budget {
     units: 46_000,
     micro_lamports_per_unit: 1,
 };
@@ -411,6 +496,14 @@ pub const PAYMENT_BUDGET: Budget = Budget {
 /// any more ([`PreparedDoc::validate_signable`]). Its fee is the same, 10,001 lamports.
 pub const PLAIN_PAYMENT_BUDGET: Budget = Budget {
     units: 40_000,
+    micro_lamports_per_unit: 1,
+};
+
+/// The compute budget of a Native wallet's purchase: [`PAYMENT_BUDGET`] and the check that the
+/// seller owns the credited account, with room for the deadline assertion. The fee is the same as a
+/// payment's: the priority fee rounds up to one lamport.
+pub const PURCHASE_BUDGET: Budget = Budget {
+    units: 60_000,
     micro_lamports_per_unit: 1,
 };
 
@@ -455,12 +548,36 @@ pub fn payment_message(
     blockhash: solana_hash::Hash,
     binding: Option<&VaultBinding>,
 ) -> Result<Message> {
+    payment_message_with(wallet, config, request, blockhash, binding, false)
+}
+
+fn payment_message_with(
+    wallet: &Wallet,
+    config: &WalletConfig,
+    request: &Request,
+    blockhash: solana_hash::Hash,
+    binding: Option<&VaultBinding>,
+    legacy_payee_guard: bool,
+) -> Result<Message> {
     let recipient: Address = request
         .recipient
         .parse()
         .map_err(|_| bad("the recipient is not an address"))?;
     if let Some(vault) = config.vault()? {
         let binding = binding.ok_or_else(|| bad("a vault payment names what it binds"))?;
+        if request.facilitator().is_some() {
+            return Err(Error::unsupported(EXACT_NEEDS_NATIVE));
+        }
+        if request.purchase.is_some()
+            && (request.operation.is_some()
+                || request
+                    .purchase_deadline()
+                    .is_none_or(|deadline| binding.expires_at > deadline))
+        {
+            return Err(bad(
+                "a vault purchase must be a transfer that expires by the seller's deadline",
+            ));
+        }
         if let Some(operation) = &request.operation {
             return vault_op_message(
                 wallet, config, &vault, request, operation, &recipient, binding, blockhash,
@@ -493,12 +610,17 @@ pub fn payment_message(
         // the owner's values: the transaction names both.
         let check = (config.kind() == allowit_core::vendor::kinds::WalletKind::Custom)
             .then(|| (vault.check_program(), vault.check_state()));
+        let payee_guard = if legacy_payee_guard {
+            vault.legacy_payee_guard(&wallet.agent, &recipient)
+        } else {
+            native::token_owner_guard(&destination, &recipient)
+        };
         let ixs = [
             native::compute_unit_limit(budget.units),
             native::compute_unit_price(budget.micro_lamports_per_unit),
             // The policy evaluated the payee's wallet address. This instruction fails, and the
             // payment with it, unless that address owns the credited account at execution.
-            vault.payee_owns(&wallet.agent, &recipient),
+            payee_guard,
             vault.execute(
                 &wallet.agent,
                 &wallet.server,
@@ -526,16 +648,81 @@ pub fn payment_message(
             "A Native wallet of the Solana rail makes transfers only: a deposit or a redeem needs a Simple or Standard wallet",
         ));
     }
-    // SPL Token clears the delegate of an account whose allowance a transfer spends whole: the
-    // payment fails instead, so the wallet keeps naming its server on the ledger.
-    wallet.payment_keeping_delegate(
+    let Some(purchase) = &request.purchase else {
+        // A transfer names the payee's wallet address, as a vault transfer does: the payment
+        // credits that address's associated token account of the wallet's mint, and fails
+        // unless the address still owns it when the payment runs. SPL Token clears the delegate
+        // of an account whose allowance a transfer spends whole: the payment fails instead, so
+        // the wallet keeps naming its server on the ledger.
+        return wallet.guarded_payment_keeping_delegate(
+            &recipient,
+            request.units,
+            config.decimals,
+            PAYMENT_BUDGET,
+            &memo(request),
+            &wallet.server,
+            blockhash,
+        );
+    };
+    // A purchase names the seller's wallet address: the payment credits that address's
+    // associated token account of the wallet's mint, and fails unless the address still owns
+    // it when the payment runs.
+    let Some(facilitator) = &purchase.settled_by else {
+        if let Some(guard) = purchase.guard {
+            return wallet.guarded_purchase(
+                &recipient,
+                request.units,
+                config.decimals,
+                PURCHASE_BUDGET,
+                &memo(request),
+                &wallet.server,
+                blockhash,
+                guard.expires_at,
+            );
+        }
+        return wallet.purchase(
+            &recipient,
+            request.units,
+            config.decimals,
+            PURCHASE_BUDGET,
+            Some(&memo(request)),
+            &wallet.server,
+            blockhash,
+        );
+    };
+    let fee_payer: Address = facilitator
+        .fee_payer
+        .parse()
+        .map_err(|_| Error::usage("The facilitator of the payment is not a Solana address"))?;
+    if !crate::x402::is_purchase_memo(&facilitator.memo) {
+        return Err(Error::usage(
+            "The memo of the payment is not the memo of a purchase",
+        ));
+    }
+    // The seller allows the whole life of a fresh blockhash, whatever heights a server reports
+    // for the one that it took.
+    if !(crate::x402::MIN_SETTLE_WITHIN..=allowit_core::vendor::paid_service::MAX_SETTLE_WITHIN)
+        .contains(&facilitator.settle_within)
+    {
+        return Err(Error::usage(format!(
+            "The settlement time of the payment is out of range: a seller's facilitator is paid only when the seller allows at least {} seconds, the whole life of a blockhash",
+            crate::x402::MIN_SETTLE_WITHIN
+        )));
+    }
+    // The facilitator pays the fee of this budget. It covers the transfer, the check of the
+    // seller's account and the purchase memo.
+    crate::x402::transfer_with_guard(
+        wallet,
         &recipient,
         request.units,
         config.decimals,
-        PAYMENT_BUDGET,
-        Some(&memo(request)),
-        &wallet.server,
+        &crate::x402::Facilitated {
+            fee_payer,
+            memo: &facilitator.memo,
+            budget: PURCHASE_BUDGET,
+        },
         blockhash,
+        purchase.guard,
     )
 }
 
@@ -640,22 +827,36 @@ pub fn request_hash(request: &Request) -> Result<[u8; 32]> {
 
 impl PreparedDoc {
     /// Check the document by itself and return its wallet and message bytes. The message is the
-    /// payment that the rail makes, or the plain payment of a Native wallet that the rail made
-    /// before its payments kept the wallet's delegate ([`PLAIN_PAYMENT_BUDGET`]): a payment
-    /// signed before the upgrade can settle after it, and its packet is read for its status, its
-    /// receipt and its settlement.
+    /// payment that the rail makes, the plain payment of a Native wallet that the rail made
+    /// before its payments kept the wallet's delegate ([`PLAIN_PAYMENT_BUDGET`]), or a vault
+    /// transfer under the earlier check of the payee: a payment signed before the upgrade can
+    /// settle after it, and its packet is read for its status, its receipt and its settlement.
     pub fn validate(&self) -> Result<(Wallet, Vec<u8>)> {
         self.checked().map(|(wallet, message, _)| (wallet, message))
     }
 
     /// [`PreparedDoc::validate`] for a payment that is admitted or signed now: its message is the
-    /// payment that the rail makes now, never the earlier plain one, whose last transfer could
-    /// clear the wallet's delegate.
+    /// payment that the rail makes now, never an earlier one: the plain Native payment, whose
+    /// last transfer could clear the wallet's delegate, or the vault transfer whose check could
+    /// open the payee's account.
     pub fn validate_signable(&self) -> Result<(Wallet, Vec<u8>)> {
         match self.checked()? {
             (wallet, message, true) => Ok((wallet, message)),
             _ => Err(bad(
                 "the payment is of the rail's earlier form, which is no longer signed",
+            )),
+        }
+    }
+
+    /// [`PreparedDoc::validate`] for a payment that is sent now: the payment that the rail makes
+    /// now, or the plain Native payment that was signed before the upgrade, which moves only what
+    /// its request names. A vault transfer under the earlier check is not sent: its check could
+    /// open the payee's account.
+    fn validate_sendable(&self) -> Result<(Wallet, Vec<u8>)> {
+        match self.checked()? {
+            (wallet, message, current) if current || self.vault.is_none() => Ok((wallet, message)),
+            _ => Err(bad(
+                "the payment is of the rail's earlier form, which is no longer sent",
             )),
         }
     }
@@ -691,47 +892,152 @@ impl PreparedDoc {
             blockhash,
             self.vault.as_ref(),
         )?;
-        if expected.message_bytes() == message {
-            return Ok((wallet, message, true));
-        }
-        // A Native transfer as the rail made it before: the same transfer and memo, with no
-        // transfer of nothing after it, under the earlier compute limit.
-        if self.vault.is_none() && self.request.operation.is_none() {
+        // The payment that the rail makes now, or one that it made before and that can still
+        // be on the ledger: such a payment is read for its status, its receipt and its
+        // settlement, and never signed or sent again.
+        let current = if expected.message_bytes() == message {
+            true
+        } else if self.vault.is_some()
+            && self.request.operation.is_none()
+            // A vault transfer under the earlier check of the payee, which could open the
+            // payee's account.
+            && payment_message_with(
+                &wallet,
+                &self.config,
+                &self.request,
+                blockhash,
+                self.vault.as_ref(),
+                true,
+            )?
+            .message_bytes()
+                == message
+        {
+            false
+        } else if self.vault.is_none()
+            && self.request.operation.is_none()
+            && self.request.purchase.is_none()
+        {
+            // A Native transfer as the rail made it before, to the token account that the
+            // request named: with the transfer of nothing after it and no check of the payee,
+            // or, earlier still, the same transfer and memo alone, under the earlier compute
+            // limit.
             let recipient: Address = self
                 .request
                 .recipient
                 .parse()
                 .map_err(|_| bad("the recipient is not an address"))?;
+            let memo = memo(&self.request);
+            let direct = wallet.payment_keeping_delegate(
+                &recipient,
+                self.request.units,
+                self.config.decimals,
+                DIRECT_PAYMENT_BUDGET,
+                Some(&memo),
+                &wallet.server,
+                blockhash,
+            )?;
             let plain = wallet.payment(
                 &recipient,
                 self.request.units,
                 self.config.decimals,
                 PLAIN_PAYMENT_BUDGET,
-                Some(&memo(&self.request)),
+                Some(&memo),
                 &wallet.server,
                 blockhash,
             )?;
-            if plain.message_bytes() == message {
-                return Ok((wallet, message, false));
+            if direct.message_bytes() != message && plain.message_bytes() != message {
+                return Err(bad("the message is not the requested payment"));
             }
+            false
+        } else {
+            return Err(bad("the message is not the requested payment"));
+        };
+        // A payment that the seller's facilitator settles lapses within the seller's settlement
+        // time, by the heights that the server read for its blockhash.
+        if let Some(facilitator) = self.request.facilitator() {
+            crate::x402::check_expiry(
+                facilitator.settle_within,
+                &crate::x402::Recent {
+                    blockhash,
+                    last_valid_block_height: self.last_valid_block_height,
+                    block_height: self.observed_height,
+                },
+            )
+            .map_err(|_| bad("the payment outlives the seller's settlement time"))?;
         }
-        Err(bad("the message is not the requested payment"))
+        Ok((wallet, message, current))
     }
 }
 
 impl SignedDoc {
     /// Check the prepared payment and that `wire` is its message with the server's and the
-    /// agent's valid signatures. Returns the transaction's signature, the server's.
-    pub fn validate(&self) -> Result<[u8; 64]> {
-        let (wallet, message) = self.prepared.validate()?;
+    /// agent's valid signatures. Returns the transaction's signature: the server's, which pays
+    /// the fee. A payment that the seller's facilitator settles has none yet and returns
+    /// `None`: it is a payment authorization, with the fee payer's place empty and the two
+    /// signatures in the places of their keys.
+    pub fn validate(&self) -> Result<Option<[u8; 64]>> {
+        self.validate_with(true)
+    }
+
+    /// With `allow_legacy`, every form that [`PreparedDoc::validate`] reads; without it, only a
+    /// form that is still sent ([`PreparedDoc::validate_sendable`]).
+    fn validate_with(&self, allow_legacy: bool) -> Result<Option<[u8; 64]>> {
+        let (wallet, message) = if allow_legacy {
+            self.prepared.validate()?
+        } else {
+            self.prepared.validate_sendable()?
+        };
         let wire = STANDARD.decode(&self.wire).map_err(|_| bad("the wire"))?;
-        let (server, agent, signed) = payment::parts(&wire)?;
-        if signed != message {
+        if self.prepared.request.facilitator().is_none() {
+            let (server, agent, signed) = payment::parts(&wire)?;
+            if signed != message {
+                return Err(bad("the signed bytes are not the prepared message"));
+            }
+            payment::verify(&wallet.server, signed, server)?;
+            payment::verify(&wallet.agent, signed, agent)?;
+            return Ok(Some(server.try_into().expect("64 bytes")));
+        }
+        let places = crate::x402::MAX_SIGNATURES;
+        if wire.len() != 1 + 64 * places + message.len()
+            || usize::from(wire[0]) != places
+            || usize::from(message[0]) != places
+            || wire[1 + 64 * places..] != message[..]
+        {
             return Err(bad("the signed bytes are not the prepared message"));
         }
-        payment::verify(&wallet.server, signed, server)?;
-        payment::verify(&wallet.agent, signed, agent)?;
-        Ok(server.try_into().expect("64 bytes"))
+        if wire[1..65] != [0u8; 64] {
+            return Err(bad(
+                "a payment authorization holds no signature of its fee payer",
+            ));
+        }
+        payment::verify(
+            &wallet.server,
+            &message,
+            &self.signature_of(&wallet.server)?,
+        )?;
+        payment::verify(&wallet.agent, &message, &self.signature_of(&wallet.agent)?)?;
+        Ok(None)
+    }
+
+    /// The agent's signature in the signed bytes.
+    pub fn agent_signature(&self) -> Result<[u8; 64]> {
+        let agent = self.prepared.config.roles()?.agent;
+        self.signature_of(&agent)
+    }
+
+    /// The signature in the place of `signer` among the message's signers.
+    fn signature_of(&self, signer: &Address) -> Result<[u8; 64]> {
+        let wire = STANDARD.decode(&self.wire).map_err(|_| bad("the wire"))?;
+        let places = usize::from(*wire.first().ok_or_else(|| bad("the wire"))?);
+        let message = wire.get(1 + 64 * places..).ok_or_else(|| bad("the wire"))?;
+        let at = payment::account_keys(message)?
+            .iter()
+            .take(places)
+            .position(|key| key == signer)
+            .ok_or_else(|| bad("a signer of the payment has no place in it"))?;
+        Ok(wire[1 + 64 * at..65 + 64 * at]
+            .try_into()
+            .expect("64 bytes"))
     }
 }
 
@@ -892,7 +1198,7 @@ impl PacketProvider for Packets {
                     prepared.request.units,
                 ),
             },
-            seller_settles: false,
+            seller_settles: prepared.request.facilitator().is_some(),
         })
     }
 
@@ -991,12 +1297,47 @@ impl PacketProvider for Packets {
         let signature = receipt.validate()?;
         let other = || bad("the receipt belongs to another transaction");
         if let Ok(signed) = decode::<SignedDoc>(p) {
-            if signed.validate()? != signature
+            // A payment authorization has no signature of its own transaction: the receipt is
+            // that of the transaction which carried its message, whoever paid the fee.
+            let ours = signed.validate()?;
+            if ours.is_some_and(|ours| ours != signature)
                 || signed.prepared.transaction_hash != receipt.transaction_hash
             {
                 return Err(other());
             }
             let request = &signed.prepared.request;
+            let wire = STANDARD
+                .decode(&receipt.wire)
+                .map_err(|_| bad("the wire"))?;
+            let signed_wire = STANDARD.decode(&signed.wire).map_err(|_| bad("the wire"))?;
+            // An authorization's transaction is the one that its facilitator signed as fee
+            // payer: the receipt holds that signature over the payment's message, and in the
+            // other places the agent's and the server's signatures that the authorization
+            // holds. The authorization itself, with the fee payer's place empty, is no
+            // transaction, and neither is a wire that lacks a signature the ledger requires.
+            if ours.is_none() {
+                let payer: Address = request
+                    .facilitator()
+                    .ok_or_else(other)?
+                    .fee_payer
+                    .parse()
+                    .map_err(|_| bad("the facilitator is not an address"))?;
+                // The authorization's own layout, which its validation checked: the count of
+                // signatures, the fee payer's empty place, the other places and the message.
+                let message = &signed_wire[1 + 64 * crate::x402::MAX_SIGNATURES..];
+                if wire.len() != signed_wire.len()
+                    || wire[0] != signed_wire[0]
+                    || wire[65..] != signed_wire[65..]
+                    || payment::account_keys(message)?.first() != Some(&payer)
+                    || payment::verify(&payer, message, &signature).is_err()
+                {
+                    return Err(bad(
+                        "the receipt is no transaction of the payment that its facilitator signed",
+                    ));
+                }
+            } else if wire != signed_wire {
+                return Err(other());
+            }
             // What left the wallet: the transfer's amount, a deposit's assets or a redeem's
             // shares, to the request's recipient; and what a vault operation gave back, at
             // least its minimum.
@@ -1180,6 +1521,7 @@ pub(crate) mod tests {
             recipient: Address::new_from_array([8; 32]).to_string(),
             units,
             operation: None,
+            purchase: None,
         }
     }
     /// A prepared payment of `units` from the sample wallet, and its message.
@@ -1223,6 +1565,48 @@ pub(crate) mod tests {
             wire: STANDARD.encode(wire),
         }
     }
+
+    #[test]
+    fn a_legacy_vault_payment_can_be_read_but_cannot_be_signed_or_sent() {
+        use allowit_core::vendor::runtime::Tier;
+
+        let (mut prepared, seed) = prepared_doc(1_000_000);
+        prepared.config = crate::config::tests::vault_sample(Tier::Standard);
+        prepared.vault = Some(VaultBinding {
+            nonce: 0,
+            version: 1,
+            created_slot: 100,
+            expires_at: prepared.expires_at,
+            recipient_owner: prepared.request.recipient.clone(),
+            conversion: 0,
+        });
+        let wallet = prepared.config.validate().unwrap();
+        let blockhash = payment::blockhash(seed.message_bytes()).unwrap();
+        for legacy in [true, false] {
+            let message = payment_message_with(
+                &wallet,
+                &prepared.config,
+                &prepared.request,
+                blockhash,
+                prepared.vault.as_ref(),
+                legacy,
+            )
+            .unwrap();
+            prepared.message = STANDARD.encode(message.message_bytes());
+            prepared.transaction_hash = message_hash(message.message_bytes());
+            let server = message.sign(&key(3)).unwrap();
+            let agent = message.sign(&key(2)).unwrap();
+            let wire = message.wire(&[server, agent]).unwrap();
+            let signed = SignedPacket::Payment(Box::new(SignedDoc {
+                prepared: prepared.clone(),
+                wire: STANDARD.encode(wire),
+            }));
+            assert!(signed.validate().unwrap().is_some());
+            assert_eq!(prepared.validate_signable().is_ok(), !legacy);
+            assert_eq!(signed.validate_for_submission().is_ok(), !legacy);
+        }
+    }
+
     fn raw(value: &impl Serialize) -> Box<RawValue> {
         RawValue::from_string(serde_json::to_string(value).unwrap()).unwrap()
     }
@@ -1277,6 +1661,7 @@ pub(crate) mod tests {
             recipient: Address::new_from_array([8; 32]).to_string(),
             units: 2_000_000,
             operation: None,
+            purchase: None,
         };
         let text = serde_json::to_string(&request).unwrap();
         assert_eq!(
@@ -1609,5 +1994,343 @@ pub(crate) mod tests {
         let mut forged = consent(2, "I approve");
         forged.identity = config.owner.clone();
         assert!(PACKETS.verify_consent(&s, "I approve", &[forged]).is_err());
+    }
+
+    /// The facilitator of an `exact` payment, as a request names it: key 9, a purchase memo.
+    fn facilitator(settle_within: u64) -> Facilitator {
+        let digest = "0123456789abcdef0123456789abcdef";
+        Facilitator {
+            fee_payer: key(9).identity().to_owned(),
+            memo: format!("allowit:x402:{digest}:{digest}"),
+            settle_within,
+        }
+    }
+    /// The sample wallet's payment of a seller's challenge: a prepared payment and its message.
+    fn purchase_doc(settled_by: Option<Facilitator>) -> (PreparedDoc, Message) {
+        let config = sample();
+        let request = Request {
+            purchase: Some(Purchase {
+                settled_by,
+                guard: None,
+            }),
+            ..request(&config, 2_000_000)
+        };
+        let wallet = config.roles().unwrap();
+        let message = payment_message(
+            &wallet,
+            &config,
+            &request,
+            Hash::new_from_array([3; 32]),
+            None,
+        )
+        .unwrap();
+        let doc = PreparedDoc {
+            version: 1,
+            request_hash: request_hash(&request).unwrap(),
+            message: STANDARD.encode(message.message_bytes()),
+            transaction_hash: message_hash(message.message_bytes()),
+            last_valid_block_height: 250,
+            observed_height: 100,
+            created_at: 1_800_000_000,
+            expires_at: 1_800_000_060,
+            config,
+            request,
+            vault: None,
+        };
+        (doc, message)
+    }
+
+    #[test]
+    fn a_purchase_names_the_sellers_wallet_address_and_pays_its_associated_token_account() {
+        let config = sample();
+        let wallet = config.roles().unwrap();
+        let transfer = request(&config, 2_000_000);
+        let (bought, to_seller) = purchase_doc(None);
+        // A purchase adds its mark after the transfer's own fields: a transfer's document and
+        // hash stay those of a request before purchases existed.
+        let text = serde_json::to_string(&bought.request).unwrap();
+        assert!(
+            text.ends_with(r#""units":"2000000","purchase":{}}"#),
+            "{text}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(&text).unwrap(),
+            bought.request
+        );
+        assert_ne!(bought.request_hash, request_hash(&transfer).unwrap());
+        // The transfer and the purchase both credit the associated token account of the
+        // wallet address that they name. The transfer names that address only in the data of
+        // its check that the address owns the account, not among its accounts.
+        let seller: Address = transfer.recipient.parse().unwrap();
+        let account = crate::x402::associated_token_account(&seller, &wallet.mint);
+        let blockhash = Hash::new_from_array([3; 32]);
+        let to_account = payment_message(&wallet, &config, &transfer, blockhash, None).unwrap();
+        let keys = |message: &Message| payment::account_keys(message.message_bytes()).unwrap();
+        assert!(keys(&to_account).contains(&account) && !keys(&to_account).contains(&seller));
+        assert!(
+            to_account
+                .message()
+                .instructions
+                .iter()
+                .any(|ix| ix.data.windows(32).any(|bytes| bytes == seller.as_ref()))
+        );
+        // The wallet's own token account named as the payee is refused before anything is
+        // signed: its associated token account would hold the payment where no key moves it.
+        let mut own = request(&config, 1_000_000);
+        own.recipient = wallet.token_account().to_string();
+        let err = payment_message(&wallet, &config, &own, blockhash, None).unwrap_err();
+        assert_eq!(
+            err.message,
+            "A payment goes to another account than the wallet's own"
+        );
+        // It names the seller's address only in the check that the address owns that account
+        // when the payment runs: the Associated Token Account program's `CreateIdempotent`.
+        assert!(keys(&to_seller).contains(&account) && keys(&to_seller).contains(&seller));
+        let compiled = to_seller.message();
+        let guard = &compiled.instructions[3];
+        assert_eq!(
+            compiled.account_keys[usize::from(guard.program_id_index)],
+            crate::x402::ASSOCIATED_TOKEN_PROGRAM
+        );
+        assert_eq!(guard.data, [native::OWNER_GUARD_TAG]);
+        assert_eq!(
+            compiled.account_keys[usize::from(guard.accounts[2])],
+            seller
+        );
+        // The server pays and sends it, as it does a transfer.
+        assert_eq!(to_seller.signers(), [wallet.server, wallet.agent]);
+        bought.validate().unwrap();
+        let metadata = PACKETS
+            .prepared_metadata(&prepared(&bought).unwrap().0)
+            .unwrap();
+        assert!(!metadata.seller_settles);
+        assert_eq!(metadata.debit.recipient, transfer.recipient);
+
+        // With the seller's facilitator, that key pays the fee and signs first; the purchase
+        // memo names the purchase.
+        let (exact, authorized) = purchase_doc(Some(facilitator(600)));
+        let text = serde_json::to_string(&exact.request).unwrap();
+        assert!(
+            text.contains(r#""purchase":{"settledBy":{"feePayer":""#)
+                && text.ends_with(r#"","settleWithin":600}}}"#),
+            "{text}"
+        );
+        let payer: Address = key(9).identity().parse().unwrap();
+        assert_eq!(authorized.signers()[0], payer);
+        assert_eq!(authorized.signers().len(), 3);
+        assert!(keys(&authorized).contains(&account));
+        let memo = facilitator(600).memo;
+        assert!(
+            authorized
+                .message_bytes()
+                .windows(memo.len())
+                .any(|bytes| bytes == memo.as_bytes())
+        );
+        exact.validate().unwrap();
+        let metadata = PACKETS
+            .prepared_metadata(&prepared(&exact).unwrap().0)
+            .unwrap();
+        assert!(metadata.seller_settles);
+        assert_eq!(metadata.debit.recipient, transfer.recipient);
+        // The seller's settlement time bounds the life of the blockhash: 150 blocks are left
+        // here, and 75 seconds admit them. A seller that allows less is refused whatever
+        // heights the server reports, even a blockhash with no block left: a fresh blockhash
+        // lives 150 blocks.
+        let within = |seconds: u64, observed_height: u64| {
+            let mut doc = exact.clone();
+            doc.request.purchase = Some(Purchase {
+                settled_by: Some(facilitator(seconds)),
+                guard: None,
+            });
+            doc.request_hash = request_hash(&doc.request).unwrap();
+            doc.observed_height = observed_height;
+            doc.validate()
+        };
+        within(75, 100).unwrap();
+        assert!(within(75, 99).is_err());
+        for observed_height in [100, 130, 250] {
+            assert!(within(74, observed_height).is_err(), "{observed_height}");
+            assert!(within(60, observed_height).is_err(), "{observed_height}");
+        }
+
+        // A facilitator that is one of the wallet's keys, a memo of another form and a
+        // settlement time out of range are refused.
+        let refused = |change: &dyn Fn(&mut Facilitator)| {
+            let mut named = facilitator(600);
+            change(&mut named);
+            let request = Request {
+                purchase: Some(Purchase {
+                    settled_by: Some(named),
+                    guard: None,
+                }),
+                ..transfer.clone()
+            };
+            check_request(&wallet, &config, &request).is_err()
+        };
+        assert!(!refused(&|_| {}));
+        assert!(refused(&|named| named.fee_payer = config.server.clone()));
+        assert!(refused(&|named| named.fee_payer = config.agent.clone()));
+        assert!(refused(&|named| named.fee_payer = "facilitator".into()));
+        assert!(refused(&|named| named.memo = "allowit:0000".into()));
+        assert!(refused(&|named| named.settle_within = 0));
+        assert!(refused(&|named| named.settle_within = 74));
+        assert!(refused(&|named| named.settle_within = 86_401));
+        // A facilitator whose key is the seller's address would be named in the check of the
+        // seller's account: the payment is refused.
+        assert!(refused(
+            &|named| named.fee_payer = transfer.recipient.clone()
+        ));
+        // A contract wallet's transfer names the payee's wallet address already. An `exact`
+        // offer is not for it: the refusal names the wallet kind that pays one.
+        let vault = crate::config::tests::vault_sample(allowit_core::vendor::runtime::Tier::Simple);
+        let of_vault = |purchase: Purchase| Request {
+            policy_instance: vault.policy_instance,
+            purchase: Some(purchase),
+            ..transfer.clone()
+        };
+        let exact = check_request(
+            &vault.roles().unwrap(),
+            &vault,
+            &of_vault(Purchase {
+                settled_by: Some(facilitator(600)),
+                guard: None,
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(exact.message, EXACT_NEEDS_NATIVE);
+        assert!(
+            check_request(
+                &vault.roles().unwrap(),
+                &vault,
+                &of_vault(Purchase {
+                    settled_by: None,
+                    guard: None
+                })
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_payment_authorization_has_both_signatures_and_an_empty_place_for_its_fee_payer() {
+        let (prepared, message) = purchase_doc(Some(facilitator(600)));
+        let by_agent = message.sign(&key(2)).unwrap();
+        let by_server = message.sign(&key(3)).unwrap();
+        let wire = message.wire(&[by_agent, by_server]).unwrap();
+        assert_eq!((wire[0], &wire[1..65]), (3, &[0u8; 64][..]));
+        let authorization = SignedDoc {
+            prepared: prepared.clone(),
+            wire: STANDARD.encode(&wire),
+        };
+        // It has no signature of its transaction yet: the facilitator's is the first.
+        assert_eq!(authorization.validate().unwrap(), None);
+        assert_eq!(
+            authorization.agent_signature().unwrap(),
+            <[u8; 64]>::from(by_agent.1)
+        );
+        let packet = signed(&authorization).unwrap();
+        PACKETS.validate_signed(&packet.0).unwrap();
+        assert!(
+            PACKETS
+                .signed_preparation(&packet.0)
+                .unwrap()
+                .0
+                .document()
+                .get()
+                == super::prepared(&prepared).unwrap().0.document().get()
+        );
+        restore(Kind::Signed, raw(&authorization)).unwrap();
+        let with = |wire: &[u8]| SignedDoc {
+            prepared: prepared.clone(),
+            wire: STANDARD.encode(wire),
+        };
+        // A signature in the fee payer's place, a missing signature, the signatures in each
+        // other's places and other bytes are no authorization.
+        let by_payer = message.sign(&key(9)).unwrap();
+        let settled = message.wire(&[by_payer, by_agent, by_server]).unwrap();
+        assert!(with(&settled).validate().is_err());
+        assert!(
+            with(&message.wire(&[by_agent]).unwrap())
+                .validate()
+                .is_err()
+        );
+        let mut swapped = wire.clone();
+        let (first, second) = (wire[65..129].to_vec(), wire[129..193].to_vec());
+        swapped[65..129].copy_from_slice(&second);
+        swapped[129..193].copy_from_slice(&first);
+        assert!(with(&swapped).validate().is_err());
+        let mut cut = wire.clone();
+        cut.pop();
+        assert!(with(&cut).validate().is_err());
+        assert!(with(&[]).validate().is_err());
+        // A payment that the server sends still names its transaction by the server's signature.
+        let sent = signed_doc(2_000_000);
+        let sent_wire = STANDARD.decode(&sent.wire).unwrap();
+        assert_eq!(sent.validate().unwrap().unwrap()[..], sent_wire[1..65]);
+        assert_eq!(sent.agent_signature().unwrap()[..], sent_wire[65..129]);
+
+        // The receipt of an authorization is that of the transaction which carried its message:
+        // the facilitator's signature names it, and it moved the purchase's amount to the seller.
+        let receipt_with = |units: Option<u64>| ReceiptDoc {
+            signature: bs58::encode(&settled[1..65]).into_string(),
+            wire: STANDARD.encode(&settled),
+            fee_lamports: 15_001,
+            ..receipt_of(&authorization, units)
+        };
+        let verify = |receipt: &ReceiptDoc| {
+            PACKETS.verify_receipt(
+                &super::packet(&receipt.network, receipt).unwrap(),
+                &packet.0,
+            )
+        };
+        verify(&receipt_with(Some(2_000_000))).unwrap();
+        verify(&receipt_with(None)).unwrap();
+        assert!(verify(&receipt_with(Some(1_999_999))).is_err());
+        // The authorization itself, with the fee payer's place still empty, settled nothing:
+        // a receipt of it is refused, whatever debit it claims. So is a receipt whose first
+        // signature is another key's than the facilitator's.
+        let unsigned = ReceiptDoc {
+            signature: bs58::encode([0u8; 64]).into_string(),
+            wire: STANDARD.encode(&wire),
+            ..receipt_with(Some(2_000_000))
+        };
+        unsigned.validate().unwrap();
+        assert!(verify(&unsigned).is_err());
+        assert!(
+            verify(&ReceiptDoc {
+                failed: true,
+                transfer: None,
+                ..unsigned
+            })
+            .is_err()
+        );
+        let by_other = key(8).sign_bytes(message.message_bytes()).unwrap();
+        let mut other = settled.clone();
+        other[1..65].copy_from_slice(&by_other);
+        assert!(
+            verify(&ReceiptDoc {
+                signature: bs58::encode(&other[1..65]).into_string(),
+                wire: STANDARD.encode(&other),
+                ..receipt_with(Some(2_000_000))
+            })
+            .is_err()
+        );
+        // The facilitator's signature with the agent's and the server's places empty, or with
+        // another signature in one of them, is no transaction that the ledger takes.
+        for place in [65..129, 129..193] {
+            for fill in [0u8, 7] {
+                let mut lacking = settled.clone();
+                lacking[place.clone()].fill(fill);
+                assert!(
+                    verify(&ReceiptDoc {
+                        wire: STANDARD.encode(&lacking),
+                        ..receipt_with(Some(2_000_000))
+                    })
+                    .is_err()
+                );
+            }
+        }
+        // The receipt of another transaction, such as the server-sent payment, is not its own.
+        assert!(verify(&receipt_of(&sent, Some(2_000_000))).is_err());
     }
 }

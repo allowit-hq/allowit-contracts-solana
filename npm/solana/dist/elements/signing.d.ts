@@ -3,6 +3,8 @@ import { base64 } from '../bytes.js';
 import { describe, stepMessage } from '../owner-intent.js';
 import { type Data } from './base.js';
 export { describe, stepMessage };
+/** What the owner reads while a read that the network's node limited waits for its next attempt. */
+export declare const rateLimitNotice: (waitMs: number) => string;
 /**
  * An owner step is Core's contract. On this rail, for a transaction, `payload` is the base64 text of its message and
  * `hash` the SHA-256 of that message; for a policy approval, `payload` is the base64 text of the approval message.

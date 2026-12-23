@@ -3,13 +3,17 @@
 //!
 //! - The owner opens both accounts from its own key (`createAccountWithSeed`), so the setup needs
 //!   no other key, and approves the multisig for an allowance: one owner transaction. A setup
-//!   reuses an account that is already the one it needs, and opens one that someone funded.
+//!   reuses an account that is already the one it needs, and opens one that someone funded. A
+//!   funded setup also moves the wallet's first tokens from the owner's associated token account
+//!   in the same transaction.
 //! - A payment moves tokens with `TransferChecked`, authority the multisig: the agent and the server
 //!   both sign, and SPL Token checks both signatures and the allowance. The fee payer is the x402
 //!   facilitator or the server; the agent holds a key and no account.
 //! - The owner alone stops (`Revoke`), recovers (a transfer of its own), refills (a new approval) and
 //!   closes (`CloseAccount`, whose deposit returns to the owner). SPL Token closes no multisig, so its
 //!   deposit stays, and a later wallet of the same agent and server reuses it.
+//! - Pause and Resume replace the delegate without changing its remaining allowance. Lighthouse
+//!   checks the old delegate and allowance in the same transaction as the replacement.
 //!
 //! The module builds exactly these transactions, as [`Prepared`] values: each is sized and checked
 //! when it is built, and the caller signs and sends it. The encodings follow the SPL Token, System,
@@ -108,8 +112,25 @@ pub enum Found {
 /// One step that the owner takes alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnerStep {
-    /// Approve `allowance` to the delegate: the refill, which replaces the earlier allowance.
+    /// Approve `allowance` to the delegate, which replaces the earlier allowance.
     Approve { allowance: u64, decimals: u8 },
+    /// The refill: move `amount` from the owner's associated token account of the mint into the
+    /// wallet, and approve the wallet's own delegate for `allowance + amount`. The approval
+    /// asserts at execution that the wallet names the delegate that it named when the step was
+    /// prepared (its own multisig, or the address of a pause when `paused`) with `allowance`
+    /// left, so what the delegate spends while the owner signs fails the step and is never
+    /// approved again. A refill of a paused wallet resumes it with the kept allowance and the
+    /// amount.
+    Fund {
+        amount: u64,
+        allowance: u64,
+        decimals: u8,
+        paused: bool,
+    },
+    /// Park the unused allowance at the non-signing address of this installation.
+    Pause { allowance: u64, decimals: u8 },
+    /// Restore the allowance from the non-signing address to the wallet's multisig.
+    Resume { allowance: u64, decimals: u8 },
     /// Revoke the delegate: no payment can follow.
     Stop,
     /// Move `amount` to the owner's token account `to`.
@@ -118,6 +139,14 @@ pub enum OwnerStep {
         amount: u64,
         decimals: u8,
     },
+    /// Return the full quoted balance, failing if the balance changes before execution.
+    RecoverAll {
+        to: Address,
+        amount: u64,
+        decimals: u8,
+    },
+    /// Open the owner's associated token account before a return.
+    OpenOwnerTokenAccount,
     /// Close the empty token account; its deposit returns to the owner.
     Close,
 }
@@ -210,6 +239,21 @@ impl Wallet {
             .expect("a 32-character seed and the token program are valid")
     }
 
+    /// An off-curve marker for this wallet and its current server that cannot sign a payment.
+    pub fn paused_delegate(&self) -> Address {
+        Address::find_program_address(
+            &[
+                b"allowit-native-paused-v1",
+                self.owner.as_ref(),
+                self.mint.as_ref(),
+                self.agent.as_ref(),
+                self.server.as_ref(),
+            ],
+            &TOKEN_PROGRAM,
+        )
+        .0
+    }
+
     /// Whether `data` is this wallet's token account: the mint, the owner, initialized, not
     /// frozen, and closable by the owner (no close authority, or the owner).
     pub fn is_token_account(&self, data: &[u8]) -> bool {
@@ -250,7 +294,7 @@ impl Wallet {
         delegate: Found,
         blockhash: Hash,
     ) -> Result<Prepared> {
-        let ixs = self.setup_ixs(allowance, decimals, token, delegate)?;
+        let ixs = self.setup_ixs(allowance, decimals, token, delegate, 0)?;
         Prepared::new(&ixs, &self.owner, blockhash)
     }
     /// [`Wallet::setup`] with a UTF-8 `tag` as its memo, which makes the transaction of one
@@ -264,7 +308,29 @@ impl Wallet {
         tag: &str,
         blockhash: Hash,
     ) -> Result<Prepared> {
-        let mut ixs = self.setup_ixs(allowance, decimals, token, delegate)?;
+        let mut ixs = self.setup_ixs(allowance, decimals, token, delegate, 0)?;
+        ixs.push(tag_ix(tag)?);
+        Prepared::new(&ixs, &self.owner, blockhash)
+    }
+    /// [`Wallet::setup_tagged`] that also funds the wallet: a `TransferChecked` of `funding` from
+    /// the owner's associated token account of the mint to the wallet's token account, before the
+    /// approval. The owner's one signature opens, funds and approves the wallet, and the
+    /// transaction fails as a whole when the owner's account holds less than `funding`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn funded_setup_tagged(
+        &self,
+        allowance: u64,
+        decimals: u8,
+        funding: u64,
+        token: Found,
+        delegate: Found,
+        tag: &str,
+        blockhash: Hash,
+    ) -> Result<Prepared> {
+        if funding == 0 {
+            return Err(Error::usage("A funded setup moves a positive amount"));
+        }
+        let mut ixs = self.setup_ixs(allowance, decimals, token, delegate, funding)?;
         ixs.push(tag_ix(tag)?);
         Prepared::new(&ixs, &self.owner, blockhash)
     }
@@ -274,6 +340,7 @@ impl Wallet {
         decimals: u8,
         token: Found,
         delegate: Found,
+        funding: u64,
     ) -> Result<Vec<Instruction>> {
         self.check()?;
         let (token_address, delegate_address) = (self.token_account(), self.delegate());
@@ -305,6 +372,22 @@ impl Wallet {
                 &[2],
             ));
         }
+        if funding > 0 {
+            // TransferChecked from the owner's associated token account; the owner signs.
+            ixs.push(token_ix(
+                12,
+                vec![
+                    w(crate::vault::associated_token_account(
+                        &self.owner,
+                        &self.mint,
+                    )),
+                    r(self.mint),
+                    w(token_address),
+                    rs(self.owner),
+                ],
+                &amount_and_decimals(funding, decimals),
+            ));
+        }
         ixs.push(self.approve(allowance, decimals));
         Ok(ixs)
     }
@@ -329,6 +412,55 @@ impl Wallet {
         Prepared::new(&ixs, payer, blockhash)
     }
 
+    /// The legacy payment of a purchase from the seller at `pay_to`: [`Self::payment`]
+    /// of `amount` to the associated token account of `pay_to`, and after the transfer the
+    /// check that `pay_to` still owns that account when the payment runs ([`owner_guard`]). The
+    /// seller can hand its account to another owner after the server read it; the payment then
+    /// fails and moves nothing, and never credits an account that the seller no longer owns.
+    /// The server's key is the check's funder. Kept to reconstruct older signed messages.
+    #[allow(clippy::too_many_arguments)]
+    pub fn purchase(
+        &self,
+        pay_to: &Address,
+        amount: u64,
+        decimals: u8,
+        budget: Budget,
+        memo: Option<&str>,
+        payer: &Address,
+        blockhash: Hash,
+    ) -> Result<Prepared> {
+        let destination = crate::x402::associated_token_account(pay_to, &self.mint);
+        let mut ixs = self.payment_ixs(&destination, amount, decimals, budget, memo, payer)?;
+        // After the compute budget and the transfer, before the memo: the transfer keeps its
+        // place of the x402 `exact` scheme.
+        ixs.insert(3, owner_guard(pay_to, &self.mint, &self.server));
+        Prepared::new(&ixs, payer, blockhash)
+    }
+
+    /// A purchase whose owner and optional deadline assertions are understood by x402
+    /// facilitators. The fee payer participates only as the transaction fee payer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn guarded_purchase(
+        &self,
+        pay_to: &Address,
+        amount: u64,
+        decimals: u8,
+        budget: Budget,
+        memo: &str,
+        payer: &Address,
+        blockhash: Hash,
+        expires_at: Option<u64>,
+    ) -> Result<Prepared> {
+        let destination = crate::x402::associated_token_account(pay_to, &self.mint);
+        let mut ixs =
+            self.payment_ixs(&destination, amount, decimals, budget, Some(memo), payer)?;
+        ixs.insert(3, token_owner_guard(&destination, pay_to));
+        if let Some(expires_at) = expires_at {
+            ixs.insert(4, seller_expiry_guard(expires_at)?);
+        }
+        Prepared::new(&ixs, payer, blockhash)
+    }
+
     /// [`Wallet::payment`] that leaves the wallet its delegate: after the transfer, a
     /// `TransferChecked` of nothing from the wallet's token account to itself, with the delegate
     /// as authority. SPL Token checks the authority of such a transfer as of any other and moves
@@ -350,6 +482,38 @@ impl Wallet {
     ) -> Result<Prepared> {
         let mut ixs = self.payment_ixs(destination, amount, decimals, budget, memo, payer)?;
         ixs.insert(3, self.keeps_delegate(decimals));
+        Prepared::new(&ixs, payer, blockhash)
+    }
+
+    /// The transfer of `amount` to the associated token account of the wallet address
+    /// `pay_to`: [`Self::payment_keeping_delegate`], and before the memo the check that `pay_to`
+    /// owns that account when the payment runs ([`token_owner_guard`]). The payee can hand its
+    /// account to another owner after the server read it; the payment then fails and moves
+    /// nothing, and never credits an account that the payee no longer owns.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn guarded_payment_keeping_delegate(
+        &self,
+        pay_to: &Address,
+        amount: u64,
+        decimals: u8,
+        budget: Budget,
+        memo: &str,
+        payer: &Address,
+        blockhash: Hash,
+    ) -> Result<Prepared> {
+        // The wallet's own token account named as the payee is refused before anything is
+        // signed, as a vault refuses its own: its associated token account would hold the
+        // payment where no key can move it.
+        if *pay_to == self.token_account() {
+            return Err(Error::usage(
+                "A payment goes to another account than the wallet's own",
+            ));
+        }
+        let destination = crate::x402::associated_token_account(pay_to, &self.mint);
+        let mut ixs =
+            self.payment_ixs(&destination, amount, decimals, budget, Some(memo), payer)?;
+        ixs.insert(3, self.keeps_delegate(decimals));
+        ixs.insert(4, token_owner_guard(&destination, pay_to));
         Prepared::new(&ixs, payer, blockhash)
     }
 
@@ -461,13 +625,74 @@ impl Wallet {
         }
         let mut ixs = Vec::with_capacity(steps.len());
         for step in steps {
-            ixs.push(match *step {
+            let ix = match *step {
                 OwnerStep::Approve {
                     allowance,
                     decimals,
                 } => self.approve(allowance, decimals),
+                OwnerStep::Fund {
+                    amount,
+                    allowance,
+                    decimals,
+                    paused,
+                } => {
+                    if amount == 0 {
+                        return Err(Error::usage("A refill moves a positive amount"));
+                    }
+                    let raised = allowance
+                        .checked_add(amount)
+                        .ok_or_else(|| Error::usage("The allowance is out of range"))?;
+                    let token = self.token_account();
+                    // TransferChecked from the owner's associated token account; the owner signs.
+                    ixs.push(token_ix(
+                        12,
+                        vec![
+                            w(crate::vault::associated_token_account(
+                                &self.owner,
+                                &self.mint,
+                            )),
+                            r(self.mint),
+                            w(token),
+                            rs(self.owner),
+                        ],
+                        &amount_and_decimals(amount, decimals),
+                    ));
+                    let from = if paused {
+                        self.paused_delegate()
+                    } else {
+                        self.delegate()
+                    };
+                    ixs.extend(allowance_guards(token, from, allowance));
+                    self.approve(raised, decimals)
+                }
+                OwnerStep::Pause {
+                    allowance,
+                    decimals,
+                }
+                | OwnerStep::Resume {
+                    allowance,
+                    decimals,
+                } => {
+                    let token = self.token_account();
+                    let (from, to) = if matches!(step, OwnerStep::Pause { .. }) {
+                        (self.delegate(), self.paused_delegate())
+                    } else {
+                        (self.paused_delegate(), self.delegate())
+                    };
+                    ixs.extend(allowance_guards(token, from, allowance));
+                    token_ix(
+                        13,
+                        vec![w(token), r(self.mint), r(to), rs(self.owner)],
+                        &amount_and_decimals(allowance, decimals),
+                    )
+                }
                 OwnerStep::Stop => token_ix(5, vec![w(self.token_account()), rs(self.owner)], &[]),
                 OwnerStep::Recover {
+                    to,
+                    amount,
+                    decimals,
+                }
+                | OwnerStep::RecoverAll {
                     to,
                     amount,
                     decimals,
@@ -480,18 +705,28 @@ impl Wallet {
                     if amount == 0 {
                         return Err(Error::usage("A recovery moves a positive amount"));
                     }
+                    if matches!(step, OwnerStep::RecoverAll { .. }) {
+                        ixs.push(token_balance_guard(self.token_account(), amount));
+                    }
+                    if to != crate::vault::associated_token_account(&self.owner, &self.mint) {
+                        ixs.push(token_owner_guard(&to, &self.owner));
+                    }
                     token_ix(
                         12,
                         vec![w(self.token_account()), r(self.mint), w(to), rs(self.owner)],
                         &amount_and_decimals(amount, decimals),
                     )
                 }
+                OwnerStep::OpenOwnerTokenAccount => {
+                    crate::vault::open_associated_token_account(&self.owner, &self.mint)
+                }
                 OwnerStep::Close => token_ix(
                     9,
                     vec![w(self.token_account()), w(self.owner), rs(self.owner)],
                     &[],
                 ),
-            });
+            };
+            ixs.push(ix);
         }
         Ok(ixs)
     }
@@ -611,6 +846,106 @@ fn r(address: Address) -> AccountMeta {
 fn rs(address: Address) -> AccountMeta {
     AccountMeta::new_readonly(address, true)
 }
+
+/// The check that `owner` owns its associated token account of `mint` when the transaction runs:
+/// the Associated Token Account program's `CreateIdempotent`. On an account that exists it
+/// creates nothing and fails unless the account's owner is `owner` and its mint `mint`. The
+/// funder is `funder`, a signer of the payment that the payment does not let pay for an account:
+/// the transfer before it already fails on an account that does not exist.
+pub fn owner_guard(owner: &Address, mint: &Address, funder: &Address) -> Instruction {
+    Instruction::new_with_bytes(
+        crate::x402::ASSOCIATED_TOKEN_PROGRAM,
+        &[OWNER_GUARD_TAG],
+        vec![
+            AccountMeta::new_readonly(*funder, true),
+            w(crate::x402::associated_token_account(owner, mint)),
+            r(*owner),
+            r(*mint),
+            r(SYSTEM_PROGRAM),
+            r(TOKEN_PROGRAM),
+        ],
+    )
+}
+
+/// Lighthouse's assertion program, supported by the reference x402 SVM verifier.
+pub const LIGHTHOUSE_PROGRAM: Address =
+    solana_address::address!("L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95");
+pub(crate) const CLOCK_SYSVAR: Address =
+    solana_address::address!("SysvarC1ock11111111111111111111111111111111");
+pub(crate) const SELLER_OWNER_ASSERTION: [u8; 3] = [9, 0, 1];
+pub(crate) const SELLER_EXPIRY_ASSERTION: [u8; 3] = [15, 0, 4];
+
+pub(crate) fn token_owner_guard(token_account: &Address, owner: &Address) -> Instruction {
+    // AssertTokenAccount, silent logging, Owner, then the pubkey and Equal.
+    let mut data = SELLER_OWNER_ASSERTION.to_vec();
+    data.extend_from_slice(owner.as_ref());
+    data.push(0);
+    Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(*token_account)])
+}
+
+/// Lighthouse AssertAccountInfo, silent logging, VerifyDatahash of a data slice.
+pub(crate) fn account_data_guard(account: Address, start: usize, bytes: &[u8]) -> Instruction {
+    use sha3::{Digest, Keccak256};
+
+    let mut data = vec![5, 0, 8];
+    data.extend_from_slice(&Keccak256::digest(bytes));
+    for mut value in [start, bytes.len()] {
+        // The start and length use unsigned LEB128.
+        while value >= 128 {
+            data.push((value as u8 & 0x7f) | 0x80);
+            value >>= 7;
+        }
+        data.push(value as u8);
+    }
+    Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(account)])
+}
+
+/// Lighthouse AssertAccountInfo, silent logging, Owner with EquatableOperator::NotEqual: the
+/// account is not an account of `owner`, as an account that no program has taken is not.
+pub(crate) fn account_not_owned_guard(account: Address, owner: &Address) -> Instruction {
+    let mut data = vec![5, 0, 2];
+    data.extend_from_slice(owner.as_ref());
+    data.push(1);
+    Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(account)])
+}
+
+/// AssertTokenAccount with silent logging, Amount and IntegerOperator::Equal.
+pub fn token_balance_guard(account: Address, amount: u64) -> Instruction {
+    let mut data = vec![9, 0, 2];
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.push(0);
+    Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(account)])
+}
+
+/// Test the delegate and the exact remaining allowance in the bank that executes the approval.
+/// Lighthouse AssertTokenAccount uses silent logging, Borsh Some for Delegate, and Equal.
+fn allowance_guards(token: Address, delegate: Address, allowance: u64) -> [Instruction; 2] {
+    let mut expected_delegate = vec![9, 0, 3, 1];
+    expected_delegate.extend_from_slice(delegate.as_ref());
+    expected_delegate.push(0);
+    let mut expected_allowance = vec![9, 0, 6];
+    expected_allowance.extend_from_slice(&allowance.to_le_bytes());
+    expected_allowance.push(0);
+    [expected_delegate, expected_allowance]
+        .map(|data| Instruction::new_with_bytes(LIGHTHOUSE_PROGRAM, &data, vec![r(token)]))
+}
+
+pub(crate) fn seller_expiry_guard(expires_at: u64) -> Result<Instruction> {
+    // AssertSysvarClock, silent logging, UnixTimestamp, then the timestamp and LessThan.
+    let expires_at = i64::try_from(expires_at)
+        .map_err(|_| Error::usage("The seller's payment challenge has an invalid expiry."))?;
+    let mut data = SELLER_EXPIRY_ASSERTION.to_vec();
+    data.extend_from_slice(&expires_at.to_le_bytes());
+    data.push(3);
+    Ok(Instruction::new_with_bytes(
+        LIGHTHOUSE_PROGRAM,
+        &data,
+        vec![r(CLOCK_SYSVAR)],
+    ))
+}
+
+/// The instruction tag of the Associated Token Account program's `CreateIdempotent`.
+pub const OWNER_GUARD_TAG: u8 = 1;
 
 fn token_ix(tag: u8, accounts: Vec<AccountMeta>, rest: &[u8]) -> Instruction {
     let mut data = Vec::with_capacity(1 + rest.len());
@@ -880,6 +1215,33 @@ mod tests {
             )
             .is_err()
         );
+        // A Native transfer names the payee's wallet address and credits its associated token
+        // account: the wallet's own token account named as the payee is refused, as the
+        // associated token account of that address is one that no key can move.
+        assert!(
+            w.guarded_payment_keeping_delegate(
+                &to,
+                1,
+                6,
+                Budget::PAYMENT,
+                "m",
+                &w.server,
+                Hash::default()
+            )
+            .is_ok()
+        );
+        assert!(
+            w.guarded_payment_keeping_delegate(
+                &w.token_account(),
+                1,
+                6,
+                Budget::PAYMENT,
+                "m",
+                &w.server,
+                Hash::default()
+            )
+            .is_err()
+        );
         let recover = OwnerStep::Recover {
             to: w.token_account(),
             amount: 1,
@@ -930,6 +1292,126 @@ mod tests {
             w.owner_steps(&[OwnerStep::Stop; MAX_OWNER_STEPS + 1], Hash::default())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_funded_setup_moves_the_funding_from_the_owner_before_the_approval() {
+        let w = wallet();
+        let tag = "allowit:setup:test";
+        let plain = w
+            .setup_tagged(5_000_000, 6, NOTHING, Found::Ready, tag, Hash::default())
+            .unwrap();
+        let funded = w
+            .funded_setup_tagged(
+                5_000_000,
+                6,
+                4_000_000,
+                NOTHING,
+                Found::Ready,
+                tag,
+                Hash::default(),
+            )
+            .unwrap();
+        assert_eq!(funded.signers(), [w.owner]);
+        let message = funded.message();
+        let ixs = &message.instructions;
+        assert_eq!(ixs.len(), plain.message().instructions.len() + 1);
+        // The transfer comes right before the approval and the memo.
+        let transfer = &ixs[ixs.len() - 3];
+        let keys =
+            |ix: &solana_message::compiled_instruction::CompiledInstruction| -> Vec<Address> {
+                ix.accounts
+                    .iter()
+                    .map(|i| message.account_keys[*i as usize])
+                    .collect()
+            };
+        assert_eq!(
+            message.account_keys[transfer.program_id_index as usize],
+            TOKEN_PROGRAM
+        );
+        assert_eq!(
+            transfer.data,
+            [&[12u8][..], &4_000_000u64.to_le_bytes(), &[6]].concat()
+        );
+        assert_eq!(
+            keys(transfer),
+            [
+                crate::vault::associated_token_account(&w.owner, &w.mint),
+                w.mint,
+                w.token_account(),
+                w.owner,
+            ]
+        );
+        let approve = &ixs[ixs.len() - 2];
+        assert_eq!(approve.data[0], 13);
+        assert_eq!(approve.data[1..9], 5_000_000u64.to_le_bytes());
+        // A funded setup moves a positive amount.
+        assert!(
+            w.funded_setup_tagged(1, 6, 0, NOTHING, NOTHING, tag, Hash::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_refill_moves_the_amount_from_the_owner_and_raises_the_allowance_it_asserts() {
+        let w = wallet();
+        let keys = |message: &solana_message::Message,
+                    ix: &solana_message::compiled_instruction::CompiledInstruction|
+         -> Vec<Address> {
+            ix.accounts
+                .iter()
+                .map(|i| message.account_keys[*i as usize])
+                .collect()
+        };
+        for (paused, from) in [(false, w.delegate()), (true, w.paused_delegate())] {
+            let fund = OwnerStep::Fund {
+                amount: 1_500_000,
+                allowance: 3_000_000,
+                decimals: 6,
+                paused,
+            };
+            let prepared = w.owner_steps(&[fund], Hash::default()).unwrap();
+            assert_eq!(prepared.signers(), [w.owner]);
+            let message = prepared.message();
+            let ixs = &message.instructions;
+            assert_eq!(ixs.len(), 4);
+            let program = |at: usize| message.account_keys[ixs[at].program_id_index as usize];
+            // The transfer from the owner's associated token account into the wallet.
+            assert_eq!(program(0), TOKEN_PROGRAM);
+            assert_eq!(
+                ixs[0].data,
+                [&[12u8][..], &1_500_000u64.to_le_bytes(), &[6]].concat()
+            );
+            assert_eq!(
+                keys(message, &ixs[0]),
+                [
+                    crate::vault::associated_token_account(&w.owner, &w.mint),
+                    w.mint,
+                    w.token_account(),
+                    w.owner,
+                ]
+            );
+            // The delegate and the allowance that the step was prepared on, asserted.
+            assert_eq!(program(1), LIGHTHOUSE_PROGRAM);
+            assert_eq!(ixs[1].data[4..36], from.to_bytes());
+            assert_eq!(program(2), LIGHTHOUSE_PROGRAM);
+            assert_eq!(ixs[2].data[3..11], 3_000_000u64.to_le_bytes());
+            // The wallet's own delegate, approved for what was left and the amount.
+            assert_eq!(program(3), TOKEN_PROGRAM);
+            assert_eq!(ixs[3].data[0], 13);
+            assert_eq!(ixs[3].data[1..9], 4_500_000u64.to_le_bytes());
+            assert_eq!(keys(message, &ixs[3])[2], w.delegate());
+        }
+        // A refill moves a positive amount, and the raised allowance fits.
+        for (amount, allowance) in [(0, 1), (2, u64::MAX - 1)] {
+            let fund = OwnerStep::Fund {
+                amount,
+                allowance,
+                decimals: 6,
+                paused: false,
+            };
+            assert!(w.owner_steps(&[fund], Hash::default()).is_err());
+        }
     }
 
     #[test]

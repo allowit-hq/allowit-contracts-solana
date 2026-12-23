@@ -20,6 +20,10 @@ use serde_json::Value;
 pub static OWNER_RUNTIME: OwnerSteps = OwnerSteps;
 pub struct OwnerSteps;
 
+/// The portable tiers of a draft, as the server writes a draft's `tier`: the tier that its
+/// source needs. The consent of a Native installation names one of them.
+pub const PORTABLE_TIERS: [&str; 2] = ["standard", "custom"];
+
 fn text(bytes: &[u8]) -> Result<&str> {
     std::str::from_utf8(bytes)
         .map(str::trim)
@@ -121,7 +125,9 @@ impl OwnerRuntime for OwnerSteps {
     }
 
     /// What the owner signs to approve the policy source of an installation, and the text of it.
-    /// The source and its hashes are the installation's own.
+    /// The source and its hashes are the installation's own. The tier that it names is the
+    /// draft's portable tier ([`PORTABLE_TIERS`]) for a Native wallet, the vault's own tier for a
+    /// vault.
     fn source_consent(&self, input: &SourceConsent<'_, Value>) -> Result<(Value, String)> {
         let config = WalletConfig::decode(input.configuration.bytes())?;
         if input.source != config.policy_source
@@ -132,11 +138,14 @@ impl OwnerRuntime for OwnerSteps {
                 "The consent names another source than the installation holds",
             ));
         }
+        // A Native wallet has no tier of its own. The tier that its consent names is the
+        // portable tier of the draft, which the server derives from the source: `standard` or
+        // `custom`. A Native wallet checks either source off chain. A vault's consent names
+        // the vault's own tier.
         let tier = config::tier_encoding(config.tier)?;
         let named = match (config.tier, input.tier) {
-            (None, "native" | "") => true,
+            (None, tier_text) => PORTABLE_TIERS.contains(&tier_text),
             (Some(_), tier_text) => tier.as_str() == Some(tier_text),
-            _ => false,
         };
         if !named {
             return Err(Error::usage(
@@ -302,7 +311,7 @@ mod tests {
             ir_hash: "ir",
             module_digest: &module,
             language: "portable",
-            tier: "",
+            tier: "standard",
             rules: &rules,
             params: &params,
             params_hash: "params",
@@ -341,5 +350,56 @@ mod tests {
                 .unwrap(),
             vault.wallet
         );
+    }
+
+    /// The consent of `config` that names `tier`, with the installation's own source.
+    fn consent_naming(config: &WalletConfig, tier: &str) -> Result<(Value, String)> {
+        let c = config::encode(config).unwrap();
+        let (source_hash, module) = (
+            hex32::encode(&config.source_hash),
+            hex32::encode(&config.module_digest),
+        );
+        OWNER_RUNTIME.source_consent(&SourceConsent {
+            configuration: &c,
+            policy_id: "policy-1",
+            revision: 1,
+            source: &config.policy_source,
+            source_hash: &source_hash,
+            ir_hash: "ir",
+            module_digest: &module,
+            language: "allowit-portable-v1",
+            tier,
+            rules: &[],
+            params: &json!({}),
+            params_hash: "params",
+        })
+    }
+
+    #[test]
+    fn a_native_consent_names_the_portable_tier_of_its_draft_and_a_vaults_its_own_tier() {
+        // The server names the portable tier of the draft: `standard` or `custom`, never a
+        // tier of a Native installation, which has none.
+        let native = sample();
+        assert_eq!(native.tier, None);
+        for tier in ["standard", "custom"] {
+            let (payload, _) = consent_naming(&native, tier).unwrap();
+            // The signed text names the installation's own tier: none.
+            assert_eq!(payload["tier"], Value::Null);
+        }
+        // A vault's tier, or no tier, is not the tier of a Native wallet's draft.
+        for tier in ["simple", "common", "native", "", "Standard"] {
+            let error = consent_naming(&native, tier).unwrap_err();
+            assert_eq!(
+                error.message,
+                "The consent names another tier than the installation holds"
+            );
+        }
+        // A vault's consent names the vault's own tier, and no other.
+        let vault = crate::config::tests::vault_sample(Tier::Simple);
+        let (payload, _) = consent_naming(&vault, "simple").unwrap();
+        assert_eq!(payload["tier"], "simple");
+        for tier in ["common", "custom", "standard", ""] {
+            assert!(consent_naming(&vault, tier).is_err(), "{tier}");
+        }
     }
 }

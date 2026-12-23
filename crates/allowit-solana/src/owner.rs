@@ -25,6 +25,7 @@ use allowit_core::vendor::{
 use sha2::{Digest, Sha256};
 use solana_address::Address;
 use solana_hash::Hash;
+use std::time::Duration;
 
 /// An account as the ledger holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,11 +143,12 @@ pub enum Request {
     Setup { allowance: u64, decimals: u8 },
     /// Steps that the owner takes alone, in one transaction.
     Steps(Vec<OwnerStep>),
-    /// Add `units` to what the wallet's own delegate may still spend. The request is the
+    /// Move `units` from the owner's associated token account into the wallet and add them to
+    /// what the wallet's delegate may still spend ([`refill_step`]). The request is the
     /// addition: the transaction approves the allowance that the ledger shows when it is
-    /// prepared plus `units`, and a replacement after a lapse reads the ledger again. A payment
-    /// that settles between that read and the approval is not subtracted: the owner's
-    /// transaction states the allowance that it approves, and no more than it can be spent.
+    /// prepared plus `units`, and a replacement after a lapse reads the ledger again. The
+    /// approval asserts the allowance that it read, so a payment that settles between that read
+    /// and the approval fails the transaction, and nothing moves.
     Refill { units: u64, decimals: u8 },
 }
 
@@ -246,18 +248,55 @@ fn identity(wallet: &Wallet, request: &Request) -> [u8; 32] {
                         hash.update(allowance.to_le_bytes());
                         hash.update([*decimals]);
                     }
+                    OwnerStep::Fund {
+                        amount,
+                        allowance,
+                        decimals,
+                        paused,
+                    } => {
+                        hash.update([8]);
+                        hash.update(amount.to_le_bytes());
+                        hash.update(allowance.to_le_bytes());
+                        hash.update([*decimals, u8::from(*paused)]);
+                    }
                     OwnerStep::Stop => hash.update([1]),
                     OwnerStep::Recover {
                         to,
                         amount,
                         decimals,
+                    }
+                    | OwnerStep::RecoverAll {
+                        to,
+                        amount,
+                        decimals,
                     } => {
-                        hash.update([2]);
+                        hash.update([if matches!(step, OwnerStep::RecoverAll { .. }) {
+                            7
+                        } else {
+                            2
+                        }]);
                         hash.update(to.as_ref());
                         hash.update(amount.to_le_bytes());
                         hash.update([*decimals]);
                     }
                     OwnerStep::Close => hash.update([3]),
+                    OwnerStep::Pause {
+                        allowance,
+                        decimals,
+                    } => {
+                        hash.update([4]);
+                        hash.update(allowance.to_le_bytes());
+                        hash.update([*decimals]);
+                    }
+                    OwnerStep::OpenOwnerTokenAccount => hash.update([5]),
+                    OwnerStep::Resume {
+                        allowance,
+                        decimals,
+                    } => {
+                        hash.update([6]);
+                        hash.update(allowance.to_le_bytes());
+                        hash.update([*decimals]);
+                    }
                 }
             }
         }
@@ -265,14 +304,15 @@ fn identity(wallet: &Wallet, request: &Request) -> [u8; 32] {
     hash.finalize().into()
 }
 
-/// What the wallet's own delegate may still spend, as the ledger shows it now. Another
-/// delegate's allowance is not this wallet's: a refill replaces it and adds nothing to it.
+/// What the wallet's own delegate may still spend, as the ledger shows it now: 0 while the
+/// wallet names another delegate, such as the address of a pause, whose kept allowance a refill
+/// raises ([`refill_step`]).
 pub fn remaining(ledger: &dyn Ledger, wallet: &Wallet) -> Result<u64> {
     let account = ledger
         .account(&wallet.token_account())?
         .ok_or_else(|| Error::usage("The wallet's token account is closed"))?;
     let data = &account.data;
-    if !wallet.is_token_account(data) {
+    if account.owner != crate::native::TOKEN_PROGRAM || !wallet.is_token_account(data) {
         return Err(Error::config(
             "The wallet's address holds another account than its token account",
         ));
@@ -283,6 +323,87 @@ pub fn remaining(ledger: &dyn Ledger, wallet: &Wallet) -> Result<u64> {
     } else {
         0
     })
+}
+
+/// The refusal of a refill whose owner holds less of the wallet's token than the amount.
+pub const OWNER_BALANCE_LOW: &str = "owner_balance_low";
+
+/// What the owner's associated token account of the wallet's mint holds, in base units: 0 when
+/// it is not open, or holds another account than a token account of the owner and the mint.
+pub fn owner_tokens(ledger: &dyn Ledger, wallet: &Wallet) -> Result<u64> {
+    let address = crate::vault::associated_token_account(&wallet.owner, &wallet.mint);
+    Ok(ledger
+        .account(&address)?
+        .filter(|account| {
+            let data = &account.data;
+            account.owner == crate::native::TOKEN_PROGRAM
+                && data.len() == TOKEN_ACCOUNT_LEN as usize
+                && data[0..32] == wallet.mint.to_bytes()
+                && data[32..64] == wallet.owner.to_bytes()
+                && data[108] == 1
+        })
+        .map_or(0, |account| {
+            u64::from_le_bytes(account.data[64..72].try_into().expect("8 bytes"))
+        }))
+}
+
+/// The refill of `units` of the wallet as the ledger holds it now ([`OwnerStep::Fund`]): the
+/// tokens move from the owner's associated token account, and the allowance that the wallet's
+/// delegate (its own multisig, or the address of a pause) may still spend rises by them. A wallet
+/// that names no delegate of this installation takes no refill: it is set up again. An owner whose
+/// associated token account holds less than `units` is refused with [`OWNER_BALANCE_LOW`] before
+/// anything is signed.
+pub fn refill_step(
+    ledger: &dyn Ledger,
+    wallet: &Wallet,
+    units: u64,
+    decimals: u8,
+) -> Result<OwnerStep> {
+    if units == 0 {
+        return Err(Error::usage("A refill adds a positive amount"));
+    }
+    let account = ledger
+        .account(&wallet.token_account())?
+        .ok_or_else(|| Error::usage("The wallet's token account is closed"))?;
+    let data = &account.data;
+    if account.owner != crate::native::TOKEN_PROGRAM || !wallet.is_token_account(data) {
+        return Err(Error::config(
+            "The wallet's address holds another account than its token account",
+        ));
+    }
+    let delegate = (data[72..76] == [1, 0, 0, 0]).then(|| &data[76..108]);
+    let paused = if delegate == Some(&wallet.delegate().to_bytes()[..]) {
+        false
+    } else if delegate == Some(&wallet.paused_delegate().to_bytes()[..]) {
+        true
+    } else {
+        return Err(Error::usage(
+            "The wallet names no delegate of this installation: set it up again",
+        ));
+    };
+    let allowance = u64::from_le_bytes(data[121..129].try_into().expect("8 bytes"));
+    check_owner_tokens(ledger, wallet, units)?;
+    Ok(OwnerStep::Fund {
+        amount: units,
+        allowance,
+        decimals,
+        paused,
+    })
+}
+
+/// Refuse a refill of `units` with [`OWNER_BALANCE_LOW`] when the owner's associated token
+/// account holds less: the transaction would fail as a whole and cost its fee.
+pub fn check_owner_tokens(ledger: &dyn Ledger, wallet: &Wallet, units: u64) -> Result<()> {
+    let held = owner_tokens(ledger, wallet)?;
+    if held < units {
+        return Err(Error::coded(
+            OWNER_BALANCE_LOW,
+            format!(
+                "The owner's token account holds {held} base units, less than the {units} base units that the refill moves into the wallet. Add tokens to the owner's account and try again. Nothing was signed."
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// What the setup finds at `address`, for an account of `len` bytes.
@@ -332,16 +453,7 @@ fn prepare(
         }
         Request::Steps(steps) => wallet.owner_steps_tagged(steps, &tag, blockhash),
         Request::Refill { units, decimals } => {
-            if *units == 0 {
-                return Err(Error::usage("A refill adds a positive amount"));
-            }
-            let allowance = remaining(ledger, wallet)?
-                .checked_add(*units)
-                .ok_or_else(|| Error::usage("The allowance is out of range"))?;
-            let step = OwnerStep::Approve {
-                allowance,
-                decimals: *decimals,
-            };
+            let step = refill_step(ledger, wallet, *units, *decimals)?;
             wallet.owner_steps_tagged(&[step], &tag, blockhash)
         }
     }
@@ -395,6 +507,48 @@ pub fn resolve(ledger: &dyn Ledger, retained: &Retained) -> Result<Resolution> {
     })
 }
 
+/// How many times an owner step reads its sent transaction before it answers that the
+/// transaction is not final yet, and the time between two reads. A Solana transaction is
+/// finalized some 13 seconds after it lands, so the reads span a minute.
+pub const FINALITY_READS: u32 = 30;
+pub const FINALITY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Wait for the transaction of `kept`, which a send answered with `outcome`, to be final: read
+/// it up to [`FINALITY_READS`] times, with `sleep` of [`FINALITY_INTERVAL`] between two reads. The identical bytes are sent again while the ledger shows no status and their
+/// blockhash is valid. Only a pending or unconfirmed outcome of the retained transaction
+/// waits. The answer is the final outcome, or `outcome` itself when the transaction is not
+/// final within the reads, when its blockhash lapsed, or when a read fails: the same request
+/// then resolves it later, and nothing is signed here.
+pub fn wait_final(
+    ledger: &dyn Ledger,
+    kept: Option<&Retained>,
+    outcome: Outcome,
+    sleep: &dyn Fn(Duration),
+) -> Outcome {
+    let (Outcome::Pending { signature } | Outcome::Unconfirmed { signature }) = outcome else {
+        return outcome;
+    };
+    let Some(kept) = kept.filter(|kept| kept.signature == signature) else {
+        return outcome;
+    };
+    for read in 0..FINALITY_READS {
+        if read > 0 {
+            sleep(FINALITY_INTERVAL);
+        }
+        match resolve(ledger, kept) {
+            Ok(Resolution::Settled) => return Outcome::Settled { signature },
+            Ok(Resolution::Failed) => return Outcome::Failed { signature },
+            Ok(Resolution::Pending) => {}
+            // The identical bytes may still land: a lost submission costs nothing.
+            Ok(Resolution::Unsent) => {
+                let _ = ledger.submit(&kept.wire);
+            }
+            Ok(Resolution::Lapsed) | Err(_) => break,
+        }
+    }
+    outcome
+}
+
 /// Send the owner's `request` for `wallet` on `network` under `request_id`, or resolve the
 /// transaction that the id already names. The owner's `signer` signs only when no retained
 /// transaction can still settle.
@@ -414,6 +568,26 @@ pub fn send(
     request: &Request,
 ) -> Result<Outcome> {
     wallet.check()?;
+    check_request_id(request_id)?;
+    if signer.identity() != wallet.owner.to_string() {
+        return Err(Error::usage("Only the wallet's owner signs an owner step"));
+    }
+    endpoint_network(ledger, network)?;
+    send_step(
+        ledger,
+        journal,
+        request_id,
+        identity(wallet, request),
+        |retained| request.repeats_safely() || proven_absent(ledger, wallet, request, retained),
+        || {
+            let recent = ledger.recent()?;
+            let prepared = prepare(ledger, wallet, request_id, request, recent.blockhash)?;
+            sign_step(signer, prepared, recent.last_valid_height)
+        },
+    )
+}
+
+pub(crate) fn check_request_id(request_id: &str) -> Result<()> {
     if request_id.is_empty()
         || request_id.len() > 128
         || !request_id.bytes().all(|b| b.is_ascii_graphic())
@@ -422,11 +596,26 @@ pub fn send(
             "A request id has 1 to 128 visible ASCII characters",
         ));
     }
-    if signer.identity() != wallet.owner.to_string() {
-        return Err(Error::usage("Only the wallet's owner signs an owner step"));
-    }
-    endpoint_network(ledger, network)?;
-    let identity = identity(wallet, request);
+    Ok(())
+}
+
+pub(crate) fn sign_step(
+    signer: &dyn Signer,
+    prepared: Prepared,
+    height: u64,
+) -> Result<(Vec<u8>, [u8; 64], u64)> {
+    let (address, signed) = prepared.sign(signer)?;
+    Ok((prepared.wire(&[(address, signed)])?, signed.into(), height))
+}
+
+pub(crate) fn send_step(
+    ledger: &dyn Ledger,
+    journal: &dyn Journal,
+    request_id: &str,
+    identity: [u8; 32],
+    replace: impl FnOnce(&Retained) -> bool,
+    sign: impl FnOnce() -> Result<(Vec<u8>, [u8; 64], u64)>,
+) -> Result<Outcome> {
     if let Some(retained) = journal.load(request_id)? {
         if retained.request != identity {
             return Err(Error::usage(
@@ -443,24 +632,20 @@ pub fn send(
             // The retained bytes can no longer run. A step that would take effect twice is
             // prepared again only when the wallet's history proves that they never ran.
             Resolution::Lapsed => {
-                if !request.repeats_safely() && !proven_absent(ledger, wallet, request, &retained) {
+                if !replace(&retained) {
                     return Ok(Outcome::Unresolved { signature });
                 }
             }
         }
     }
-    let recent = ledger.recent()?;
-    let prepared = prepare(ledger, wallet, request_id, request, recent.blockhash)?;
-    let (address, signed) = prepared.sign(signer)?;
-    let wire = prepared.wire(&[(address, signed)])?;
-    let signature: [u8; 64] = signed.into();
+    let (wire, signature, last_valid_height) = sign()?;
     journal.save(
         request_id,
         &Retained {
             request: identity,
             wire: wire.clone(),
             signature,
-            last_valid_height: recent.last_valid_height,
+            last_valid_height,
         },
     )?;
     // The bytes are retained: whatever the submission answers, the id resolves them later.
@@ -597,6 +782,82 @@ mod tests {
             Outcome::Unconfirmed { signature } => signature,
             other => panic!("not unconfirmed: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_sent_step_answers_once_the_ledger_finalized_it() {
+        let (book, owner) = (Book::default(), signer(1));
+        let chain = Chain::new(&book);
+        let sent = send(DEVNET, &chain, &book, &owner, &wallet(&owner), "a", &SETUP).unwrap();
+        let signature = pending(sent);
+        let kept = book.load("a").unwrap();
+        // The ledger holds it, and finalizes it after the third wait.
+        chain.status.set(Status::Pending);
+        let waits = Cell::new(0);
+        let finalize_after = |n: u32, failed: bool| {
+            let waits = &waits;
+            let chain = &chain;
+            move |pause: Duration| {
+                assert_eq!(pause, FINALITY_INTERVAL);
+                waits.set(waits.get() + 1);
+                if waits.get() == n {
+                    chain.status.set(Status::Finalized { failed });
+                }
+            }
+        };
+        assert_eq!(
+            wait_final(&chain, kept.as_ref(), sent, &finalize_after(3, false)),
+            Outcome::Settled { signature }
+        );
+        assert_eq!(waits.get(), 3);
+        waits.set(0);
+        chain.status.set(Status::Pending);
+        assert_eq!(
+            wait_final(&chain, kept.as_ref(), sent, &finalize_after(1, true)),
+            Outcome::Failed { signature }
+        );
+        // A step that is still pending after every read answers as it was sent.
+        waits.set(0);
+        chain.status.set(Status::Pending);
+        assert_eq!(
+            wait_final(&chain, kept.as_ref(), sent, &|_| waits.set(waits.get() + 1)),
+            sent
+        );
+        assert_eq!(waits.get(), FINALITY_READS - 1);
+        // Bytes that the ledger does not show are sent again, identical, while they are valid.
+        let before = chain.sent.borrow().len();
+        chain.status.set(Status::Unknown);
+        assert_eq!(wait_final(&chain, kept.as_ref(), sent, &|_| {}), sent);
+        let resent = chain.sent.borrow();
+        assert_eq!(resent.len(), before + FINALITY_READS as usize);
+        assert!(
+            resent
+                .iter()
+                .all(|(wire, _)| *wire == kept.as_ref().unwrap().wire)
+        );
+        drop(resent);
+        // A lapse ends the wait at once: the same request resolves it later.
+        chain.height.set(10_000);
+        let waits = Cell::new(0);
+        assert_eq!(
+            wait_final(&chain, kept.as_ref(), sent, &|_| waits.set(1)),
+            sent
+        );
+        assert_eq!(waits.get(), 0);
+        // Only a sent step of the retained transaction waits.
+        chain.status.set(Status::Finalized { failed: false });
+        chain.height.set(100);
+        let settled = Outcome::Settled { signature };
+        assert_eq!(
+            wait_final(&chain, kept.as_ref(), settled, &|_| panic!()),
+            settled
+        );
+        let other = Outcome::Pending { signature: [9; 64] };
+        assert_eq!(
+            wait_final(&chain, kept.as_ref(), other, &|_| panic!()),
+            other
+        );
+        assert_eq!(wait_final(&chain, None, sent, &|_| panic!()), sent);
     }
 
     #[test]

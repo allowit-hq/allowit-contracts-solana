@@ -14,12 +14,16 @@
 //! writes it anew with `ALLOWIT_WRITE_VECTORS=1`.
 //!
 //! The keys are test keys: account `n` is the key of the seed of 32 bytes `n`.
+
+#[path = "common/lighthouse.rs"]
+mod lighthouse;
+
 use allowit_core::policy::PolicyValue;
 use allowit_core::vendor::kinds::WalletKind;
 use allowit_core::vendor::{KeyProvider, runtime::Signer};
 use allowit_solana::{
     DEVNET, KEYS, KeySigner, USDC_DEVNET, custom_plan,
-    native::{Address, MEMO_PROGRAM, OwnerStep, Prepared, TOKEN_PROGRAM, Wallet},
+    native::{self, Address, MEMO_PROGRAM, OwnerStep, Prepared, TOKEN_PROGRAM, Wallet},
     packets::message_hash,
     vault::{self, Figures, StoredPolicy, Vault, VaultState},
 };
@@ -37,6 +41,9 @@ use std::{collections::BTreeMap, path::PathBuf};
 const NOW: u64 = 1_800_000_000;
 /// The slot of the bank that answers every read, and of every settled step.
 const SLOT: u64 = 4_242;
+/// The block height of the block at `SLOT`: the ledger of every settled step. Slots were skipped
+/// before it, so a slot named as the ledger is not this height.
+const HEIGHT: u64 = SLOT - 42;
 /// The slot of the creation of every vault.
 const CREATED: u64 = SLOT - 1;
 /// The public RPC endpoint of Solana Devnet, as a browser requests it.
@@ -50,10 +57,11 @@ const FIXTURE_PATH: &str = concat!(
 );
 /// The deposit that the fixture's bank asks for every account.
 const RENT: u64 = 1_500_000;
-/// One policy source for every kind: one canonical check on the owner's param of its name.
+/// One policy source for every kind: one canonical check on the owner's param of its name, in
+/// the form that the policy generator writes, so a host's source view can change its value.
 const SOURCE: &str = "use allowit::prelude::*;
 pub fn execute(ctx: &AllowitContext) -> allowit::Result {
-    allowit::payment_limit(ctx, &ctx.params[\"payment_limit\"].ok())?;
+    allowit::payment_limit(ctx, &ctx.params[allowit::PAYMENT_LIMIT])?;
     Ok(())
 }
 ";
@@ -216,7 +224,7 @@ fn honest_of(kind: &str, name: &str) -> String {
 fn change_of(name: &str) -> &'static str {
     if name.contains(": the step of ") {
         "request"
-    } else if [": a resume", ": a pause", ": a revocation"]
+    } else if [": a resume", ": a pause", ": a revocation", ": a return"]
         .iter()
         .any(|operation| name.ends_with(operation))
     {
@@ -389,10 +397,25 @@ fn fixture(code: &[u8]) -> Value {
                 bank
             }
         };
-        let active =
-            || held_by(Bank::default().with(&wallet, &held.program.to_string(), state(false, 1)));
+        // The owner's associated token account is not open: a return opens it.
+        let active = || {
+            held_by(Bank::default().with(&wallet, &held.program.to_string(), state(false, 1)))
+                .without(&held.owner_token_account())
+        };
         let paused =
             || held_by(Bank::default().with(&wallet, &held.program.to_string(), state(true, 2)));
+        // The settings that a deposit and a resume assert, as the runtime reads them: the state,
+        // and for a Custom wallet the head and the values of its check state.
+        let settings = |paused: bool, version: u32| -> VaultState {
+            borsh::from_slice(&state(paused, version)).unwrap()
+        };
+        let prefix = || {
+            custom.then(|| {
+                vault::check_state_prefix(&check_state, &wallet)
+                    .unwrap()
+                    .to_vec()
+            })
+        };
         let create = |agent: &Address, units: i128, deposit: u64| {
             let mut ixs = vec![
                 held.initialize(kind, agent, &server_at, &policy(units))
@@ -446,10 +469,26 @@ fn fixture(code: &[u8]) -> Value {
                 installed: None,
             });
         };
-        let pause = || vec![held.set_pause(true, 2)];
-        let to_owner = || vec![held.recover(7_000_000, &held.owner_token_account())];
-        // A deposit moves the active wallet (version 1) to its next version and keeps its pause.
-        let fund = |units: u64| vec![held.holds_version(false, 2), held.deposit(units)];
+        // The steps as the runtime makes them: a pause and a withdrawal bound to the creation
+        // that was read, a return of the whole balance that opens the owner's token account and
+        // asserts the balance, a deposit and a resume bound to the settings that were read.
+        let pause = || vec![held.creation_guard(CREATED), held.set_pause(true, 2)];
+        let to_owner = || {
+            vec![
+                held.creation_guard(CREATED),
+                held.open_owner_token_account(),
+                native::token_balance_guard(held.token_account(), 7_000_000),
+                held.recover(7_000_000, &held.owner_token_account()),
+            ]
+        };
+        let fund = |units: u64| {
+            held.fund_step(&settings(false, 1), prefix().as_deref(), units)
+                .unwrap()
+        };
+        let resume = |version: u32| {
+            held.resume_step(&settings(true, version - 1), prefix().as_deref(), version)
+                .unwrap()
+        };
         add(
             "",
             "create_wallet",
@@ -480,7 +519,7 @@ fn fixture(code: &[u8]) -> Value {
         add(
             "",
             "resume",
-            vec![held.set_pause(false, 3)],
+            resume(3),
             intent("resume", json!({})),
             paused(),
             vec![],
@@ -558,32 +597,40 @@ fn fixture(code: &[u8]) -> Value {
             Some("1.500001"),
         );
         add(
-            "pause: a resume",
-            "pause",
-            vec![held.set_pause(false, 2)],
+            &format!("pause: the step of {name} resume"),
+            "resume",
+            resume(3),
             intent("pause", json!({})),
-            active(),
+            paused(),
             vec![],
             Some("Resume the wallet"),
         );
         add(
-            "resume: a pause",
-            "resume",
-            vec![held.set_pause(true, 3)],
+            &format!("resume: the step of {name} pause"),
+            "pause",
+            pause(),
             intent("resume", json!({})),
-            paused(),
+            active(),
             vec![],
             Some("Pause the wallet"),
         );
+        // The return opens the owner's token account and moves the funds to another one: no
+        // builder makes such a step, and the page reads it as nothing. A withdrawal to another
+        // account that opens none is refused by the package's own tests.
         let stranger = vault::associated_token_account(&other_at, &mint);
         add(
             "return: another recipient",
             "withdraw",
-            vec![held.recover(7_000_000, &stranger)],
+            vec![
+                held.creation_guard(CREATED),
+                held.open_owner_token_account(),
+                native::token_balance_guard(held.token_account(), 7_000_000),
+                held.recover(7_000_000, &stranger),
+            ],
             intent("return", json!({})),
             active(),
             vec![],
-            Some("which is not the token account of your account"),
+            Some("is no step of the wallet"),
         );
         add(
             &format!("pause: the step of {name} return"),
@@ -642,7 +689,10 @@ fn fixture(code: &[u8]) -> Value {
                 add(
                     "",
                     "update_params",
-                    vec![held.update_policy(2, &agent_at, &server_at, &policy(2_000_000))],
+                    vec![
+                        held.creation_guard(CREATED),
+                        held.update_policy(2, &agent_at, &server_at, &policy(2_000_000)),
+                    ],
                     changed.clone(),
                     active(),
                     vec![],
@@ -654,7 +704,10 @@ fn fixture(code: &[u8]) -> Value {
             }
             WalletKind::Standard => {
                 let update = |units: i128| {
-                    vec![held.update_policy(2, &agent_at, &server_at, &policy(units))]
+                    vec![
+                        held.creation_guard(CREATED),
+                        held.update_policy(2, &agent_at, &server_at, &policy(units)),
+                    ]
                 };
                 add(
                     "create_wallet: other values",
@@ -693,6 +746,7 @@ fn fixture(code: &[u8]) -> Value {
                 // that lands after another one fails.
                 let write = |units: i128| {
                     vec![
+                        held.first_values_guard(None),
                         allowit_solana::loader::transfer(&owner_at, &held.check_state(), RENT),
                         held.set_check_values(CREATED, 0, &blob(units)),
                     ]
@@ -758,20 +812,21 @@ fn fixture(code: &[u8]) -> Value {
 
     // The Native wallet: the owner's token account for the agent, with the delegate of the agent
     // and the server. It holds 7 USDC, of which its delegate may still spend 3. The owner's
-    // associated token account of the token is open: a return goes there.
+    // associated token account of the token is open and holds 5 USDC: a return goes there, and a
+    // refill moves its tokens from there.
     let native = Wallet {
         owner: owner_at,
         mint,
         agent: agent_at,
         server: server_at,
     };
-    let token_account = |balance: u64, allowance: u64| {
+    let token_account = |balance: u64, allowance: u64, delegate: Address| {
         let mut account = vec![0u8; 165];
         account[0..32].copy_from_slice(mint.as_ref());
         account[32..64].copy_from_slice(owner_at.as_ref());
         account[64..72].copy_from_slice(&balance.to_le_bytes());
         account[72..76].copy_from_slice(&1u32.to_le_bytes());
-        account[76..108].copy_from_slice(native.delegate().as_ref());
+        account[76..108].copy_from_slice(delegate.as_ref());
         account[108] = 1;
         account[121..129].copy_from_slice(&allowance.to_le_bytes());
         account
@@ -784,21 +839,34 @@ fn fixture(code: &[u8]) -> Value {
     let mut home_account = vec![0u8; 165];
     home_account[0..32].copy_from_slice(mint.as_ref());
     home_account[32..64].copy_from_slice(owner_at.as_ref());
+    home_account[64..72].copy_from_slice(&5_000_000u64.to_le_bytes());
     home_account[108] = 1;
-    // The wallet with `balance` in its account: the close takes an empty one.
-    let bank = |balance: u64| {
-        Bank::default()
+    // The wallet with `balance` in its account: the close takes an empty one. A paused wallet
+    // keeps its allowance at the address of the pause, which a resume moves back.
+    let bank = |balance: u64, paused: bool| {
+        let delegate = if paused {
+            native.paused_delegate()
+        } else {
+            native.delegate()
+        };
+        let bank = Bank::default()
             .with(
                 &native.token_account(),
                 &TOKEN_PROGRAM.to_string(),
-                token_account(balance, 3_000_000),
+                token_account(balance, 3_000_000, delegate),
             )
             .with(
                 &native.delegate(),
                 &TOKEN_PROGRAM.to_string(),
                 multisig.clone(),
             )
-            .with(&home, &TOKEN_PROGRAM.to_string(), home_account.clone())
+            .with(&home, &TOKEN_PROGRAM.to_string(), home_account.clone());
+        // The address of the pause holds no account: nobody can sign for it.
+        if paused {
+            bank.without(&native.paused_delegate())
+        } else {
+            bank
+        }
     };
     let stranger = vault::associated_token_account(&other_at, &mint);
     let steps = |steps: &[OwnerStep]| {
@@ -819,12 +887,33 @@ fn fixture(code: &[u8]) -> Value {
         }
         intent
     };
-    // A refill approves the amount of the request; a pause approves nothing, so the wallet
-    // keeps naming its delegate and with it its server.
-    let approve = |allowance: u64| OwnerStep::Approve {
+    // A refill moves the amount of the request from the owner's associated token account into
+    // the wallet and raises the allowance that the delegate may still spend (3 USDC) by it,
+    // asserting that allowance; a pause moves that allowance to the address of the pause, which
+    // names the agent and the server, so the wallet keeps naming its server. A return of the whole
+    // balance opens the owner's token account if it is not open and asserts the balance.
+    let fund = |amount: u64, allowance: u64| OwnerStep::Fund {
+        amount,
         allowance,
         decimals: 6,
+        paused: false,
     };
+    let pause = OwnerStep::Pause {
+        allowance: 3_000_000,
+        decimals: 6,
+    };
+    let resume = OwnerStep::Resume {
+        allowance: 3_000_000,
+        decimals: 6,
+    };
+    let return_all = [
+        OwnerStep::OpenOwnerTokenAccount,
+        OwnerStep::RecoverAll {
+            to: home,
+            amount: 7_000_000,
+            decimals: 6,
+        },
+    ];
     let recover = |to: Address| OwnerStep::Recover {
         to,
         amount: 7_000_000,
@@ -847,25 +936,100 @@ fn fixture(code: &[u8]) -> Value {
             Instruction::new_with_bytes(MEMO_PROGRAM, memo.as_bytes(), vec![]),
         ])
     };
+    // The return of the whole balance to another account than the owner's, with the instructions
+    // of the honest return otherwise: no step that the rail makes, since a return to another
+    // account asserts its owner as well.
+    let return_to = |to: &Address| {
+        let mut amount = vec![12];
+        amount.extend_from_slice(&7_000_000u64.to_le_bytes());
+        amount.push(6);
+        Body::Instructions(vec![
+            vault::open_associated_token_account(&owner_at, &mint),
+            native::token_balance_guard(native.token_account(), 7_000_000),
+            Instruction::new_with_bytes(
+                TOKEN_PROGRAM,
+                &amount,
+                vec![
+                    AccountMeta::new(native.token_account(), false),
+                    AccountMeta::new_readonly(mint, false),
+                    AccountMeta::new(*to, false),
+                    AccountMeta::new_readonly(owner_at, true),
+                ],
+            ),
+            Instruction::new_with_bytes(MEMO_PROGRAM, memo.as_bytes(), vec![]),
+        ])
+    };
+    // The honest refill with its tokens taken from another token account than the owner's: no
+    // step that the rail makes.
+    let fund_from = |from: &Address| {
+        let token = native.token_account();
+        let checked = |tag: u8, units: u64| {
+            let mut data = vec![tag];
+            data.extend_from_slice(&units.to_le_bytes());
+            data.push(6);
+            data
+        };
+        let guard = |data: Vec<u8>| {
+            Instruction::new_with_bytes(
+                native::LIGHTHOUSE_PROGRAM,
+                &data,
+                vec![AccountMeta::new_readonly(token, false)],
+            )
+        };
+        let delegate_guard = [&[9u8, 0, 3, 1][..], native.delegate().as_ref(), &[0]].concat();
+        let allowance_guard = [&[9u8, 0, 6][..], &3_000_000u64.to_le_bytes(), &[0]].concat();
+        Body::Instructions(vec![
+            Instruction::new_with_bytes(
+                TOKEN_PROGRAM,
+                &checked(12, 1_500_000),
+                vec![
+                    AccountMeta::new(*from, false),
+                    AccountMeta::new_readonly(mint, false),
+                    AccountMeta::new(token, false),
+                    AccountMeta::new_readonly(owner_at, true),
+                ],
+            ),
+            guard(delegate_guard),
+            guard(allowance_guard),
+            Instruction::new_with_bytes(
+                TOKEN_PROGRAM,
+                &checked(13, 4_500_000),
+                vec![
+                    AccountMeta::new(token, false),
+                    AccountMeta::new_readonly(mint, false),
+                    AccountMeta::new_readonly(native.delegate(), false),
+                    AccountMeta::new_readonly(owner_at, true),
+                ],
+            ),
+            Instruction::new_with_bytes(MEMO_PROGRAM, memo.as_bytes(), vec![]),
+        ])
+    };
     for (case, action, body, intent, refusal) in [
         (
             "",
             "fund",
-            steps(&[approve(1_500_000)]),
+            steps(&[fund(1_500_000, 3_000_000)]),
             intent("fund", json!({"amount": "1.5"})),
             None,
         ),
         (
             "",
             "pause",
-            steps(&[approve(0)]),
+            steps(&[pause]),
             intent("pause", json!({})),
             None,
         ),
         (
             "",
+            "resume",
+            steps(&[resume]),
+            intent("resume", json!({})),
+            None,
+        ),
+        (
+            "",
             "withdraw",
-            steps(&[recover(home)]),
+            steps(&return_all),
             intent("return", json!({})),
             None,
         ),
@@ -876,33 +1040,39 @@ fn fixture(code: &[u8]) -> Value {
             intent("close", json!({})),
             None,
         ),
+        // A refill's amount is both what it moves and part of what it approves, so no step of the
+        // rail changes it in one instruction: the package's tests refuse another amount on their
+        // own. Its source is one signed field.
         (
-            ": another amount",
+            ": another source",
             "fund",
-            steps(&[approve(1_500_001)]),
+            fund_from(&stranger),
             intent("fund", json!({"amount": "1.5"})),
-            Some("spend up to 1.500001 USDC"),
+            Some("is no step of the wallet"),
         ),
-        (
-            ": what is left and the refill",
-            "fund",
-            steps(&[approve(4_500_000)]),
-            intent("fund", json!({"amount": "1.5"})),
-            Some("spend up to 4.5 USDC"),
-        ),
+        // A revocation and a return in the place of the one instruction of a close. A revocation
+        // in the place of a pause or of a refill is no step of the same size: the tests of the
+        // package refuse it on their own.
         (
             ": a revocation",
-            "pause",
+            "close",
             steps(&[OwnerStep::Stop]),
-            intent("pause", json!({})),
-            Some("revokes the delegate of the wallet"),
+            intent("close", json!({})),
+            Some("Revoke the delegate of the wallet"),
+        ),
+        (
+            ": a return",
+            "close",
+            steps(&[recover(home)]),
+            intent("close", json!({})),
+            Some("Move 7 USDC from the wallet"),
         ),
         (
             ": another destination",
             "withdraw",
-            steps(&[recover(stranger)]),
+            return_to(&stranger),
             intent("return", json!({})),
-            Some("which is not the token account of your account"),
+            Some("is no step of the wallet"),
         ),
         (
             ": another destination",
@@ -914,7 +1084,7 @@ fn fixture(code: &[u8]) -> Value {
         (
             ": the step of native return USDC",
             "withdraw",
-            steps(&[recover(home)]),
+            steps(&return_all),
             intent("pause", json!({})),
             Some("Move 7 USDC from the wallet"),
         ),
@@ -928,23 +1098,31 @@ fn fixture(code: &[u8]) -> Value {
         (
             ": the step of native return USDC",
             "withdraw",
-            steps(&[recover(home)]),
+            steps(&return_all),
             intent("fund", json!({"amount": "1.5"})),
             Some("Move 7 USDC from the wallet"),
         ),
         (
             ": the step of native pause USDC",
             "pause",
-            steps(&[approve(0)]),
+            steps(&[pause]),
             intent("close", json!({})),
-            Some("Stop the wallet"),
+            Some("Pause the wallet"),
         ),
         (
             ": the step of native pause USDC",
             "pause",
-            steps(&[approve(0)]),
+            steps(&[pause]),
             intent("fund", json!({"amount": "1.5"})),
-            Some("Stop the wallet"),
+            Some("Pause the wallet"),
+        ),
+        // A resume asked for, and the pause of the wallet prepared in its place.
+        (
+            ": the step of native pause USDC",
+            "pause",
+            steps(&[pause]),
+            intent("resume", json!({})),
+            Some("Pause the wallet"),
         ),
     ] {
         let name = format!("native {} USDC{case}", intent["action"].as_str().unwrap());
@@ -960,7 +1138,7 @@ fn fixture(code: &[u8]) -> Value {
             action,
             body,
             intent,
-            bank: bank(if closing { 0 } else { 7_000_000 }),
+            bank: bank(if closing { 0 } else { 7_000_000 }, action == "resume"),
             lengths: vec![],
             refusal,
             installed: None,
@@ -997,11 +1175,20 @@ fn fixture(code: &[u8]) -> Value {
             let mut reads = case.bank.reads(&case.lengths);
             let accounts = reads.as_array_mut().unwrap();
             if entry["intent"]["walletKind"] == "custom" && matches!(case.action, "fund" | "resume") {
-                for read in accounts.iter_mut().filter(|read| {
-                    read["reply"]["result"]["value"]["owner"] == vault::RULES_DEVNET.to_string()
-                }) {
-                    read["body"]["params"][1]["minContextSlot"] = json!(SLOT);
-                }
+                // The values are read at or after the slot of the wallet's read, beside the read of
+                // the settings that the step asserts.
+                let bounded: Vec<Value> = accounts
+                    .iter()
+                    .filter(|read| {
+                        read["reply"]["result"]["value"]["owner"] == vault::RULES_DEVNET.to_string()
+                    })
+                    .map(|read| {
+                        let mut read = read.clone();
+                        read["body"]["params"][1]["minContextSlot"] = json!(SLOT);
+                        read
+                    })
+                    .collect();
+                accounts.extend(bounded);
             }
             if entry["intent"]["walletKind"] == "native" {
                 // A prior approval in the same browser may have finalized at this slot.
@@ -1013,7 +1200,7 @@ fn fixture(code: &[u8]) -> Value {
             }
             if case.refusal.is_none()
                 && entry["intent"]["walletKind"] == "native"
-                && matches!(case.action, "fund" | "pause" | "set_up_wallet")
+                && matches!(case.action, "fund" | "pause" | "resume" | "set_up_wallet")
             {
                 reads.as_array_mut().unwrap().push(json!({
                     "url": RPC,
@@ -1037,7 +1224,16 @@ fn fixture(code: &[u8]) -> Value {
                             "params": [[bs58::encode(&signed[1..65]).into_string()], {"searchTransactionHistory": true}]},
                         "reply": {"jsonrpc": "2.0", "id": 1, "result": {"context": {"slot": SLOT},
                             "value": [{"slot": SLOT, "confirmations": null, "err": null, "confirmationStatus": "finalized"}]}},
+                    }, {
+                        // Its ledger is the height of the block at that slot.
+                        "url": RPC,
+                        "body": {"jsonrpc": "2.0", "id": 1, "method": "getBlock",
+                            "params": [SLOT, {"commitment": "finalized", "transactionDetails": "none",
+                                "rewards": false, "maxSupportedTransactionVersion": 0}]},
+                        "reply": {"jsonrpc": "2.0", "id": 1, "result": {"blockHeight": HEIGHT, "blockTime": null,
+                            "blockhash": Hash::new_from_array([8; 32]).to_string(), "parentSlot": SLOT - 1}},
                     }]));
+                    entry.insert("ledger".into(), json!(HEIGHT));
                     entry.insert("signed".into(), json!(STANDARD.encode(&signed)));
                 }
             }
@@ -1196,6 +1392,8 @@ fn honest_custom_write_executes_on_fixture_bank() {
 
     // Keep the fixture's exact signature and message. The fixture uses a fixed blockhash.
     let mut svm = LiteSVM::new().with_blockhash_check(false);
+    // The write of the creation asserts the check state that it was prepared for.
+    lighthouse::install(&mut svm);
     svm.warp_to_slot(SLOT);
     let owner = fixture["owner"].as_str().unwrap().parse().unwrap();
     svm.airdrop(&owner, 100_000_000).unwrap();
@@ -1249,6 +1447,7 @@ fn honest_custom_first_write_follows_fixture_creation() {
         custom_write(&fixture),
     );
     let mut svm = LiteSVM::new().with_blockhash_check(false);
+    lighthouse::install(&mut svm);
     svm.warp_to_slot(CREATED);
     let owner: Address = fixture["owner"].as_str().unwrap().parse().unwrap();
     svm.airdrop(&owner, 1_000_000_000).unwrap();

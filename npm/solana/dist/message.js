@@ -39,6 +39,31 @@ export function verify(signer, message, sig) {
         return false;
     }
 }
+/** True when 32 bytes are a point of the curve: such bytes are no program address. */
+function onCurve(bytes) {
+    try {
+        ed25519.ExtendedPoint.fromHex(bytes, true);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * The program address of `seeds` under `program`, with its bump: the first bump from 255 down to 1 that is off the
+ * curve, as Solana's `find_program_address` searches. The bump is one of the 16 seeds that an address may have.
+ */
+export function programAddress(seeds, program) {
+    const owner = address(program);
+    if (!owner || seeds.length > 15 || seeds.some(seed => seed.length > 32))
+        throw new Error('The program address is invalid.');
+    for (let bump = 255; bump >= 1; bump--) {
+        const candidate = sha256(concat(...seeds, [bump], owner, utf8('ProgramDerivedAddress')));
+        if (!onCurve(candidate))
+            return { address: base58(candidate), bump };
+    }
+    throw new Error('The seeds have no program address.');
+}
 /** The address that `createAccountWithSeed` gives `base`, `seed` and the owning `program`. */
 export function withSeed(base, seed, program) {
     const [from, owner] = [address(base), address(program)];

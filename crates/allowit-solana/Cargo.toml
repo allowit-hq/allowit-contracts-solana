@@ -8,6 +8,9 @@ license = "MIT"
 publish = false
 description = "The Solana rail of Allowit: networks, tokens, explorer links, keys and the Native wallet"
 
+[features]
+test-support = []
+
 [dependencies]
 allowit-core = { workspace = true }
 base64 = "0.22"
@@ -17,6 +20,7 @@ borsh = { version = "=1.6.0", features = ["derive"] }
 curve25519-dalek = "4.1.3"
 ed25519-dalek = "2.2.0"
 sha2 = "0.10"
+sha3 = "0.10"
 solana-address = { version = "2.7", features = ["std", "sha2", "curve25519"] }
 # Copy: a payment's `Recent` blockhash is a plain value; dev-dependencies would hide its absence.
 solana-hash = { version = "4", features = ["copy"] }
@@ -30,7 +34,8 @@ serde_json = "1"
 serde_json_canonicalizer = "0.3"
 # The rules plan of a custom-policy wallet reads the on-chain part that Core derived.
 proc-macro2 = { version = "1", default-features = false }
-syn = { version = "2", default-features = false, features = ["full", "parsing", "visit"] }
+quote = { version = "1", default-features = false }
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "visit", "visit-mut"] }
 zeroize = "1"
 
 [dev-dependencies]
@@ -45,6 +50,9 @@ litesvm = "0.18.2"
 solana-account = "4"
 # The ledger tests set the clock that LiteSVM serves.
 solana-clock = "3.2.1"
+# Native stand-in for the Lighthouse assertions in offline ledger tests.
+solana-instruction-error = "2.5"
+solana-program-runtime = { version = "4.3.2", features = ["agave-unstable-api"] }
 # The ledger tests decode the wire bytes that a facilitator receives.
 solana-transaction = { version = "4.3", features = ["wincode"] }
 wincode = "0.6"

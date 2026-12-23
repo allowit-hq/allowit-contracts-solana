@@ -1,6 +1,9 @@
 //! The owner's transactions on a ledger: LiteSVM runs the SPL Token and System programs in
 //! process, behind the `owner::Ledger` that the workflow reads and writes. The ledger here
 //! finalizes at once; the test moves its block height and loses its submissions.
+#[path = "common/lighthouse.rs"]
+mod lighthouse;
+
 use allowit_core::vendor::{
     KeyProvider,
     error::{Error, Result},
@@ -112,8 +115,13 @@ struct Fixture {
     owner: KeySigner,
     wallet: Wallet,
 }
+/// What the owner's associated token account of the fixture's mint holds at the start: a
+/// refill moves its tokens into the wallet.
+const OWNER_TOKENS: u64 = 10_000_000;
+
 fn fixture() -> Fixture {
     let mut svm = LiteSVM::new();
+    lighthouse::install(&mut svm);
     let owner = signer(1);
     svm.airdrop(&address(&owner), 10_000_000_000).unwrap();
     let mint = Address::new_from_array([9; 32]);
@@ -140,6 +148,23 @@ fn fixture() -> Fixture {
         agent: address(&signer(2)),
         server: address(&signer(3)),
     };
+    let mut data = vec![0u8; 165];
+    data[0..32].copy_from_slice(mint.as_ref());
+    data[32..64].copy_from_slice(address(&owner).as_ref());
+    data[64..72].copy_from_slice(&OWNER_TOKENS.to_le_bytes());
+    data[108] = 1;
+    let lamports = svm.minimum_balance_for_rent_exemption(165);
+    svm.set_account(
+        allowit_solana::vault::associated_token_account(&wallet.owner, &mint),
+        Account {
+            lamports,
+            data,
+            owner: TOKEN_PROGRAM,
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
+    .unwrap();
     Fixture {
         ledger: Svm {
             svm: RefCell::new(svm),
@@ -166,6 +191,17 @@ impl Fixture {
             request,
         )
         .unwrap()
+    }
+    /// The tokens that the account at `at` holds, 0 without one.
+    fn tokens(&self, at: &Address) -> u64 {
+        self.ledger
+            .svm
+            .borrow()
+            .get_account(at)
+            .filter(|account| account.data.len() == TOKEN_ACCOUNT_LEN as usize)
+            .map_or(0, |account| {
+                u64::from_le_bytes(account.data[64..72].try_into().unwrap())
+            })
     }
     /// The delegate and the allowance of the wallet's token account, if it exists.
     fn approval(&self) -> Option<(Option<Address>, u64)> {
@@ -264,10 +300,14 @@ fn a_refill_adds_to_what_is_left_and_its_repeat_adds_nothing_more() {
         units: 2_000_000,
         decimals: DECIMALS,
     };
+    let ata = allowit_solana::vault::associated_token_account(&f.wallet.owner, &f.wallet.mint);
     let Outcome::Pending { signature } = f.send("refill", &refill) else {
         panic!("a new refill is pending");
     };
     assert_eq!(f.approval(), Some((Some(f.wallet.delegate()), 7_000_000)));
+    // The refill moved its tokens from the owner's associated token account into the wallet.
+    assert_eq!(f.tokens(&f.wallet.token_account()), 2_000_000);
+    assert_eq!(f.tokens(&ata), OWNER_TOKENS - 2_000_000);
     // The repeat is the same request although the ledger's allowance has changed since.
     let submissions = f.ledger.submissions.get();
     assert_eq!(f.send("refill", &refill), Outcome::Settled { signature });
@@ -306,11 +346,88 @@ fn a_refill_adds_to_what_is_left_and_its_repeat_adds_nothing_more() {
         )
         .is_err()
     );
-    // A stopped wallet has nothing left: the refill approves its own amount and resumes it.
+    // An owner whose associated token account holds less than the amount signs nothing.
+    let more = Request::Refill {
+        units: OWNER_TOKENS,
+        decimals: DECIMALS,
+    };
+    let submissions = f.ledger.submissions.get();
+    let error = owner::send(
+        allowit_solana::DEVNET,
+        &f.ledger,
+        &f.book,
+        &f.owner,
+        &f.wallet,
+        "more",
+        &more,
+    )
+    .unwrap_err();
+    assert_eq!(error.api_code.as_deref(), Some(owner::OWNER_BALANCE_LOW));
+    assert!(f.book.load("more").unwrap().is_none());
+    assert_eq!(f.ledger.submissions.get(), submissions);
+    // A paused wallet: the refill adds to the kept allowance and resumes it.
+    let pause = Request::Steps(vec![OwnerStep::Pause {
+        allowance: 7_000_000,
+        decimals: DECIMALS,
+    }]);
+    f.send("pause", &pause);
+    assert_eq!(
+        f.approval(),
+        Some((Some(f.wallet.paused_delegate()), 7_000_000))
+    );
+    f.send("resume", &refill);
+    assert_eq!(f.approval(), Some((Some(f.wallet.delegate()), 9_000_000)));
+    assert_eq!(f.tokens(&f.wallet.token_account()), 4_000_000);
+    // A stopped wallet names no delegate of its installation: it is set up again, and a refill
+    // signs nothing.
     f.send("stop", &Request::Steps(vec![OwnerStep::Stop]));
     assert_eq!(f.approval(), Some((None, 0)));
-    f.send("resume", &refill);
-    assert_eq!(f.approval(), Some((Some(f.wallet.delegate()), 2_000_000)));
+    assert!(
+        owner::send(
+            allowit_solana::DEVNET,
+            &f.ledger,
+            &f.book,
+            &f.owner,
+            &f.wallet,
+            "stopped",
+            &refill
+        )
+        .is_err()
+    );
+    assert!(f.book.load("stopped").unwrap().is_none());
+}
+
+/// A refill asserts the allowance that it raises: a payment that spends from it between the
+/// owner's signature and the refill's execution fails the refill, and nothing moves.
+#[test]
+fn a_refill_fails_whole_when_the_allowance_changed_before_it_runs() {
+    let f = fixture();
+    f.send("setup", &SETUP);
+    let step = owner::refill_step(&f.ledger, &f.wallet, 2_000_000, DECIMALS).unwrap();
+    assert_eq!(
+        step,
+        OwnerStep::Fund {
+            amount: 2_000_000,
+            allowance: 5_000_000,
+            decimals: DECIMALS,
+            paused: false,
+        }
+    );
+    // The owner approves another allowance meanwhile, as a payment would spend from it.
+    f.send(
+        "other",
+        &Request::Steps(vec![OwnerStep::Approve {
+            allowance: 4_000_000,
+            decimals: DECIMALS,
+        }]),
+    );
+    let refill = Request::Steps(vec![step]);
+    let Outcome::Unconfirmed { signature } = f.send("refill", &refill) else {
+        panic!("the ledger refuses the refill");
+    };
+    assert_eq!(f.send("refill", &refill), Outcome::Failed { signature });
+    assert_eq!(f.approval(), Some((Some(f.wallet.delegate()), 4_000_000)));
+    assert_eq!(f.tokens(&f.wallet.token_account()), 0);
 }
 
 /// A refill that ran on a node that then forgot its status must not be approved a second time:

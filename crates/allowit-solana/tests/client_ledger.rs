@@ -6,9 +6,12 @@ mod common;
 use common::*;
 
 use allowit_core::vendor::{
+    execution::{LimitReport, Limits, Quantity, fee_charged},
+    input::asset::AssetDisplay,
     runtime::{Prepared, Signature as RoleSignature, Signed},
     typed_request::operation_nonce,
 };
+use allowit_core::{DAILY_SPENDING_LIMIT, LIFETIME_SPENDING_LIMIT};
 use allowit_solana::client::{Backend, Client, EXECUTE_PATH, Records, STATUS_PATH, Sent};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -147,7 +150,7 @@ impl Backend for Server<'_> {
 
 struct World {
     f: Fixture,
-    profile: Bundle,
+    profile: PublicProfile,
     journal: Journal,
 }
 fn world() -> World {
@@ -176,7 +179,166 @@ impl World {
     }
 }
 fn payee(w: &World) -> String {
-    w.f.payee.to_string()
+    w.f.payee_owner.to_string()
+}
+
+#[test]
+fn native_receipts_exclude_all_server_paid_fees_from_wallet_charges() {
+    struct Reporting<'a> {
+        server: Server<'a>,
+        legacy_fees: Cell<bool>,
+    }
+    impl Backend for Reporting<'_> {
+        fn origin(&self) -> &str {
+            self.server.origin()
+        }
+        fn post(&self, path: &str, body: &Value) -> Result<Sent> {
+            let mut reply = self.server.handle(path, body)?;
+            let amount = |units| {
+                Quantity::new(
+                    units,
+                    AssetDisplay {
+                        symbol: "USDC".into(),
+                        decimals: 6,
+                        name: "USDC".into(),
+                        native: false,
+                    },
+                )
+            };
+            let count = self.server.signed.borrow().len() as i128;
+            let fee = if self.legacy_fees.get() { 1_000 } else { 0 };
+            let spent = count * (2_000_000 + fee);
+            reply["feeCharged"] = json!(amount(fee));
+            reply["limits"] = json!([
+                LimitReport {
+                    param: DAILY_SPENDING_LIMIT.into(),
+                    limit: amount(10_000_000),
+                    spent: amount(spent),
+                    remaining: amount(10_000_000 - spent),
+                },
+                LimitReport {
+                    param: LIFETIME_SPENDING_LIMIT.into(),
+                    limit: amount(30_000_000),
+                    spent: amount(spent),
+                    remaining: amount(30_000_000 - spent),
+                },
+            ]);
+            Ok(Sent::Reply(200, serde_json::to_vec(&reply).unwrap()))
+        }
+    }
+
+    let w = world();
+    let server = Reporting {
+        server: Server::new(&w.f),
+        legacy_fees: Cell::new(false),
+    };
+    let client = Client {
+        backend: &server,
+        ..w.client(&server.server, true)
+    };
+    client
+        .execute("first", &payee(&w), 2 * TOKEN, Duration::ZERO)
+        .unwrap();
+    let receipt = client
+        .execute("second", &payee(&w), 2 * TOKEN, Duration::ZERO)
+        .unwrap();
+    let readback = client.status("second", Duration::ZERO).unwrap();
+    for outcome in [receipt, readback] {
+        assert_eq!(outcome.status, Status::Confirmed);
+        let charged = fee_charged(&outcome.document).unwrap();
+        assert_eq!(
+            (charged.units.as_str(), charged.asset.symbol.as_str()),
+            ("0", "USDC"),
+        );
+        assert!(Limits::of(&outcome.document).is_none());
+        assert_eq!(
+            outcome.document["settlement"]["fee"]["asset"]["symbol"],
+            "SOL"
+        );
+    }
+    server.legacy_fees.set(true);
+    let readback = client.status("second", Duration::ZERO).unwrap();
+    assert_eq!(readback.status, Status::Confirmed);
+    assert_eq!(fee_charged(&readback.document).unwrap().units, "0");
+    assert!(
+        Limits::of(&readback.document).is_none(),
+        "legacy counters still include earlier fees: {:?}",
+        Limits::of(&readback.document)
+    );
+}
+
+#[test]
+fn native_status_omits_unbound_limits_on_the_preparation_day() {
+    struct Reporting<'a> {
+        server: Server<'a>,
+        spent: Cell<i128>,
+    }
+    impl Backend for Reporting<'_> {
+        fn origin(&self) -> &str {
+            self.server.origin()
+        }
+        fn post(&self, path: &str, body: &Value) -> Result<Sent> {
+            let mut reply = self.server.handle(path, body)?;
+            let asset = AssetDisplay {
+                symbol: "USDC".into(),
+                decimals: 6,
+                name: "USDC".into(),
+                native: false,
+            };
+            let spent = self.spent.get();
+            reply[Limits::KEY] = json!([LimitReport {
+                param: DAILY_SPENDING_LIMIT.into(),
+                limit: Quantity::new(10_000_000, asset.clone()),
+                spent: Quantity::new(spent, asset.clone()),
+                remaining: Quantity::new(10_000_000 - spent, asset),
+            }]);
+            Ok(Sent::Reply(200, serde_json::to_vec(&reply).unwrap()))
+        }
+    }
+
+    let w = world();
+    let server = Reporting {
+        server: Server::new(&w.f),
+        spent: Cell::new(2_000_000),
+    };
+    let now = Cell::new(NOW);
+    let clock = || Ok(now.get());
+    let client = Client {
+        backend: &server,
+        clock: &clock,
+        ..w.client(&server.server, true)
+    };
+    let receipt = client
+        .execute("historical", &payee(&w), 2 * TOKEN, Duration::ZERO)
+        .unwrap();
+    assert_eq!(receipt.status, Status::Confirmed);
+    server.spent.set(4_000_000);
+    let later = client
+        .execute("later", &payee(&w), 2 * TOKEN, Duration::ZERO)
+        .unwrap();
+    assert_eq!(later.status, Status::Confirmed);
+    let same_day = client.status("historical", Duration::ZERO).unwrap();
+    assert_eq!(same_day.status, Status::Confirmed);
+    assert_eq!(
+        same_day.document["settlement"],
+        receipt.document["settlement"]
+    );
+    assert!(Limits::of(&same_day.document).is_none());
+    assert!(Limits::of(&receipt.document).is_none());
+
+    now.set(NOW + allowit_core::DAY);
+    server.spent.set(0);
+    let historical = client.status("historical", Duration::ZERO).unwrap();
+    assert_eq!(historical.status, Status::Confirmed);
+    assert_eq!(
+        historical.document["settlement"],
+        receipt.document["settlement"]
+    );
+    assert!(
+        Limits::of(&historical.document).is_none(),
+        "the reply only reports current-day counters: {:?}",
+        Limits::of(&historical.document)
+    );
 }
 
 #[test]

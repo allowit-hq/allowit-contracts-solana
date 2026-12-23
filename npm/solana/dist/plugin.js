@@ -14,6 +14,9 @@ const NO_KINDS = Object.freeze([]);
 export function walletKinds(network) {
     return canonicalNetwork(network) ? KINDS : NO_KINDS;
 }
+export function closesPolicyWalletInOneStep(network, kind) {
+    return canonicalNetwork(network) !== null && (kind === 'simple' || kind === 'standard' || kind === 'custom');
+}
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value) ? value : null;
 /**
  * The wallet kind that a policy, draft, wallet profile or installation binds, or null when it binds none yet.
@@ -26,8 +29,8 @@ export function walletKind(document) {
     const route = binding?.route ?? top?.route, tier = binding?.tier;
     if (route === 'native')
         return tier === undefined || tier === null ? 'native' : null;
-    // `vault` is the route of a vault's document; `policyWallet` is the route of the draft that creates one.
-    if (route === 'vault' || route === 'policyWallet') {
+    // `vault` is the route of a vault's document and of the draft that creates one, as the server writes it.
+    if (route === 'vault') {
         return tier === 'simple' ? 'simple' : tier === 'common' ? 'standard' : tier === 'custom' ? 'custom' : null;
     }
     return null;
@@ -71,6 +74,7 @@ const plugin = Object.freeze({
     explorerUrl,
     assets,
     walletKinds,
+    closesPolicyWalletInOneStep,
     walletKind,
     nativeAsset,
     assetDisplay,
@@ -85,10 +89,10 @@ const plugin = Object.freeze({
     test: Object.freeze({
         network: DEVNET,
         skips: Object.freeze({
-            swap: 'a Native wallet makes transfers only',
-            deposit: 'a Native wallet makes transfers only',
-            redeem: 'a Native wallet makes transfers only',
-            deploy: 'a Native wallet has no code to deploy',
+            swap: 'Solana does not provide a swap operation',
+            deposit: 'the shared fixture is Native; deposits use a Simple or Standard vault',
+            redeem: 'the shared fixture is Native; redemptions use a Simple or Standard vault',
+            deploy: 'the shared fixture is Native; deployment uses a vault wallet',
         }),
         fixtures: Object.freeze({
             address: 'AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ9',
@@ -97,6 +101,10 @@ const plugin = Object.freeze({
             invalidAddress: 'AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ0',
             txHash: 'KW8ZFo7QWDums1FiKwn3YvBTTRxGyF1KGJEUAPZSb4jTS9ZGVW7Wb2GxnNBrNYroDE2VWmrAR3s5zWPpdzdTsMA',
             asset: USDC_DEVNET,
+            // Server declaration, checked against the rail crate in the capability tests.
+            oneStepPolicyWalletClose: Object.freeze({
+                [DEVNET]: Object.freeze(['simple', 'standard', 'custom']),
+            }),
         }),
     }),
 });

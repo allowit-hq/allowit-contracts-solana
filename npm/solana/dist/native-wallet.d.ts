@@ -1,10 +1,14 @@
 /**
  * The Native wallet of an agent on Solana: the owner's token account of one mint for one agent, with an SPL Token
- * multisig of the agent and the server, two of two, as its delegate. The owner opens both accounts from its own key
- * and approves the delegate for an allowance with one signed transaction. No Allowit program runs.
+ * multisig of the agent and the server, two of two, as its delegate. The owner opens both accounts from its own key,
+ * funds the wallet from its associated token account of the mint and approves the delegate for an allowance, with one
+ * signed transaction. No Allowit program runs.
  *
- * The setup approves and moves no tokens. The wallet pays from what its token account holds, up to the allowance; the
- * owner sends tokens to the wallet address. Only the owner stops, refills, recovers and closes it.
+ * The setup moves the amount of the request into the wallet and approves the same amount, and a refill moves its amount
+ * into the wallet and raises the allowance by it. The wallet pays from what its token account holds, up to the
+ * allowance. Only the owner stops, refills, recovers and closes it. SPL Token closes
+ * no multisig: the delegate's deposit stays when the wallet is closed, and a later wallet of the same agent and server
+ * reuses the delegate.
  *
  * This module builds the setup exactly as the rail crate does (`crates/allowit-solana/src/native.rs`), reads signed
  * setup bytes back, and returns the installation document that the server registers. `tests/vectors.json` holds what
@@ -12,7 +16,7 @@
  * to send it again or replace it.
  */
 import type { ReviewedPolicy, WalletAsset } from '@allowit/core';
-import { type Message } from './message.js';
+import { type Instruction, type Message } from './message.js';
 import { type Send } from './rpc.js';
 /** The action of the owner step that sets up the agent's wallet. */
 export declare const SET_UP_WALLET = "set_up_wallet";
@@ -23,8 +27,12 @@ export declare const SET_UP_WALLET = "set_up_wallet";
 export declare const APPROVE_POLICY = "approve_policy";
 export declare const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 export declare const SYSTEM_PROGRAM = "11111111111111111111111111111111";
+export declare const ASSOCIATED_TOKEN_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+export declare function associatedTokenAccount(holder: string, mint: string): string;
+export declare function openOwnerTokenAccount(owner: string, mint: string): Instruction;
 /** SPL Memo, the version that x402 facilitators accept. */
 export declare const MEMO_PROGRAM = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+export declare const LIGHTHOUSE_PROGRAM = "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95";
 /** The size of an SPL Token account and of an SPL Token multisig. */
 export declare const TOKEN_ACCOUNT_LEN = 165;
 export declare const MULTISIG_LEN = 355;
@@ -49,6 +57,8 @@ export interface WalletAddresses {
     tokenAccount: string;
     delegate: string;
 }
+/** The off-curve delegate marker that binds a paused allowance to its installation. */
+export declare function pausedDelegateOf({ owner, mint, agent, server }: Roles): string;
 /**
  * Checks the roles and derives the wallet's addresses. The owner, the agent and the server are three keys that can
  * sign: with one key as both agent and server, one signature would meet the two-of-two delegate.
@@ -71,7 +81,11 @@ export type Found =
 }
 /** The account is already the one that the wallet needs: reuse it. */
  | 'ready';
-/** The terms of one setup: the roles, the allowance in base units, what the ledger holds, the memo and the blockhash. */
+/**
+ * The terms of one setup: the roles, the allowance in base units, what the ledger holds, the memo and the blockhash.
+ * `funding`, in base units, moves from the owner's associated token account of the mint into the wallet: 0 or absent
+ * moves nothing.
+ */
 export interface SetupTerms extends Roles {
     allowance: bigint;
     decimals: number;
@@ -79,10 +93,13 @@ export interface SetupTerms extends Roles {
     delegate: Found;
     tag: string;
     blockhash: string;
+    funding?: bigint;
 }
 /**
- * The setup message: each account that is not ready, with its deposit, then the approval of the allowance to the
- * delegate, then the memo. Only the owner signs, and the owner pays the fee and the deposits.
+ * The setup message: each account that is not ready, with its deposit, then the funding of the wallet from the owner's
+ * associated token account, then the approval of the allowance to the delegate, then the memo (the crate's
+ * `funded_setup_tagged`, or `setup_tagged` without funding). Only the owner signs, and the owner pays the fee and the
+ * deposits.
  */
 export declare function setupMessage(terms: SetupTerms): Message;
 /** What a setup message does, read from its bytes. */
@@ -92,6 +109,8 @@ export interface SetupFacts extends Roles {
     delegate: string;
     /** What the delegate may spend, in base units of the token. */
     allowance: bigint;
+    /** What the setup moves from the owner's associated token account into the wallet, in base units: 0 for none. */
+    funding: bigint;
     decimals: number;
     /** The deposits that the owner pays for accounts that the setup opens, in lamports. */
     deposits: bigint;
@@ -112,15 +131,36 @@ export interface SetupFacts extends Roles {
 export declare function setupOf(messageBytesIn: Uint8Array, parsed: Message): SetupFacts | null;
 /** One step that the owner takes alone: the crate's `OwnerStep`. */
 export type OwnerStepFact = 
-/** Approve `allowance` to the wallet's delegate: the refill, which replaces the earlier allowance. */
+/** Approve `allowance` to the wallet's delegate, which replaces the earlier allowance. */
 {
     kind: 'approve';
+    allowance: bigint;
+    decimals: number;
+}
+/**
+ * The refill: move `amount` from the owner's associated token account into the wallet and approve the wallet's own
+ * delegate for `allowance + amount`. The approval asserts at execution that the wallet names the delegate that it
+ * named when the step was prepared (its own multisig, or the address of a pause when `paused`) with `allowance`
+ * left. A refill of a paused wallet resumes it.
+ */
+ | {
+    kind: 'fund';
+    amount: bigint;
+    allowance: bigint;
+    decimals: number;
+    paused: boolean;
+}
+/** Park the remaining allowance with the owner while the multisig is paused. */
+ | {
+    kind: 'pause' | 'resume';
     allowance: bigint;
     decimals: number;
 }
 /** Revoke the delegate: no payment can follow. */
  | {
     kind: 'stop';
+} | {
+    kind: 'open_owner_token_account';
 }
 /** Move `amount` from the wallet to the token account `to`. */
  | {
@@ -128,11 +168,15 @@ export type OwnerStepFact =
     to: string;
     amount: bigint;
     decimals: number;
+    all?: true;
 }
 /** Close the empty wallet; its deposit returns to the owner. */
  | {
     kind: 'close';
 };
+/** Require the token balance to equal the quoted amount in the transaction's execution bank. */
+export declare function tokenBalanceGuard(account: string, amount: bigint): Instruction;
+export declare function isTokenBalanceGuard(ix: Instruction | undefined): boolean;
 /**
  * The message of owner steps, as the crate's `Wallet::owner_steps_tagged` makes it: each step on the wallet of
  * `roles`, then a memo that names the agent and the server. Only the owner signs, and the owner pays the fee.
@@ -166,7 +210,9 @@ export declare function setupFound(network: string, roles: Roles, send?: Send, m
 }>;
 /** Whether two findings ask the same of a setup: the same kind of opening with the same lamports. */
 export declare function sameFound(a: Found | null, b: Found | null): boolean;
-/** Whether `data` is the wallet's token account: the mint, the owner, initialized, not frozen, closable by the owner. */
+/** Whether this initialized, unfrozen account holds the mint under the owner's token authority. */
+export declare function ownerTokenAccount(data: Uint8Array, mint: string, owner: string): boolean;
+/** Whether `data` is the wallet's token account, which the owner must also be able to close. */
 export declare function isTokenAccount(data: Uint8Array, mint: string, owner: string): boolean;
 /** The roles and allowance of a wallet's setup. */
 export interface SetupInput {
@@ -199,14 +245,26 @@ export interface PreparedSetup {
 }
 /** The hash of a step: the SHA-256 of the message that the owner signs, as lowercase hexadecimal. */
 export declare const messageHash: (message: Uint8Array) => string;
+/** The refusal of a setup or a refill whose owner holds less of the wallet's token than the amount: Core's `OWNER_BALANCE_LOW`. */
+export declare const OWNER_BALANCE_LOW = "owner_balance_low";
+/**
+ * What the owner's associated token account of `mint` holds, in base units: 0 when it is not open, or holds another
+ * account than a token account of the owner and the mint. A setup and a refill move their tokens from it. An
+ * unreadable node throws.
+ */
+export declare function ownerTokensOf(network: string, owner: string, mint: string, send?: Send): Promise<bigint>;
 /**
  * Prepares the setup of the wallet of an agent: one transaction on a finalized blockhash, built from what the
- * finalized bank holds at the wallet's two addresses. Only the owner signs it.
+ * finalized bank holds at the wallet's two addresses. It funds the wallet with `amount` from the owner's associated
+ * token account of the token and approves the same amount to the delegate, so the wallet can pay once it is set up.
+ * An owner whose associated token account holds less is refused with `OWNER_BALANCE_LOW` before anything is signed.
+ * Only the owner signs it.
  */
 export declare function prepareSetup({ network, owner, agent, server, amount, asset, fetch: send, now }: SetupInput): Promise<PreparedSetup>;
 /**
- * What signed setup bytes are: their hash, their roles, the token of their wallet, the allowance that they approve,
- * as decimal text, and the time until which they are sent again. Null for bytes that are no setup of this network
+ * What signed setup bytes are: their hash, their roles, the token of their wallet, the amount that they move into the
+ * wallet (`amount`, the funding: "0" for a setup that funds nothing), as decimal text, and the time until which they
+ * are sent again. Null for bytes that are no setup of this network
  * with its owner's signature. The signed bytes decide; saved metadata is unsigned.
  */
 export declare function signedSetupOf(signedPayload: string, network: string): {
@@ -264,6 +322,7 @@ export type HeldWallet = 'absent' | 'foreign' | {
     mint: string;
     delegated: boolean;
     installation: HeldInstallation | null;
+    delegateAddress?: string;
     /** What the named delegate may still spend, in base units: 0 without a delegate. */
     allowance: bigint;
     /** What the token account holds, in base units. */
@@ -283,6 +342,10 @@ export declare function delegateIsTheirs(network: string, roles: Roles, send?: S
 export declare function delegateIsSetUp(network: string, roles: Roles, send?: Send): Promise<boolean>;
 /** Whether `facts` are the owner steps of the action `action` of the request. */
 export declare function stepsAre(facts: OwnerStepsFacts, action: string): boolean;
+/** Check the token authority of the recovery destination. A guarded return may create the owner's ATA. */
+export declare function checkReturnAccount(network: string, facts: OwnerStepsFacts, send?: Send): Promise<void>;
+/** Check the allowance on the owner's endpoint just before a pause or resume signature. */
+export declare function checkPauseAllowance(network: string, facts: OwnerStepsFacts, action: string, send?: Send): Promise<void>;
 export declare function walletOnChain(network: string, wallet: string, send?: Send): Promise<HeldWallet>;
 /** Whether owner steps act on the wallet of `installation`, with its agent and server: their delegate is then its delegate. */
 export declare function stepsHold(facts: OwnerStepsFacts, installation: unknown): boolean;
@@ -296,7 +359,8 @@ export declare function stepsHold(facts: OwnerStepsFacts, installation: unknown)
  */
 export declare function checkAsset(payload: string, network: string, asset?: WalletAsset | null, installation?: Installation | null): void;
 /**
- * Sends signed setup bytes and waits until the finalized bank holds them. The slot of the successful transaction, or
+ * Sends signed setup bytes and waits until the finalized bank holds them. The ledger of the successful transaction (the
+ * block height of its block), or
  * null without a certain answer: a refused send, a failed transaction and a wait that ends early are all null, and the
  * workflow settles them from the saved bytes.
  */

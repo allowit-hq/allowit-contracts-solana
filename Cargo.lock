@@ -128,11 +128,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "allowit-core"
+version = "0.24.0"
+source = "git+https://github.com/allowit-hq/allowit-core.git?rev=7d9d4509a0b2736dbaa316e2692b059d47ad8142#7d9d4509a0b2736dbaa316e2692b059d47ad8142"
+dependencies = [
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sha2 0.10.9",
+ "time",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "allowit-solana"
 version = "0.1.0"
 dependencies = [
  "agave-reserved-account-keys",
- "allowit-core 0.23.0",
+ "allowit-core 0.24.0",
  "allowit-solana-policy",
  "allowit-vault",
  "base64 0.22.1",
@@ -143,16 +159,20 @@ dependencies = [
  "five8_core 0.1.2",
  "litesvm",
  "proc-macro2",
+ "quote",
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
  "sha2 0.10.9",
+ "sha3",
  "solana-account",
  "solana-address 2.7.0",
  "solana-clock 3.2.1",
  "solana-hash",
  "solana-instruction 3.5.1",
+ "solana-instruction-error",
  "solana-message",
+ "solana-program-runtime",
  "solana-signature",
  "solana-transaction",
  "syn 2.0.119",

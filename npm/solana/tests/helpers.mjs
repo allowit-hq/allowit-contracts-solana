@@ -1,7 +1,14 @@
 // What the tests of this package share: the crate's vectors and a fake RPC node.
 import {readFileSync} from 'node:fs';
+import {keccak_256} from '@noble/hashes/sha3';
+import {base64, hex, u64} from '../dist/bytes.js';
+import {address} from '../dist/message.js';
+import {TOKEN_PROGRAM, associatedTokenAccount} from '../dist/native-wallet.js';
 
 export const v = JSON.parse(readFileSync(new URL('./vectors.json', import.meta.url), 'utf8'));
+export const creationGuard = (wallet, created = BigInt(v.rules.created)) => ({
+  account: wallet, start: 168, length: 8, digest: hex(keccak_256(u64(created))),
+});
 export const roles = {owner: v.owner, mint: v.mint, agent: v.agent, server: v.server};
 export const USDC = {symbol: 'USDC', issuer: v.mint};
 /** The installation of the wallet of the request, as the host states it: the wallet and its agent and server. */
@@ -22,20 +29,39 @@ export function node(answers, asked = []) {
   };
 }
 
+/** The owner's associated token account of `mint` as the finalized bank answers it, holding `balance` base units. */
+export function ownerTokens(owner, mint = v.mint, balance = 1_000_000_000_000n) {
+  const data = new Uint8Array(165);
+  data.set(address(mint), 0);
+  data.set(address(owner), 32);
+  new DataView(data.buffer).setBigUint64(64, BigInt(balance), true);
+  data[108] = 1;
+  return {context: {slot: 10}, value: {lamports: 2_039_280, owner: TOKEN_PROGRAM, data: [base64(data), 'base64'], executable: false, rentEpoch: 0}};
+}
 /**
- * A refill step as an attacker that prepares owner steps could make it: one `ApproveChecked` of 7 USDC and a memo,
- * with `account` as the token account, `delegate` as the delegate and `memo` as the memo. The defaults are the crate's
- * own refill step.
+ * `answers` of a fake node whose `getAccountInfo` also answers the owner's associated token account of `mint`, which
+ * a Native setup funds the wallet from, with `balance`.
+ */
+export function withOwnerTokens(answers, owner = v.owner, balance = undefined, mint = v.mint) {
+  const at = associatedTokenAccount(owner, mint), rest = answers.getAccountInfo;
+  return {...answers, getAccountInfo: params => params[0] === at ? ownerTokens(owner, mint, balance)
+    : typeof rest === 'function' ? rest(params) : rest};
+}
+
+/**
+ * A refill step as an attacker that prepares owner steps could make it: the crate's refill (a `TransferChecked` of 7
+ * USDC from the owner's associated token account, the assertions of the delegate and of the allowance that it raises,
+ * an `ApproveChecked` and a memo), with `account` as the token account that it funds and approves, `delegate` as the
+ * delegate that it approves and `memo` as the memo. The defaults are the crate's own refill step.
  */
 export async function forgedRefill({account = v.tokenAccount, delegate = v.delegate, memo} = {}) {
-  const {base64, concat, u64, unbase64, utf8} = await import('../dist/bytes.js');
+  const {base64, unbase64, utf8} = await import('../dist/bytes.js');
   const {compile, instructionsOf, messageBytes, readMessage} = await import('../dist/message.js');
-  const {MEMO_PROGRAM, TOKEN_PROGRAM} = await import('../dist/native-wallet.js');
-  const real = instructionsOf(readMessage(unbase64(v.refill.message)));
-  const meta = (address, writable = false, signer = false) => ({address, signer, writable});
+  const [transfer, delegateGuard, allowanceGuard, approve, note] = instructionsOf(readMessage(unbase64(v.refill.message)));
+  const swap = (ix, at, address) => ({...ix, accounts: ix.accounts.map((meta, i) => i === at ? {...meta, address} : meta)});
   return base64(messageBytes(compile([
-    {program: TOKEN_PROGRAM, accounts: [meta(account, true), meta(v.mint), meta(delegate), meta(v.owner, false, true)], data: concat([13], u64(7_000_000n), [6])},
-    {program: MEMO_PROGRAM, accounts: [], data: memo === undefined ? real[1].data : utf8(memo)},
+    swap(transfer, 2, account), swap(delegateGuard, 0, account), swap(allowanceGuard, 0, account), swap(swap(approve, 0, account), 2, delegate),
+    memo === undefined ? note : {...note, data: utf8(memo)},
   ], v.owner, v.blockhash)));
 }
 
