@@ -6,6 +6,26 @@ use allowit_core::vendor::error::Error;
 use allowit_solana::native::{Address, SYSTEM_PROGRAM, TOKEN_PROGRAM};
 use common::*;
 
+fn owner_message(step: &allowit_core::vendor::runtime::OwnerPacket) -> Message {
+    let info = step.0.provider().owner_info(&step.0).unwrap();
+    wincode::deserialize(&STANDARD.decode(&info.signing_payload).unwrap()).unwrap()
+}
+
+fn token_instructions(message: &Message) -> Vec<(&[u8], Vec<Address>)> {
+    let key = |index: u8| message.account_keys[usize::from(index)];
+    message
+        .instructions
+        .iter()
+        .filter(|ix| key(ix.program_id_index) == TOKEN_PROGRAM)
+        .map(|ix| {
+            (
+                ix.data.as_slice(),
+                ix.accounts.iter().map(|index| key(*index)).collect(),
+            )
+        })
+        .collect()
+}
+
 /// A refusal of the rail with its catalogue code and the rule that it names.
 fn refused_for(error: Error, reason: &str) {
     assert_eq!(
@@ -971,6 +991,18 @@ fn the_owner_stops_returns_and_closes_the_wallet_alone() {
             NOW + 6,
         )
         .unwrap();
+    let message = owner_message(&stale);
+    let token = token_instructions(&message);
+    assert_eq!(
+        token.iter().map(|(data, _)| data[0]).collect::<Vec<_>>(),
+        [12, 13]
+    );
+    assert_eq!(token[0].1[0], ata);
+    assert_eq!(token[0].1[2], f.wallet.token_account());
+    assert_eq!(token[0].0[1..9], TOKEN.to_le_bytes());
+    assert_eq!(token[1].1[0], f.wallet.token_account());
+    assert_eq!(token[1].1[2], f.wallet.delegate());
+    assert_eq!(token[1].0[1..9], (11 * TOKEN).to_le_bytes());
     let paid = f
         .runtime
         .request(&i, [9; 32], f.transfer(TOKEN), Some(&accounting))
@@ -1627,6 +1659,16 @@ fn a_native_wallet_closes_with_and_without_funds_left() {
             assert_eq!(send(&f, &i, pause), Status::Confirmed);
         }
         let close = f.runtime.prepare_close(&i, 5_000, NOW + 1).unwrap();
+        let message = owner_message(&close);
+        let token = token_instructions(&message);
+        assert_eq!(
+            token.iter().map(|(data, _)| data[0]).collect::<Vec<_>>(),
+            [12, 9]
+        );
+        assert_eq!(token[0].1[0], f.wallet.token_account());
+        assert_eq!(token[0].1[2], ata(&f));
+        assert_eq!(token[0].0[1..9], (10 * TOKEN).to_le_bytes());
+        assert_eq!(token[1].1[..2], [f.wallet.token_account(), f.wallet.owner]);
         assert_eq!(send(&f, &i, close), Status::Confirmed);
         assert!(f.runtime.wallet_closed(&i, 1).unwrap().is_some());
         assert_eq!(f.balance(&ata(&f)), 10 * TOKEN);
@@ -1662,12 +1704,13 @@ fn a_native_wallet_closes_with_and_without_funds_left() {
             .unwrap_err();
         assert_eq!(error.api_code.as_deref(), Some("nothing_to_return"));
         let close = f.runtime.prepare_close(&i, 5_000, NOW + 2).unwrap();
-        let info = close.0.provider().owner_info(&close.0).unwrap();
-        let message: Message =
-            wincode::deserialize(&STANDARD.decode(&info.signing_payload).unwrap()).unwrap();
+        let message = owner_message(&close);
+        let token = token_instructions(&message);
         // One CloseAccount and the memo.
         assert_eq!(message.instructions.len(), 2);
         assert_eq!(message.instructions[0].data, [9]);
+        assert_eq!(token.len(), 1);
+        assert_eq!(token[0].1[..2], [f.wallet.token_account(), f.wallet.owner]);
         assert_eq!(send(&f, &i, close), Status::Confirmed);
         assert!(f.runtime.wallet_closed(&i, 1).unwrap().is_some());
         assert_eq!(f.balance(&ata(&f)), 10 * TOKEN);

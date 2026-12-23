@@ -38,6 +38,8 @@ use solana_hash::Hash;
 use std::sync::Arc;
 
 mod owner_pass;
+#[cfg(test)]
+mod reservation_tests;
 
 type Retain<'a, T> = Box<dyn FnOnce(&T) -> Result<()> + 'a>;
 /// An account's balance of a mint before and after a transaction, as its receipt states it.
@@ -1622,6 +1624,28 @@ impl Runtime {
         crate::owner::endpoint_network(&*self.chain, self.network)
     }
 
+    fn vault_reservation_lapsed(&self, doc: &PreparedDoc) -> Result<bool> {
+        let (Some(binding), Some(vault)) = (&doc.vault, doc.config.vault()?) else {
+            return Ok(false);
+        };
+        self.endpoint_network()?;
+        let bank = self.chain.bank()?;
+        vault_lapse_proved(
+            bank,
+            doc.last_valid_block_height,
+            binding.expires_at,
+            (binding.created_slot, binding.nonce),
+            || {
+                let (height, account) = self.chain.account_at(&vault.state())?;
+                let Some(account) = account.filter(|account| account.owner == vault.program) else {
+                    return Ok(None);
+                };
+                let state = crate::vault::VaultState::decode(&account.data)?;
+                Ok(Some((height, state.created_slot, state.nonce)))
+            },
+        )
+    }
+
     fn owner_doc(&self, p: &OwnerSigned) -> Result<(OwnerSignedDoc, Vec<u8>, [u8; 64])> {
         let doc: OwnerSignedDoc = decode(&p.0)?;
         let signature = doc.validate()?;
@@ -1633,6 +1657,21 @@ impl Runtime {
             .map_err(|_| Error::config("Invalid owner step"))?;
         Ok((doc, wire, signature))
     }
+}
+
+fn vault_lapse_proved(
+    bank: Bank,
+    last_valid_height: u64,
+    expiry: u64,
+    original: (u64, u64),
+    read: impl FnOnce() -> Result<Option<(u64, u64, u64)>>,
+) -> Result<bool> {
+    if bank.height <= last_valid_height || bank.time.is_none_or(|time| time < expiry) {
+        return Ok(false);
+    }
+    Ok(read()?.is_some_and(|(height, created, nonce)| {
+        height >= bank.height && (created, nonce) == original
+    }))
 }
 
 fn unsupported(what: &str) -> Error {
@@ -1647,6 +1686,10 @@ fn units(value: i128) -> Result<u64> {
 }
 
 impl RuntimeProvider for Runtime {
+    fn verify_endpoint(&self) -> Result<()> {
+        self.endpoint_network()
+    }
+
     /// A ledger read that the network did not answer, or that its node turned away before it
     /// read it (HTTP 429), decided nothing: the server answers 503 `network_unavailable`, and
     /// the caller sends the same request ID again. Any other error is Core's default refusal.
@@ -1847,6 +1890,32 @@ impl RuntimeProvider for Runtime {
     fn snapshot(&self, i: &Installation, a: Option<&Accounting>) -> Result<Snapshot> {
         let (config, wallet) = self.config(i)?;
         self.observed(&config, &wallet, a)
+    }
+
+    fn admission_snapshot(
+        &self,
+        i: &Installation,
+        p: &Prepared,
+        a: Option<&Accounting>,
+    ) -> Result<Snapshot> {
+        let (payment, _, _) = self.prepared_doc(i, p)?;
+        let bound = payment
+            .vault
+            .as_ref()
+            .ok_or_else(|| unsupported("has no vault admission snapshot"))?;
+        let snapshot = self.snapshot(i, a)?;
+        let observed: SnapshotDoc = decode(&snapshot.evidence)?;
+        if observed.config != payment.config
+            || observed.observed_height < payment.observed_height
+            || !observed.vault.is_some_and(|vault| {
+                !vault.paused && vault.version == bound.version && vault.nonce == bound.nonce
+            })
+        {
+            return Err(Error::usage(
+                "The vault changed during policy evaluation. Prepare again.",
+            ));
+        }
+        Ok(snapshot)
     }
 
     fn action(&self, i: &Installation, r: &RequestPacket) -> Result<Action> {
@@ -2298,6 +2367,60 @@ impl RuntimeProvider for Runtime {
         Ok(read.lapsed)
     }
 
+    fn reservation_lapsed(
+        &self,
+        p: &Prepared,
+        retained: Option<&Signed>,
+        observed: Option<Status>,
+    ) -> Result<bool> {
+        let doc: PreparedDoc = decode(&p.0)?;
+        doc.validate()?;
+        if doc.config.network != self.network {
+            return Err(Error::config("The payment belongs to another network"));
+        }
+        let Some(retained) = retained else {
+            return if doc.vault.is_some() && observed.is_none() {
+                self.lapsed(p)
+            } else {
+                Ok(false)
+            };
+        };
+        if !matches!(observed, Some(Status::Prepared | Status::Failed)) {
+            return Ok(false);
+        }
+        let signed: SignedDoc = decode(&retained.0)?;
+        if signed.prepared.config.network != self.network
+            || signed.prepared.config.wallet != doc.config.wallet
+            || signed.prepared.request.nonce != doc.request.nonce
+        {
+            return Ok(false);
+        }
+        let Some(signature) = signed.validate()? else {
+            return Ok(false);
+        };
+        if signed.prepared.transaction_hash != doc.transaction_hash {
+            // The status belongs to another variant. Only ordinary history can prove this
+            // vault preparation never ran.
+            return if doc.vault.is_some() {
+                self.lapsed(p)
+            } else {
+                Ok(false)
+            };
+        }
+        if doc.vault.is_some() {
+            return self.vault_reservation_lapsed(&doc);
+        }
+        if observed != Some(Status::Prepared) {
+            return Ok(false);
+        }
+        self.endpoint_network()?;
+        self.chain.never_ran(
+            &signature,
+            &signed.prepared.config.token_account()?,
+            signed.prepared.last_valid_block_height,
+        )
+    }
+
     /// The settlements of the payment authorizations among `prepared`: for each one that the
     /// seller's facilitator settled, the authorization as the ledger carried it, with the fee
     /// payer's place empty, and the receipt of that transaction. Nobody else settles a payment
@@ -2425,6 +2548,29 @@ impl RuntimeProvider for Runtime {
             return Err(Error::config("The payment belongs to another network"));
         }
         Ok(Self::vault_op_usage(&doc))
+    }
+
+    fn check_retained_fee(&self, p: &Prepared, max_fee_units: u128) -> Result<()> {
+        let doc: PreparedDoc = decode(&p.0)?;
+        let metadata = p.metadata()?;
+        let installation = Installation {
+            description: description(&doc.config, ""),
+            config: metadata.configuration.document().to_owned(),
+            export: None,
+            authority: None,
+        };
+        let action = self.action(&installation, &metadata.request)?;
+        self.expense(
+            &installation,
+            &action,
+            &FeeCeiling {
+                max_fee_units,
+                gas_units: 0,
+                observed_height: doc.observed_height,
+                day: metadata.created_at / allowit_core::DAY,
+            },
+        )
+        .map(drop)
     }
 
     fn expense(

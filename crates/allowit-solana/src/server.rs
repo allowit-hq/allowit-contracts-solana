@@ -4,7 +4,8 @@
 use crate::{keys, networks};
 use allowit_core::vendor::{
     error::{Error, Result},
-    plugin::{ProfileInfo, ServerHooks},
+    kinds::WalletKind,
+    plugin::{PaymentRules, ProfileInfo, ServerHooks},
     runtime::{ReceiptInfo, Tier, owner::Custody},
 };
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -98,6 +99,35 @@ impl ServerHooks for Hooks {
 
     fn profiles(&self) -> &'static [ProfileInfo] {
         PROFILES
+    }
+
+    fn payment_rules(&self, network: &str, custody: Custody) -> Result<PaymentRules> {
+        networks::network(network)?;
+        if custody == Custody::Retired {
+            return Err(Error::unsupported(
+                "A retired wallet has no active payment workflow",
+            ));
+        }
+        let policy = custody == Custody::Policy;
+        Ok(PaymentRules {
+            legacy_signed_envelope: false,
+            early_receipt_recovery: true,
+            reserve_direct_owner_payments: custody == Custody::Owner,
+            server_pays_direct_fee: true,
+            host_admission_snapshot: policy,
+            recheck_retained_fee: true,
+            require_admitted_signature: true,
+            use_installed_descriptor: policy,
+            recover_expired_receipts: policy,
+        })
+    }
+
+    fn closes_policy_wallet_in_one_step(&self, network: &str, kind: WalletKind) -> bool {
+        networks::network(network).is_ok()
+            && matches!(
+                kind,
+                WalletKind::Simple | WalletKind::Standard | WalletKind::Custom
+            )
     }
 
     /// An Ed25519 signature of the account's key over the exact bytes of the sign-in message:
