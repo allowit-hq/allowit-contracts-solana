@@ -1310,7 +1310,20 @@ pub(crate) fn fixture_approval(
 struct OfflineLedger(std::sync::Mutex<Option<boundary_fixture::Ledger>>);
 impl Transport for OfflineLedger {
     fn call(&self, method: &str, params: Value) -> Result<Value> {
+        if method == "allowitReplay_deployOutcome" {
+            return boundary_fixture::deploy::outcome();
+        }
+        if method == "allowitReplay_paymentFacts" {
+            return Ok(boundary_fixture::payment_facts());
+        }
         let mut fixture = self.0.lock().unwrap();
+        if method == "allowitReplay_reservation" {
+            networks::network(params.as_str().unwrap_or_default())?;
+            let ledger = boundary_fixture::Ledger::expired_reservation();
+            let packets = ledger.call("allowitReplay_getPaymentFixture", Value::Null)?;
+            *fixture = Some(ledger);
+            return Ok(json!({"prepared": packets["prepared"], "signed": packets["signed"]}));
+        }
         if method == "allowitReplay_preparePaymentFixture" {
             *fixture = Some(boundary_fixture::Ledger::new(&params));
             return Ok(Value::Null);

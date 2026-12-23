@@ -1,4 +1,6 @@
 //! Registered payment and account replay used by shared server tests.
+pub(super) mod deploy;
+
 use super::*;
 use crate::{
     config::hex32,
@@ -11,6 +13,27 @@ use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+
+const PAYMENT_UNITS: u64 = 1;
+const RECEIPT_FEE: u64 = 10_001;
+const RECEIPT_LEDGER: u64 = 190;
+const ACCOUNT_LEDGER: u64 = 290;
+const VALID_HEIGHT: usize = 250;
+
+pub(super) fn payment_facts() -> Value {
+    json!({
+        "amount": PAYMENT_UNITS,
+        "paymentLimit": 100,
+        "maxFee": 20_000,
+        "lowFee": 5_000,
+        "receiptFee": RECEIPT_FEE,
+        "receiptLedger": RECEIPT_LEDGER,
+        "accountLedger": ACCOUNT_LEDGER,
+        "fundAmount": "0.5",
+        "fundedOwnerBalance": 2_000_000,
+        "shortOwnerBalance": 400_000,
+    })
+}
 
 pub(super) struct Ledger {
     config: WalletConfig,
@@ -30,6 +53,7 @@ pub(super) struct Ledger {
     replaced: Mutex<BTreeMap<String, Value>>,
     /// The ledger dates an account read: it gives the block of the bank's slot.
     dated: AtomicBool,
+    reservation: bool,
     wire: String,
     settled_at: u64,
     pre_balances: Value,
@@ -39,6 +63,11 @@ pub(super) struct Ledger {
 impl Transport for Ledger {
     fn call(&self, method: &str, params: Value) -> Result<Value> {
         match method {
+            "allowitReplay_setReservationLapse" => {
+                self.block_height.store(VALID_HEIGHT + 1, Ordering::Relaxed);
+                self.dated.store(params == true, Ordering::Relaxed);
+                Ok(Value::Null)
+            }
             "allowitReplay_getPaymentFixture" => Ok(self.fixture.clone()),
             "allowitReplay_paymentBroadcasts" => Ok(json!(self.broadcasts.load(Ordering::Relaxed))),
             "allowitReplay_isPaymentStatusRead" => Ok(json!(params == "getSignatureStatuses")),
@@ -56,9 +85,8 @@ impl Transport for Ledger {
                         flag.store(value, Ordering::Relaxed);
                     }
                 }
-                if let Some(height) = params["blockHeight"].as_u64() {
-                    self.block_height
-                        .store(height.try_into().unwrap(), Ordering::Relaxed);
+                if params["pastExpiry"] == true {
+                    self.block_height.store(VALID_HEIGHT + 1, Ordering::Relaxed);
                 }
                 if let Some(address) = params["removeWallet"].as_str() {
                     self.absent.lock().unwrap().push(address.to_owned());
@@ -99,10 +127,13 @@ impl Transport for Ledger {
             "getBlockTime" => Ok(json!(clock()?)),
             "getBlock" if params[0] == 90 => Ok(json!({"blockHeight": 80})),
             // The block of a transaction's slot: its height is the ledger of the receipt.
-            "getBlock" if params[0] == 200 => Ok(json!({"blockHeight": 190})),
+            "getBlock" if params[0] == 200 => Ok(json!({"blockHeight": RECEIPT_LEDGER})),
             // The block of the bank that answers an account read.
             "getBlock" if params[0] == 300 && self.dated.load(Ordering::Relaxed) => {
-                Ok(json!({"blockHeight": 290}))
+                Ok(json!({"blockHeight": ACCOUNT_LEDGER}))
+            }
+            "getBlock" if params[0] == 300 && self.reservation => {
+                Ok(json!({"blockHeight": VALID_HEIGHT}))
             }
             "getSignaturesForAddress" if self.complete_history.load(Ordering::Relaxed) => {
                 assert_eq!(params[1]["commitment"], "finalized");
@@ -115,7 +146,7 @@ impl Transport for Ledger {
                     .and_then(|key| self.replaced.lock().unwrap().get(key).cloned()
                         .or_else(|| self.accounts.get(key).cloned()))})),
             "getLatestBlockhash" => Ok(json!({"context": {"slot": 300}, "value": {
-                "blockhash": "11111111111111111111111111111111", "lastValidBlockHeight": 250
+                "blockhash": "11111111111111111111111111111111", "lastValidBlockHeight": VALID_HEIGHT
             }})),
             "getSignatureStatuses" if self.signature_error.load(Ordering::Relaxed) => {
                 Err(Error::uncertain("Signature index unavailable"))
@@ -147,7 +178,7 @@ impl Transport for Ledger {
                     } else {
                         json!({"InstructionError": [2, {"Custom": 1}]})
                     },
-                    "fee": 10001,
+                    "fee": RECEIPT_FEE,
                     "preTokenBalances": &self.pre_balances,
                     "postTokenBalances": &self.post_balances,
                 }
@@ -346,6 +377,16 @@ fn token_account(
 type Address = crate::native::Address;
 
 impl Ledger {
+    pub(super) fn expired_reservation() -> Self {
+        let mut ledger = Self::new(&json!({
+            "policyWallet": true, "maxFee": payment_facts()["maxFee"], "createdAt": 1_700_000_000,
+            "source": "use allowit::prelude::*; pub fn execute(_: &AllowitContext) -> allowit::Result { Ok(()) }",
+            "params": {}
+        }));
+        ledger.reservation = true;
+        ledger
+    }
+
     pub(super) fn new(input: &Value) -> Self {
         let route = if input["policyWallet"] == true {
             Route::Vault
@@ -407,7 +448,7 @@ impl Ledger {
             .to_owned();
         let request = serde_json::from_value(json!({
             "policyInstance": hex32::encode(&config.policy_instance),
-            "nonce": hex32::encode(&[4; 32]), "recipient": &recipient, "units": "1"
+            "nonce": hex32::encode(&[4; 32]), "recipient": &recipient, "units": PAYMENT_UNITS.to_string()
         }))
         .unwrap();
         let expires_at = created_at + 60;
@@ -446,7 +487,10 @@ impl Ledger {
         };
         let wallet_token = config.token_account().unwrap();
         let pre_balances = json!([row(wallet_token, "100"), row(destination, "0")]);
-        let post_balances = json!([row(wallet_token, "99"), row(destination, "1")]);
+        let post_balances = json!([
+            row(wallet_token, &(100 - PAYMENT_UNITS).to_string()),
+            row(destination, &PAYMENT_UNITS.to_string())
+        ]);
         let prepared = PreparedDoc {
             version: 1,
             config: config.clone(),
@@ -454,7 +498,7 @@ impl Ledger {
             request,
             message: STANDARD.encode(message.message_bytes()),
             transaction_hash: packets::message_hash(message.message_bytes()),
-            last_valid_block_height: 250,
+            last_valid_block_height: VALID_HEIGHT as u64,
             observed_height: 100,
             created_at,
             expires_at,
@@ -497,7 +541,7 @@ impl Ledger {
             signature_error: AtomicBool::new(false),
             signature_failed: AtomicBool::new(false),
             signature_confirmed: AtomicBool::new(false),
-            block_height: AtomicUsize::new(249),
+            block_height: AtomicUsize::new(VALID_HEIGHT - 1),
             complete_history: AtomicBool::new(false),
             succeeded: AtomicBool::new(false),
             broadcasts: AtomicUsize::new(0),
@@ -509,6 +553,7 @@ impl Ledger {
             absent: Mutex::new(Vec::new()),
             replaced: Mutex::new(BTreeMap::new()),
             dated: AtomicBool::new(false),
+            reservation: false,
             wire,
             settled_at: created_at + 10,
             pre_balances,

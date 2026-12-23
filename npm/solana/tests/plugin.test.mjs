@@ -1,5 +1,6 @@
 // The plugin object and its elements, with a minimal DOM and a wallet that registers through the Wallet Standard.
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {ed25519} from '@noble/curves/ed25519';
 import {keccak_256} from '@noble/hashes/sha3';
@@ -43,6 +44,20 @@ const {describe, ownerStep, stepMessage} = await import('../dist/elements/signin
 const {formatUnits} = await import('../dist/elements/display.js');
 const {ownerIntentOf, readStep} = await import('../dist/owner-intent.js');
 const network = plugin.test.network, {fixtures} = plugin.test;
+
+test('the registered browser close capability matches the server wallet kinds', () => {
+  const server = JSON.parse(readFileSync(new URL('./fixtures/one-step-policy-wallet-close.json', import.meta.url)));
+  assert.deepEqual(fixtures.oneStepPolicyWalletClose, server);
+  for (const {id, aliases} of plugin.networks) {
+    for (const kind of plugin.walletKinds(id)) {
+      const expected = server[id]?.includes(kind) ?? false;
+      for (const network of [id, ...aliases]) {
+        assert.equal(plugin.closesPolicyWalletInOneStep(network, kind), expected, `${network} ${kind}`);
+      }
+    }
+  }
+  assert.equal(plugin.closesPolicyWalletInOneStep('unknown:none', 'simple'), false);
+});
 
 /** An element of `kind` with `data`, connected. */
 function element(kind, data) {

@@ -17,6 +17,7 @@ export { NETWORKS, assets, canonicalNetwork };
  * agent and the server as its delegate) and the vault wallets Simple, Standard and Custom.
  */
 export declare function walletKinds(network: string): readonly WalletKindId[];
+export declare function closesPolicyWalletInOneStep(network: string, kind: WalletKindId): boolean;
 /**
  * The wallet kind that a policy, draft, wallet profile or installation binds, or null when it binds none yet.
  * It reads the route of `runtime.instanceBinding`, of `config` or of the document itself. A Native wallet has no tier;
@@ -57,6 +58,7 @@ declare const plugin: Readonly<{
     explorerUrl: typeof explorerUrl;
     assets: (network: string) => readonly AssetInfo[];
     walletKinds: typeof walletKinds;
+    closesPolicyWalletInOneStep: typeof closesPolicyWalletInOneStep;
     walletKind: typeof walletKind;
     nativeAsset: typeof nativeAsset;
     assetDisplay: typeof assetDisplay;
@@ -82,6 +84,9 @@ declare const plugin: Readonly<{
             invalidAddress: "AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ0";
             txHash: "KW8ZFo7QWDums1FiKwn3YvBTTRxGyF1KGJEUAPZSb4jTS9ZGVW7Wb2GxnNBrNYroDE2VWmrAR3s5zWPpdzdTsMA";
             asset: "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU";
+            oneStepPolicyWalletClose: Readonly<{
+                "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1": readonly ["simple", "standard", "custom"];
+            }>;
         }>;
     }>;
 }>;

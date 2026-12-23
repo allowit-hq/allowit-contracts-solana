@@ -250,6 +250,32 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn the_browser_close_fixture_matches_the_server_for_every_wallet_kind() {
+        let browser: std::collections::BTreeMap<String, Vec<WalletKind>> = serde_json::from_str(
+            include_str!("../../../npm/solana/tests/fixtures/one-step-policy-wallet-close.json"),
+        )
+        .unwrap();
+        for network in crate::networks::NETWORKS {
+            for kind in [
+                WalletKind::Native,
+                WalletKind::Simple,
+                WalletKind::Standard,
+                WalletKind::Custom,
+            ] {
+                let expected = browser
+                    .get(network.id)
+                    .is_some_and(|kinds| kinds.contains(&kind));
+                assert_eq!(
+                    HOOKS.closes_policy_wallet_in_one_step(network.id, kind),
+                    expected,
+                    "{} {kind:?}",
+                    network.id
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_server_offers_the_native_wallet_and_the_three_vaults() {
         let kinds: Vec<_> = HOOKS
             .profiles()

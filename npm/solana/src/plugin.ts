@@ -25,6 +25,11 @@ const NO_KINDS: readonly WalletKindId[] = Object.freeze([]);
 export function walletKinds(network: string): readonly WalletKindId[] {
   return canonicalNetwork(network) ? KINDS : NO_KINDS;
 }
+
+export function closesPolicyWalletInOneStep(network: string, kind: WalletKindId): boolean {
+  return canonicalNetwork(network) !== null && (kind === 'simple' || kind === 'standard' || kind === 'custom');
+}
+
 const record = (value: unknown): Record<string, unknown> | null =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
 /**
@@ -84,6 +89,7 @@ const plugin = Object.freeze({
   explorerUrl,
   assets,
   walletKinds,
+  closesPolicyWalletInOneStep,
   walletKind,
   nativeAsset,
   assetDisplay,
@@ -110,6 +116,10 @@ const plugin = Object.freeze({
       invalidAddress: 'AKnL4NNf3DGWZJS6cPknBuEGnVsV4A4m5tgebLHaRSZ0',
       txHash: 'KW8ZFo7QWDums1FiKwn3YvBTTRxGyF1KGJEUAPZSb4jTS9ZGVW7Wb2GxnNBrNYroDE2VWmrAR3s5zWPpdzdTsMA',
       asset: USDC_DEVNET,
+      // Server declaration, checked against the rail crate in the capability tests.
+      oneStepPolicyWalletClose: Object.freeze({
+        [DEVNET]: Object.freeze(['simple', 'standard', 'custom'] as const),
+      }),
     }),
   }),
 });
