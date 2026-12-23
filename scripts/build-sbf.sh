@@ -36,6 +36,12 @@ docker run --rm --platform linux/amd64 -v "$PWD:/build" -w /build "${cache[@]}" 
     # on-chain binding. The rail's build hook runs the same command on the same tree.
     cargo build-sbf --manifest-path programs/check/Cargo.toml --arch v3 \
       --optimize-size --tools-version $TOOLS --sbf-out-dir target/check -- --locked
-    cp target/check/allowit_check.so target/deploy/authored_policy.so"
-sha256sum target/deploy/{paper_transfer,destination_list,daily_limits,authored_policy}.so
+    cp target/check/allowit_check.so target/deploy/authored_policy.so
+    # The shared rules program of custom-policy wallets: the same crate with the feature
+    # \`rules\`, which runs the rules plan in a wallet's check state and compiles no source.
+    cargo build-sbf --manifest-path programs/check/Cargo.toml --arch v3 \
+      --optimize-size --tools-version $TOOLS --sbf-out-dir target/rules -- --locked \
+      --features rules
+    cp target/rules/allowit_check.so target/deploy/allowit_rules.so"
+sha256sum target/deploy/{paper_transfer,destination_list,daily_limits,authored_policy,allowit_rules}.so
 sha256sum target/deploy/allowit_vault.so

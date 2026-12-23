@@ -106,6 +106,7 @@ impl OwnerRuntime for OwnerSteps {
             instance: *instance,
             // The mint does not name the state; only its token account.
             mint: owner,
+            rules: None,
         }
         .state()
         .to_string())

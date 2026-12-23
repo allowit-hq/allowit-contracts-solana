@@ -120,6 +120,7 @@ impl Ledger {
             owner: address(&self.owner),
             instance: [instance; 32],
             mint: self.mint,
+            rules: None,
         }
     }
 

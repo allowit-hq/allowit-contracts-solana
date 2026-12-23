@@ -129,23 +129,111 @@ impl WalletConfig {
             return Ok(None);
         }
         let roles = self.roles()?;
+        // A Custom wallet whose installation names the code of a shared rules program of the
+        // network calls that program: the program of new wallets, or an earlier one whose
+        // wallets keep working. The installation decides, not the source: a wallet created with
+        // a program of its own keeps it, also when its source has a rules plan.
+        let shared = match self.kind() {
+            WalletKind::Custom => self.rules_program(),
+            _ => None,
+        };
         let of = |program: Address| Vault {
             program,
             owner: roles.owner,
             instance: self.policy_instance,
             mint: roles.mint,
+            rules: shared.map(|rules| rules.program),
         };
         // The program whose state of the owner and the instance is the document's wallet: the
         // program of new wallets first, then an earlier one, whose wallets keep working. A
         // document that names neither, as one before its wallet is set, is of the first.
         let programs = vault::programs(&self.network)?;
-        Ok(Some(
-            programs
-                .iter()
-                .map(|(program, _)| of(*program))
-                .find(|vault| vault.state().to_string() == self.wallet)
-                .unwrap_or_else(|| of(programs[0].0)),
-        ))
+        let vault = programs
+            .iter()
+            .map(|(program, _)| of(*program))
+            .find(|vault| vault.state().to_string() == self.wallet)
+            .unwrap_or_else(|| of(programs[0].0));
+        // The shared rules program takes the states of the vault programs that its code names,
+        // and of no other: a rules wallet of another vault program would never get its values.
+        if let Some(rules) = shared {
+            vault::rules_serve_of(rules, &vault.program)?;
+        }
+        Ok(Some(vault))
+    }
+
+    /// The shared rules program whose code the installation names as its module digest, for a
+    /// Custom wallet; `None` for a wallet of a check program of its own.
+    pub fn rules_program(&self) -> Option<&'static vault::RulesProgram> {
+        if self.kind() != WalletKind::Custom {
+            return None;
+        }
+        vault::rules_of_code(&self.network, &self.module_digest)
+    }
+
+    /// The bytes that the owner writes to a Custom wallet's check state: the stored form of the
+    /// owner's values ([`vault::check_values`]), and for a wallet of the shared rules program,
+    /// the rules plan of its source before them ([`crate::custom_plan::values_blob`]). Values
+    /// that lack a param that the plan reads are refused: every payment would stop.
+    pub fn check_values(&self) -> Result<Vec<u8>> {
+        self.check_values_with(crate::custom_plan::plan)
+    }
+
+    /// Whether `held`, what the wallet's check state holds, is the values and plan that a
+    /// payment needs: those that the translator of the installation's rules deployment makes.
+    /// A wallet of the earlier Devnet deployment has its plan from that release's translator.
+    /// The interim Devnet deployment had no release of its own: a wallet of it has its plan
+    /// from the earlier translator or the current one, so either plan is its plan, also where
+    /// the current translator has since refused its source.
+    pub(crate) fn payment_check_values_hold(&self, held: &[u8]) -> Result<bool> {
+        if self.network == networks::DEVNET {
+            if self.module_digest == vault::RULES_DEVNET_EARLIER_SHA256 {
+                return Ok(self.check_values_with(crate::custom_plan::earlier_plan)? == held);
+            }
+            if self.module_digest == vault::RULES_DEVNET_INTERIM_SHA256 {
+                let current = self.check_values();
+                if current.as_deref().is_ok_and(|values| values == held) {
+                    return Ok(true);
+                }
+                return match (
+                    current,
+                    self.check_values_with(crate::custom_plan::earlier_plan),
+                ) {
+                    (_, Ok(earlier)) => Ok(earlier == held),
+                    (Ok(_), Err(_)) => Ok(false),
+                    (Err(error), Err(_)) => Err(error),
+                };
+            }
+        }
+        Ok(self.check_values()? == held)
+    }
+
+    fn check_values_with(
+        &self,
+        plan: impl FnOnce(
+            &str,
+        ) -> Result<
+            std::result::Result<Vec<crate::custom_plan::Step>, crate::custom_plan::PlanRefusal>,
+        >,
+    ) -> Result<Vec<u8>> {
+        let values = vault::check_values(&self.params)?;
+        if self.vault()?.and_then(|vault| vault.rules).is_none() {
+            return Ok(values);
+        }
+        let steps = plan(&self.policy_source)?.map_err(|refusal| {
+            Error::usage(format!(
+                "The wallet names the shared rules program, and its policy has no rules plan: {}",
+                refusal.0
+            ))
+        })?;
+        let keys: Vec<&str> = self.params.keys().map(String::as_str).collect();
+        let missing = crate::custom_plan::missing_keys(&steps, &keys);
+        if !missing.is_empty() {
+            return Err(Error::usage(format!(
+                "The values lack params that the policy's rules read: {}",
+                missing.join(", ")
+            )));
+        }
+        crate::custom_plan::values_blob(&steps, &values)
     }
 
     /// The token account that the wallet's payments debit.
@@ -701,6 +789,109 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         let mut neither = earlier.clone();
         neither.wallet = current.owner.clone();
         assert!(neither.validate().is_err());
+    }
+
+    /// A Custom document that names the shared rules program's code is a wallet of that program
+    /// under the vault program whose state is its wallet: the program of new wallets, or the
+    /// earlier one, whose wallets keep working. A Custom document of another code has a check
+    /// program of its own under either.
+    #[test]
+    fn a_rules_document_names_the_rules_program_under_each_vault_program() {
+        let mut current = vault_sample(Tier::Simple);
+        current.tier = Some(Tier::Custom);
+        current.module_digest = vault::RULES_DEVNET_SHA256;
+        let mut earlier = current.clone();
+        let mut held = current.vault().unwrap().unwrap();
+        held.program = vault::DEVNET_EARLIER_PROGRAM;
+        earlier.wallet = held.state().to_string();
+        for (config, program) in [
+            (&current, vault::DEVNET_PROGRAM),
+            (&earlier, vault::DEVNET_EARLIER_PROGRAM),
+        ] {
+            config.validate().unwrap();
+            let vault = config.vault().unwrap().unwrap();
+            assert_eq!(vault.program, program);
+            assert_eq!(vault.rules, Some(vault::RULES_DEVNET));
+            assert_eq!(vault.check_program(), vault::RULES_DEVNET);
+            assert_eq!(
+                config.stored_policy().unwrap().check_program,
+                vault::RULES_DEVNET.to_bytes()
+            );
+            // The rules program takes this vault program's states.
+            vault::rules_serve(&config.network, &vault.program).unwrap();
+            let mut own = config.clone();
+            own.module_digest = [7; 32];
+            let own = own.vault().unwrap().unwrap();
+            assert_eq!((own.program, own.rules), (program, None));
+            assert_eq!(own.check_program(), own.own_check_program());
+        }
+    }
+
+    /// A Custom document that names the code of the earlier shared rules program of Devnet is a
+    /// wallet of that program, at its address: its payments, withdrawals and close name the
+    /// check state there. That program takes a state of the earlier vault program only.
+    #[test]
+    fn a_document_of_the_earlier_rules_program_keeps_that_program() {
+        let mut config = vault_sample(Tier::Simple);
+        config.tier = Some(Tier::Custom);
+        config.module_digest = vault::RULES_DEVNET_EARLIER_SHA256;
+        let roles = config.roles().unwrap();
+        let mut held = Vault {
+            program: vault::DEVNET_EARLIER_PROGRAM,
+            owner: roles.owner,
+            instance: config.policy_instance,
+            mint: roles.mint,
+            rules: Some(vault::RULES_DEVNET_EARLIER),
+        };
+        config.wallet = held.state().to_string();
+        config.validate().unwrap();
+        let vault = config.vault().unwrap().unwrap();
+        assert_eq!(vault.program, vault::DEVNET_EARLIER_PROGRAM);
+        assert_eq!(vault.rules, Some(vault::RULES_DEVNET_EARLIER));
+        assert_eq!(
+            config.stored_policy().unwrap().check_program,
+            vault::RULES_DEVNET_EARLIER.to_bytes()
+        );
+        let rules = config.rules_program().unwrap();
+        assert!(!rules.writes);
+        // Under the vault program of new wallets it would never be served.
+        let mut current = config.clone();
+        held.program = vault::DEVNET_PROGRAM;
+        current.wallet = held.state().to_string();
+        assert!(current.vault().is_err());
+    }
+
+    /// A wallet of the interim Devnet rules deployment pays with the plan that the earlier
+    /// translator made of its source, where the current translator refuses that source (two
+    /// imports of one name), and with the current translator's plan.
+    #[test]
+    fn an_interim_rules_wallet_pays_with_either_translators_plan() {
+        let mut config = vault_sample(Tier::Simple);
+        config.tier = Some(Tier::Custom);
+        config.module_digest = vault::RULES_DEVNET_INTERIM_SHA256;
+        let source = "use allowit::AllowitContext;\nuse allowit::AllowitContext;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n    allowit::payment_limit(ctx, &ctx.params[\"cap\"])?;\n    Ok(())\n}\n";
+        config.policy_source = source.into();
+        config.source_hash = source_hash(source);
+        config.params.insert(
+            "cap".into(),
+            PolicyValue(allowit_core::AllowitValue::Int(5_000_000)),
+        );
+        config.wallet = config.vault().unwrap().unwrap().state().to_string();
+        config.validate().unwrap();
+        assert!(matches!(crate::custom_plan::plan(source), Ok(Err(_))));
+        let values = vault::check_values(&config.params).unwrap();
+        let steps = crate::custom_plan::earlier_plan(source).unwrap().unwrap();
+        let held = crate::custom_plan::values_blob(&steps, &values).unwrap();
+        assert!(config.check_values().is_err());
+        assert!(config.payment_check_values_hold(&held).unwrap());
+        assert!(!config.payment_check_values_hold(&values).unwrap());
+        // A source that both translators take pays with the current plan.
+        let mut both = config.clone();
+        let source = source.replace("use allowit::AllowitContext;\nuse", "use");
+        both.policy_source = source.clone();
+        both.source_hash = source_hash(&source);
+        let current = both.check_values().unwrap();
+        assert!(both.payment_check_values_hold(&current).unwrap());
     }
 
     #[test]
