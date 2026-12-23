@@ -742,7 +742,7 @@ pub fn question(network: &str, step: allowit_core::vendor::owner::Question<'_>) 
             amount.map_or_else(|| "0".to_owned(), shown)
         )),
         Question::Fund { amount } => Some(format!(
-            "Fund the wallet on {label} by {} of its asset: this amount moves from the owner's associated token account into the wallet, in one transaction that the owner signs. A Native wallet receives it in its token account, and its delegate's on-chain allowance increases by the same amount. A vault receives it as a deposit. The owner pays the network fee",
+            "Fund the wallet on {label} by {} of its asset: this amount moves from the owner's associated token account into the wallet, in one transaction that the owner signs. A Native wallet receives it in its token account, and its delegate's on-chain allowance increases by the same amount; if that wallet is paused, this resumes it and the agent can pay again. A vault receives it as a deposit. The owner pays the network fee",
             shown(amount)
         )),
         _ => None,
@@ -1320,6 +1320,11 @@ mod tests {
         assert!(!fund.contains("no wallet asset moves"), "{fund}");
         assert!(
             fund.contains("moves from the owner's associated token account into the wallet"),
+            "{fund}"
+        );
+        // A refill of a paused Native wallet approves the delegate again, so the owner reads that too.
+        assert!(
+            fund.contains("if that wallet is paused, this resumes it and the agent can pay again"),
             "{fund}"
         );
         assert!(fund.contains("A vault receives it as a deposit"), "{fund}");
