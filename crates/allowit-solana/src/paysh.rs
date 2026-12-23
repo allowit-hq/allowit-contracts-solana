@@ -319,19 +319,21 @@ impl Provider {
             return Ok(None);
         }
         let path = endpoint.path.strip_prefix('/').unwrap_or(&endpoint.path);
-        // A marketplace entry carries a concrete resource. Templated routes need caller input.
-        if path.contains(['{', '}']) {
-            return Ok(None);
-        }
-        if path.starts_with('/') || !concrete_path(path) {
+        // The path must be sound with a plain word in place of each `{name}`.
+        let (filled, templated) = fill_template(path).ok_or(())?;
+        if filled.starts_with('/') || !concrete_path(&filled) {
             return Err(());
         }
-        let resource = if path.is_empty() {
+        let resource = if filled.is_empty() {
             base.to_owned()
         } else {
-            format!("{base}/{path}")
+            format!("{base}/{filled}")
         };
         resource_url(&resource).map_err(|_| ())?;
+        // A marketplace entry carries a concrete resource. Templated routes need caller input.
+        if templated {
+            return Ok(None);
+        }
         if self.title.is_empty() {
             return Err(());
         }
@@ -369,6 +371,25 @@ impl Provider {
             rank: None,
         }))
     }
+}
+
+/// The path with a plain word in place of each `{name}`, and whether it had one. `None` when a brace
+/// does not belong to a name.
+fn fill_template(path: &str) -> Option<(String, bool)> {
+    let mut filled = String::new();
+    let mut rest = path;
+    while let Some(brace) = rest.find(['{', '}']) {
+        filled.push_str(&rest[..brace]);
+        let (name, after) = rest[brace..].strip_prefix('{')?.split_once('}')?;
+        if name.is_empty() || name.contains(|c: char| c == '{' || c == '/' || c.is_whitespace()) {
+            return None;
+        }
+        filled.push_str("value");
+        rest = after;
+    }
+    let templated = rest.len() < path.len();
+    filled.push_str(rest);
+    Some((filled, templated))
 }
 
 fn concrete_path(path: &str) -> bool {
@@ -573,7 +594,10 @@ mod tests {
         for (path, dropped) in [
             ("v0/two words", 1),
             ("v0/report#fragment", 1),
-            ("v0/{template}", 0),
+            ("v0/report{", 1),
+            ("v0/{}", 1),
+            ("v0/{id}#fragment", 1),
+            ("v0/{id}/items/{item}", 0),
         ] {
             let mut changed = detail.clone();
             changed["endpoints"]
