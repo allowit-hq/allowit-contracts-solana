@@ -170,6 +170,7 @@ fn detail_url(provider: &Provider) -> String {
 /// providers, malformed or missing endpoint rows, and offers cut by the entry limit.
 /// A failed detail counts as one dropped provider. Listed endpoints ineligible for import
 /// (no x402, probe not ok, templated path or unsupported method) do not count as skips.
+/// An index whose every provider detail fails is an error, not an empty catalog.
 pub fn read() -> Result<(Vec<CatalogEntry>, usize)> {
     let source = Source::new()?;
     let deadline = Instant::now() + READ_TIMEOUT;
@@ -180,6 +181,7 @@ fn read_with(mut get: impl FnMut(&str) -> Result<Vec<u8>>) -> Result<(Vec<Catalo
     let index: Index = decode(&get(INDEX)?)?;
     let (providers, mut skipped) = index.search("")?;
     let mut entries = Vec::new();
+    let (listed, mut failed) = (providers.len(), 0);
     for provider in providers {
         if entries.len() == MAX_ENTRIES {
             skipped = skipped.saturating_add(1);
@@ -194,8 +196,16 @@ fn read_with(mut get: impl FnMut(&str) -> Result<Vec<u8>>) -> Result<(Vec<Catalo
                     .saturating_add(offers.len().saturating_sub(remaining));
                 entries.extend(offers.into_iter().take(remaining));
             }
-            Err(_) => skipped = skipped.saturating_add(1),
+            Err(_) => {
+                failed += 1;
+                skipped = skipped.saturating_add(1);
+            }
         }
+    }
+    if listed > 0 && failed == listed {
+        return Err(Error::uncertain(
+            "The pay.sh catalog returned no provider detail",
+        ));
     }
     entries.sort_unstable_by(|a, b| a.id.cmp(&b.id));
     Ok((entries, skipped))
@@ -271,7 +281,11 @@ impl Provider {
                 skipped += 1;
                 continue;
             };
-            if let Some(entry) = self.entry(endpoint, base, captured)
+            let Ok(entry) = self.entry(endpoint, base, captured) else {
+                skipped += 1;
+                continue;
+            };
+            if let Some(entry) = entry
                 && entries
                     .get(&entry.id)
                     .is_none_or(|selected| entry.description < selected.description)
@@ -282,37 +296,44 @@ impl Provider {
         Ok((entries.into_values().collect(), skipped))
     }
 
-    fn entry(&self, endpoint: Endpoint, base: &str, captured: &str) -> Option<CatalogEntry> {
+    /// The marketplace entry of an eligible endpoint, `None` for an ineligible one, or an error for an
+    /// eligible endpoint whose listing is malformed.
+    fn entry(
+        &self,
+        endpoint: Endpoint,
+        base: &str,
+        captured: &str,
+    ) -> std::result::Result<Option<CatalogEntry>, ()> {
         // pay.sh's production probe records x402 only when it sees a Solana payment option.
         if endpoint.probe_status != "ok"
             || !endpoint.protocol.iter().any(|protocol| protocol == "x402")
         {
-            return None;
+            return Ok(None);
         }
         let method = endpoint.method.to_ascii_uppercase();
         if !matches!(
             method.as_str(),
             "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
         ) {
-            return None;
+            return Ok(None);
         }
         let path = endpoint.path.strip_prefix('/').unwrap_or(&endpoint.path);
         // A marketplace entry carries a concrete resource. Templated routes need caller input.
         if path.starts_with('/') || !concrete_path(path) {
-            return None;
+            return Ok(None);
         }
         let resource = if path.is_empty() {
             base.to_owned()
         } else {
             format!("{base}/{path}")
         };
-        resource_url(&resource).ok()?;
+        resource_url(&resource).map_err(|_| ())?;
         if self.title.is_empty() {
-            return None;
+            return Err(());
         }
         let digest = Sha256::digest(format!("{method} {resource}").as_bytes());
         let id = format!("paysh:{}:{digest:x}", self.fqn);
-        Some(CatalogEntry {
+        Ok(Some(CatalogEntry {
             id,
             name: self.title.clone(),
             description: listing_text(&endpoint.description, MAX_DESCRIPTION_BYTES),
@@ -342,7 +363,7 @@ impl Provider {
             observed: Vec::new(),
             reputation: None,
             rank: None,
-        })
+        }))
     }
 }
 
@@ -528,6 +549,42 @@ mod tests {
         .unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(skipped, (51 - 2) + 1 + 1);
+    }
+
+    #[test]
+    fn a_malformed_eligible_listing_counts_and_an_index_without_details_fails() {
+        let mut detail: Value = decode(DETAIL_FIXTURE).unwrap();
+        let (providers, _) = decode::<Index>(INDEX_FIXTURE).unwrap().search("").unwrap();
+        let provider = providers
+            .iter()
+            .find(|provider| provider.id() == "agentmail/email")
+            .unwrap();
+        let read = |detail: &Value| {
+            provider
+                .offers(serde_json::from_value(detail.clone()).unwrap(), INDEX)
+                .unwrap()
+        };
+        let (entries, skipped) = read(&detail);
+        detail["endpoints"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "method": "GET", "path": "v0/two words", "description": "A path with a space",
+                "protocol": ["x402"], "probe_status": "ok",
+            }));
+        // One more row than before: a declared shortfall shrinks by one, and the bad row counts.
+        let (after, counted) = read(&detail);
+        assert_eq!(after.len(), entries.len());
+        assert_eq!(counted, skipped.saturating_sub(1) + 1);
+
+        let failed = read_with(|url| {
+            if url == INDEX {
+                Ok(INDEX_FIXTURE.to_vec())
+            } else {
+                Err(Error::uncertain("Unavailable fixture"))
+            }
+        });
+        assert!(failed.is_err());
     }
 
     #[test]
