@@ -1903,16 +1903,11 @@ impl RuntimeProvider for Runtime {
             .vault
             .as_ref()
             .ok_or_else(|| unsupported("has no vault admission snapshot"))?;
-        let snapshot = self.snapshot(i, a)?;
-        let observed: SnapshotDoc = decode(&snapshot.evidence)?;
-        if observed.config != payment.config
-            || observed.observed_height < payment.observed_height
-            || !observed.vault.is_some_and(|vault| {
-                !vault.paused
-                    && vault.version == bound.version
-                    && vault.nonce == bound.nonce
-                    && vault.created_slot == Some(bound.created_slot)
-            })
+        // The snapshot and the vault that it is compared by are one read of the ledger.
+        let (snapshot, held) = self.vault_observed_bound(&payment.config, a)?;
+        if snapshot.paused
+            || snapshot.observed_height < payment.observed_height
+            || held != bound.bound()
         {
             return Err(Error::usage(
                 "The vault changed during policy evaluation. Prepare again.",

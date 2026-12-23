@@ -140,6 +140,16 @@ impl Runtime {
         config: &WalletConfig,
         accounting: Option<&Accounting>,
     ) -> Result<Snapshot> {
+        Ok(self.vault_observed_bound(config, accounting)?.0)
+    }
+
+    /// The snapshot of a vault, with the nonce, version and creation slot of the one state that it
+    /// was read from. The evidence names no creation slot: its stored form stays as it is.
+    pub(crate) fn vault_observed_bound(
+        &self,
+        config: &WalletConfig,
+        accounting: Option<&Accounting>,
+    ) -> Result<(Snapshot, vault::Bound)> {
         let bank = self.chain.bank()?;
         let held = self.vault_live(config)?;
         let accounting = match accounting {
@@ -171,10 +181,9 @@ impl Runtime {
                 version: held.state.version,
                 nonce: held.state.nonce,
                 paused: held.state.paused,
-                created_slot: Some(held.state.created_slot),
             }),
         };
-        Ok(Snapshot {
+        let snapshot = Snapshot {
             accounting,
             observed_height: bank.height,
             paused: held.state.paused,
@@ -189,7 +198,8 @@ impl Runtime {
                 bank.time.unwrap_or(u64::MAX),
             )?,
             evidence: packet(self.network, &evidence)?,
-        })
+        };
+        Ok((snapshot, vault::Bound::from(&held.state)))
     }
 
     /// The token account that a vault payment to the wallet address `recipient` credits: the

@@ -451,10 +451,6 @@ pub struct VaultSeen {
     pub version: u32,
     pub nonce: u64,
     pub paused: bool,
-    /// The slot of the vault's creation: a vault created again at its address is another one.
-    /// Evidence of an earlier release states none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_slot: Option<u64>,
 }
 
 fn bad(what: &str) -> Error {
