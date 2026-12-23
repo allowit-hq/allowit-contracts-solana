@@ -173,7 +173,7 @@ fn detail_url(provider: &Provider) -> String {
 /// providers, malformed or missing endpoint rows, and offers cut by the entry limit.
 /// A failed detail counts as one dropped provider. Listed endpoints ineligible for import
 /// (no x402, probe not ok, templated path or unsupported method) do not count as skips.
-/// An index that lists providers but yields no readable detail is an error, not an empty catalog.
+/// A catalog that yields no readable provider detail is an error, not an empty catalog.
 pub fn read() -> Result<(Vec<CatalogEntry>, usize)> {
     let source = Source::new()?;
     let deadline = Instant::now() + READ_TIMEOUT;
@@ -205,8 +205,8 @@ fn read_with(mut get: impl FnMut(&str) -> Result<Vec<u8>>) -> Result<(Vec<Catalo
             }
         }
     }
-    // Also true when every listed provider row was malformed.
-    if failed == listed && skipped > 0 {
+    // Also true when the index lists no usable provider at all.
+    if failed == listed {
         return Err(Error::uncertain(
             "The pay.sh catalog returned no provider detail",
         ));
@@ -629,6 +629,7 @@ mod tests {
         for unusable in [
             serde_json::json!({"version": 2, "providers": [null]}),
             serde_json::json!({"version": 2, "provider_count": 75, "providers": []}),
+            serde_json::json!({"version": 2, "providers": []}),
         ] {
             assert!(read_with(|_| Ok(serde_json::to_vec(&unusable).unwrap())).is_err());
         }
