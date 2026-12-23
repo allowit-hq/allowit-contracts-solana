@@ -2880,7 +2880,9 @@ mod tests {
         }
         // The second requirement is read when the first is for another network.
         let mut mainnet = settled_accepted();
-        mainnet["network"] = json!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp");
+        mainnet["network"] = json!(crate::paysh::MAINNET);
+        // The only offer in a catalog listing on that network cannot pay on Devnet.
+        assert!(parse_offers(vec![mainnet.clone()], None).is_err());
         assert_eq!(
             parse_offers(vec![mainnet, settled_accepted()], None).unwrap(),
             c

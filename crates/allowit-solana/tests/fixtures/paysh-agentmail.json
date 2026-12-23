@@ -1,0 +1,33 @@
+{
+    "fqn":  "agentmail/email",
+    "service_url":  "https://x402.api.agentmail.to",
+    "endpoints":  [
+                      {
+                          "method":  "GET",
+                          "path":  "v0/domains",
+                          "description":  "List sender domains for the workspace",
+                          "probe_status":  "ok",
+                          "protocol":  [
+                                           "x402"
+                                       ]
+                      },
+                      {
+                          "method":  "POST",
+                          "path":  "v0/domains",
+                          "description":  "Create sender domain for the workspace",
+                          "probe_status":  "ok",
+                          "protocol":  [
+                                           "x402"
+                                       ]
+                      },
+                      {
+                          "method":  "DELETE",
+                          "path":  "v0/domains/{domain_id}",
+                          "description":  "Delete sender domain for the workspace",
+                          "probe_status":  "ok",
+                          "protocol":  [
+                                           "x402"
+                                       ]
+                      }
+                  ]
+}
