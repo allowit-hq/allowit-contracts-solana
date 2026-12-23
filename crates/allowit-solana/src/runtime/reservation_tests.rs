@@ -393,6 +393,7 @@ fn admission_requires_the_prepared_configuration_height_and_vault_version() {
         "stale",
         "paused",
         "new version",
+        "new creation",
         "advanced nonce",
         "unchanged",
     ] {
@@ -406,6 +407,9 @@ fn admission_requires_the_prepared_configuration_height_and_vault_version() {
             }
             if case == "new version" {
                 state.version += 1;
+            }
+            if case == "new creation" {
+                state.created_slot += 100;
             }
             if case == "advanced nonce" {
                 state.nonce += 1;

@@ -1915,6 +1915,14 @@ impl RuntimeProvider for Runtime {
                 "The vault changed during policy evaluation. Prepare again.",
             ));
         }
+        // The snapshot states no creation slot. A vault that is still of the bound creation after
+        // that read was of it during the read: a closed vault never returns to an earlier slot.
+        let held = self.vault_held(&payment.config)?;
+        if held.is_none_or(|held| crate::vault::Bound::from(&held.state) != bound.bound()) {
+            return Err(Error::usage(
+                "The vault changed during policy evaluation. Prepare again.",
+            ));
+        }
         Ok(snapshot)
     }
 
