@@ -394,9 +394,11 @@ impl Runtime {
         let held = self
             .held(wallet)?
             .ok_or_else(|| Error::config("The wallet's token account is closed"))?;
-        // A payment needs the wallet's own delegate. Without it the owner stopped the wallet,
-        // or approved someone else: neither the agent nor the server can pay.
-        let paused = held.delegate != Some(wallet.delegate());
+        // A payment needs the wallet's own delegate with an allowance. The owner stops the
+        // wallet by approving it nothing, so the wallet keeps naming its server; a wallet without
+        // its own delegate was revoked or approved someone else. Neither the agent nor the server
+        // can pay then.
+        let paused = held.delegate != Some(wallet.delegate()) || held.allowance == 0;
         let evidence = SnapshotDoc {
             config: config.clone(),
             observed_height: bank.height,
@@ -423,7 +425,8 @@ impl Runtime {
     ) -> Result<(PreparedDoc, Wallet, Vec<u8>)> {
         let (config, _) = self.config(i)?;
         let doc: PreparedDoc = decode(&p.0)?;
-        let (wallet, message) = doc.validate()?;
+        // Only a payment that the rail makes now is admitted or signed.
+        let (wallet, message) = doc.validate_signable()?;
         if doc.config != config {
             return Err(Error::config(
                 "The prepared payment belongs to another installation",
@@ -850,7 +853,7 @@ impl RuntimeProvider for Runtime {
         };
         if self.observed(&config, &wallet, accounting)?.paused {
             return Err(Error::usage(
-                "The owner stopped this wallet: its delegate is not approved",
+                "The owner stopped this wallet: its delegate may spend nothing",
             ));
         }
         // The message is built once here, so a request that cannot become a payment is refused.
@@ -986,7 +989,7 @@ impl RuntimeProvider for Runtime {
         let snapshot = self.observed(&config, &wallet, a)?;
         if snapshot.paused {
             return Err(Error::usage(
-                "The owner stopped this wallet: its delegate is not approved",
+                "The owner stopped this wallet: its delegate may spend nothing",
             ));
         }
         self.recipient_ready(&wallet, &request.recipient)?;
@@ -1068,6 +1071,18 @@ impl RuntimeProvider for Runtime {
         {
             return Err(Error::uncertain(
                 "The wallet changed before signing: its delegate, allowance or balance no longer covers the payment",
+            ));
+        }
+        // SPL Token clears the delegate of an account whose allowance a transfer spends whole.
+        // The wallet would then name no server on the ledger, and the owner could tell its
+        // server from an earlier one, whose multisig SPL Token keeps, by nothing there: no
+        // refill would be held to the server, and a setup again could hand the wallet to that
+        // earlier server. A payment therefore leaves the last base unit of the allowance. Its
+        // transaction holds it on the ledger too (`Wallet::payment_keeping_delegate`): of two
+        // payments that each leave a unit here and together spend the rest, the second fails.
+        if held.allowance == doc.request.units {
+            return Err(Error::usage(
+                "A payment leaves one base unit of the wallet's allowance, so that the wallet keeps naming its server: the owner refills it",
             ));
         }
         Ok(p.clone())
@@ -1381,10 +1396,13 @@ impl RuntimeProvider for Runtime {
         })
     }
 
-    /// The owner's steps: stop, refill, recover and close. A refill is a new approval of the
-    /// wallet's own delegate for what it may still spend plus the refill, so it also resumes a
-    /// stopped wallet. The tokens themselves come to the wallet's account by a plain transfer:
-    /// the approval moves none.
+    /// The owner's steps: stop, refill, recover and close. A stop approves nothing to the
+    /// wallet's own delegate: the wallet keeps naming its agent and server, so a refill is held
+    /// to that server and to no earlier one, whose multisig SPL Token keeps. A refill is a new
+    /// approval of that delegate for the amount of the request, which replaces what the
+    /// delegate may still spend: what it spends while the owner signs is not approved again.
+    /// It also resumes a stopped wallet. The tokens themselves come to the wallet's account by a
+    /// plain transfer: the approval moves none.
     fn prepare_owner(
         &self,
         i: &Installation,
@@ -1410,7 +1428,13 @@ impl RuntimeProvider for Runtime {
                 .map_err(|_| Error::usage("The recipient is not a token account address"))
         };
         let (action, step) = match a {
-            OwnerAction::SetPause { paused: true } => ("pause", OwnerStep::Stop),
+            OwnerAction::SetPause { paused: true } => (
+                "pause",
+                OwnerStep::Approve {
+                    allowance: 0,
+                    decimals: config.decimals,
+                },
+            ),
             OwnerAction::Recover {
                 units: Some(amount),
                 recipient: Some(recipient),
@@ -1453,19 +1477,17 @@ impl RuntimeProvider for Runtime {
                 return Err(Error::usage("A withdrawal names its recipient"));
             }
             OwnerAction::Fund { units: amount } => {
-                // What the wallet's own delegate may still spend; another delegate's allowance
-                // is not this wallet's and is replaced, not added to.
-                let remaining = if held.delegate == Some(wallet.delegate()) {
-                    held.allowance
-                } else {
-                    0
-                };
+                // The network names the wallet's server only by the delegate that the wallet
+                // names: a revoked wallet is set up again, and takes no refill.
+                if held.delegate != Some(wallet.delegate()) {
+                    return Err(Error::usage(
+                        "The wallet names no delegate of this installation: set it up again",
+                    ));
+                }
                 (
                     "fund",
                     OwnerStep::Approve {
-                        allowance: remaining
-                            .checked_add(units(amount)?)
-                            .ok_or_else(|| Error::usage("The allowance is out of range"))?,
+                        allowance: units(amount)?,
                         decimals: config.decimals,
                     },
                 )

@@ -167,8 +167,8 @@ importers:
   .:
     dependencies:
       '@allowit/core':
-        specifier: github:allowit-hq/allowit-core#463c244aec5111c36d0cb09db6de312c6bd737f4
-        version: https://codeload.github.com/allowit-hq/allowit-core/tar.gz/463c244aec5111c36d0cb09db6de312c6bd737f4
+        specifier: github:allowit-hq/allowit-core#6965d415347d4088a6c6f524137ff2e8ca19924a
+        version: https://codeload.github.com/allowit-hq/allowit-core/tar.gz/6965d415347d4088a6c6f524137ff2e8ca19924a
       '@noble/curves':
         specifier: 1.9.7
         version: 1.9.7
@@ -182,9 +182,9 @@ importers:
 
 packages:
 
-  '@allowit/core@https://codeload.github.com/allowit-hq/allowit-core/tar.gz/463c244aec5111c36d0cb09db6de312c6bd737f4':
-    resolution: {gitHosted: true, integrity: sha512-IRkF24silztrv+AnYFwlTma8rM+tMKu26f2EAOb5jZPn1Iqg0WQUwxy/1MzbmBoeltcxrT9pfqyQA6Cx3X/G6A==, tarball: https://codeload.github.com/allowit-hq/allowit-core/tar.gz/463c244aec5111c36d0cb09db6de312c6bd737f4}
-    version: 0.15.5
+  '@allowit/core@https://codeload.github.com/allowit-hq/allowit-core/tar.gz/6965d415347d4088a6c6f524137ff2e8ca19924a':
+    resolution: {gitHosted: true, integrity: sha512-4aXwJd/J8olxkbZ7rotpZSuILHvbzRW/ONCMgKptcacjOb9RF3InG1pEK0szjWzJEzAjh6xa36MrGBJ8CcFWQA==, tarball: https://codeload.github.com/allowit-hq/allowit-core/tar.gz/6965d415347d4088a6c6f524137ff2e8ca19924a}
+    version: 0.23.0
 
   '@noble/curves@1.9.7':
     resolution: {integrity: sha512-gbKGcRUYIjA3/zCCNaWDciTMFI0dCkvou3TL8Zmy5Nc7sJ47a0jtOeZoTaMxkuqRo9cRhjOdZJXegxYE5FN/xw==}
@@ -201,7 +201,7 @@ packages:
 
 snapshots:
 
-  '@allowit/core@https://codeload.github.com/allowit-hq/allowit-core/tar.gz/463c244aec5111c36d0cb09db6de312c6bd737f4': {}
+  '@allowit/core@https://codeload.github.com/allowit-hq/allowit-core/tar.gz/6965d415347d4088a6c6f524137ff2e8ca19924a': {}
 
   '@noble/curves@1.9.7':
     dependencies:

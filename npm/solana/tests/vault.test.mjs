@@ -435,7 +435,7 @@ test('every owner step of the crate is read back and made again byte for byte', 
         {type: 'expiry', value: 1_900_000_000n}, {type: 'operations', value: ['transfer']}]}},
     {kind: 'create_wallet', walletKind: 'simple', instance: vault.instance, agent: v.agent, server: v.server, deposit: 0n,
       policy: {sourceHash: vault.sourceHash, checkProgram: '11111111111111111111111111111111', rules: [], params: []}},
-    {kind: 'fund', amount: 1_500_000n},
+    {kind: 'fund', amount: 1_500_000n, version: 2, paused: false},
     {kind: 'pause', version: 2},
     {kind: 'resume', version: 3},
     {kind: 'withdraw', amount: 2_500_000n, to: v.recipient},
@@ -491,8 +491,11 @@ test('bytes that are not exactly a step of the wallet of the request are no step
   };
   // A funding step whose destination is another token account than the vault's.
   assert.equal(read(forge(step('fund').message, ixs => {ixs[1].accounts[2] = meta(v.tokenAccount, true);})), null);
-  // A deposit without the vault's check of its state, with a check that returns an amount, and with the check of
-  // another state: none is a funding step.
+  // A deposit without the vault's move of its version, with a return of nothing in its place (the earlier check of
+  // the state alone, which binds no version), with a check that returns an amount, and with the check of another
+  // state: none is a funding step.
+  assert.equal(read(forge(step('fund').message, ixs => {ixs[0] = {...ixs[0], data: Uint8Array.of(4, 0, 0, 0, 0, 0, 0, 0, 0), accounts: [
+    meta(vault.wallet, true), meta(v.owner, true, true), meta(v.mint), meta(vault.tokenAccount, true), meta(vault.ownerTokenAccount, true), meta(TOKEN_PROGRAM)]};})), null);
   assert.equal(read(forge(step('fund').message, ixs => {ixs.shift();})), null);
   assert.equal(read(forge(step('fund').message, ixs => {ixs[0].data = Uint8Array.of(4, 1, 0, 0, 0, 0, 0, 0, 0);})), null);
   assert.equal(read(forge(step('fund').message, ixs => {ixs[0].accounts[0] = meta(v.tokenAccount, true);})), null);
@@ -553,7 +556,7 @@ test('a policy that the vault would refuse, or that names a check program, is no
 test('a step on an existing vault is signed only for the vault that the network holds', async () => {
   // The head of a state: ABI 3, bump, kind, paused, version, then owner, agent, server and mint.
   // The stored version is one below the version of the step that is asked, and a resume finds the vault paused.
-  const versions = {pause: 1, resume: 2, close: 3, update_params: 4};
+  const versions = {fund: 1, pause: 1, resume: 2, close: 3, update_params: 4};
   let asked = 'fund';
   const stored = {...standardUpdate.policy, params: [{type: 'amount', value: 7_000_000n}, standardUpdate.policy.params[1]]};
   const rulesAndParams = instructionsOf(standardUpdateMessage(stored))[0].data.subarray(133);
@@ -574,11 +577,15 @@ test('a step on an existing vault is signed only for the vault that the network 
   };
   for (const action of ['fund', 'pause', 'resume', 'withdraw', 'close', 'update_params']) assert.equal(await refusal(action, () => state()), null, action);
   // A step for another version than the vault's next one, a pause of a paused vault and a resume of an active one.
-  for (const action of ['pause', 'resume', 'close', 'update_params']) {
+  // A deposit is for the version of the vault that the owner reviewed: a change of its values that landed first moved
+  // the version, and the deposit is not signed; on the network it would fail.
+  for (const action of ['fund', 'pause', 'resume', 'close', 'update_params']) {
     assert.match(await refusal(action, () => state({version: versions[action] + 1})), /another state of the wallet/, action);
     assert.match(await refusal(action, () => state({version: versions[action] - 1})), /another state of the wallet/, action);
   }
   assert.match(await refusal('pause', () => state({paused: true})), /paused already/);
+  // A deposit keeps the pause of the vault: the vectors' deposit of an active vault would resume a paused one.
+  assert.match(await refusal('fund', () => state({paused: true})), /resumes the paused wallet/);
   assert.match(await refusal('resume', () => state({paused: false})), /not paused/);
   // A Custom vault takes the steps that write no policy. An update of it names its check program and its values:
   // the update of this module, which names none, is not signed for it. An unknown kind takes no step.

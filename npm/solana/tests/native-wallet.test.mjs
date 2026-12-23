@@ -100,7 +100,7 @@ test('a prepared setup opens what the finalized bank lacks and is read back from
   const facts = setupOf(message, readMessage(message));
   assert.deepEqual({...facts, allowance: String(facts.allowance), deposits: String(facts.deposits)}, {
     ...roles, wallet: v.tokenAccount, delegate: v.delegate, allowance: '5000000', decimals: 6, deposits: String(1_488_440 + 2_810_840),
-    validUntil: 1_800_000_090, blockhash: v.blockhash,
+    opens: {token: {nothing: 1_488_440n}, delegate: {nothing: 2_810_840n}}, validUntil: 1_800_000_090, blockhash: v.blockhash,
   });
   // The same roles on the crate's tag and deposits give the crate's first message.
   const same = setupMessage({...roles, allowance: 5_000_000n, decimals: 6, token: {nothing: 1_488_440n}, delegate: {nothing: 2_810_840n}, tag: v.tag, blockhash: v.blockhash});
@@ -223,6 +223,9 @@ test('an approval holds only for exactly the reviewed policy, wallet and token',
   refused({tier: 'simple'});
   refused({maxFeeLamports: 20_001});
   refused({maxFeeLamports: 0});
+  // The rail takes no ceiling below the network's fee of one signature: an approval of one is not signed.
+  for (const fee of [1, 4_999]) refused({maxFeeLamports: fee});
+  for (const fee of [5_000, 20_000]) assert.equal(approvalHolds(policyApproval(approvalOf({maxFeeLamports: fee}).message, v.network), v.tokenAccount, reviewed, installation), true, String(fee));
   refused({agent: v.server});
   refused({agent: v.tokenAccount});
   refused({language: 'Portable V1'});

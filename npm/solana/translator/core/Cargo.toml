@@ -1,0 +1,16 @@
+[package]
+name = "allowit-solana-translator-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+description = "Allowit Core for the browser build of the Solana rail's policy translator"
+
+[lib]
+name = "allowit_core"
+
+[dependencies]
+# The revision that the rail crate takes (`Cargo.toml` of the repository), without the parts of
+# Core that no browser build holds: its transport and its vendor contracts.
+real = { package = "allowit-core", git = "https://github.com/allowit-hq/allowit-core.git", rev = "6965d415347d4088a6c6f524137ff2e8ca19924a", default-features = false, features = ["std", "client", "policy-source"] }

@@ -827,13 +827,18 @@ impl Vault {
         )
     }
 
-    /// The check that ties a deposit to a vault that exists: the vault's `Recover` of nothing
-    /// to the owner's token account. The program loads the state at this owner's and
-    /// instance's address, takes the owner's signature, reads the vault's token account and
-    /// moves nothing. It fails when the state is closed, so a deposit in the same transaction
-    /// never lands in a token account that no vault controls.
-    pub fn holds_state(&self) -> Instruction {
-        self.recover(0, &self.owner_token_account())
+    /// The check that ties an owner's step to the state of the vault that the owner reviewed:
+    /// the vault's `SetPause` that keeps the pause `paused` and moves the vault to `version`,
+    /// the version after the reviewed one. The program loads the state at this owner's and
+    /// instance's address and takes the owner's signature. It fails when the state is closed or
+    /// another step moved its version first, such as an update of its values: a deposit in the
+    /// same transaction then lands under no other values of this life of the vault than the
+    /// reviewed ones, and never in a token account that no vault controls.
+    /// It binds no life: a vault that its owner closed and created again starts at version 0
+    /// again (docs/vault-abi3.md). Like every move of the version, it refuses a payment that was
+    /// prepared before it.
+    pub fn holds_version(&self, paused: bool, version: u32) -> Instruction {
+        self.set_pause(paused, version)
     }
 
     /// Open the owner's associated token account of the mint if it is not open: the account

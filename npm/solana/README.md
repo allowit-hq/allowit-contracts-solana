@@ -1,12 +1,14 @@
 # Solana browser adapter
 
 `@allowit/solana` is the browser side of the Solana rail: the networks and tokens that it lists, address and explorer
-helpers, wallet signing through the Wallet Standard, the Native wallet's setup and the owner's policy approval.
+helpers, wallet signing through the Wallet Standard, the Native wallet's setup, the owner's policy approval and the
+check of every owner step against what the owner asked for.
 Consumers supply their authenticated REST transport. The adapter owns no application session and no layout.
 
 It is consumed from this repository by Git path (`#<commit>&path:/npm/solana`), so `dist/` is committed. It has two
 runtime dependencies beside `@allowit/core`: `@noble/curves` and `@noble/hashes`. It builds and reads the few
-transactions of the rail itself and uses no Solana SDK.
+transactions of the rail itself and uses no Solana SDK. `dist/policy-translator.wasm` is the rail crate's own reading
+of a policy source, built for the browser (see "The policy translator").
 
 ## Rail plugin
 
@@ -21,14 +23,14 @@ tags. `define()` registers the elements once; importing the module touches no DO
 | `explorer-link` | `allowit-solana-explorer-link` | `{network, kind, id, text?}` | none |
 | `amount` | `allowit-solana-amount` | `{network, asset, units}` | none |
 | `wallet-sign-in` | `allowit-solana-wallet-sign-in` | `{network, message}` | `allowit-signed-in {address, signature}`, `allowit-error` |
-| `owner-sign` | `allowit-solana-owner-sign` | `{network, step, summary, owner?, expected?}` | `allowit-signed {signedPayload, hash}`, `allowit-cancel`, `allowit-error` |
+| `owner-sign` | `allowit-solana-owner-sign` | `{network, step, summary, intent, owner?, installed?}` | `allowit-signed {signedPayload, hash}`, `allowit-cancel`, `allowit-error` |
 | `owner-answer` | `allowit-solana-owner-answer` | `{network, owner, message}` | `allowit-signed {signature, answer, snapshot}`, `allowit-cancel`, `allowit-error` |
 | `receipt` | `allowit-solana-receipt` | `{network, receipt}` | none |
 | `binding-review` | `allowit-solana-binding-review` | `{network, installation}` | `allowit-verified {ok, detail}` |
 
 The rail serves Solana Devnet (`solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1`) and lists SOL and Circle's Devnet USDC. It
-offers one wallet kind, `native`. An unlisted mint has no unit: `assetDisplay` gives null for it and the amount element
-shows its base units.
+offers four wallet kinds: `native`, `simple`, `standard` and `custom`. An unlisted mint has no unit: `assetDisplay`
+gives null for it and the amount element shows its base units.
 
 ### Owner steps
 
@@ -44,40 +46,179 @@ signature. A wallet that changes the transaction, for example by adding its own 
 `wallet_signed_other_transaction` and nothing is reported as signed. The signed payload is the base64 text of the whole
 signed transaction, which is what the server's `native/owner/submit` reads.
 
-#### The installation of a step
+#### The check against the owner's intent
 
-A Native wallet's address binds its owner, its token and its agent and leaves the server out, so an owner step or a
-policy approval is held to an installation: the wallet with its agent and its server. `owner-sign` takes it from one of
-two places.
+Before the wallet opens, `owner-sign` compares every transaction step with `data.intent`, Core's `OwnerIntent`: the
+signed-in owner, the action, the wallet kind, the reviewed policy (`source`, `params`, `asset`), the policy's
+`installation`, its `agent`, the `amount` and, for a Custom wallet, the `codeHash` of the owner's build
+(`ownerStepCheck` in `src/owner-intent.ts`). A step that differs is not signed: the element shows a text that says
+what the step does and what the owner asked for, and emits `allowit-error` with the code `owner_step_differs`. A
+wallet whose state on the network does not fit the step is refused with `wallet_mismatch`, and a network or a
+translator that cannot be read with `network_unavailable`; the owner then tries again. No transaction step is signed
+without an intent, and nothing of a transaction step is read from `data.expected`. The plugin states this to hosts
+as `ownerSignComparesIntent`: a host offers the owner steps of a rail only when its registry entry states it.
 
-- The host states it in `data.expected` (`{wallet, agent, server}`). A step or an approval that names another wallet,
-  agent or server is not shown. An `expected` that names only part of an installation is refused. The host names the
-  roles; the network still names the holder. Right before the wallet signs, the element reads the wallet from the
-  finalized bank (`walletOnChain`): the token account must belong to the account that signs and hold the named token,
-  and a delegate that it names must be the stated agent's and server's. A wallet without a delegate (stopped, or
-  never approved) passes on the host's word, which is all that names its server. A transaction acts on an account that
-  exists; only an approval message may come before the account does.
-- The host states none. The element shows the agent and the server that the step names and, right before the wallet
-  signs, reads the wallet from the finalized bank (`installationOnChain`): the wallet's token account names its
-  delegate, and that delegate must be the rail's two-of-two multisig of exactly that agent and that server. A step
-  that names another server is then refused with `wallet_mismatch`, and nothing reaches the wallet. So is a step on a
-  wallet that names no delegate, never approved or stopped: the network then says nothing of its server, and the host
-  must state the installation. A node that cannot be read is an error. The account that signs must be the owner of
-  that token account, and an approval must name its token.
+- The wallet follows from the owner's own values, never from the step or the service. A Native wallet is the token
+  account of the owner's account, the policy's token and the agent's key (`walletAddressOf`). A vault wallet is the
+  state address of the owner's account and the installation (64 hexadecimal digits) under a vault program of the
+  network; a creation makes a wallet of the program of new wallets. A step on another wallet is refused, also when
+  `intent.wallet` names that wallet.
+- The step is read from its bytes for that wallet, as before: bytes are a step only when the package's own builder
+  makes exactly them (`setupOf`, `ownerStepsOf`, `vaultStepOf`, `customStepOf`). The step must be the step of the
+  request: `create_wallet` is a Native setup, a vault's creation or a transaction of a Custom creation; `fund` a
+  deposit or a Native refill; `update_params` a vault's update or a part of a Custom update; `pause`, `resume`,
+  `close` those steps; `return` a withdrawal. The name of the step (`step.action`) must fit the request too.
+- A creation writes the agent of the intent, the hash of the reviewed source and the kind of the intent, and moves
+  the amount of the intent. A deposit moves the amount of the intent. A return goes to the owner's associated token
+  account of the wallet's token and to no other account; its amount is the step's.
+- A deposit and a resume of a vault are signed only while the wallet on the network holds the reviewed policy: its
+  source hash, for a Standard wallet its stored rules and values, and for a Custom wallet its check program and the
+  values in its check state. The check-state read must be at or after the finalized slot that supplied the vault
+  version. A pause, a return and a close take away what a wallet can pay and are signed whatever it holds. Every
+  step of a Custom wallet after its creation, the first write of its values included, is signed only
+  for a vault whose state names the reviewed source: wallets of the shared rules program share its code.
+- The labels of a change of values: the transaction that stages a part of a Custom wallet's values is
+  `stage_params`, and the one that completes the change is `update_params`.
+- What a Standard wallet enforces is derived from the reviewed source in the page: the canonical checks that the
+  source keeps on chain, in source order, each with its reviewed value. A source that keeps no check on chain makes
+  no Standard wallet: its creation is refused, since no wallet without rules is installed or served. A Simple wallet
+  stores no rules. The rules
+  plan of a Custom wallet is derived the same way, and the values that a step writes are the reviewed params in the
+  rail's stored form, after the plan. A source with a plan runs in the shared rules program of the network and no
+  other source does. See "The policy translator".
+- The code of a Custom wallet is the owner's build: `intent.codeHash` is required for every transaction of a
+  creation, for a write or a change of its values, and for a deposit and a resume, and is compared with the program
+  that the wallet pins on the network, whose code cannot change (`checkCodeRefusal`). A pause, a return and a close
+  take away what the wallet can pay, and need no code hash.
+- A change of values of a Simple or Standard wallet keeps the source and the agent that the wallet holds on the
+  network: a step that would write another source or another agent back is refused with `wallet_mismatch`.
+- The values before a change of a Simple or Standard wallet's values are read where the wallet holds them. The
+  values that the vault stores (a Standard wallet's canonical checks) are read from the vault's state in the
+  finalized bank. Every installed param, the ones that the vault does not store included, is read from the wallet's
+  stored settings that the page shows for the review, `data.installed` (`StoredSettings`): `{wallet, revision,
+  params}`, the wallet, the revision of the wallet that they are of (the vault's version on the network when the
+  service stored them, the revision that the service checks an update against) and every installed param by name in
+  Core's form (`{Int: "8000000"}`). A host gives the record, copied when the step is shown, or a function that
+  reads it and resolves with it, which runs when the owner asks to sign. A Simple wallet stores none of its values
+  on the network, so its change is signed only with these settings: they must be of the step's wallet (else
+  `owner_step_differs`) and of the revision that the network holds now (else `wallet_mismatch`: the page shows
+  settings from before a later change). The change is then held to them as the vault check below states: the same
+  names before and after, the values that the vault stores equal to the network's, and a param that the vault does
+  not store with another value after; a change that differs from them is refused with `wallet_mismatch`.
+  A Standard wallet's change is held to the settings in the same way when the page states them; without them only a
+  change of a stored value is signed, as before. No settings for a Simple change is `owner_step_differs`; a read
+  that fails, or that answers no such record, is `network_unavailable`, and nothing is signed. A Custom wallet's
+  values are in its check state on the network, which is read instead (see "Custom wallet"); `data.installed`
+  changes nothing there. The step of a Simple change writes no value: it moves the vault to its next version with
+  the same source, roles and no rules, and the service saves the new values when it confirms the step.
+- A Native refill approves the amount of the intent, and no other allowance: SPL Token's approval states an
+  absolute allowance, which replaces what the delegate may still spend. A refill that added what the network showed
+  would approve again what the delegate spent while the owner signed. A Native pause approves nothing to the wallet's
+  own delegate: the wallet keeps naming its delegate, and with it its server. A revocation is refused for a pause. A
+  Native wallet has no resume: a stopped wallet resumes with a refill.
+- A Native return goes to the owner's associated token account while the network names the owner as its holder (SPL
+  Token lets a holder hand a token account to another key), and moves no more than the wallet holds. A Native close
+  is signed only for an empty wallet: SPL Token closes no other.
+- The setup of a Native wallet is valid until the time that the step states, and for five minutes at most. What it
+  opens follows from the network, as `prepareSetup` reads it (`setupFound`): at each of the wallet's two addresses
+  the account that is there, the deposit that the network asks for one that is not, or the rest of it for a System
+  account that someone funded, and no more lamports (SPL Token never closes a multisig).
 
-A setup shows its server too. It is held to a stated installation, and on a wallet that the network already holds with
-a delegate it must name that delegate's agent and server: a setup never moves a wallet's allowance to another server.
-A wallet that exists and names no agent and server on the network (it is stopped, or its delegate is not the rail's
-multisig) gives no word on its server: its setup is signed only when the host states the installation. The account at
-the wallet's address must be the token account of the account that signs and of the setup's token.
+The server's key is the one value of an installation that the owner does not review:
 
-A policy approval is held to the review on both paths: `data.expected.sourceHash` and `data.expected.paramsHash`, the
-hashes of the reviewed source and values, are required, and the approval must name exactly them. `policyId` is
-compared when the host states it.
+- at a creation it is the step's own value, the service's;
+- an installed vault keeps the server that its state names on the network: an update that writes another one is
+  refused;
+- a Native wallet that names a delegate on the network keeps that delegate's agent and server (`walletOnChain`). A
+  Native wallet that names none (revoked, or never approved) takes no approval, no refill and no pause, and its
+  policy approval is refused: SPL Token keeps the multisig of every server that the owner ever set the wallet up
+  with, so an account at a server's delegate address does not tell the current server from an earlier one. The
+  owner sets such a wallet up again; at that setup, as at a creation, the server is the step's, and an existing
+  wallet takes only a server whose delegate account the owner's account opened before (`delegateIsSetUp`). A return
+  and a close of such a wallet name no server that they use.
+- SPL Token sets a Native wallet's delegate and allowance anew with each approval, whatever the wallet held: of a
+  refill, a pause and a setup, the one that lands last decides. A refill that landed after a pause would let the
+  wallet pay again, and one that landed after a setup with another server would give the wallet back to the earlier
+  server. The element allows one setup, refill or pause of a wallet at a time from the first ledger check through
+  signing. Tabs on the same origin share that reservation when the browser provides Web Locks. Before the next approval,
+  the element waits until the earlier signature is finalized, or until a finalized bank past one that accepted the
+  blockhash reports it invalid and a signature read at or past that bank finds no transaction (`approvals.ts`).
+  The element records the slot at signing. A record from an earlier package version can learn that slot on a later
+  read that finds the hash still valid. While the slot is unknown, the browser needs the earlier signature to finalize
+  before it can clear that record. It reports a conflict with `wallet_mismatch`. After a successful approval
+  finalizes, later wallet reads must come from its transaction slot or later, including on a retry.
+  Signature records use the site's browser storage, with an in-page fallback. `prepareSetup` records the setups
+  that it completes.
 
-What this does not complete: the SDK's `approval.holds` and refill hooks must pass the installation to the rail, and
-the app must pass it and the hashes as `expected` (TASK-1368). Until the hosts do, the app's approval and refill on
-this rail are refused, and no owner journey has run in a browser wallet on Devnet.
+An approval of a Native policy (`approve_policy`) signs a message. With `data.intent` it is compared with the intent
+(`readApproval`): the intent is the creation of a Native wallet or a change of its values, the approval is for the
+wallet of the owner, the token and the agent of the intent. `approvalHolds` compares the source, values, token,
+agent, rules when reviewed, and policy instance. It uses `intent.installation` if supplied and derives the instance
+from the wallet and network for a new setup only: an approval of a change of values (`update_params`) is refused
+when the intent states no installation. The message is the rail's own text: its JSON has no space, no key twice and
+every string and number in its plain form, and its keys stand in the rail's order, which is the order of their code
+units (`"10"` before `"2"`), not the order in which `JSON.stringify` writes them (`plainJson`). A Native approval has
+no tier and includes a 32-byte module digest encoded as lowercase hex. Right before the wallet signs, the wallet must name the delegate of the approval's agent
+and server on the network (`approvalCheck`). The fee ceiling ranges from 5,000 to 20,000 lamports. An approval
+without an intent is not signed: `data.expected` binds
+neither the rules nor the tier nor the fee ceiling of the message.
+
+An intent whose reviewed policy names no `asset` is a policy in SOL, the asset of the network itself, as Core reads
+it: every step of it is refused, since a wallet of this rail holds a listed token.
+
+What the check does not establish:
+
+- The intent is the host's statement. The check compares the step with it and cannot tell where the host took a
+  value from. A host that takes the policy, the agent's key, the installation or the code hash from a service's reply
+  gives that service the same word in the comparison.
+- The amount of a return and the server's key at a creation are the step's. The check reads no balance.
+- A Native wallet names its server on the network only by its delegate. The rail's payments leave the last base unit
+  of the allowance, so that SPL Token keeps the delegate: each one carries, after its transfer, a transfer of nothing
+  from the wallet to itself by the delegate, which fails, and the payment with it, when the wallet no longer names the delegate, also
+  when two payments signed at the same time spend the rest together. A pause approves nothing to the delegate and the
+  element signs no revocation. A wallet whose delegate is gone all the same (an x402 payment, whose `exact` scheme
+  takes no such transfer, a payment that a server made outside the rail, or a revocation that the owner signed
+  elsewhere) takes a setup with any server that the owner set it up with before: the network keeps the multisig of
+  each.
+- A vault's deposit, and the write of a Custom creation's values, move the vault to the version after the reviewed
+  one, so they fail when another step of the same life of the vault landed first. The vault program binds no life
+  of the vault in an owner's step: a vault that the owner closes and creates again at the same address within the
+  minute that a signed deposit can still run starts at that version again and takes the deposit under its new
+  values (`docs/vault-abi3.md`).
+- A setup, a refill or a pause of a Native wallet that the owner signed in another browser, or with another tool, is
+  not known to the element: of two such approvals, the network still applies the one that lands last.
+- The deposits that a step pays are bounded as `customStepRefusal` bounds them, and are not in the intent.
+- `recover_shares` has no action in Core's intent: the element signs no such step. The close of a wallet recovers
+  its shares.
+- The SDK's `approval.holds` and refill hooks must still pass the installation to the rail, and the SDK must hand the
+  intent to the signer of an approval (TASK-1368). No owner journey has run in a browser wallet on Devnet.
+
+`tests/fixtures/owner-steps.json` holds every honest step and steps with a changed agent, amount, recipient, value
+or action; the crate's test `tests/owner_steps_fixture.rs` writes it (`ALLOWIT_WRITE_VECTORS=1`). The package ships
+it for a host's own browser tests of the real element: each case holds the step, the owner's intent, what the
+finalized bank answers for the element's reads (`reads`: the URL, the JSON body of the request and the reply), what
+it answers once the signed step settled (`settled`) and, for an honest step, its bytes with the owner's signature
+(`signed`); `wallet.install` is the source of a function that registers a Wallet Standard wallet of the fixture's
+owner with the page, so a host's test stands for the wallet with this data and names no rail. A changed case holds
+`refusal`, a part of the element's text, the honest case that it changes (`of`) and how (`change`): `field`, one
+signed field of that step changed; `operation`, its one operation replaced by another; or `request`, that step's own
+bytes under the intent of another honest step.
+
+#### The policy translator
+
+`dist/policy-translator.wasm` is built from `npm/solana/translator`, which compiles the rail crate's own file
+`crates/allowit-solana/src/custom_plan.rs` a second time, for the browser, with Core's derivation of a source's
+on-chain part at the revision that the crate takes. `translate(source)` (`src/policy-translator.ts`) gives the
+canonical checks of a Standard wallet, the stored form of the rules plan of a Custom wallet, or why the source
+has none, and the state keys that a Custom wallet of the source keeps on chain. The page loads the build from beside its own module and runs it only when its SHA-256 is the hash that the
+module pins. The values are not the translator's: `vault.ts` and `custom.ts` write them in the rail's stored form,
+as before.
+
+`scripts/build-policy-translator-image.sh` builds it in a pinned image and compares it with the committed build and
+its pins; with `--update` it writes them. A change of `custom_plan.rs` or of its module `custom_plan/earlier.rs`, of
+the translator or of the Core revision needs a new build. The gates of a source before its plan (`custom_build::onchain_part`, `vault::kept_keys` of the
+crate) are stated again in the translator, because their files in the crate hold what no browser build holds; the
+fixture of owner steps holds the build to what the crate makes.
 
 The network is read before the signature, and the ledger takes the transaction after it. An approval states the
 delegate that it approves and no condition on the one before, so a stop or a change of the delegate that lands in
@@ -131,7 +272,9 @@ keeps by the step's hash while the page lives.
 
 `vault.ts` reads the owner's steps of a Simple or Standard vault (the vault program ABI 3, `docs/vault-abi3.md`): create
 with its first deposit, fund, pause, resume, withdraw, close and update params. The server prepares each step; the
-owner signs and pays it alone. `owner-sign` shows such a step only when all of this holds:
+owner signs and pays it alone. `owner-sign` derives what the request expects from the owner's intent (above) and hands
+it to this module as `expected`, with the installation of the request (the wallet, the agent and the server). In the
+list below, `data.expected` is that derived value. A step holds only when all of this holds:
 
 - `vaultStepOf` makes exactly the step's bytes again for the wallet of `data.expected`, the installation of the
   request: the vault's state address, its token account and the owner's own are then the only accounts beside the
@@ -153,29 +296,35 @@ owner signs and pays it alone. `owner-sign` shows such a step only when all of t
 - a withdrawal goes to `data.expected.recipient` and moves `data.expected.amount` when the host states them;
 - the step is in the token `data.expected.mint` when the host states one.
 
-A funding step is two instructions: the vault program's return of nothing to the owner's token account, then the
-SPL Token transfer into the vault's token account. The first one loads the vault's state at the address of this owner
-and instance and fails when no such state exists, so the network refuses the whole deposit for a vault that closed
-after the owner reviewed it. A token transfer alone is not read as a funding step.
+A funding step is two instructions: the vault program's `SetPause` that keeps the vault's pause and moves it to the
+version after the one that the owner reviewed, then the SPL Token transfer into the vault's token account. The first
+one loads the vault's state at the address of this owner and instance and fails when no such state exists or when
+another step moved its version first, such as a change of its values: the network refuses the whole deposit for a
+vault that closed, or whose values changed, after the owner reviewed it. Like every move of the version, the deposit
+refuses a payment that was prepared before it. A token transfer alone is not read as a funding step.
 
 Right before the wallet signs a step on an existing vault, the element reads the vault's state from the finalized bank
 (`vaultStepRefusal`). It refuses with `wallet_mismatch` unless the vault program holds an ABI 3 state there of the
-step's owner and token, with the agent and server shown. A step that names a version must be for the vault's next version, a pause
-finds the vault active and a resume finds it paused, a Simple vault takes no rules, and the vault is of the kind
+step's owner and token, of the Simple or Standard kind, whose agent and server are the ones shown. A step that names a
+version, a deposit among them, must be for the vault's next version, a pause finds the vault active and a resume finds
+it paused, a deposit keeps the vault's pause, a Simple vault takes no rules, and the vault is of the kind
 `data.expected.kind` when the host states one. A node that cannot be read is an error, and nothing is signed.
 A funding step needs this most: it names only the vault's token account, which anyone can open while no vault exists.
 For a Custom wallet that pins shared rules, funding and a resume also check that the immutable rules executable on
 the network supports the installed vault program: either step makes the wallet able to pay again.
-For a Standard params update, `data.expected.currentRules` and `data.expected.currentParams` give the installed
-on-chain rules and values before the change, in the same format as `rules` and `params`. The element checks these
-against the finalized vault state before signing. The update keeps the rule list in its stored order. Core takes only
+For a Standard params update, `expected.currentRules` and `expected.currentParams` give the installed on-chain rules
+and values before the change, in the same format as `rules` and `params`; `owner-sign` reads them from the vault's
+state in the finalized bank. The module checks these against the finalized vault state before signing. The update keeps the rule list in its stored order. Core takes only
 an update that changes an installed param. An off-chain parameter change can advance the vault version with the same
-on-chain rules and values: such an update is signed only when `data.expected.currentInstalledParams` and
-`data.expected.installedParams`, every installed param before and after (on-chain and off-chain, by name, in one
+on-chain rules and values: such an update is signed only when `expected.currentInstalledParams` and
+`expected.installedParams`, every installed param before and after (on-chain and off-chain, by name, in one
 form), have the same names and differ in the value of a param that the vault does not store. Each param that the
 vault stores keeps one value in both maps, the stored one for a number (`{Int: "1000000"}`): a map that differs only
 there states a change that the update does not make. A Simple params update stores no values, so it is signed only
-when those two maps state such a change. Core also keeps each param's type: where both maps are stated, no update is
+when those two maps state such a change. `owner-sign` takes the map after from the owner's intent
+(`intent.reviewed.params`) and the map before from the wallet's stored settings, `data.installed` (see "The check
+against the owner's intent"); without them it signs no update that changes only a param that the vault does not
+store, and so no update of a Simple wallet. Core also keeps each param's type: where both maps are stated, no update is
 signed whose map after gives a param another type than before (`{Int: "10"}` to `{Bool: true}`), except a text and
 a list for `operations`, which Core declares with both types. A stated map holds each value in a form that Core
 takes (`Int` as canonical decimal text in the `i128` range: no `-0`, `+1` or `01`), and values are compared as Core
@@ -193,49 +342,56 @@ each amount with the account that it leaves or reaches. `walletKind` reads a vau
 A Custom wallet pays through a check program that is built from its policy source. Its pause, resume, deposit,
 withdrawal and close are the steps of every vault. Its creation, the write of its owner's values and their update
 are transactions of their own, which `custom.ts` reads (`customStepOf`), with the same rule: bytes are a step only
-when the module makes exactly them from what it read, for the wallet of `data.expected`.
+when the module makes exactly them from what it read, for the wallet of the request.
 
 The creation is two or more steps with the action `create_wallet`. The first creates the vault and, where the
 network does not hold the check program yet, deploys it from the buffer that the server wrote: the program account
 at the address of the owner and the instance, the deployment, the removal of the upgrade authority and the return of
 the buffer's lamports to the server. The next write the owner's values to the wallet's check state: one write for
-values of at most 600 stored bytes, or staged parts and a commit for larger ones. An update is the step
+values of at most 600 stored bytes, or staged parts and a commit for larger ones. The write and the commit name the
+vault's version: the check program writes the values once at a version, so of two writes that the owner signed for
+one wallet, the one that lands second fails. An update is the step
 `update_params`, which moves the vault's version and writes the values in one transaction, after steps with the
 action `stage_params` where the values are staged first.
 
-`customStepHolds` holds each step to what the host states in `data.expected`:
+`customStepHolds` holds each step to what `owner-sign` derives from the owner's intent (`expected`):
 
-- `kind` is `custom`, and `codeHash` is the SHA-256 of the check program executable, as hexadecimal text;
+- `kind` is `custom`, and `codeHash` is the SHA-256 of the check program executable that the owner's build gave, as
+  hexadecimal text, for every step;
 - a creation writes the agent and the server of the installation and the source hash `sourceHash`, and deposits
   `amount`;
 - a step that writes values writes exactly `params`, the policy's params as Core states them (`{Int}`, `{Bool}`,
   `{Str}`, `{Addr}`, `{List}`), in the rail's stored form (`storedValues`): the one write holds those bytes, a staged
   part is those bytes at its offset under the id of the whole values, and a commit names that id;
-- an update and each `stage_params` step require `currentParams`, the values from the wallet installation before
-  the change, in the same format as `params`;
-- an authored check program's `stateKeys` lists the keys that its policy keeps on chain, including an empty list
-  for a policy with no kept state. The browser reserves space for each key when checking the account size and rent.
+- an update and each `stage_params` step require `currentParams`, the values that the wallet's check state holds
+  before the change, in the same format as `params`: `owner-sign` reads them from the finalized bank. The change
+  differs from them and keeps each param's type;
+- `stateKeys` lists the keys that the policy keeps on chain, an empty list for a policy with no kept state: `owner-sign`
+  takes them from the policy translator's reading of the reviewed source. The module reserves space for each key when
+  it checks the account size and rent.
 
 The code of a check program and the lamports of a step are not in what the bytes prove. Right before the wallet
 signs, `customStepRefusal` reads the finalized bank and refuses with `wallet_mismatch` unless: a creation that
 deploys finds the buffer in the owner's hands with exactly the reviewed code, returns exactly the buffer's lamports
 and pays the program account's deposit as the network asks; every other step finds the program at the wallet's own
-address, without an upgrade authority and with exactly the reviewed code. After creation, each step checks the
-live vault's owner, token, agent, server, check program, reviewed source hash and creation slot. The first write or
-commit names the current vault version. An update advances that version by one and writes the values at the new
-version. Creation writes and stages require an empty check state for that creation. No write, part, commit or
-update is signed over a check state of the program in an earlier layout (layout 3, which records no write version)
-or one that names another vault. An update or `stage_params` requires existing values that match `currentParams`. A staged part resumes at the end of a matching prefix, or
-starts at zero when there is no matching prefix. A complete matching staging is ready to commit. A step that funds
-the check state or starts staging pays the exact rent shortfall of the account it writes. The read of a buffer or a
-program is the whole account, up to 390,000 bytes of code.
+address, deployed (the network runs it: `executable`), without an upgrade authority and with exactly the reviewed
+code. After creation, each step checks the live vault's owner, token, agent, server, check program, reviewed source
+hash and creation slot. The first write or commit names the current vault version. An update advances that version
+by one and writes the values at the new version. Creation writes and stages require an empty check state for that
+creation. No write, part, commit or update is signed over a check state of the program in an earlier layout (layout
+3, which records no write version) or one that names another vault. An update or `stage_params` requires existing
+values that match `currentParams`. A staged part resumes at the end of a matching prefix, or starts at zero when
+there is no matching prefix. A complete matching staging is ready to commit. A step that funds the check state or
+starts staging pays the exact rent shortfall of the account it writes. The read of a buffer or a program is the
+whole account, up to 390,000 bytes of code.
 
 ### Custom wallet of the shared rules program
 
 A Custom wallet whose policy has a rules plan calls the shared rules program of its network (`RULES_PROGRAMS`,
 `docs/vault-abi3.md`, "Shared rules program of custom-policy wallets"). Its creation deploys nothing, and the write of
-its values writes the plan's length and the plan before them. The host states the reviewed plan as `data.expected.plan`
-(hexadecimal text): a step holds only with it and the shared program, and a wallet of its own program has none. The
+its values writes the plan's length and the plan before them. `owner-sign` derives the plan from the reviewed source
+("The policy translator") and states it as `expected.plan` (hexadecimal text): a step holds only with it and the
+shared program, and a wallet of its own program has none. The
 plan must be a whole plan (`planKeys`; each key 1 to 32 ASCII letters, digits or underscores, as the program reads
 it), and the reviewed values must hold every param that it reads among their own enumerable keys, which are the ones
 written: without one, every payment would stop at that step, and neither the creation nor the write is signed. The
@@ -249,7 +405,10 @@ instruction only for the shared rules program and only for the vault's creation 
 close of a wallet that pins the shared program without it, whose check state would keep its deposit. The shared program
 closes the check state only of a paused wallet: the close of a wallet that is not paused pauses it first, one version
 before the vault's own close, and the page signs that pause only in such a close and only for a wallet that is not
-paused on the network.
+paused on the network. A wallet with a check program of its own keeps its check state after the close: no close
+of the rail returns the deposit of that account or of the program. The signing element says so under "You pay" on
+every step of such a wallet that pays into them and on its close, and promises the return of the deposits of the
+wallet's token account and state only.
 
 The page holds the owner's values to the bounds of Core and of the check program (`storedValues`): keys of 1 to 32
 ASCII letters, digits or underscores, at most 32 params, texts of at most 256 bytes, at most 64 list items in one value,
@@ -262,7 +421,9 @@ existing values, writes also require the plan already in the check state.
 `tests/vectors.json` is written by the crate's test `tests/npm_vectors.rs`, which fails when the crate no longer makes
 the file. The package's tests compare with it byte for byte: the seeds and addresses of a wallet, the setup message for
 every state of the two accounts, the refill step, the installation document and the approval text with its signature,
-and the addresses of a vault with each of its owner steps.
+and the addresses of a vault with each of its owner steps. `tests/fixtures/owner-steps.json` is written by the crate's
+test `tests/owner_steps_fixture.rs` in the same way: the steps of each wallet kind for a real source, with the owner's
+intent of each.
 
 ## Build and test
 
@@ -272,16 +433,20 @@ pnpm run build:browser   # tsc: src -> dist
 pnpm run test:browser    # node --test tests/*.test.mjs, against dist
 ```
 
-The signing element is tested with every step of a Custom wallet: the creation that deploys the check program from
-its buffer, the creation without a deployment, the staged parts and the commit of a creation, the parts of an update
-under `stage_params`, and the update by a commit or by one write. Each is signed with exactly its message when the
-network holds what it goes on with, and refused otherwise.
+The signing element is tested with every case of the fixture of owner steps: each honest step is signed with exactly
+its message for its intent, with the reads that the fixture states, and each changed step is refused before the
+wallet opens. `tests/custom.test.mjs` and `tests/vault.test.mjs` test every step of a vault and of a Custom wallet
+against what the request expects: the creation that deploys the check program from its buffer, the creation without
+a deployment, the staged parts and the commit of a creation, the parts of an update under `stage_params`, and the
+update by a commit or by one write.
 
 ## Not covered
 
-- The reviewed kind, rules, values and amount of a vault's step are what the host states in `data.expected`. The
-  element holds the step to them and shows what the step stores; it does not read the reviewed policy itself.
-
+- A wallet's creation with a check program of its own (a source without a rules plan) is compared as every Custom
+  step is, and no test of the signing element runs it with an intent: the fixture's Custom wallet is of the shared
+  rules program.
+- The app's browser tests of owner steps expect a resume of a Native wallet. This rail has none, so its fixture has
+  no such case.
 - No transaction of this package has been sent to a network, and no browser wallet has signed one: the tests use a fake
   RPC node and a fake Wallet Standard wallet.
 - Wallets that add instructions to a transaction before signing (some do for single-signer transactions) cannot sign

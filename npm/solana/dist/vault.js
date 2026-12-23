@@ -271,12 +271,29 @@ function readRulesAndParams(reader) {
     const params = Array.from({ length: readLength(reader) }, () => readParam(reader));
     return { rules, params };
 }
+/**
+ * The policy that the state of a vault stores (`docs/vault-abi3.md`): its source hash and check program at bytes 176
+ * to 240, its rules and values after the nonce and the figures, at byte 312, to the end of the state. Null for bytes
+ * that are no ABI 3 state.
+ */
+export function storedPolicyOf(data) {
+    try {
+        if (data.length < 320 || data[0] !== 3)
+            return null;
+        const reader = new Reader(concat(data.subarray(176, 240), data.subarray(312)));
+        const policy = readPolicy(reader);
+        return reader.done ? policy : null;
+    }
+    catch {
+        return null;
+    }
+}
 /** The type of the value that the vault stores for the rule of each index. */
-const RULE_TYPES = ['amount', 'amount', 'amount', 'amount', 'count', 'addresses', 'addresses', 'expiry', 'operations'];
+export const RULE_TYPES = ['amount', 'amount', 'amount', 'amount', 'count', 'addresses', 'addresses', 'expiry', 'operations'];
 const OPERATION_NAMES = new Set(['transfer', 'swap', 'deposit', 'redeem', 'custom']);
-/** Core's operation names and custom call forms. A custom function is a 1 to 32 byte symbol. */
-const operationName = (name) => OPERATION_NAMES.has(name)
-    || /^custom(?::[A-Za-z0-9]+)?\.[A-Za-z0-9_]{1,32}(?![\s\S])/.test(name);
+/** Core's operation names and custom call forms, within Core's `MAX_TEXT`. A custom function is a 1 to 32 byte symbol. */
+const operationName = (name) => name.length <= 256 && (OPERATION_NAMES.has(name)
+    || /^custom(?::[A-Za-z0-9]+)?\.[A-Za-z0-9_]{1,32}(?![\s\S])/.test(name));
 /**
  * Whether the vault takes `policy` for a wallet of `kind` (null: an update, whose kind the bytes do not name). A
  * creation and an update of a Custom wallet name a check program, which the vault would call on every payment:
@@ -314,9 +331,9 @@ function stepInstructions(ids, step) {
             const create = vault(concat([0], instance, [KIND_BYTES[step.walletKind]], key(step.agent), key(step.server), writePolicy(step.policy)), [w(ids.wallet), ws(ids.owner), r(ids.mint), w(tokenAccount), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM), r(ASSOCIATED_TOKEN_PROGRAM)]);
             return step.deposit === 0n ? [create] : [create, depositInstruction(ids, step.deposit)];
         }
-        // The vault's program sees no token transfer. Its return of nothing to the owner's token account loads the state
-        // of this owner and instance and moves nothing: with it the deposit fails when the vault closed before it runs.
-        case 'fund': return [vault(concat([4], u64(0n)), ownerTransfer(ownerTokenAccount)), depositInstruction(ids, step.amount)];
+        // The vault's program sees no token transfer. Its move to the next version with its own pause loads the state of
+        // this owner and instance: with it the deposit fails when the vault closed, or moved its version, before it runs.
+        case 'fund': return [vault(concat([2], [step.paused ? 1 : 0], version(step.version)), [w(ids.wallet), rs(ids.owner)]), depositInstruction(ids, step.amount)];
         case 'pause':
         case 'resume': return [vault(concat([2], [step.kind === 'pause' ? 1 : 0], version(step.version)), [w(ids.wallet), rs(ids.owner)])];
         case 'withdraw':
@@ -395,11 +412,13 @@ function readStep(body, program) {
     const isDeposit = (ix) => !!ix && ix.program === TOKEN_PROGRAM && ix.data.length === 10 && ix.data[0] === 12
         && ix.data[9] === VAULT_DECIMALS && ix.accounts.length === 4;
     const amountOf = (ix) => BigInt.asUintN(64, readSigned(ix.data.subarray(1, 9)));
-    // A deposit alone is no step: it would land in the token account of a vault that closed. A funding step is the
-    // vault's return of nothing, then the deposit.
-    if (body.length === 2 && first.program === program && first.data.length === 9 && first.data[0] === 4 && first.data.subarray(1).every(byte => byte === 0)
-        && first.accounts.length === 6 && isDeposit(second))
-        return { step: { kind: 'fund', amount: amountOf(second) }, mint: second.accounts[1].address };
+    // A deposit alone is no step: it would land in the token account of a vault that closed, or under values that the
+    // owner did not review. A funding step is the vault's move to its next version with its own pause, then the deposit.
+    if (body.length === 2 && first.program === program && first.data.length === 6 && first.data[0] === 2 && first.data[1] <= 1
+        && first.accounts.length === 2 && isDeposit(second)) {
+        return { step: { kind: 'fund', amount: amountOf(second), version: Number(BigInt.asUintN(32, readSigned(first.data.subarray(2, 6)))), paused: first.data[1] === 1 },
+            mint: second.accounts[1].address };
+    }
     // A share recovery: RecoverShares last, after the opening of the owner's share account or alone.
     const last = body.at(-1);
     if (last.program === program && last.data[0] === 8 && last.data.length === 9 && last.accounts.length === 6 && body.length <= 2) {
@@ -536,7 +555,7 @@ function sameValue(stored, reviewed) {
  * Whether the policy that a step stores is the reviewed one: exactly the rules `rules`, by their canonical names and
  * in their order, each with its value of `params`, and no value that names no stored rule.
  */
-function policyIsReviewed(policy, rules, params) {
+export function policyIsReviewed(policy, rules, params) {
     if (!Array.isArray(rules) || rules.length !== policy.rules.length || !policy.rules.every((_, i) => Object.hasOwn(rules, i) && typeof rules[i] === 'string') || policy.params.length !== policy.rules.length
         || !params || typeof params !== 'object' || Array.isArray(params))
         return false;
@@ -794,14 +813,16 @@ export async function vaultInitializationRefusal(network, wallet, send) {
  * rules, and the vault is of the reviewed `kind` when the host states one. An update on a Standard vault requires
  * the current rules and values of the installation, preserves the rule list in its stored order and changes a stored
  * value or, as the whole installation before and after states, an off-chain param. An update on a Simple vault changes
- * an off-chain param, as the whole installation before and after states. A deposit into or a resume of a
- * rules wallet requires a rules program on the network that serves the wallet's vault program. A creation requires an
- * unused vault address. An unreadable node throws.
+ * an off-chain param, as the whole installation before and after states. A deposit keeps the wallet's pause. A deposit
+ * into or a resume of a rules wallet requires a rules program on the network that serves the wallet's vault program. A
+ * creation requires an unused vault address. An unreadable node throws.
+ * A caller that compares more of the state, such as the policy that it holds, passes the state that it read as `read`:
+ * every check of the step is then made on that one read, never on two states of the wallet.
  */
-export async function vaultStepRefusal(network, facts, installation, send, kind, expected) {
+export async function vaultStepRefusal(network, facts, installation, send, kind, expected, read) {
     if (facts.step.kind === 'create_wallet')
         return vaultInitializationRefusal(network, facts.wallet, send);
-    const state = await account(network, facts.wallet, send);
+    const state = read === undefined ? await account(network, facts.wallet, send) : read;
     // The state's fixed head: ABI, bump, kind, paused, version, then the owner, the agent, the server and the mint.
     if (!state || state.owner !== facts.program || state.data.length < 136 || state.data[0] !== 3)
         return 'This wallet does not exist on the network.';
@@ -829,7 +850,7 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
     // A step that names a version is for the vault as it is now: the vault takes it at its next version only, and a
     // step for a later version could run after other steps changed the wallet's agent, server or rules.
     const step = facts.step;
-    if (step.kind === 'pause' || step.kind === 'resume' || step.kind === 'close' || step.kind === 'update_params') {
+    if (step.kind === 'pause' || step.kind === 'resume' || step.kind === 'close' || step.kind === 'update_params' || step.kind === 'fund') {
         const stored = new DataView(state.data.buffer, state.data.byteOffset, state.data.byteLength).getUint32(4, true);
         // A close that pauses the wallet first moves two versions: the pause's and its own.
         const moves = step.kind === 'close' && step.check?.pause ? 2 : 1;
@@ -919,6 +940,9 @@ export async function vaultStepRefusal(network, facts, installation, send, kind,
         return 'This close does not pause the wallet first: the rules state of a wallet that is not paused does not close.';
     if (step.kind === 'close' && step.check?.pause && paused)
         return 'This wallet is paused already.';
+    // A deposit keeps the pause of the wallet: one that pauses or resumes it is another step.
+    if (step.kind === 'fund' && step.paused !== paused)
+        return paused ? 'This deposit resumes the paused wallet.' : 'This deposit pauses the wallet.';
     const codes = RULES_CODES[canonicalNetwork(network) ?? ''] ?? [];
     let rules = step.kind === 'close' ? step.check?.program : undefined;
     // A deposit or a resume makes a rules wallet able to pay again: its pinned rules program must serve its vault program.
@@ -1009,7 +1033,9 @@ export function describeVaultStep(facts, network) {
             ...stored(step.policy),
             ...(step.deposit > 0n ? [`Move ${tokens(step.deposit)} ${symbol} from your token account ${facts.ownerTokenAccount} into the wallet.`] : []),
         ];
-        case 'fund': return [`Move ${tokens(step.amount)} ${symbol} from your token account ${facts.ownerTokenAccount} into the wallet ${facts.wallet}.`];
+        case 'fund': return [`Move ${tokens(step.amount)} ${symbol} from your token account ${facts.ownerTokenAccount} into the wallet ${facts.wallet}.`,
+            `The deposit lands only while the wallet holds the values that you reviewed: it fails if they changed. The wallet stays ${step.paused ? 'paused' : 'as it is, not paused'}.`,
+            'A payment that was prepared before this step is refused by the wallet.'];
         case 'pause': return [`Pause the wallet ${facts.wallet}: the agent and the server can pay nothing until you resume it.`,
             'A payment that was prepared before this step is refused by the wallet.'];
         case 'resume': return [`Resume the wallet ${facts.wallet}: the agent and the server can pay again.`,

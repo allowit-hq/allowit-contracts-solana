@@ -1,28 +1,14 @@
 import type { OwnerStep } from '@allowit/core';
 import { base64 } from '../bytes.js';
-import { readMessage } from '../message.js';
-import { type OwnerStepsFacts } from '../native-wallet.js';
+import { describe, stepMessage } from '../owner-intent.js';
 import { type Data } from './base.js';
+export { describe, stepMessage };
 /**
  * An owner step is Core's contract. On this rail, for a transaction, `payload` is the base64 text of its message and
  * `hash` the SHA-256 of that message; for a policy approval, `payload` is the base64 text of the approval message.
  */
 export type { OwnerStep };
 export declare function ownerStep(value: unknown): OwnerStep | null;
-/**
- * The message of a transaction step, or null: the payload must be a legacy message that only its fee payer signs and
- * whose hash is the hash of the reviewed step. The owner signs nothing else.
- */
-export declare function stepMessage(step: OwnerStep): {
-    bytes: Uint8Array;
-    owner: string;
-    parsed: NonNullable<ReturnType<typeof readMessage>>;
-} | null;
-/**
- * What each owner step does, in the owner's words, for steps that `ownerStepsOf` read: every step acts on the wallet
- * of the roles that the memo names, and an approval names only that wallet's delegate.
- */
-export declare function describe(facts: OwnerStepsFacts, network: string): string[];
 export declare function walletSignInElement(): {
     new (): {
         render(): void;
