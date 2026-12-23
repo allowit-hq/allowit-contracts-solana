@@ -669,7 +669,7 @@ pub fn descriptor_of(config: &WalletConfig, approving: Option<&KeySigner>) -> De
                 "symbol": config.asset_symbol}),
             unresolved: Vec::new(),
             build: serde_json::json!({"attempts": 1, "libraryRevision":
-                "6965d415347d4088a6c6f524137ff2e8ca19924a", "prefix": [], "writesState": false}),
+                "7d9d4509a0b2736dbaa316e2692b059d47ad8142", "prefix": [], "writesState": false}),
             kinds: BTreeMap::new(),
         },
         source_approval: None,
