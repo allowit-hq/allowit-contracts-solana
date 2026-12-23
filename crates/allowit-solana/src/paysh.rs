@@ -12,7 +12,7 @@ use allowit_core::{
         },
     },
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -29,18 +29,28 @@ const MAX_DOCUMENT_BYTES: usize = 8 << 20;
 const MAX_PROVIDERS: usize = 256;
 const MAX_ENDPOINTS: usize = 512;
 const MAX_ENTRIES: usize = 4096;
+const MAX_TITLE_BYTES: usize = 200;
+const MAX_DESCRIPTION_BYTES: usize = 2000;
+const MAX_CATEGORY_BYTES: usize = 64;
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A provider found in the public index. The caller chooses which details to load.
 #[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Provider {
     fqn: String,
+    #[serde(deserialize_with = "deserialize_listing::<_, MAX_TITLE_BYTES>")]
     title: String,
+    #[serde(deserialize_with = "deserialize_listing::<_, MAX_DESCRIPTION_BYTES>")]
     description: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_listing::<_, MAX_DESCRIPTION_BYTES>"
+    )]
     use_case: String,
+    #[serde(deserialize_with = "deserialize_listing::<_, MAX_CATEGORY_BYTES>")]
     category: String,
     service_url: String,
+    endpoint_count: Option<usize>,
 }
 
 impl Provider {
@@ -112,7 +122,9 @@ impl Source {
             return Err(Error::usage("The pay.sh provider ID is invalid"));
         }
         let url = detail_url(provider);
-        provider.offers(decode(&self.get(&url, None)?)?, &url)
+        provider
+            .offers(decode(&self.get(&url, None)?)?, &url)
+            .map(|(entries, _)| entries)
     }
 
     fn get(&self, url: &str, deadline: Option<Instant>) -> Result<Vec<u8>> {
@@ -154,8 +166,10 @@ fn detail_url(provider: &Provider) -> String {
     format!("{DETAILS}/{}.json", provider.id())
 }
 
-/// Read the public catalog for a build. Returns the entries and the count of skipped
-/// or truncated providers. A failed detail leaves the other providers available.
+/// Read the public catalog for a snapshot. Returns the entries and the count of dropped
+/// providers, malformed or missing endpoint rows, and offers cut by the entry limit.
+/// A failed detail counts as one dropped provider. Listed endpoints ineligible for import
+/// (no x402, probe not ok, templated path or unsupported method) do not count as skips.
 pub fn read() -> Result<(Vec<CatalogEntry>, usize)> {
     let source = Source::new()?;
     let deadline = Instant::now() + READ_TIMEOUT;
@@ -168,17 +182,19 @@ fn read_with(mut get: impl FnMut(&str) -> Result<Vec<u8>>) -> Result<(Vec<Catalo
     let mut entries = Vec::new();
     for provider in providers {
         if entries.len() == MAX_ENTRIES {
-            skipped += 1;
+            skipped = skipped.saturating_add(1);
             continue;
         }
         let url = detail_url(&provider);
         match get(&url).and_then(|body| provider.offers(decode(&body)?, &url)) {
-            Ok(offers) => {
+            Ok((offers, dropped)) => {
                 let remaining = MAX_ENTRIES - entries.len();
-                skipped += usize::from(offers.len() > remaining);
+                skipped = skipped
+                    .saturating_add(dropped)
+                    .saturating_add(offers.len().saturating_sub(remaining));
                 entries.extend(offers.into_iter().take(remaining));
             }
-            Err(_) => skipped += 1,
+            Err(_) => skipped = skipped.saturating_add(1),
         }
     }
     entries.sort_unstable_by(|a, b| a.id.cmp(&b.id));
@@ -226,7 +242,7 @@ fn valid_fqn(fqn: &str) -> bool {
 }
 
 impl Provider {
-    fn offers(&self, detail: Detail, captured: &str) -> Result<Vec<CatalogEntry>> {
+    fn offers(&self, detail: Detail, captured: &str) -> Result<(Vec<CatalogEntry>, usize)> {
         if detail.fqn != self.fqn || detail.service_url != self.service_url {
             return Err(Error::uncertain(
                 "The pay.sh provider detail differs from its index",
@@ -245,12 +261,16 @@ impl Provider {
                 "The pay.sh provider lists too many endpoints",
             ));
         }
+        let mut skipped = self
+            .endpoint_count
+            .unwrap_or_default()
+            .saturating_sub(detail.endpoints.len());
         let mut entries: BTreeMap<String, CatalogEntry> = BTreeMap::new();
-        for endpoint in detail
-            .endpoints
-            .into_iter()
-            .filter_map(|row| serde_json::from_value::<Endpoint>(row).ok())
-        {
+        for row in detail.endpoints {
+            let Ok(endpoint) = serde_json::from_value::<Endpoint>(row) else {
+                skipped += 1;
+                continue;
+            };
             if let Some(entry) = self.entry(endpoint, base, captured)
                 && entries
                     .get(&entry.id)
@@ -259,7 +279,7 @@ impl Provider {
                 entries.insert(entry.id.clone(), entry);
             }
         }
-        Ok(entries.into_values().collect())
+        Ok((entries.into_values().collect(), skipped))
     }
 
     fn entry(&self, endpoint: Endpoint, base: &str, captured: &str) -> Option<CatalogEntry> {
@@ -287,25 +307,23 @@ impl Provider {
             format!("{base}/{path}")
         };
         resource_url(&resource).ok()?;
-        let name = listing_text(&self.title, 200);
-        if name.is_empty() {
+        if self.title.is_empty() {
             return None;
         }
-        let category = listing_text(&self.category, 64);
         let digest = Sha256::digest(format!("{method} {resource}").as_bytes());
         let id = format!("paysh:{}:{digest:x}", self.fqn);
         Some(CatalogEntry {
             id,
-            name,
-            description: listing_text(&endpoint.description, 2000),
+            name: self.title.clone(),
+            description: listing_text(&endpoint.description, MAX_DESCRIPTION_BYTES),
             provider: self.fqn.clone(),
             resource,
             methods: vec![method],
             terms: None,
             networks: vec![MAINNET.into()],
             assets: Vec::new(),
-            tags: Some(category)
-                .filter(|value| !value.is_empty())
+            tags: (!self.category.is_empty())
+                .then(|| self.category.clone())
                 .into_iter()
                 .collect(),
             source: Some(CatalogSource {
@@ -338,11 +356,43 @@ fn concrete_path(path: &str) -> bool {
         })
 }
 
+fn deserialize_listing<'de, D: Deserializer<'de>, const MAX: usize>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error> {
+    String::deserialize(deserializer).map(|raw| listing_text(&raw, MAX))
+}
+
 fn listing_text(text: &str, max: usize) -> String {
-    let mut text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    text.retain(|character| !character.is_control());
-    text.truncate(text.floor_char_boundary(max));
-    text
+    let mut cleaned = String::new();
+    let mut space = false;
+    for character in text.chars() {
+        if character.is_whitespace() {
+            space = !cleaned.is_empty();
+            continue;
+        }
+        // Unicode general category Cf (including bidi marks, overrides and isolates).
+        if character.is_control()
+            || matches!(character,
+                '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' |
+                '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}' |
+                '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' |
+                '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' |
+                '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' |
+                '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+            )
+        {
+            continue;
+        }
+        if cleaned.len() + usize::from(space) + character.len_utf8() > max {
+            break;
+        }
+        if space {
+            cleaned.push(' ');
+            space = false;
+        }
+        cleaned.push(character);
+    }
+    cleaned
 }
 
 #[cfg(test)]
@@ -397,7 +447,8 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let entries = provider.offers(detail, INDEX).unwrap();
+        let (entries, skipped) = provider.offers(detail, INDEX).unwrap();
+        assert_eq!(skipped, 1);
         assert_eq!(entries.len(), 1);
         let entry = &entries[0];
         assert_eq!(entry.resource, "https://search.example.com/v1/search");
@@ -456,6 +507,54 @@ mod tests {
     }
 
     #[test]
+    fn missing_rows_count_separately_from_malformed_rows() {
+        let mut index: Value = decode(INDEX_FIXTURE).unwrap();
+        // The original index declares 51 endpoints for this provider. The reduced
+        // index fixture omits that field so it can also exercise older index rows.
+        index["providers"][0]["endpoint_count"] = Value::from(51);
+        let mut detail: Value = decode(DETAIL_FIXTURE).unwrap();
+        let rows = detail["endpoints"].as_array_mut().unwrap();
+        rows.truncate(1);
+        rows.push(Value::Null);
+        let (entries, skipped) = read_with(|url| {
+            if url == INDEX {
+                Ok(serde_json::to_vec(&index).unwrap())
+            } else if url.ends_with("/agentmail/email.json") {
+                Ok(serde_json::to_vec(&detail).unwrap())
+            } else {
+                Err(Error::uncertain("Unavailable fixture"))
+            }
+        })
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(skipped, (51 - 2) + 1 + 1);
+    }
+
+    #[test]
+    fn listing_fields_are_cleaned_and_bounded_before_conversion() {
+        let mut row: Value = serde_json::from_str(PROVIDER).unwrap();
+        let text = format!(
+            " \u{61c}Caf\u{202e}é\u{2067}\u{200b}\u{feff}\n{}",
+            "é".repeat(5000)
+        );
+        for key in ["title", "description", "use_case", "category"] {
+            row[key] = Value::String(text.clone());
+        }
+        let provider: Provider = serde_json::from_value(row).unwrap();
+        for (field, limit) in [
+            (&provider.title, MAX_TITLE_BYTES),
+            (&provider.description, MAX_DESCRIPTION_BYTES),
+            (&provider.use_case, MAX_DESCRIPTION_BYTES),
+            (&provider.category, MAX_CATEGORY_BYTES),
+        ] {
+            let tail = field.strip_prefix("Café ").unwrap();
+            assert!(tail.chars().all(|c| c == 'é'));
+            assert!((limit - 1..=limit).contains(&field.len()));
+        }
+        assert_eq!(listing_text(" in \u{200b} \0 stock ", 20), "in stock");
+    }
+
+    #[test]
     fn bounds_and_detail_identity_are_checked() {
         assert!(decode::<Index>(&vec![b' '; MAX_DOCUMENT_BYTES + 1]).is_err());
         assert!(
@@ -486,7 +585,7 @@ mod tests {
             .into_iter()
             .find(|provider| provider.id() == "agentmail/email")
             .unwrap();
-        let entries = provider
+        let (entries, _) = provider
             .offers(decode(DETAIL_FIXTURE).unwrap(), &detail_url(&provider))
             .unwrap();
         assert!(!entries.is_empty());
