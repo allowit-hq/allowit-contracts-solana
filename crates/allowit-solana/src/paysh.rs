@@ -71,6 +71,9 @@ impl Provider {
 #[derive(Deserialize)]
 struct Index {
     version: u64,
+    /// How many providers the publisher says it lists.
+    #[serde(default)]
+    provider_count: usize,
     providers: Vec<Value>,
 }
 
@@ -234,7 +237,7 @@ impl Index {
         // Pick the same row for a repeated id regardless of index order.
         providers.sort_unstable();
         providers.dedup_by(|a, b| a.fqn == b.fqn);
-        let skipped = count - providers.len();
+        let skipped = count.max(self.provider_count) - providers.len();
         let query = query.to_lowercase();
         providers.retain(|provider| provider.matches(&query));
         Ok((providers, skipped))
@@ -381,7 +384,8 @@ fn fill_template(path: &str) -> Option<(String, bool)> {
     while let Some(brace) = rest.find(['{', '}']) {
         filled.push_str(&rest[..brace]);
         let (name, after) = rest[brace..].strip_prefix('{')?.split_once('}')?;
-        if name.is_empty() || name.contains(|c: char| c == '{' || c == '/' || c.is_whitespace()) {
+        let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+        if name.is_empty() || !name.chars().all(word) {
             return None;
         }
         filled.push_str("value");
@@ -596,6 +600,7 @@ mod tests {
             ("v0/report#fragment", 1),
             ("v0/report{", 1),
             ("v0/{}", 1),
+            ("v0/{i\0d}", 1),
             ("v0/{id}#fragment", 1),
             ("v0/{id}/items/{item}", 0),
         ] {
@@ -621,8 +626,12 @@ mod tests {
             }
         });
         assert!(failed.is_err());
-        let malformed = serde_json::json!({"version": 2, "providers": [null]});
-        assert!(read_with(|_| Ok(serde_json::to_vec(&malformed).unwrap())).is_err());
+        for unusable in [
+            serde_json::json!({"version": 2, "providers": [null]}),
+            serde_json::json!({"version": 2, "provider_count": 75, "providers": []}),
+        ] {
+            assert!(read_with(|_| Ok(serde_json::to_vec(&unusable).unwrap())).is_err());
+        }
     }
 
     #[test]
@@ -655,6 +664,7 @@ mod tests {
         assert!(
             Index {
                 version: 2,
+                provider_count: 0,
                 providers: vec![Value::Null; MAX_PROVIDERS + 1]
             }
             .search("")
