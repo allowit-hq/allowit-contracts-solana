@@ -170,7 +170,7 @@ fn detail_url(provider: &Provider) -> String {
 /// providers, malformed or missing endpoint rows, and offers cut by the entry limit.
 /// A failed detail counts as one dropped provider. Listed endpoints ineligible for import
 /// (no x402, probe not ok, templated path or unsupported method) do not count as skips.
-/// An index whose every provider detail fails is an error, not an empty catalog.
+/// An index that lists providers but yields no readable detail is an error, not an empty catalog.
 pub fn read() -> Result<(Vec<CatalogEntry>, usize)> {
     let source = Source::new()?;
     let deadline = Instant::now() + READ_TIMEOUT;
@@ -202,7 +202,8 @@ fn read_with(mut get: impl FnMut(&str) -> Result<Vec<u8>>) -> Result<(Vec<Catalo
             }
         }
     }
-    if listed > 0 && failed == listed {
+    // Also true when every listed provider row was malformed.
+    if failed == listed && skipped > 0 {
         return Err(Error::uncertain(
             "The pay.sh catalog returned no provider detail",
         ));
@@ -319,8 +320,11 @@ impl Provider {
         }
         let path = endpoint.path.strip_prefix('/').unwrap_or(&endpoint.path);
         // A marketplace entry carries a concrete resource. Templated routes need caller input.
-        if path.starts_with('/') || !concrete_path(path) {
+        if path.contains(['{', '}']) {
             return Ok(None);
+        }
+        if path.starts_with('/') || !concrete_path(path) {
+            return Err(());
         }
         let resource = if path.is_empty() {
             base.to_owned()
@@ -469,7 +473,8 @@ mod tests {
         )
         .unwrap();
         let (entries, skipped) = provider.offers(detail, INDEX).unwrap();
-        assert_eq!(skipped, 1);
+        // The path that leaves the base and the row that does not decode.
+        assert_eq!(skipped, 2);
         assert_eq!(entries.len(), 1);
         let entry = &entries[0];
         assert_eq!(entry.resource, "https://search.example.com/v1/search");
@@ -553,7 +558,7 @@ mod tests {
 
     #[test]
     fn a_malformed_eligible_listing_counts_and_an_index_without_details_fails() {
-        let mut detail: Value = decode(DETAIL_FIXTURE).unwrap();
+        let detail: Value = decode(DETAIL_FIXTURE).unwrap();
         let (providers, _) = decode::<Index>(INDEX_FIXTURE).unwrap().search("").unwrap();
         let provider = providers
             .iter()
@@ -565,17 +570,24 @@ mod tests {
                 .unwrap()
         };
         let (entries, skipped) = read(&detail);
-        detail["endpoints"]
-            .as_array_mut()
-            .unwrap()
-            .push(serde_json::json!({
-                "method": "GET", "path": "v0/two words", "description": "A path with a space",
-                "protocol": ["x402"], "probe_status": "ok",
-            }));
-        // One more row than before: a declared shortfall shrinks by one, and the bad row counts.
-        let (after, counted) = read(&detail);
-        assert_eq!(after.len(), entries.len());
-        assert_eq!(counted, skipped.saturating_sub(1) + 1);
+        for (path, dropped) in [
+            ("v0/two words", 1),
+            ("v0/report#fragment", 1),
+            ("v0/{template}", 0),
+        ] {
+            let mut changed = detail.clone();
+            changed["endpoints"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "method": "GET", "path": path, "description": "One more row",
+                    "protocol": ["x402"], "probe_status": "ok",
+                }));
+            // One more row than before: a declared shortfall shrinks by one.
+            let (after, counted) = read(&changed);
+            assert_eq!(after.len(), entries.len());
+            assert_eq!(counted, skipped.saturating_sub(1) + dropped, "{path}");
+        }
 
         let failed = read_with(|url| {
             if url == INDEX {
@@ -585,6 +597,8 @@ mod tests {
             }
         });
         assert!(failed.is_err());
+        let malformed = serde_json::json!({"version": 2, "providers": [null]});
+        assert!(read_with(|_| Ok(serde_json::to_vec(&malformed).unwrap())).is_err());
     }
 
     #[test]
