@@ -171,6 +171,7 @@ impl Runtime {
                 version: held.state.version,
                 nonce: held.state.nonce,
                 paused: held.state.paused,
+                created_slot: Some(held.state.created_slot),
             }),
         };
         Ok(Snapshot {
