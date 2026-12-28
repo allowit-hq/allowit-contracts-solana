@@ -175,7 +175,7 @@ test('past its time bound a step never applied only when its blockhash lapsed an
     isBlockhashValid: {context: {slot: slots[0]}, value: valid},
     getSignatureStatuses: {context: {slot: slots[1]}, value: [held]},
     getBlock,
-    getFirstAvailableBlock: 1,
+    getAccountInfo: {context: {slot: 50}, value: null},
   });
   assert.deepEqual(await expiredRecord(v.network, hash, signed, at(finalized(60), false)), {ledger: 60 - SKIPPED});
   assert.deepEqual(await expiredRecord(v.network, hash, signed, at(finalized(60), true)), {ledger: 60 - SKIPPED});
@@ -197,6 +197,11 @@ test('past its time bound a step never applied only when its blockhash lapsed an
   assert.ok(signedSetupOf(signed, v.network));
 });
 
+// A wallet at the setup's address, and the transactions that the node lists for it.
+const WALLET = {context: {slot: 50}, value: {lamports: 2_039_280, owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', data: ['', 'base64'], executable: false}};
+const listing = (signature, slot = 20, err = null, blockTime = null) => ({signature, slot, err, blockTime});
+const some = byte => base58(new Uint8Array(64).fill(byte));
+
 test('a bank older than the blockhash does not prove that a signed setup lapsed', async () => {
   const {setup, signed} = await signedSetup();
   // The setup was prepared at slot 10. A node at slot 9 or 10 can lack its blockhash, or hold it still.
@@ -206,31 +211,45 @@ test('a bank older than the blockhash does not prove that a signed setup lapsed'
     })), /can be older than the blockhash/, String(slot));
   // A setup that this browser holds no slot of: the bank's own time must be past the time bound of the setup.
   const other = await signedSetup({amount: '7', elsewhere: true});
-  const FIRST = 3;
   const at = (blockTime, start = 1) => node({
     isBlockhashValid: {context: {slot: 50}, value: false}, getSignatureStatuses: {context: {slot: 50}, value: [null]},
-    getBlock: ([slot]) => ({blockHeight: 1, blockTime: slot === FIRST ? start : blockTime}),
-    getFirstAvailableBlock: FIRST,
+    getBlock: {blockHeight: 47, blockTime}, getAccountInfo: WALLET,
+    getSignaturesForAddress: ([, {before}]) => before ? [] : [listing(some(7), 20, null, start)],
   });
   const {validUntil} = signedSetupOf(other.signed, v.network);
-  for (const time of [validUntil - 1, validUntil + 599, null])
+  for (const time of [validUntil - 1, validUntil + 86_399, null])
     await assert.rejects(expiredRecord(v.network, other.setup.step.hash, other.signed, at(time)), /can be older than the blockhash|gave no time/, String(time));
-  const late = validUntil + 600, early = validUntil - 900;
+  const late = validUntil + 86_400, early = validUntil - 86_700;
   assert.equal(await expiredRecord(v.network, other.setup.step.hash, other.signed, at(late, early)), null);
-  await assert.rejects(expiredRecord(v.network, other.setup.step.hash, other.signed, at(late, early + 1)), /history can start after/);
+  await assert.rejects(expiredRecord(v.network, other.setup.step.hash, other.signed, at(late, early + 1)), /does not reach back/);
 });
 
-test('a node whose history starts after a setup does not prove that it lapsed', async () => {
-  const {setup, signed} = await signedSetup();
-  const from = first => node({
+test('while a wallet is at the address of a setup, only a history from before the setup proves that it lapsed', async () => {
+  const {setup, signed} = await signedSetup(), hash = setup.step.hash;
+  const asked = [];
+  const from = (pages, replies) => node({
     isBlockhashValid: {context: {slot: 50}, value: false}, getSignatureStatuses: {context: {slot: 50}, value: [null]},
-    ...(first === undefined ? {} : {getFirstAvailableBlock: first}),
+    getAccountInfo: WALLET, getBlock: block,
+    getSignaturesForAddress: ([at, options]) => {asked.push([at, options.before, options.minContextSlot]); return pages[asked.length - 1] ?? [];}, ...replies,
   });
-  // The blockhash of the setup was accepted at slot 10.
-  assert.equal(await expiredRecord(v.network, setup.step.hash, signed, from(10)), null);
-  await assert.rejects(expiredRecord(v.network, setup.step.hash, signed, from(11)), /history can start after/);
-  await assert.rejects(expiredRecord(v.network, setup.step.hash, signed, from(null)), /how far its history goes back/);
-  await assert.rejects(expiredRecord(v.network, setup.step.hash, signed, from(undefined)), /refused/);
+  const lapsed = (pages, replies = {}) => {asked.length = 0; return expiredRecord(v.network, hash, signed, from(pages, replies));};
+  // The blockhash of the setup was accepted at slot 10: a transaction of that slot is from before the setup.
+  assert.equal(await lapsed([[listing(some(7)), listing(some(8), 10)]]), null);
+  // A newer history alone proves nothing: the check reads on, and keeps the setup when the history ends.
+  assert.equal(await lapsed([[listing(some(7))], [listing(some(8), 9)]]), null);
+  assert.deepEqual(asked, [[setup.wallet, undefined, 50], [setup.wallet, some(7), 50]]);
+  for (const pages of [[], [[listing(some(7), 11)]], Array.from({length: 11}, (_, i) => [listing(some(i + 1), i === 10 ? 9 : 20)])])
+    await assert.rejects(lapsed(pages), /does not reach back/);
+  assert.equal(asked.length, 10);
+  // The wallet's own history names a setup that the status of its signature misses, on any page.
+  const own = base58(readWire(unbase64(signed)).signatures[0]);
+  assert.deepEqual(await lapsed([[listing(some(7))], [listing(own), listing(some(8), 9)]]), {ledger: 20 - SKIPPED});
+  assert.equal(await lapsed([[listing(own, 20, 'err')]]), null);
+  await assert.rejects(lapsed([], {getSignaturesForAddress: null}), /no history of the account/);
+  // Without a wallet no history is needed: also an account with lamports alone is no wallet. An older bank does not count.
+  for (const value of [null, {...WALLET.value, owner: '11111111111111111111111111111111'}])
+    assert.equal(await lapsed([], {getAccountInfo: {context: {slot: 50}, value}}), null);
+  await assert.rejects(lapsed([], {getAccountInfo: {context: {slot: 49}, value: null}}), /before the required slot/);
 });
 
 test('the approval hook takes the server\'s name of the installation and holds it to the one that the host states', async () => {

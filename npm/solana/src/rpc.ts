@@ -189,11 +189,18 @@ export async function blockTime(network: string, slot: number, send?: Send): Pro
   return time;
 }
 
-/** The first slot whose block the node still holds: a signature of an earlier block can be missing from its answers. */
-export async function firstBlock(network: string, send?: Send): Promise<number> {
-  const slot = await call(network, 'getFirstAvailableBlock', [], send);
-  if (!count(slot)) throw new Error('The Solana RPC node did not say how far its history goes back.');
-  return slot;
+/** One transaction that names an account: `time` is the Unix time of its block, when the node knows it. */
+export interface Listed {signature: string; slot: number; time: number | null; failed: boolean}
+/**
+ * The finalized transactions that name `at`, newest first: at most 1000, older than the signature `before` when there is
+ * one, read by a bank at or after `minContextSlot`.
+ */
+export async function signaturesFor(network: string, at: string, minContextSlot: number, before?: string, send?: Send): Promise<Listed[]> {
+  const result = await call(network, 'getSignaturesForAddress', [at, {limit: 1000, ...FINALIZED, minContextSlot, ...(before === undefined ? {} : {before})}], send);
+  if (!Array.isArray(result) || !result.every(item => object(item) && typeof item.signature === 'string' && count(item.slot)))
+    throw new Error('The Solana RPC node gave no history of the account.');
+  return result.map(item => ({signature: item.signature, slot: item.slot, time: count(item.blockTime) && item.blockTime > 0 ? item.blockTime : null,
+    failed: item.err !== null && item.err !== undefined}));
 }
 
 /** Whether `blockhash` can still carry a transaction into a block after the finalized bank, and that bank's slot. */

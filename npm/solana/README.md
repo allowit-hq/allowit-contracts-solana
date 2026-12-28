@@ -285,9 +285,10 @@ of two, at an address derived from the owner, the agent and the server. No Allow
   accepts the bytes only when the setup builder makes exactly them from what was read, so the wallet and the delegate
   that the owner signs are the addresses of those roles. `validUntil` is the Unix time until which the workflow sends
   the same bytes again, about the life of a blockhash. It is not what decides whether the bytes can still run: the
-  blockhash does, and `expiredRecord` reads it. A setup lapsed only when the node also states a history
-  (`getFirstAvailableBlock`) that reaches back to before the setup: a node with less history cannot prove it, and the
-  setup stays saved.
+  blockhash does, and `expiredRecord` reads it. A setup lapsed when the finalized bank then holds no
+  wallet at its address. While it holds one, the wallet's own history
+  (`getSignaturesForAddress`) must reach back to a transaction from before the setup without naming the setup. A
+  history that ends earlier proves nothing, and the setup stays saved.
 - `amount` is what the setup moves into the wallet and the **allowance**: what the agent and the server may spend
   together. So the wallet can pay once it is set up, and the SDK's workflow runs no funding step after it. An owner
   whose associated token account holds less than the amount is refused with `owner_balance_low` before anything is
