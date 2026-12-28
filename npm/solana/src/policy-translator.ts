@@ -24,7 +24,7 @@ type Translator = {memory: WebAssembly.Memory; input: () => number; read: (lengt
 
 /** The most bytes of a source and of an answer: the buffer of the translator. */
 const BUFFER_BYTES = 512 * 1024;
-const translatorHash = 'eacadd21689bb07e63b83b817b12cc84d51d49a5c21e4c6d03847ab10f12e88a';
+const translatorHash = 'cfdc6b3d1cc63fc3bca628094e7966b12cb612ecdcd5a74142e3314d7b39ce7c';
 let translator: Promise<Translator> | undefined;
 
 const unavailable = (message: string) => Object.assign(new Error(message), {code: 'network_unavailable'});
