@@ -846,6 +846,11 @@ impl SettlementProvider for Service {
         })
     }
 
+    /// A transaction names a recent blockhash and no sequence number of the fee payer.
+    fn sequenced(&self) -> bool {
+        false
+    }
+
     fn verify(
         &self,
         network: &str,
@@ -917,6 +922,11 @@ mod tests {
     fn rpc(answers: Vec<(&'static str, Value)>) -> (Rpc, Arc<Node>) {
         let node = Arc::new(Node(answers, Mutex::new(Vec::new())));
         (Rpc(node.clone()), node)
+    }
+
+    #[test]
+    fn a_settlement_takes_no_sequence_number_of_the_service() {
+        assert!(!Service.sequenced());
     }
 
     #[test]
