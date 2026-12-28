@@ -14,7 +14,7 @@ const owner = base58(ed25519.getPublicKey(secret));
 const NOW = 1_800_000_000_000;
 
 /** A setup of `owner`, prepared against an empty ledger and signed as a wallet signs it. */
-async function signedSetup(input = {}) {
+async function signedSetup({elsewhere = false, ...input} = {}) {
   const fetch = node(withOwnerTokens({
     getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 1_488_440 : 2_810_840,
     getAccountInfo: {context: {slot: 10}, value: null},
@@ -23,7 +23,7 @@ async function signedSetup(input = {}) {
   const setup = await prepareSetup({network: v.network, owner, agent: v.agent, server: v.server, amount: '5', asset: USDC, fetch, now: () => NOW, ...input});
   const message = unbase64(setup.step.payload);
   const sign = key => base64(wire([ed25519.sign(message, key)], message));
-  return {setup, message, sign, signed: setup.complete(sign(secret))};
+  return {setup, message, sign, signed: elsewhere ? sign(secret) : setup.complete(sign(secret))};
 }
 
 test('complete takes only the reviewed message with the owner signature', async () => {
@@ -194,6 +194,25 @@ test('past its time bound a step never applied only when its blockhash lapsed an
   await assert.rejects(expiredRecord(v.network, hash, unsignedWire, at(null, false)), /not the step/);
   assert.equal(messageHash(unbase64(setup.step.payload)), hash);
   assert.ok(signedSetupOf(signed, v.network));
+});
+
+test('a bank older than the blockhash does not prove that a signed setup lapsed', async () => {
+  const {setup, signed} = await signedSetup();
+  // The setup was prepared at slot 10. A node at slot 9 or 10 can lack its blockhash, or hold it still.
+  for (const slot of [9, 10])
+    await assert.rejects(expiredRecord(v.network, setup.step.hash, signed, node({
+      isBlockhashValid: {context: {slot}, value: false}, getSignatureStatuses: {context: {slot}, value: [null]},
+    })), /can be older than the blockhash/, String(slot));
+  // A setup that this browser holds no slot of: the bank's own time must be past the time bound of the setup.
+  const other = await signedSetup({amount: '7', elsewhere: true});
+  const at = blockTime => node({
+    isBlockhashValid: {context: {slot: 50}, value: false}, getSignatureStatuses: {context: {slot: 50}, value: [null]},
+    getBlock: {blockHeight: 47, blockTime},
+  });
+  const {validUntil} = signedSetupOf(other.signed, v.network);
+  for (const time of [validUntil - 1, null])
+    await assert.rejects(expiredRecord(v.network, other.setup.step.hash, other.signed, at(time)), /can be older than the blockhash|gave no time/, String(time));
+  assert.equal(await expiredRecord(v.network, other.setup.step.hash, other.signed, at(validUntil)), null);
 });
 
 test('the approval hook takes the server\'s name of the installation and holds it to the one that the host states', async () => {

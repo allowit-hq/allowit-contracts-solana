@@ -181,6 +181,14 @@ export async function blockHeight(network: string, slot: number, send?: Send): P
   return height;
 }
 
+/** The time of the finalized block at `slot`, in Unix seconds. */
+export async function blockTime(network: string, slot: number, send?: Send): Promise<number> {
+  const result = await call(network, 'getBlock', [slot, {commitment: 'finalized', transactionDetails: 'none', rewards: false, maxSupportedTransactionVersion: 0}], send);
+  const time = object(result) ? result.blockTime : null;
+  if (!count(time) || time === 0) throw new Error('The Solana RPC node gave no time for its finalized block.');
+  return time;
+}
+
 /** Whether `blockhash` can still carry a transaction into a block after the finalized bank, and that bank's slot. */
 export async function blockhashValid(network: string, blockhash: string, send?: Send): Promise<{at: number; valid: boolean}> {
   const result = await call(network, 'isBlockhashValid', [blockhash, FINALIZED], send);

@@ -25,6 +25,10 @@ export declare function transaction(network: string, hash: string, send?: Send):
  * longer valid at the finalized bank and a node at that bank or past it holds no transaction of their signature.
  * Anything else throws, and the SDK keeps the step: a transaction that is not finalized, a blockhash that is still
  * valid, or a node that is behind.
+ *
+ * A bank older than the blockhash never saw it, and calls it invalid too. A setup moves funds, so a second one after a
+ * setup that landed would fund the wallet twice: its bank must be past the one that accepted the blockhash when this
+ * browser signed the setup, or, for a setup that this browser holds no such slot of, past the setup's time bound.
  */
 export declare function expiredRecord(network: string, hash: string, signedPayload: string, send?: Send): Promise<{
     ledger: number;

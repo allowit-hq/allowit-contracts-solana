@@ -70,6 +70,11 @@ export function approvalFinalizedAt(network: string, wallet: string): number | u
   return load(keyOf(network, wallet)).finalizedAt;
 }
 
+/** The finalized slot that accepted the blockhash of the approval `hash` of `wallet` when this browser signed it. */
+export function approvalValidAt(network: string, wallet: string, hash: string): number | undefined {
+  return load(keyOf(network, wallet)).pending.find(item => item.hash === hash)?.validAt;
+}
+
 /** Reserve this wallet from its ledger check through the recording of its signature. */
 export async function withApprovalPrompt<T>(network: string, wallet: string, prompt: () => Promise<T>): Promise<T> {
   const key = keyOf(network, wallet);

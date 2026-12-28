@@ -19,7 +19,7 @@ import { assets } from './networks.js';
 import { account, accountAt, accounts, deposit as rentOf } from './rpc.js';
 import { BUFFER_HEAD, MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER, checkProgramDigest, checkProgramOf, wholeAccount } from './check-program.js';
 export { UPGRADEABLE_LOADER, checkProgramOf } from './check-program.js';
-import { ASSOCIATED_TOKEN_PROGRAM, VAULT_DECIMALS, associatedTokenAccount, dataGuardHolds, dataGuardInstruction, isRulesCode, isRulesProgram, isVaultCode, programAddress, programDataOf, readDataGuard, rulesCodeOf, rulesServe, vaultInitializationRefusal, vaultProgram, vaultPrograms, vaultRolesCanSign, vaultState } from './vault.js';
+import { ASSOCIATED_TOKEN_PROGRAM, RULES_PROGRAMS, VAULT_DECIMALS, associatedTokenAccount, dataGuardHolds, dataGuardInstruction, isRulesCode, isRulesProgram, isVaultCode, programAddress, programDataOf, readDataGuard, rulesCodeOf, rulesServe, vaultInitializationRefusal, vaultProgram, vaultPrograms, vaultRolesCanSign, vaultState } from './vault.js';
 export { RULES_CODES, RULES_PROGRAMS, isRulesProgram, rulesCodeOf, rulesServe } from './vault.js';
 const RENT_SYSVAR = 'SysvarRent111111111111111111111111111111111';
 const CLOCK_SYSVAR = 'SysvarC1ock11111111111111111111111111111111';
@@ -1207,16 +1207,20 @@ export async function customValuesRefusal(network, wallet, checkProgram, created
     if (!reviewed)
         return 'The values that were reviewed are unreadable.';
     const values = await accountAt(network, checkStateOf(wallet, checkProgram), vaultSlot, send);
-    const written = !!values && values.owner === checkProgram && values.data.length >= CHECK_STATE_HEAD && values.data[0] === CHECK_STATE_LAYOUT
-        && base58(values.data.subarray(1, 33)) === wallet && readU64(values.data, 33) === created;
-    if (!written)
+    // A check program of an earlier build keeps the earlier layout, and its wallets keep working.
+    const head = values && values.owner === checkProgram ? checkStateHead(values.data) : null;
+    if (!values || head === null || !checkStateNamesVault(values.data, wallet, u64(created)))
         return 'The creation of this wallet is not complete: it has no values yet.';
-    const length = values.data[CHECK_STATE_HEAD - 2] | values.data[CHECK_STATE_HEAD - 1] << 8;
-    if (!equal(values.data.subarray(CHECK_STATE_HEAD, CHECK_STATE_HEAD + length), reviewed))
-        return 'This wallet on the network holds other values than the ones that you reviewed.';
+    const end = checkStateValuesEnd(values.data, head);
+    if (!equal(values.data.subarray(head, end), reviewed)) {
+        // The translator of an earlier rules program can make another plan of the same source; this package has only its own.
+        return isRulesProgram(checkProgram) && !Object.values(RULES_PROGRAMS).includes(checkProgram)
+            ? 'This wallet of an earlier rules program holds other values, or another form of the policy, than what you reviewed. You can return its funds and close it.'
+            : 'This wallet on the network holds other values than the ones that you reviewed.';
+    }
     // After the values, the state that the policy keeps, as the check program writes it: its length, then its count of
     // entries and the entries. The program refuses a payment of a check state whose kept state is not of that form.
-    const at = CHECK_STATE_HEAD + length, data = values.data;
+    const at = end, data = values.data;
     const kept = data.length >= at + 2 ? data[at] | data[at + 1] << 8 : -1;
     const count = kept >= 2 && data.length >= at + 2 + kept ? data[at + 2] | data[at + 3] << 8 : -1;
     return count < 0 || (count === 0 ? kept !== 2 : kept <= 2) ? 'The check state of this wallet on the network is not one that serves a payment.' : null;

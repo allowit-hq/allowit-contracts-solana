@@ -427,7 +427,7 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
         /// fixes it by integer literals and arithmetic, and `None` for any other constant
         /// length (a constant, a call of a `const fn`), which Rust still fixes at compile
         /// time: a pattern or an index that compiles fits it.
-        Repeat(Box<Value>, Option<usize>),
+        Repeat(Box<Value>, Option<u64>),
         /// A part past the bound of one resolution ([`BUDGET`]): it may hold any text, so a
         /// read by it is checked as a read by an unreadable key.
         Unchecked,
@@ -443,12 +443,12 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
         List(Vec<Shape>),
         Variant(String, Vec<Shape>),
         Record(String, Vec<(String, Shape)>),
-        Repeat(Box<Shape>, Option<usize>),
+        Repeat(Box<Shape>, Option<u64>),
         Name(String),
         Field(Box<Shape>, Member),
         /// An index into an array: where literals and their arithmetic fix it, that item,
         /// else any item.
-        Index(Box<Shape>, Option<usize>),
+        Index(Box<Shape>, Option<u64>),
         /// A block, whose value is the expression that ends it.
         Block(Box<BlockShape>),
         /// The branches of an `if` with an `else`: the value is any of theirs.
@@ -597,12 +597,13 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
         }
     }
     /// The length of a repeat array that integer literals fix, with `+`, `-`, `*`, `/` and
-    /// `%` in parentheses as needed; `None` for any other length.
-    fn literal_length(len: &Expr) -> Option<usize> {
+    /// `%` in parentheses as needed; `None` for any other length. It is counted in 64 bits, as
+    /// `usize` is where the policy compiles for the server: the browser's build has 32-bit `usize`.
+    fn literal_length(len: &Expr) -> Option<u64> {
         match unparenthesized(len) {
             Expr::Lit(syn::ExprLit {
                 lit: Lit::Int(len), ..
-            }) => len.base10_parse::<usize>().ok(),
+            }) => len.base10_parse::<u64>().ok(),
             Expr::Binary(binary) => {
                 let (left, right) = (
                     literal_length(&binary.left)?,
@@ -897,13 +898,13 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
     fn bind_repeat(
         patterns: &[PatShape],
         item: Value,
-        len: Option<usize>,
+        len: Option<u64>,
         locals: &mut BTreeMap<String, Value>,
     ) {
         let at = patterns
             .iter()
             .position(|pattern| matches!(pattern, PatShape::Rest(_)));
-        let fixed = patterns.len() - usize::from(at.is_some());
+        let fixed = (patterns.len() - usize::from(at.is_some())) as u64;
         if let Some(len) = len
             && ((at.is_none() && fixed != len) || fixed > len)
         {
@@ -1291,7 +1292,8 @@ fn named_param_key(part: &str) -> Option<NamedKey> {
                     &|base| match (base, *at) {
                         (Value::Unchecked, _) => Value::Unchecked,
                         (Value::List(items), Some(at)) => {
-                            items.get(at).cloned().unwrap_or(Value::Unknown)
+                            let item = usize::try_from(at).ok().and_then(|at| items.get(at));
+                            item.cloned().unwrap_or(Value::Unknown)
                         }
                         (Value::List(items), None) => {
                             items.into_iter().reduce(merged).unwrap_or(Value::Unknown)

@@ -1,7 +1,7 @@
 name: Vault program
 # Builds the vault program, the test check program, the Custom check fixtures and the check program of
 # a Custom wallet in the pinned verifiable-build image of scripts/build-sbf.sh, then runs the Mollusk
-# tests of sbf-tests against those bytes.
+# tests of sbf-tests against those bytes. The second job compares the browser package with its sources.
 on:
   pull_request:
   push:
@@ -56,3 +56,24 @@ jobs:
       - name: Mollusk tests
         working-directory: sbf-tests
         run: cargo test --locked --test vault -- --test-threads=1
+  browser:
+    name: Browser package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: The committed policy translator is the build of its sources
+        run: scripts/build-policy-translator-image.sh
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          package_json_file: npm/solana/package.json
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - name: The committed dist is the build of its sources, and its tests pass
+        working-directory: npm/solana
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build:browser
+          git diff --exit-code -- dist
+          pnpm run test:browser

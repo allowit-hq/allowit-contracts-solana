@@ -499,10 +499,9 @@ test('owner-sign says that the network node limits its reads once the waits are 
   });
 });
 
-test('dedicated_custom_write_discloses_retained_check_state_deposit', async () => {
-  // The close of a Custom wallet returns the deposit of the account of its values only in the shared rules program.
-  // A wallet with a check program of its own leaves that account with the program: the review says so before the
-  // owner pays the deposit.
+test('dedicated_custom_write_discloses_retained_program_deposit', async () => {
+  // The close of a Custom wallet returns the deposit of the account of its values. A check program of the wallet's own
+  // cannot close, and its deposit stays: the review says so before the owner pays.
   const {checkProgramOf, customStepMessage, isRulesProgram} = await import('../dist/custom.js');
   const written = honest('custom create_wallet values'), reading = readStep(network, stepMessage(written.step), ownerIntentOf(written.intent));
   assert.equal(reading.custom.step.kind, 'write_values');
@@ -515,12 +514,12 @@ test('dedicated_custom_write_discloses_retained_check_state_deposit', async () =
   await atFixture(written.reads, async () => {
     const own = ownerSign({step, intent: written.intent}).textContent;
     assert.match(own, /Pay 0\.0015 SOL of deposit for the account that holds your values\./);
-    assert.match(own, /The deposit of the account that holds your values stays with the wallet's own check program, and so does the deposit of that program: the close returns neither\./);
-    assert.doesNotMatch(own, /Closing the wallet returns the deposits of its accounts\./);
+    assert.match(own, /Closing the wallet returns the deposits of its accounts, the account that holds your values included\. The deposit of the wallet's own check program stays with that program\./);
+    assert.doesNotMatch(own, /the close returns neither/);
     // The shared rules program closes the account of the values with the wallet: its deposit returns.
     const shared = ownerSign(written).textContent;
     assert.match(shared, /Closing the wallet returns the deposits of its accounts\./);
-    assert.doesNotMatch(shared, /the close returns neither/);
+    assert.doesNotMatch(shared, /the close returns neither|own check program/);
     for (const name of ['standard create_wallet', 'simple close', 'custom close'])
       assert.match(ownerSign(honest(name)).textContent, /Closing the wallet returns the deposits of its accounts\./, name);
   });

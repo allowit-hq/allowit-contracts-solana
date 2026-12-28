@@ -1,6 +1,8 @@
 import { type Send } from './rpc.js';
 /** The earliest bank that can be used to read the wallet after this browser observed its approval settle. */
 export declare function approvalFinalizedAt(network: string, wallet: string): number | undefined;
+/** The finalized slot that accepted the blockhash of the approval `hash` of `wallet` when this browser signed it. */
+export declare function approvalValidAt(network: string, wallet: string, hash: string): number | undefined;
 /** Reserve this wallet from its ledger check through the recording of its signature. */
 export declare function withApprovalPrompt<T>(network: string, wallet: string, prompt: () => Promise<T>): Promise<T>;
 /** Keep the approval of `wallet` and the finalized slot that accepted its blockhash before signing. */

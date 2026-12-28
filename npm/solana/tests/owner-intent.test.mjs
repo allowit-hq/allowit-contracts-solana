@@ -48,6 +48,17 @@ test('the translator of the package reads a source as the crate reads it', async
   }
 });
 
+test('the translator plans allowit::param and an empty branch as the crate does', async () => {
+  // The crate's own tests state these plans (`custom_plan.rs`): a build of older sources makes none.
+  const source = body => `use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n${body}\n    Ok(())\n}\n`;
+  const read = '    let t: i128 = allowit::param(ctx, "t");\n';
+  for (const body of [read, `${read}    if ctx.request.amount > t {}`])
+    assert.equal((await translate(source(body), ledger([]))).custom.plan, '010101000174', body);
+  // The Wasm has a 32-bit `usize`, and the crate a 64-bit one: a length is counted in 64 bits in both.
+  const loop = length => source(`    for key in ["a b"; ${length}] { let _x: u64 = ctx.params[key].ok(); }`);
+  assert.deepEqual(await translate(loop('4294967296 - 4294967296'), ledger([])), await translate(loop('0'), ledger([])));
+});
+
 test('every honest step of the crate passes the check for its intent, with the reads that the fixture states', async () => {
   const cases = fixture.cases.filter(c => !c.refusal);
   assert.ok(cases.length >= 20, `the fixture holds ${cases.length} honest steps`);

@@ -7,12 +7,13 @@
  * remembers from the signed bytes that it reads (`signatures.ts`).
  */
 import type {OwnerChain} from '@allowit/core';
+import {approvalValidAt} from './approvals.js';
 import {base58, unbase64} from './bytes.js';
 import {readWire} from './message.js';
 import {canonicalNetwork} from './networks.js';
 import {approvalHolds, approvalSignedBy, approvalStep, checkAsset, messageHash, policyApproval, prepareSetup, sendSetup,
   signedSetupOf, walletConfiguration, walletOwner, type PolicyApproval} from './native-wallet.js';
-import {blockHeight, blockhashValid, status, type Send} from './rpc.js';
+import {blockHeight, blockTime, blockhashValid, status, type Send} from './rpc.js';
 import {remember, signatureOf} from './signatures.js';
 
 /**
@@ -42,6 +43,10 @@ export async function transaction(network: string, hash: string, send?: Send): R
  * longer valid at the finalized bank and a node at that bank or past it holds no transaction of their signature.
  * Anything else throws, and the SDK keeps the step: a transaction that is not finalized, a blockhash that is still
  * valid, or a node that is behind.
+ *
+ * A bank older than the blockhash never saw it, and calls it invalid too. A setup moves funds, so a second one after a
+ * setup that landed would fund the wallet twice: its bank must be past the one that accepted the blockhash when this
+ * browser signed the setup, or, for a setup that this browser holds no such slot of, past the setup's time bound.
  */
 export async function expiredRecord(network: string, hash: string, signedPayload: string, send?: Send): Promise<{ledger: number} | null> {
   const signed = canonicalNetwork(network) ? readWire(unbase64(signedPayload) ?? new Uint8Array()) : null;
@@ -56,6 +61,12 @@ export async function expiredRecord(network: string, hash: string, signedPayload
   }
   if (lapsed.valid) throw new Error('The transaction can still run: its blockhash is valid.');
   if (seen.at < lapsed.at) throw new Error('The node that read the signature is behind the finalized bank.');
+  const setup = signedSetupOf(signedPayload, network);
+  if (setup) {
+    const validAt = approvalValidAt(canonicalNetwork(network)!, setup.wallet, hash);
+    const past = validAt !== undefined ? lapsed.at > validAt : await blockTime(network, lapsed.at, send) >= setup.validUntil;
+    if (!past) throw new Error('The node\'s finalized bank can be older than the blockhash of the transaction.');
+  }
   return null;
 }
 
