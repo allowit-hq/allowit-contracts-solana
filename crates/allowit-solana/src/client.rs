@@ -639,6 +639,9 @@ impl Client<'_> {
             (Some(_), _) => Status::Confirmed,
             // The lapse that the agent's own RPC proved: the bytes never ran and cannot run.
             (None, _) if lapsed && seller_settles => Status::Failed,
+            // The server released the payment on its own proof, and this read agrees: it paid
+            // nothing, and its request ID never pays. An open one can still be read again.
+            (None, Status::Failed) if lapsed => Status::Failed,
             (None, _) if lapsed => Status::Prepared,
             // A final status needs its receipt. Without one the outcome is still open.
             (None, Status::Confirmed | Status::Failed) => Status::SubmissionUnknown,

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {ed25519} from '@noble/curves/ed25519';
-import {earlierApproval} from '../dist/approvals.js';
+import {approvalFinalizedAt, approving, earlierApproval} from '../dist/approvals.js';
 import {base58, base64, unbase64} from '../dist/bytes.js';
 import {readWire, wire} from '../dist/message.js';
 import {checkAsset, messageHash, prepareSetup, sendSetup, signedSetupOf} from '../dist/native-wallet.js';
@@ -233,6 +233,66 @@ test('a lapsed setup keeps its signing slot after another step of its wallet let
   // The young wallet's whole history is newer than the clock's margin: only the slot settles the setup.
   assert.equal(await expiredRecord(v.network, hash, signed, node({...gone, getAccountInfo: WALLET,
     getBlock: {blockHeight: 47, blockTime: 1}, getSignaturesForAddress: [listing(some(7), 10)]})), null);
+});
+
+test('a slot seen after the signature never proves that a setup lapsed', async t => {
+  const storage = new Map(), before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {configurable: true, value: {
+    getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key)}});
+  t.after(() => before ? Object.defineProperty(globalThis, 'localStorage', before) : delete globalThis.localStorage);
+  const {setup, signed} = await signedSetup({amount: '8', elsewhere: true}), hash = setup.step.hash;
+  const {wallet, validUntil} = signedSetupOf(signed, v.network);
+  const own = base58(readWire(unbase64(signed)).signatures[0]);
+  // An earlier page saved the signature without its slot. The setup landed at slot 20; a node that misses it accepts
+  // the blockhash at slot 40 and calls it lapsed at 60.
+  storage.set(`allowit-solana:approving:${v.network}:${wallet}`, JSON.stringify([{hash, signature: own, blockhash: v.blockhash}]));
+  const read = (slot, valid) => earlierApproval(v.network, wallet, 'ab'.repeat(32), node({
+    isBlockhashValid: {context: {slot}, value: valid}, getSignatureStatuses: {context: {slot}, value: [null]}}));
+  assert.match(await read(40, true), /can still reach the network/);
+  assert.equal(await read(60, false), null);
+  const pages = blockTime => node({
+    isBlockhashValid: {context: {slot: 60}, value: false}, getSignatureStatuses: {context: {slot: 60}, value: [null]},
+    getAccountInfo: {...WALLET, context: {slot: 60}}, getBlock: {blockHeight: 47, blockTime},
+    getSignaturesForAddress: ([, {before: from}]) => from === undefined ? [listing(some(7), 30, null, validUntil)]
+      : from === some(7) ? [listing(own, 20, null, validUntil - 100)] : []});
+  await assert.rejects(expiredRecord(v.network, hash, signed, pages(validUntil + 1)), /can be older than the blockhash/);
+  assert.deepEqual(await expiredRecord(v.network, hash, signed, pages(validUntil + 86_400)), {ledger: 47});
+});
+
+test('a page that cannot save keeps what another tab saved', async t => {
+  const storage = new Map(), before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  let full = true;
+  Object.defineProperty(globalThis, 'localStorage', {configurable: true, value: {getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => { if (full) throw new Error('full'); storage.set(key, value); }, removeItem: key => storage.delete(key)}});
+  t.after(() => before ? Object.defineProperty(globalThis, 'localStorage', before) : delete globalThis.localStorage);
+  const wallet = v.tokenAccount, key = `allowit-solana:approving:${v.network}:${wallet}`;
+  approving(v.network, wallet, '11'.repeat(32), v.blockhash, new Uint8Array(64).fill(3), 5);
+  full = false;
+  storage.set(key, JSON.stringify({pending: [], finalizedAt: 30}));
+  assert.equal(approvalFinalizedAt(v.network, wallet), 30);
+  approving(v.network, wallet, '22'.repeat(32), v.blockhash, new Uint8Array(64).fill(4), 6);
+  const saved = JSON.parse(storage.get(key));
+  assert.equal(saved.finalizedAt, 30);
+  assert.deepEqual(saved.pending.map(item => item.hash), ['11'.repeat(32), '22'.repeat(32)]);
+});
+
+test('a page that cannot save the end of an approval does not take it up again', async t => {
+  const storage = new Map(), before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  let full = false;
+  Object.defineProperty(globalThis, 'localStorage', {configurable: true, value: {getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => { if (full) throw new Error('full'); storage.set(key, value); }, removeItem: key => storage.delete(key)}});
+  t.after(() => before ? Object.defineProperty(globalThis, 'localStorage', before) : delete globalThis.localStorage);
+  const wallet = v.recipient, hash = '33'.repeat(32);
+  approving(v.network, wallet, hash, v.blockhash, new Uint8Array(64).fill(5), 5);
+  full = true;
+  const read = (slot, valid) => earlierApproval(v.network, wallet, 'ab'.repeat(32), node({
+    isBlockhashValid: {context: {slot}, value: valid}, getSignatureStatuses: {context: {slot}, value: [null]}}));
+  assert.equal(await read(60, false), null);
+  // A node behind that bank would call it open again.
+  assert.equal(await read(4, true), null);
+  // The same step signed again is open again.
+  approving(v.network, wallet, hash, v.blockhash, new Uint8Array(64).fill(6), 70);
+  assert.match(await read(71, true), /can still reach the network/);
 });
 
 test('while a wallet is at the address of a setup, only a history from before the setup proves that it lapsed', async () => {
