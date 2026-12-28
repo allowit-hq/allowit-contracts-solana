@@ -29,6 +29,8 @@ export declare function transaction(network: string, hash: string, send?: Send):
  * A bank older than the blockhash never saw it, and calls it invalid too. A setup moves funds, so a second one after a
  * setup that landed would fund the wallet twice: its bank must be past the one that accepted the blockhash when this
  * browser signed the setup, or, for a setup that this browser holds no such slot of, past the setup's time bound.
+ * The node's history must also reach back to before the setup: a node that dropped those blocks can miss one that landed.
+ * A time bound comes from the clock of the browser that signed, so it counts with `CLOCK_ERROR_SECS` on both sides.
  */
 export declare function expiredRecord(network: string, hash: string, signedPayload: string, send?: Send): Promise<{
     ledger: number;

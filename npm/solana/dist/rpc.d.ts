@@ -78,6 +78,8 @@ export declare function status(network: string, signature: string, send?: Send):
 export declare function blockHeight(network: string, slot: number, send?: Send): Promise<number>;
 /** The time of the finalized block at `slot`, in Unix seconds. */
 export declare function blockTime(network: string, slot: number, send?: Send): Promise<number>;
+/** The first slot whose block the node still holds: a signature of an earlier block can be missing from its answers. */
+export declare function firstBlock(network: string, send?: Send): Promise<number>;
 /** Whether `blockhash` can still carry a transaction into a block after the finalized bank, and that bank's slot. */
 export declare function blockhashValid(network: string, blockhash: string, send?: Send): Promise<{
     at: number;

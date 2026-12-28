@@ -503,6 +503,7 @@ test('dedicated_custom_write_discloses_retained_program_deposit', async () => {
   // The close of a Custom wallet returns the deposit of the account of its values. A check program of the wallet's own
   // cannot close, and its deposit stays: the review says so before the owner pays.
   const {checkProgramOf, customStepMessage, isRulesProgram} = await import('../dist/custom.js');
+  const {vaultStepMessage} = await import('../dist/vault.js');
   const written = honest('custom create_wallet values'), reading = readStep(network, stepMessage(written.step), ownerIntentOf(written.intent));
   assert.equal(reading.custom.step.kind, 'write_values');
   const instance = Uint8Array.from(Buffer.from(written.intent.installation, 'hex'));
@@ -522,6 +523,12 @@ test('dedicated_custom_write_discloses_retained_program_deposit', async () => {
     assert.doesNotMatch(shared, /the close returns neither|own check program/);
     for (const name of ['standard create_wallet', 'simple close', 'custom close'])
       assert.match(ownerSign(honest(name)).textContent, /Closing the wallet returns the deposits of its accounts\./, name);
+    // The close itself says so too.
+    const close = honest('custom close'), closing = readStep(network, stepMessage(close.step), ownerIntentOf(close.intent)).vault;
+    const {step: old, ...vaultIds} = closing;
+    const ownClose = messageBytes(vaultStepMessage(vaultIds, {...old, check: {...old.check, program: ids.checkProgram}}, `allowit:owner:${'ef'.repeat(32)}`, v.blockhash));
+    assert.match(ownerSign({step: {...close.step, payload: base64(ownClose), hash: messageHash(ownClose)}, intent: close.intent}).textContent,
+      /own check program stays with that program\./);
   });
 });
 
@@ -831,6 +838,7 @@ test('owner-sign signs the setup of a Native wallet for the intent of its creati
     assert.ok(text.includes(prepared.wallet) && text.includes(v.agent) && text.includes(v.server), text);
     assert.match(text, /spend up to 5 USDC from it, only together\. This step moves 5 USDC from your account's token account \S+ into the wallet\./);
     assert.match(text, /0\.00429928 SOL that the network locks/);
+    assert.match(text, /returns the deposit of its token account\. The deposit of the account that names the agent and the server together stays on the network: no step returns it\./);
     const seen = events(made, 'allowit-signed', 'allowit-error');
     await click(made, 'Sign in wallet');
     assert.equal(seen[0][0], 'allowit-signed', JSON.stringify(seen));

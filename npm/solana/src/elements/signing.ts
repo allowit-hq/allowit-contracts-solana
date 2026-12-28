@@ -220,10 +220,12 @@ export function ownerSignElement() {
         // The close of a Custom wallet closes the account of its values: the shared rules program does, and so does a
         // check program of the wallet's own that this package writes values to. A close without that instruction is
         // of an own program of an earlier build, which keeps the account and its deposit. An own program itself stays.
-        const ownProgram = reading.kind === 'custom' && !isRulesProgram(reading.custom.checkProgram);
+        const cleaned = reading.kind === 'vault' && reading.vault.step.kind === 'close' ? reading.vault.step.check?.program : undefined;
+        const ownProgram = reading.kind === 'custom' ? !isRulesProgram(reading.custom.checkProgram) : cleaned !== undefined && !isRulesProgram(cleaned);
         const keepsValues = reading.kind === 'vault' && reading.vault.step.kind === 'close' && intent?.walletKind === 'custom' && !reading.vault.step.check;
         rows.push(h('dt', {}, 'You pay'), h('dd', {}, deposits !== null && deposits > 0n
-          ? `${sol(deposits)} that the network locks in the accounts that this step opens, and the network fee of ${sol(5_000n)}. Closing the wallet returns the deposit of its token account.`
+          ? `${sol(deposits)} that the network locks in the accounts that this step opens, and the network fee of ${sol(5_000n)}. Closing the wallet returns the deposit of its token account.${
+              reading.kind === 'setup' && reading.setup.opens.delegate !== 'ready' ? ' The deposit of the account that names the agent and the server together stays on the network: no step returns it.' : ''}`
           : reading.kind === 'custom' || (reading.kind === 'vault' && (reading.vault.step.kind === 'create_wallet' || reading.vault.step.kind === 'update_params' || reading.vault.step.kind === 'close'))
             ? `The network fee of ${sol(5_000n)}, and the deposits of the accounts that this step opens or enlarges. ${keepsValues
               ? 'Closing the wallet returns the deposits of the wallet\'s token account and state only. The deposit of the account that holds your values stays with the wallet\'s own check program, and so does the deposit of that program: the close returns neither.'

@@ -222,6 +222,8 @@ What the check does not establish:
   `checkAsset`, and hands the intent to the signer of an approval. It passes no policy instance, so `holds` takes the
   approval's own and the element holds it to the intent's `installation`.
 
+`tests/fixtures/allowit_rules*.so` are the shared rules programs as Solana Devnet holds them: the current one and the
+two earlier builds. A test holds each earlier one to the digest that the package names (`RULES_CODES`).
 `tests/fixtures/owner-steps.json` holds every honest step and steps with a changed agent, amount, recipient, value
 or action; the crate's test `tests/owner_steps_fixture.rs` writes it (`ALLOWIT_WRITE_VECTORS=1`). The package ships
 it for a host's own browser tests of the real element: each case holds the step, the owner's intent, what the
@@ -283,13 +285,15 @@ of two, at an address derived from the owner, the agent and the server. No Allow
   accepts the bytes only when the setup builder makes exactly them from what was read, so the wallet and the delegate
   that the owner signs are the addresses of those roles. `validUntil` is the Unix time until which the workflow sends
   the same bytes again, about the life of a blockhash. It is not what decides whether the bytes can still run: the
-  blockhash does, and `expiredRecord` reads it.
+  blockhash does, and `expiredRecord` reads it. A setup lapsed only when the node also states a history
+  (`getFirstAvailableBlock`) that reaches back to before the setup: a node with less history cannot prove it, and the
+  setup stays saved.
 - `amount` is what the setup moves into the wallet and the **allowance**: what the agent and the server may spend
   together. So the wallet can pay once it is set up, and the SDK's workflow runs no funding step after it. An owner
   whose associated token account holds less than the amount is refused with `owner_balance_low` before anything is
   signed. `read` states the amount that the signed bytes move into the wallet. The element says what the step moves.
 - SPL Token closes no multisig: when the owner closes the wallet, the delegate's deposit stays, and a later wallet of
-  the same agent and server reuses the delegate.
+  the same agent and server reuses the delegate. The signing element says so when a setup opens the delegate.
 - `checkAsset` reads the mint of signed setup bytes, or of the refill step that the server prepares (a refill as
   above: an approval alone is none), and refuses
   another mint than the reviewed policy's with `asset_mismatch`. A policy without a listed token is refused too: a
@@ -472,7 +476,7 @@ close of a wallet that pins the shared program without it, whose check state wou
 closes the check state only of a paused wallet: the close of a wallet that is not paused pauses it first, one version
 before the vault's own close, and the page signs that pause only in such a close and only for a wallet that is not
 paused on the network. No close returns the deposit of a check program of the wallet's own. The signing element says
-so under "You pay" on every step that writes such a wallet's values or creates it.
+so under "You pay" on every step that writes such a wallet's values, creates it or closes it.
 
 Closing a Custom wallet of its own check program returns the check-state and staging deposits when the pinned program
 supports cleanup, in the same way. For such a wallet the host supplies the installed `codeHash` in `expected` to

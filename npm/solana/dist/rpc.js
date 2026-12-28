@@ -182,6 +182,13 @@ export async function blockTime(network, slot, send) {
         throw new Error('The Solana RPC node gave no time for its finalized block.');
     return time;
 }
+/** The first slot whose block the node still holds: a signature of an earlier block can be missing from its answers. */
+export async function firstBlock(network, send) {
+    const slot = await call(network, 'getFirstAvailableBlock', [], send);
+    if (!count(slot))
+        throw new Error('The Solana RPC node did not say how far its history goes back.');
+    return slot;
+}
 /** Whether `blockhash` can still carry a transaction into a block after the finalized bank, and that bank's slot. */
 export async function blockhashValid(network, blockhash, send) {
     const result = await call(network, 'isBlockhashValid', [blockhash, FINALIZED], send);

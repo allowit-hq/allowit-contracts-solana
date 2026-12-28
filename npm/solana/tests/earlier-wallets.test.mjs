@@ -1,7 +1,7 @@
 // The owner steps of wallets that an earlier release or a pause left on the network: a Custom wallet of an earlier shared
 // rules program, and a paused Native wallet, which names its server by the address of its pause.
 import assert from 'node:assert/strict';
-import {existsSync, readFileSync} from 'node:fs';
+import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {keccak_256} from '@noble/hashes/sha3';
 import {base64, hex, sha256, utf8} from '../dist/bytes.js';
@@ -52,13 +52,12 @@ for (const [label, code] of [['interim', '9hCQb3sFXYyQUijNVgDFSwoQtYs7QVMSzjmDdV
     const memo = instructionsOf(parsed).at(-1);
     const tag = new TextDecoder().decode(memo.data);
     const bytes = messageBytes(vaultStepMessage(ids, step, tag, parsed.blockhash));
-    // The code of the earlier builds is not in the package. Without its file (`EARLIER_RULES_SO`, `INTERIM_RULES_SO`) a
-    // stand-in executable runs every check before the last one, which knows each program by its code.
-    const file = process.env[`${label.toUpperCase()}_RULES_SO`], archived = !!file && existsSync(file);
+    // The programs as Devnet holds them (`tests/fixtures`): the check knows each one by the digest of its code.
+    const file = new URL(`./fixtures/allowit_rules_${label}.so`, import.meta.url);
     const programOld = RULES_PROGRAMS[network];
     const exe = Buffer.from(account(programOld).data[0], 'base64'), dataAt = programDataOf(code); exe.set(address(dataAt), 4);
     const standIn = Buffer.from(account(programDataOf(programOld)).data[0], 'base64');
-    const pd = archived ? Buffer.concat([standIn.subarray(0, 45), readFileSync(file)]) : standIn;
+    const pd = Buffer.concat([standIn.subarray(0, 45), readFileSync(file)]);
     const codeHash = hex(sha256(pd.subarray(45)));
     const put = (at, like, data) => ({...account(like), data: [data.toString('base64'), 'base64'], space: data.length});
     const checkValue = {...put(check, oldCheck, held), owner: code};
@@ -75,8 +74,13 @@ for (const [label, code] of [['interim', '9hCQb3sFXYyQUijNVgDFSwoQtYs7QVMSzjmDdV
     const plan = (await translate(intent.reviewed.source, ledger([]))).custom.plan;
     const second = await customInstalledPolicyRefusal(network, facts, state, {kind: 'custom', sourceHash: hex(sha256(utf8(intent.reviewed.source))), params: intent.reviewed.params, plan, codeHash}, ledger(reads));
     assert.equal(second, null, 'customInstalledPolicyRefusal takes the wallet');
-    if (archived) assert.equal(got.ok, fixture.owner, got.message);
-    else assert.match(got.message, /^The immutable rules program on the network does not support this vault program\./);
+    assert.equal(codeHash, known.codeHash, 'the archived code is the program that the package names');
+    assert.equal(got.ok, fixture.owner, got.message);
+    // The same step for other reviewed values than the wallet holds is refused.
+    const params = structuredClone(intent.reviewed.params), limit = Object.keys(params).find(k => params[k].Int);
+    params[limit] = {Int: String(BigInt(params[limit].Int) + 1n)};
+    const other = await outcome(() => ownerStepCheck(network, {...entry.step, payload: base64(bytes), hash: messageHash(bytes)}, {intent: {...intent, reviewed: {...intent.reviewed, params}}, owner: fixture.owner}, ledger(reads), now));
+    assert.equal(other.code, 'wallet_mismatch', other.message);
   });
 
 const nativeEntry = honest('native fund USDC'), ni = nativeEntry.intent;

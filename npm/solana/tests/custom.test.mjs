@@ -30,7 +30,7 @@ const read = (message, wallet = vault.wallet) => {
 const KINDS = ['create_wallet', 'create_wallet', 'write_values', 'stage_values', 'stage_values', 'commit_values', 'update_params', 'update_params', 'stage_values'];
 const facts = at => read(custom.steps[at].message);
 const rulesFile = process.env.SBF_OUT_DIR ? join(process.env.SBF_OUT_DIR, 'allowit_rules.so')
-  : new URL('../../../target/deploy/allowit_rules.so', import.meta.url);
+  : new URL('./fixtures/allowit_rules.so', import.meta.url);
 
 test('refuses_short_nonfinal_staging_part', () => {
   const params = notes(4, 235);
@@ -39,7 +39,7 @@ test('refuses_short_nonfinal_staging_part', () => {
   assert.equal(customStepHolds({...facts(3), step}, 'create_wallet', installation, {...reviewed, params}), false);
 });
 
-const earlierRulesFile = process.env.EARLIER_RULES_SO;
+const earlierRulesFile = process.env.EARLIER_RULES_SO ?? new URL('./fixtures/allowit_rules_earlier.so', import.meta.url);
 // The earlier build of the shared rules program, which has an address of its own: a node serves its code there only.
 const earlierRules = v.rules.codes.find(code => !code.writes && !code.vaults.includes(vault.program));
 
@@ -127,7 +127,7 @@ function rulesCloseNode(wallet, owner, state, file, rules = v.rules.program) {
   return node({getAccountInfo: ([at]) => answers[at] ?? {value: null}});
 }
 
-test('refuses_reinitializing_finalized_vault', {skip: !existsSync(rulesFile)}, async () => {
+test('refuses_reinitializing_finalized_vault', async () => {
   const create = read(v.rules.steps[0].message);
   const expected = {...reviewed, amount: '0', plan: v.rules.plan, params: v.rules.params, codeHash: v.rules.codeHash};
   const state = new Uint8Array(314);
@@ -141,7 +141,7 @@ test('refuses_reinitializing_finalized_vault', {skip: !existsSync(rulesFile)}, a
   assert.match(await refusal(state), /already holds an account/);
 });
 
-test('refuses_rules_close_for_unsupported_vault_program', {skip: !earlierRulesFile || !existsSync(earlierRulesFile)}, async () => {
+test('refuses_rules_close_for_unsupported_vault_program', async () => {
   const {vaultStepOf, vaultStepMessage, vaultStepRefusal} = await import('../dist/vault.js');
   const rules = v.rules;
   const bytes = unbase64(rules.steps[2].message);
@@ -161,7 +161,7 @@ test('refuses_rules_close_for_unsupported_vault_program', {skip: !earlierRulesFi
   assert.match(await vaultStepRefusal(v.network, closing, installation, send), /does not support this vault program/);
 });
 
-test('refuses_funding_rules_wallet_under_incompatible_vault_program', {skip: !earlierRulesFile || !existsSync(earlierRulesFile)}, async () => {
+test('refuses_funding_rules_wallet_under_incompatible_vault_program', async () => {
   const {vaultStepOf, vaultStepHolds, vaultStepRefusal} = await import('../dist/vault.js');
   const funding = v.vault.steps.find(step => step.action === 'fund');
   const bytes = unbase64(funding.message);
@@ -183,7 +183,7 @@ test('refuses_funding_rules_wallet_under_incompatible_vault_program', {skip: !ea
   assert.doesNotMatch(await refusal(rulesFile) ?? '', /does not support this vault program/);
 });
 
-test('refuses_resume_of_incompatible_rules_wallet', {skip: !existsSync(rulesFile)}, async () => {
+test('refuses_resume_of_incompatible_rules_wallet', async () => {
   const {vaultStepOf, vaultStepHolds, vaultStepMessage, vaultStepRefusal} = await import('../dist/vault.js');
   const ids = {program: vault.program, wallet: vault.wallet, owner: v.owner, mint: v.mint};
   // A resume asserts the vault's settings and the check state's values; this test reads the rules program's check only.

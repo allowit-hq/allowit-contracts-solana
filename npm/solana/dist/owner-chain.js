@@ -3,7 +3,7 @@ import { base58, unbase64 } from './bytes.js';
 import { readWire } from './message.js';
 import { canonicalNetwork } from './networks.js';
 import { approvalHolds, approvalSignedBy, approvalStep, checkAsset, messageHash, policyApproval, prepareSetup, sendSetup, signedSetupOf, walletConfiguration, walletOwner } from './native-wallet.js';
-import { blockHeight, blockTime, blockhashValid, status } from './rpc.js';
+import { blockHeight, blockTime, blockhashValid, firstBlock, status } from './rpc.js';
 import { remember, signatureOf } from './signatures.js';
 /**
  * The record of the step with `hash`: its ledger and whether it succeeded once the finalized bank holds it, `'missing'`
@@ -28,6 +28,8 @@ export async function transaction(network, hash, send) {
     const ledger = await blockHeight(network, seen.status.slot, send).catch(() => null);
     return ledger === null ? null : { hash, ledger, successful: !seen.status.failed };
 }
+/** The longest time bound of a setup, and how far the clock of the browser that signed it may be off, in seconds. */
+const SETUP_LIFETIME_SECS = 300, CLOCK_ERROR_SECS = 600;
 /**
  * For signed bytes past their time bound: the ledger (the block height, as `transaction` reads it) when they ran
  * successfully, or null when they can never take
@@ -39,6 +41,8 @@ export async function transaction(network, hash, send) {
  * A bank older than the blockhash never saw it, and calls it invalid too. A setup moves funds, so a second one after a
  * setup that landed would fund the wallet twice: its bank must be past the one that accepted the blockhash when this
  * browser signed the setup, or, for a setup that this browser holds no such slot of, past the setup's time bound.
+ * The node's history must also reach back to before the setup: a node that dropped those blocks can miss one that landed.
+ * A time bound comes from the clock of the browser that signed, so it counts with `CLOCK_ERROR_SECS` on both sides.
  */
 export async function expiredRecord(network, hash, signedPayload, send) {
     const signed = canonicalNetwork(network) ? readWire(unbase64(signedPayload) ?? new Uint8Array()) : null;
@@ -60,9 +64,14 @@ export async function expiredRecord(network, hash, signedPayload, send) {
     const setup = signedSetupOf(signedPayload, network);
     if (setup) {
         const validAt = approvalValidAt(canonicalNetwork(network), setup.wallet, hash);
-        const past = validAt !== undefined ? lapsed.at > validAt : await blockTime(network, lapsed.at, send) >= setup.validUntil;
+        const past = validAt !== undefined ? lapsed.at > validAt : await blockTime(network, lapsed.at, send) >= setup.validUntil + CLOCK_ERROR_SECS;
         if (!past)
             throw new Error('The node\'s finalized bank can be older than the blockhash of the transaction.');
+        const first = await firstBlock(network, send);
+        const covered = validAt !== undefined ? first <= validAt
+            : first === 0 || await blockTime(network, first, send) <= setup.validUntil - SETUP_LIFETIME_SECS - CLOCK_ERROR_SECS;
+        if (!covered)
+            throw new Error('The node\'s history can start after the transaction.');
     }
     return null;
 }

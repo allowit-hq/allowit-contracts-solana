@@ -175,6 +175,7 @@ test('past its time bound a step never applied only when its blockhash lapsed an
     isBlockhashValid: {context: {slot: slots[0]}, value: valid},
     getSignatureStatuses: {context: {slot: slots[1]}, value: [held]},
     getBlock,
+    getFirstAvailableBlock: 1,
   });
   assert.deepEqual(await expiredRecord(v.network, hash, signed, at(finalized(60), false)), {ledger: 60 - SKIPPED});
   assert.deepEqual(await expiredRecord(v.network, hash, signed, at(finalized(60), true)), {ledger: 60 - SKIPPED});
@@ -205,14 +206,31 @@ test('a bank older than the blockhash does not prove that a signed setup lapsed'
     })), /can be older than the blockhash/, String(slot));
   // A setup that this browser holds no slot of: the bank's own time must be past the time bound of the setup.
   const other = await signedSetup({amount: '7', elsewhere: true});
-  const at = blockTime => node({
+  const FIRST = 3;
+  const at = (blockTime, start = 1) => node({
     isBlockhashValid: {context: {slot: 50}, value: false}, getSignatureStatuses: {context: {slot: 50}, value: [null]},
-    getBlock: {blockHeight: 47, blockTime},
+    getBlock: ([slot]) => ({blockHeight: 1, blockTime: slot === FIRST ? start : blockTime}),
+    getFirstAvailableBlock: FIRST,
   });
   const {validUntil} = signedSetupOf(other.signed, v.network);
-  for (const time of [validUntil - 1, null])
+  for (const time of [validUntil - 1, validUntil + 599, null])
     await assert.rejects(expiredRecord(v.network, other.setup.step.hash, other.signed, at(time)), /can be older than the blockhash|gave no time/, String(time));
-  assert.equal(await expiredRecord(v.network, other.setup.step.hash, other.signed, at(validUntil)), null);
+  const late = validUntil + 600, early = validUntil - 900;
+  assert.equal(await expiredRecord(v.network, other.setup.step.hash, other.signed, at(late, early)), null);
+  await assert.rejects(expiredRecord(v.network, other.setup.step.hash, other.signed, at(late, early + 1)), /history can start after/);
+});
+
+test('a node whose history starts after a setup does not prove that it lapsed', async () => {
+  const {setup, signed} = await signedSetup();
+  const from = first => node({
+    isBlockhashValid: {context: {slot: 50}, value: false}, getSignatureStatuses: {context: {slot: 50}, value: [null]},
+    ...(first === undefined ? {} : {getFirstAvailableBlock: first}),
+  });
+  // The blockhash of the setup was accepted at slot 10.
+  assert.equal(await expiredRecord(v.network, setup.step.hash, signed, from(10)), null);
+  await assert.rejects(expiredRecord(v.network, setup.step.hash, signed, from(11)), /history can start after/);
+  await assert.rejects(expiredRecord(v.network, setup.step.hash, signed, from(null)), /how far its history goes back/);
+  await assert.rejects(expiredRecord(v.network, setup.step.hash, signed, from(undefined)), /refused/);
 });
 
 test('the approval hook takes the server\'s name of the installation and holds it to the one that the host states', async () => {
