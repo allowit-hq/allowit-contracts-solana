@@ -585,13 +585,18 @@ impl Client<'_> {
                         .observe(&packet)?
                         .map(|receipt| packets::decode::<ReceiptDoc>(&receipt.0))
                         .transpose()?;
-                    // The lapse: a payment that the server sends is `prepared` again.
-                    lapsed = receipt.is_none() && chain.status(&packet)? == Status::Prepared;
-                    // That status rests on the server's height and on the node's memory of the
-                    // signature. A new payment may follow only a proof that needs neither.
-                    ended = lapsed
-                        && reply.operation.status == Status::Failed
-                        && chain.payment_ended(signed, &packet).unwrap_or(false);
+                    if receipt.is_none() {
+                        if reply.operation.status == Status::Failed {
+                            // A new payment may follow a released one, so its lapse needs a
+                            // proof that rests neither on the server's height nor on the node's
+                            // memory of the signature.
+                            ended = chain.payment_ended(signed, &packet).unwrap_or(false);
+                            lapsed = ended;
+                        } else {
+                            // The lapse: a payment that the server sends is `prepared` again.
+                            lapsed = chain.status(&packet)? == Status::Prepared;
+                        }
+                    }
                 }
             } else if let Some(claimed) = &reply.receipt {
                 PACKETS.verify_receipt(&packets::receipt(claimed)?.0, &packet.0)?;
@@ -602,8 +607,9 @@ impl Client<'_> {
                     self.keep(record, Some(claimed.signature.clone()), None)?;
                 }
                 // Signed vault operations bind the minimum output. The actual credit and
-                // finality need the agent's own observation of the ledger.
-                if prepared.request.operation.is_none() {
+                // finality need the agent's own observation of the ledger. So does a failure: the
+                // server's word for it does not show that the signed bytes can no longer land.
+                if prepared.request.operation.is_none() && !claimed.failed {
                     receipt = Some(claimed.clone());
                 }
             }

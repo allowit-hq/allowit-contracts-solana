@@ -41,6 +41,8 @@ enum Fault {
     ClaimConfirmed,
     /// It takes the agent's signature, sends nothing and says that the payment failed.
     ClaimFailed,
+    /// It sends the payment and hands over a receipt that says the transaction failed.
+    ForgeFailure,
 }
 
 struct Server<'a> {
@@ -73,6 +75,11 @@ impl<'a> Server<'a> {
             }
             _ => None,
         };
+        let mut receipt = json!(receipt);
+        if self.fault.get() == Fault::ForgeFailure && receipt.is_object() {
+            receipt["failed"] = true.into();
+            receipt["transfer"] = Value::Null;
+        }
         Ok(
             json!({"prepared": prepared, "operation": {"status": status},
             "signedOperation": signed, "receipt": receipt, "walletKind": "native"}),
@@ -496,7 +503,8 @@ fn a_released_payment_failed_only_when_the_agents_own_read_agrees() {
     w.f.chain.0.lock().unwrap().height = 1_151;
     w.f.chain.0.lock().unwrap().history_bound = Some(0);
     let unproved = sighted.status("pay-1", Duration::ZERO).unwrap();
-    assert_ne!(unproved.status, Status::Failed);
+    assert_eq!(unproved.status, Status::SubmissionUnknown);
+    assert!(unproved.document.get("lapsed").is_none());
     // The message's own blockhash expired and the history holds no such message: it paid
     // nothing and never will.
     w.f.chain.0.lock().unwrap().history_bound = None;
@@ -516,6 +524,29 @@ fn a_released_payment_failed_only_when_the_agents_own_read_agrees() {
         .unwrap();
     assert_eq!(paid.status, Status::Confirmed);
     assert_eq!(w.f.balance(&w.f.payee), 2 * TOKEN);
+}
+
+#[test]
+fn a_servers_failure_receipt_does_not_end_a_payment_that_landed() {
+    let w = world();
+    let server = Server::new(&w.f);
+    server.fault.set(Fault::ForgeFailure);
+    // The receipt binds the signed bytes, but only the server says that they failed.
+    let blind = w.client(&server, false);
+    for _ in 0..2 {
+        let outcome = blind
+            .execute("pay-1", &payee(&w), 2 * TOKEN, Duration::ZERO)
+            .unwrap();
+        assert!(matches!(
+            outcome.status,
+            Status::Submitted | Status::SubmissionUnknown
+        ));
+    }
+    assert_eq!(w.f.balance(&w.f.payee), 2 * TOKEN);
+    // The agent's own ledger shows the payment.
+    let sighted = w.client(&server, true);
+    let paid = sighted.status("pay-1", Duration::ZERO).unwrap();
+    assert_eq!(paid.status, Status::Confirmed);
 }
 
 #[test]
