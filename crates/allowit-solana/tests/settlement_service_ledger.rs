@@ -565,12 +565,15 @@ fn the_service_refuses_before_it_signs() {
 
 #[test]
 fn the_plugin_serves_devnet_only() {
-    let supported = SERVICE.supported(DEVNET).unwrap();
+    let signer = "8oRQDGEFsfZ1bpC9w247aN1cMfpQrDWUkytTJz9cXkgx";
+    let supported = SERVICE.supported(DEVNET, signer).unwrap();
     assert_eq!(supported.kinds[0]["scheme"], "exact");
     assert_eq!(supported.kinds[0]["network"], DEVNET);
+    // A seller builds its payment requirements with this fee payer.
+    assert_eq!(supported.kinds[0]["extra"]["feePayer"], signer);
     assert!(
         SERVICE
-            .supported("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp")
+            .supported("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", signer)
             .is_err()
     );
 }

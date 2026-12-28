@@ -169,7 +169,8 @@ verifier on the ledger test's authorization.
 The crate's settlement service (`settlement_service`) is the rail's adapter of the Allowit facilitator for x402
 `exact` payments on Solana Devnet (plan task T12). It checks a seller's request, signs the client's transaction as
 fee payer and reads its settlement. The engine serves `facilitator/supported`, `facilitator/verify` and
-`facilitator/settle`. It manages the key, fee budget and records through `allowit_core::vendor::settlement_service`.
+`facilitator/settle`. The kind of `supported` names the service's key as `extra.feePayer`, which a seller copies
+into its payment requirements. The engine manages the key, fee budget and records through `allowit_core::vendor::settlement_service`.
 
 ## Part of Allowit
 

@@ -830,7 +830,9 @@ fn connect(network: &str, endpoint: &str) -> Result<Rpc> {
 }
 
 impl SettlementProvider for Service {
-    fn supported(&self, network: &str) -> Result<Supported> {
+    /// A seller copies `extra.feePayer` into its payment requirements: the client builds the
+    /// transaction for that fee payer, and `verify` refuses another one.
+    fn supported(&self, network: &str, signer: &str) -> Result<Supported> {
         if network != DEVNET {
             return Err(Error::unsupported(
                 "The Solana settlement service settles Solana Devnet only",
@@ -841,6 +843,7 @@ impl SettlementProvider for Service {
                 "x402Version": VERSION,
                 "scheme": x402::SCHEME,
                 "network": DEVNET,
+                "extra": {"feePayer": signer},
             })],
             signers_key: "solana:*".into(),
         })
