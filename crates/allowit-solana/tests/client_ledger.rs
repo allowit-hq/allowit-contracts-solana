@@ -66,7 +66,9 @@ impl<'a> Server<'a> {
         let prepared = self.prepared.borrow().get(id).cloned().unwrap();
         let signed = self.signed.borrow().get(id).cloned();
         let receipt = match &signed {
-            Some(signed) if !matches!(self.fault.get(), Fault::ClaimConfirmed | Fault::ClaimFailed) => {
+            Some(signed)
+                if !matches!(self.fault.get(), Fault::ClaimConfirmed | Fault::ClaimFailed) =>
+            {
                 self.f.runtime.observe(signed)?
             }
             _ => None,
@@ -489,8 +491,15 @@ fn a_released_payment_failed_only_when_the_agents_own_read_agrees() {
     let open = sighted.status("pay-1", Duration::ZERO).unwrap();
     assert_eq!(open.status, Status::SubmissionUnknown);
     assert!(open.document.get("lapsed").is_none());
-    // Past its last valid block both agree: it paid nothing and never will.
+    // The height that the server gave and a missing signature prove nothing by themselves: no
+    // new payment may follow while the ledger does not prove that this one ended.
     w.f.chain.0.lock().unwrap().height = 1_151;
+    w.f.chain.0.lock().unwrap().history_bound = Some(0);
+    let unproved = sighted.status("pay-1", Duration::ZERO).unwrap();
+    assert_ne!(unproved.status, Status::Failed);
+    // The message's own blockhash expired and the history holds no such message: it paid
+    // nothing and never will.
+    w.f.chain.0.lock().unwrap().history_bound = None;
     let ended = sighted.status("pay-1", Duration::ZERO).unwrap();
     assert_eq!(ended.status, Status::Failed);
     assert_eq!(ended.document["lapsed"], true);

@@ -276,6 +276,25 @@ test('a page that cannot save keeps what another tab saved', async t => {
   assert.deepEqual(saved.pending.map(item => item.hash), ['11'.repeat(32), '22'.repeat(32)]);
 });
 
+test('a page that cannot save does not bring back what another tab ended', async t => {
+  const storage = new Map(), before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  let full = false;
+  Object.defineProperty(globalThis, 'localStorage', {configurable: true, value: {getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => { if (full) throw new Error('full'); storage.set(key, value); }, removeItem: key => storage.delete(key)}});
+  t.after(() => before ? Object.defineProperty(globalThis, 'localStorage', before) : delete globalThis.localStorage);
+  const wallet = v.agent, key = `allowit-solana:approving:${v.network}:${wallet}`;
+  approving(v.network, wallet, '44'.repeat(32), v.blockhash, new Uint8Array(64).fill(7), 5);
+  full = true;
+  approving(v.network, wallet, '55'.repeat(32), v.blockhash, new Uint8Array(64).fill(8), 6);
+  // Another tab ends the first approval.
+  storage.set(key, JSON.stringify({pending: [], finalizedAt: 30}));
+  full = false;
+  approving(v.network, wallet, '66'.repeat(32), v.blockhash, new Uint8Array(64).fill(9), 31);
+  const saved = JSON.parse(storage.get(key));
+  assert.deepEqual(saved.pending.map(item => item.hash), ['55'.repeat(32), '66'.repeat(32)]);
+  assert.equal(saved.finalizedAt, 30);
+});
+
 test('a page that cannot save the end of an approval does not take it up again', async t => {
   const storage = new Map(), before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   let full = false;

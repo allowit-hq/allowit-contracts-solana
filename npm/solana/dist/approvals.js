@@ -82,9 +82,15 @@ function save(key, history, ended = []) {
             // Keep the signature in this page if browser storage is unavailable.
         }
     }
+    // Only what the browser does not hold: another tab may end the rest meanwhile.
+    const stored = loadStored(key);
+    const unsaved = (items, held) => {
+        const texts = new Set(held.map(item => JSON.stringify(item)));
+        return items.filter(item => !texts.has(JSON.stringify(item)));
+    };
     // An approval that is signed again is pending again.
     const gone = [...new Set([...seen.get(key)?.gone ?? [], ...ended])].filter(hash => !history.pending.some(item => item.hash === hash));
-    seen.set(key, { ...history, gone });
+    seen.set(key, { ...history, pending: unsaved(history.pending, stored.pending), lapsed: unsaved(history.lapsed ?? [], stored.lapsed ?? []), gone });
 }
 /** The earliest bank that can be used to read the wallet after this browser observed its approval settle. */
 export function approvalFinalizedAt(network, wallet) {

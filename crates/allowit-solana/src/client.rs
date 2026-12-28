@@ -555,6 +555,8 @@ impl Client<'_> {
         let mut authorization = None;
         let mut receipt = None;
         let mut lapsed = false;
+        // Whether the agent's own ledger proves that a payment the server released cannot land.
+        let mut ended = false;
         if let Some(signed) = &reply.signed_operation {
             let transaction = signed.validate()?;
             let ours = record
@@ -585,6 +587,11 @@ impl Client<'_> {
                         .transpose()?;
                     // The lapse: a payment that the server sends is `prepared` again.
                     lapsed = receipt.is_none() && chain.status(&packet)? == Status::Prepared;
+                    // That status rests on the server's height and on the node's memory of the
+                    // signature. A new payment may follow only a proof that needs neither.
+                    ended = lapsed
+                        && reply.operation.status == Status::Failed
+                        && chain.payment_ended(signed, &packet).unwrap_or(false);
                 }
             } else if let Some(claimed) = &reply.receipt {
                 PACKETS.verify_receipt(&packets::receipt(claimed)?.0, &packet.0)?;
@@ -607,10 +614,14 @@ impl Client<'_> {
         }
         // Execute and status can include the wallet's live counters alongside a receipt.
         // Only the ledger receipt is bound to this operation's settlement.
+        let status = match &reply.operation.status {
+            Status::Failed if !seller_settles && !ended => Status::SubmissionUnknown,
+            status => status.clone(),
+        };
         Self::payment_outcome(
             record,
             &prepared,
-            reply.operation.status.clone(),
+            status,
             signature,
             authorization,
             receipt,
@@ -639,8 +650,8 @@ impl Client<'_> {
             (Some(_), _) => Status::Confirmed,
             // The lapse that the agent's own RPC proved: the bytes never ran and cannot run.
             (None, _) if lapsed && seller_settles => Status::Failed,
-            // The server released the payment on its own proof, and this read agrees: it paid
-            // nothing, and its request ID never pays. An open one can still be read again.
+            // The server released the payment, and the agent's own ledger proves its end: it
+            // paid nothing, and its request ID never pays.
             (None, Status::Failed) if lapsed => Status::Failed,
             (None, _) if lapsed => Status::Prepared,
             // A final status needs its receipt. Without one the outcome is still open.
