@@ -31,6 +31,8 @@ const wellFormed = (item) => !!item && typeof item === 'object'
     && typeof item.signature === 'string' && unbase58(item.signature, 64) !== null
     && typeof item.blockhash === 'string' && unbase58(item.blockhash, 32) !== null
     && (item.validAt === undefined || isSlot(item.validAt));
+const wellLapsed = (item) => !!item && typeof item === 'object'
+    && typeof item.hash === 'string' && /^[0-9a-f]{64}$/.test(item.hash) && isSlot(item.validAt);
 function load(key) {
     const saved = seen.get(key);
     if (saved)
@@ -41,8 +43,9 @@ function load(key) {
         if (Array.isArray(stored))
             return { pending: stored.filter(wellFormed) };
         if (stored && typeof stored === 'object') {
-            const { pending, finalizedAt } = stored;
-            return { pending: Array.isArray(pending) ? pending.filter(wellFormed) : [], finalizedAt: isSlot(finalizedAt) ? finalizedAt : undefined };
+            const { pending, finalizedAt, lapsed } = stored;
+            return { pending: Array.isArray(pending) ? pending.filter(wellFormed) : [], finalizedAt: isSlot(finalizedAt) ? finalizedAt : undefined,
+                ...(Array.isArray(lapsed) ? { lapsed: lapsed.filter(wellLapsed) } : {}) };
         }
     }
     catch {
@@ -54,7 +57,7 @@ function save(key, history) {
     const store = storage();
     if (store) {
         try {
-            if (history.pending.length === 0 && history.finalizedAt === undefined)
+            if (history.pending.length === 0 && history.finalizedAt === undefined && !history.lapsed?.length)
                 store.removeItem(key);
             else
                 store.setItem(key, JSON.stringify(history));
@@ -73,7 +76,8 @@ export function approvalFinalizedAt(network, wallet) {
 }
 /** The finalized slot that accepted the blockhash of the approval `hash` of `wallet` when this browser signed it. */
 export function approvalValidAt(network, wallet, hash) {
-    return load(keyOf(network, wallet)).pending.find(item => item.hash === hash)?.validAt;
+    const { pending, lapsed } = load(keyOf(network, wallet));
+    return pending.find(item => item.hash === hash)?.validAt ?? lapsed?.find(item => item.hash === hash)?.validAt;
 }
 /** Reserve this wallet from its ledger check through the recording of its signature. */
 export async function withApprovalPrompt(network, wallet, prompt) {
@@ -116,6 +120,7 @@ export async function earlierApproval(network, wallet, hash, send) {
     let finalizedAt = previousSlot;
     let open = null;
     let observed = false;
+    const ended = [];
     for (const item of pending) {
         if (item.hash === hash)
             continue;
@@ -127,6 +132,8 @@ export async function earlierApproval(network, wallet, hash, send) {
         }
         if (typeof read === 'number')
             finalizedAt = Math.max(finalizedAt ?? 0, read);
+        else if (item.validAt !== undefined)
+            ended.push({ hash: item.hash, validAt: item.validAt });
         gone.add(item.hash);
     }
     // Re-read storage so that a signature recorded during these RPC calls is kept.
@@ -135,7 +142,8 @@ export async function earlierApproval(network, wallet, hash, send) {
         const remaining = latest.pending.filter(item => !gone.has(item.hash)).map(item => observed && open && item.signature === open.signature ? open : item);
         if (latest.finalizedAt !== undefined)
             finalizedAt = Math.max(finalizedAt ?? 0, latest.finalizedAt);
-        save(key, { pending: remaining, finalizedAt });
+        const lapsed = [...(latest.lapsed ?? []).filter(item => !gone.has(item.hash)), ...ended].slice(-KEPT);
+        save(key, { pending: remaining, finalizedAt, ...(lapsed.length > 0 ? { lapsed } : {}) });
     }
     return open && `You signed another step of this wallet that can still reach the network (step ${open.hash.slice(0, 16)}…). The network applies the allowance and the server of the step that lands last, whatever the order in which you signed them. Wait until that step is final, or until the network can confirm its blockhash lapsed, and sign this step then.`;
 }

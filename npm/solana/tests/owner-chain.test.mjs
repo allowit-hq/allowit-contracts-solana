@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {ed25519} from '@noble/curves/ed25519';
+import {earlierApproval} from '../dist/approvals.js';
 import {base58, base64, unbase64} from '../dist/bytes.js';
 import {readWire, wire} from '../dist/message.js';
 import {checkAsset, messageHash, prepareSetup, sendSetup, signedSetupOf} from '../dist/native-wallet.js';
@@ -222,6 +223,16 @@ test('a bank older than the blockhash does not prove that a signed setup lapsed'
   const late = validUntil + 86_400, early = validUntil - 86_700;
   assert.equal(await expiredRecord(v.network, other.setup.step.hash, other.signed, at(late, early)), null);
   await assert.rejects(expiredRecord(v.network, other.setup.step.hash, other.signed, at(late, early + 1)), /does not reach back/);
+});
+
+test('a lapsed setup keeps its signing slot after another step of its wallet let it go', async () => {
+  const {setup, signed} = await signedSetup({amount: '9'}), hash = setup.step.hash;
+  const {wallet} = signedSetupOf(signed, v.network);
+  const gone = {isBlockhashValid: {context: {slot: 50}, value: false}, getSignatureStatuses: {context: {slot: 50}, value: [null]}};
+  assert.equal(await earlierApproval(v.network, wallet, 'ab'.repeat(32), node(gone)), null);
+  // The young wallet's whole history is newer than the clock's margin: only the slot settles the setup.
+  assert.equal(await expiredRecord(v.network, hash, signed, node({...gone, getAccountInfo: WALLET,
+    getBlock: {blockHeight: 47, blockTime: 1}, getSignaturesForAddress: [listing(some(7), 10)]})), null);
 });
 
 test('while a wallet is at the address of a setup, only a history from before the setup proves that it lapsed', async () => {

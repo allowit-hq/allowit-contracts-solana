@@ -805,6 +805,8 @@ test('Native approval prompts share a reservation and signature records across t
     assert.match(await read(), /can still reach the network/);
     assert.match(await read(false, 4_999), /can still reach the network/);
     assert.equal(await read(false, 5_200), null);
+    // The SDK may still hold the lapsed step: its signing slot outlives the record of the signature.
+    assert.equal(firstTab.approvalValidAt(network, wallet, fund.step.hash), 5_000);
 
     firstTab.approving(network, wallet, fund.step.hash, blockhash, signature, 5_000);
     assert.equal(await secondTab.earlierApproval(network, wallet, pause.step.hash, node({
