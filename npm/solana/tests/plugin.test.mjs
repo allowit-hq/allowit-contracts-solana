@@ -73,12 +73,23 @@ const events = (node, ...types) => {
   for (const type of types) node.addEventListener(type, event => seen.push([type, event.detail]));
   return seen;
 };
+// The real clock and timer: a test can replace the page's.
+const realTimeout = globalThis.setTimeout, clock = performance.now.bind(performance), SETTLE_MS = 10_000;
+/** Waits until the handler of `button` is done: it disables its button while it works and enables it when it is done. */
+const settled = async (button, label = button.textContent) => {
+  const end = clock() + SETTLE_MS;
+  // The handler can take a turn before it disables the button.
+  for (let i = 0; i < 2; i++) await new Promise(done => setImmediate(done));
+  while (button.disabled) {
+    if (clock() > end) throw new Error(`The handler of "${label}" did not finish in ${SETTLE_MS} ms.`);
+    await new Promise(done => realTimeout(done, 1));
+  }
+};
 const click = async (node, label) => {
   const button = node.all('button').find(b => b.textContent === label);
   assert.ok(button, `a button "${label}" among ${node.all('button').map(b => b.textContent)}`);
   button.dispatchEvent(new Event('click'));
-  // The handler disables its button while it works and enables it when it is done.
-  for (let i = 0; i < 2_000 && (i < 2 || button.disabled); i++) await new Promise(done => setImmediate(done));
+  await settled(button, label);
 };
 
 const secret = Uint8Array.from({length: 32}, (_, i) => 200 - i);
@@ -675,7 +686,7 @@ test('owner-sign signs for the intent that it showed, and only while it shows it
       const first = made.all('button').find(b => b.textContent === 'Sign in wallet');
       const seen = events(made, 'allowit-signed', 'allowit-error');
       await click(made, 'Sign in wallet').catch(() => {});
-      for (let i = 0; i < 2_000 && first.disabled; i++) await new Promise(done => setImmediate(done));
+      await settled(first, 'Sign in wallet');
       assert.ok(replaced, when);
       assert.deepEqual(seen, [], `${when}: ${JSON.stringify(seen)}`);
       assert.deepEqual(page.asked, when === 'prompt' ? [fund.step.payload] : [], when);
@@ -950,7 +961,7 @@ test('owner-sign signs the approval of a Native policy for the intent, and refus
     const first = made.all('button').find(b => b.textContent === 'Sign the approval');
     const seen = events(made, 'allowit-signed', 'allowit-error');
     first.dispatchEvent(new Event('click'));
-    for (let i = 0; i < 2_000 && (i < 2 || first.disabled); i++) await new Promise(done => setImmediate(done));
+    await settled(first, 'Sign the approval');
     assert.equal(prompt.asked.filter(([kind]) => kind === 'message').length, 1);
     assert.deepEqual(seen, [], JSON.stringify(seen));
     assert.ok(made.textContent.includes('Pause the wallet'), made.textContent);
