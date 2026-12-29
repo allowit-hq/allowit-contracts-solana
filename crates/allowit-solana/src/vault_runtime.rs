@@ -1153,8 +1153,7 @@ impl Runtime {
         owner: &Address,
         ixs: &[Instruction],
     ) -> Result<()> {
-        let program = config.vault()?.map(|vault| vault.program);
-        crate::owner_sol::check(&*self.chain, owner, program.as_ref(), ixs)
+        crate::owner_sol::check(&*self.chain, owner, config.vault()?.as_ref(), ixs)
     }
 
     /// The owner's steps of a vault, each at the state's next version where the vault binds

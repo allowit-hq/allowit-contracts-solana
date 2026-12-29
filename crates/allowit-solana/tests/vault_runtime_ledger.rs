@@ -1410,7 +1410,7 @@ fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
             .prepare_params_update(&i, &stale, 10_000, NOW)
             .is_err()
     );
-    owner_sol_agrees(&f.chain, &f.owner, false, &|| {
+    owner_sol_agrees(&f.chain, &f.owner, true, &|| {
         f.runtime.prepare_params_update(&i, &update, 10_000, NOW)
     });
     let step = f
@@ -4038,8 +4038,9 @@ fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
     }
     f.config.validate().unwrap();
     let i = f.installed();
-    // The creation's second transaction writes the first values with one instruction.
-    owner_sol_agrees(&f.chain, &f.owner, false, &|| {
+    // The creation's second transaction writes the first values with one instruction, which
+    // returns nothing to the owner.
+    owner_sol_agrees(&f.chain, &f.owner, true, &|| {
         f.runtime.prepare_owner(
             &i,
             OwnerAction::Create {
@@ -4100,14 +4101,16 @@ fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
     let mut replayed = false;
     let mut actions = Vec::new();
     for round in 0..8u8 {
-        owner_sol_agrees(&f.chain, &f.owner, false, &|| {
-            f.runtime.prepare_params_update(&i, &update, 10_000, NOW)
-        });
         let step = f
             .runtime
             .prepare_params_update(&i, &update, 10_000, NOW)
             .unwrap();
         let info = step.0.provider().owner_info(&step.0).unwrap();
+        // A staged part returns nothing. The commit returns the deposit of the staging account.
+        let stages = info.action == STAGE_PARAMS;
+        owner_sol_agrees(&f.chain, &f.owner, stages, &|| {
+            f.runtime.prepare_params_update(&i, &update, 10_000, NOW)
+        });
         let message = STANDARD
             .decode(String::from_utf8(info.signing_payload).unwrap())
             .unwrap();
