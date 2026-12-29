@@ -277,8 +277,8 @@ of two, at an address derived from the owner, the agent and the server. No Allow
 
 `ownerChain.keypairSetup`:
 
-- `prepare` reads the finalized bank at both addresses, the two deposits, the owner's associated token account of the
-  mint and a finalized blockhash, and builds one transaction: each account that is not there yet, then
+- `prepare` reads the finalized bank at both addresses, the two deposits and the owner's associated token account of
+  the mint. It reads a confirmed blockhash last, and builds one transaction: each account that is not there yet, then
   `TransferChecked` of the amount from the owner's associated token account into the wallet, then `ApproveChecked` of
   the same amount to the delegate, then a memo (the crate's `Wallet::funded_setup_tagged`).
   Only the owner signs, so `complete` adds no signature: it checks that the wallet returned the same message with the
@@ -286,7 +286,8 @@ of two, at an address derived from the owner, the agent and the server. No Allow
 - The memo is `allowit:setup:<agent>:<server>:<valid until>`. `read` takes the agent and the server from it and
   accepts the bytes only when the setup builder makes exactly them from what was read, so the wallet and the delegate
   that the owner signs are the addresses of those roles. `validUntil` is the Unix time until which the workflow sends
-  the same bytes again, about the life of a blockhash. It is not what decides whether the bytes can still run: the
+  the same bytes again: the blocks that the blockhash has left, less a margin for the send, times the measured time of
+  a slot. That was about 34 seconds on Devnet on 2026-12-29, and it is never more than 60. It is not what decides whether the bytes can still run: the
   blockhash does, and `expiredRecord` reads it. A setup lapsed when the finalized bank then holds no
   wallet at its address. While it holds one, the wallet's own history
   (`getSignaturesForAddress`) must reach back to a transaction from before the setup without naming the setup. A

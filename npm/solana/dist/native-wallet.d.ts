@@ -254,11 +254,11 @@ export declare const OWNER_BALANCE_LOW = "owner_balance_low";
  */
 export declare function ownerTokensOf(network: string, owner: string, mint: string, send?: Send): Promise<bigint>;
 /**
- * Prepares the setup of the wallet of an agent: one transaction on a finalized blockhash, built from what the
+ * Prepares the setup of the wallet of an agent: one transaction on a confirmed blockhash, built from what the
  * finalized bank holds at the wallet's two addresses. It funds the wallet with `amount` from the owner's associated
  * token account of the token and approves the same amount to the delegate, so the wallet can pay once it is set up.
  * An owner whose associated token account holds less is refused with `OWNER_BALANCE_LOW` before anything is signed.
- * Only the owner signs it.
+ * Only the owner signs it. The step expires when the blockhash does: the time that it states is the life that is left.
  */
 export declare function prepareSetup({ network, owner, agent, server, amount, asset, fetch: send, now }: SetupInput): Promise<PreparedSetup>;
 /**

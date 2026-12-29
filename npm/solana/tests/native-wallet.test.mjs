@@ -7,7 +7,7 @@ import {APPROVE_POLICY, SET_UP_WALLET, approvalHolds, approvalMessage, approvalS
   associatedTokenAccount, ownerStepsMessage, ownerStepsOf, pausedDelegateOf, policyApproval, prepareSetup,
   setupMessage, setupOf, signedSetupOf, stepsAre, walletConfiguration, walletOf, walletOwner} from '../dist/native-wallet.js';
 
-import {USDC, installation, found, node, ownerTokens, roles, v} from './helpers.mjs';
+import {freshBank, USDC, installation, found, node, ownerTokens, roles, v} from './helpers.mjs';
 
 test('native_pause_rejects_revoke_that_discards_allowance', () => {
   const message = ownerStepsMessage(roles, [{kind: 'stop'}], 'owner-step', v.blockhash);
@@ -195,6 +195,7 @@ async function prepared(state = {}, now = 1_800_000_000_000) {
     getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 1_488_440 : 2_810_840,
     getAccountInfo: ([at]) => ({context: {slot: 10}, value: accounts[at] ?? null}),
     getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 400}},
+    ...freshBank, ...state.answers,
   }, asked);
   const setup = await prepareSetup({network: v.network, owner: v.owner, agent: v.agent, server: v.server, amount: '5', asset: USDC, fetch, now: () => now, ...state.input});
   return {setup, asked};
@@ -218,21 +219,48 @@ test('a prepared setup opens what the finalized bank lacks and is read back from
   const {setup, asked} = await prepared();
   assert.equal(setup.wallet, v.tokenAccount);
   assert.equal(setup.step.action, SET_UP_WALLET);
-  assert.equal(setup.step.expiresAt, 1_800_000_090);
+  assert.equal(setup.step.expiresAt, 1_800_000_034);
   assert.ok(asked.every(call => call.url === 'https://api.devnet.solana.com'));
-  // Every read is of the finalized bank.
-  for (const call of asked) assert.equal((call.params.at(-1)).commitment, 'finalized', call.method);
+  // What the setup is built from is read of the finalized bank. The blockhash is the last read, from the confirmed bank.
+  assert.deepEqual(asked.slice(-3).map(call => [call.method, call.params.at(-1).commitment]),
+    [['getRecentPerformanceSamples', undefined], ['getEpochInfo', 'processed'], ['getLatestBlockhash', 'confirmed']]);
+  for (const call of asked.slice(0, -3)) assert.equal((call.params.at(-1)).commitment, 'finalized', call.method);
   // The step's payload is the message that the owner signs, and its hash names that message.
   const message = unbase64(setup.step.payload);
   assert.equal(messageHash(message), setup.step.hash);
   const facts = setupOf(message, readMessage(message));
   assert.deepEqual({...facts, allowance: String(facts.allowance), funding: String(facts.funding), deposits: String(facts.deposits)}, {
     ...roles, wallet: v.tokenAccount, delegate: v.delegate, allowance: '5000000', funding: '5000000', decimals: 6, deposits: String(1_488_440 + 2_810_840),
-    opens: {token: {nothing: 1_488_440n}, delegate: {nothing: 2_810_840n}}, validUntil: 1_800_000_090, blockhash: v.blockhash,
+    opens: {token: {nothing: 1_488_440n}, delegate: {nothing: 2_810_840n}}, validUntil: 1_800_000_034, blockhash: v.blockhash,
   });
   // The same roles on the crate's tag and deposits give the crate's first message.
   const same = setupMessage({...roles, allowance: 5_000_000n, funding: 5_000_000n, decimals: 6, token: {nothing: 1_488_440n}, delegate: {nothing: 2_810_840n}, tag: v.tag, blockhash: v.blockhash});
   assert.equal(base64(messageBytes(same)), v.fundedSetups[0].message);
+});
+
+test('a setup states the life that its blockhash has left', async () => {
+  const life = async (answers, now) => {
+    const {setup} = await prepared({answers, ...(now ? {input: {now}} : {})});
+    return setup.step.expiresAt - 1_800_000_000;
+  };
+  const samples = (...slots) => ({getRecentPerformanceSamples: slots.map(numSlots => ({numSlots, samplePeriodSecs: 60}))});
+  // The fastest of the samples counts: 210 ms.
+  assert.equal(await life(samples(250, 285, 260)), 29);
+  // Fifty blocks passed since the block of the blockhash.
+  assert.equal(await life({getEpochInfo: {blockHeight: 300}}), 22);
+  // Slow slots never give more than 60 seconds. A node that is behind gives no more than a whole life.
+  assert.equal(await life(samples(60)), 60);
+  assert.equal(await life({getEpochInfo: {blockHeight: 10}}), 34);
+  // A node without samples or without a height breaks nothing.
+  for (const answer of [new Error('no such method'), [], [{numSlots: 0, samplePeriodSecs: 60}], 'busy'])
+    assert.equal(await life({getRecentPerformanceSamples: answer}), 28);
+  assert.equal(await life({getEpochInfo: new Error('busy')}), 34);
+  // A blockhash at its end gives no step.
+  await assert.rejects(life({getEpochInfo: {blockHeight: 391}}), /about to expire. Nothing was signed/);
+  // Reads that took 20 seconds before the blockhash do not use up its life.
+  let clock = 1_800_000_000_000;
+  const slow = {getMinimumBalanceForRentExemption: ([length]) => (clock += 10_000, length === 165 ? 1_488_440 : 2_810_840)};
+  assert.equal(await life(slow, () => clock), 54);
 });
 
 test('a setup reuses accounts that are ready, tops up a funded address and refuses any other account', async () => {

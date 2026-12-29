@@ -362,6 +362,9 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
         heights: BTreeMap::new(),
         issued: BTreeMap::new(),
         recent_lag: 0,
+        slot_millis: 240,
+        tip_lead: 0,
+        reads: Vec::new(),
         history_bound: None,
         stale_histories: 0,
         clock: NOW,
@@ -549,7 +552,17 @@ fn a_vault_payment_passes_every_step_and_settles_what_the_vault_moved() {
         .provider()
         .prepared_metadata(&prepared.0)
         .unwrap();
-    assert_eq!(metadata.expires_at, NOW + 60);
+    assert!(blockhash_end(metadata.expires_at));
+    // The vault's program takes no request after its end, so the end is in the signed message.
+    // The blockhash is still the last read.
+    assert!(
+        f.chain
+            .0
+            .lock()
+            .unwrap()
+            .reads
+            .ends_with(&["slots", "tip", "blockhash"])
+    );
     assert_eq!(metadata.debit.recipient, f.payee_owner.to_string());
     f.runtime.revalidate(&i, &prepared, NOW).unwrap();
     let by_agent = f.runtime.sign(&i, &prepared, &f.agent, NOW).unwrap();
@@ -2858,7 +2871,9 @@ fn the_upload_runs_as_code_transactions_that_the_servers_key_signs() {
             .expires_at
     };
     assert_eq!(bound(&until(NOW, NOW + 10).unwrap().unwrap()), NOW + 10);
-    assert_eq!(bound(&until(NOW, NOW + 600).unwrap().unwrap()), NOW + 60);
+    assert!(blockhash_end(bound(
+        &until(NOW, NOW + 600).unwrap().unwrap()
+    )));
     // A fee limit below one signature's fee prepares none; other code neither.
     assert!(runtime.prepare_code_within(&i, &code, 4_999, NOW).is_err());
     let mut other = code.clone();
@@ -2876,7 +2891,7 @@ fn the_upload_runs_as_code_transactions_that_the_servers_key_signs() {
         let info = signed.0.provider().info(&signed.0, Kind::Signed).unwrap();
         assert_eq!(info.operation_id, info.transaction_hash);
         assert_eq!(info.wallet, f.config.wallet);
-        assert_eq!(info.expires_at, NOW + 60);
+        assert!(blockhash_end(info.expires_at));
         assert!(
             ids.insert(info.operation_id),
             "another id for every transaction"
@@ -6530,13 +6545,12 @@ fn a_contract_wallet_pays_a_seller_by_the_proof_of_a_settled_transfer() {
             )
             .unwrap();
         assert_eq!(late.status, Status::Confirmed, "{tier:?}");
-        assert_eq!(
+        assert!(blockhash_end(
             server.prepared.borrow()["call-0003"]
                 .metadata()
                 .unwrap()
-                .expires_at,
-            NOW + 60
-        );
+                .expires_at
+        ));
         assert_eq!(f.balance(&f.payee), 2 * PRICE);
 
         // Hold a separately signed transfer until the short offer ends on the ledger's clock.

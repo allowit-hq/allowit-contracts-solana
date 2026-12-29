@@ -47,6 +47,8 @@ impl Journal for Book {
 struct Svm {
     svm: RefCell<LiteSVM>,
     height: Cell<u64>,
+    /// How many blocks the newest bank is ahead of the finalized one.
+    tip_lead: Cell<u64>,
     lose: Cell<bool>,
     submissions: Cell<usize>,
     /// A node that keeps a short history: it answers no status for a transaction that ran.
@@ -76,6 +78,9 @@ impl Ledger for Svm {
             blockhash: self.svm.borrow().latest_blockhash(),
             last_valid_height: self.height.get() + 150,
         })
+    }
+    fn tip(&self) -> Result<u64> {
+        Ok(self.height.get() + self.tip_lead.get())
     }
     fn submit(&self, wire: &[u8]) -> Result<()> {
         self.submissions.set(self.submissions.get() + 1);
@@ -169,6 +174,7 @@ fn fixture() -> Fixture {
         ledger: Svm {
             svm: RefCell::new(svm),
             height: Cell::new(1_000),
+            tip_lead: Cell::new(0),
             lose: Cell::new(false),
             submissions: Cell::new(0),
             forgets: Cell::new(false),
@@ -290,6 +296,33 @@ fn a_lapsed_setup_is_prepared_again_and_the_old_bytes_cannot_run() {
     assert_eq!(f.approval(), Some((Some(f.wallet.delegate()), 5_000_000)));
     // The ledger refuses the lapsed bytes.
     assert!(f.ledger.submit(&old).is_err());
+}
+
+/// The owner takes so long to sign that the blockhash is about to expire. The finalized bank is
+/// behind and would still take the step. It is refused before it is saved or sent, so a new
+/// step can be signed.
+#[test]
+fn a_step_that_is_signed_shortly_before_its_end_is_not_sent() {
+    let f = fixture();
+    f.ledger.tip_lead.set(142);
+    let late = owner::send(
+        allowit_solana::DEVNET,
+        &f.ledger,
+        &f.book,
+        &f.owner,
+        &f.wallet,
+        "setup",
+        &SETUP,
+    )
+    .unwrap_err();
+    assert_eq!(late.api_code.as_deref(), Some("owner_transaction_expired"));
+    assert_eq!(f.ledger.submissions.get(), 0);
+    assert!(f.book.load("setup").unwrap().is_none());
+    f.ledger.tip_lead.set(141);
+    assert!(matches!(f.send("setup", &SETUP), Outcome::Pending { .. }));
+    // The step was sent. The newest height now holds nothing back: the ledger decides.
+    f.ledger.tip_lead.set(150);
+    assert!(matches!(f.send("setup", &SETUP), Outcome::Settled { .. }));
 }
 
 #[test]

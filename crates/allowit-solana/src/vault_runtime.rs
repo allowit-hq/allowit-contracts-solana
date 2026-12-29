@@ -13,6 +13,7 @@
 //! payment prepared against the same state fails on chain as stale; it is refused before signing
 //! when the state already moved.
 use crate::config::{self, MIN_FEE_LAMPORTS, WalletConfig, hex32};
+use crate::lifetime::Preparation;
 use crate::loader;
 use crate::native::{
     Address, MEMO_PROGRAM, Prepared as NativePrepared, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM,
@@ -22,7 +23,7 @@ use crate::packets::{
     message_hash, packet, payment_message, request_hash,
 };
 use crate::price::TestVault;
-use crate::runtime::{MAX_VALIDITY_SECS, OPERATION_REFUSED, Runtime, day_end};
+use crate::runtime::{OPERATION_REFUSED, Runtime, day_end};
 use crate::vault::{self, VaultState};
 use allowit_core::vendor::kinds::WalletKind;
 use allowit_core::vendor::{
@@ -916,6 +917,7 @@ impl Runtime {
         accounting: Option<&Accounting>,
         v: Validity,
     ) -> Result<Prepared> {
+        let preparation = Preparation::begin(v.now);
         let wallet = config.roles()?;
         if config.kind() == WalletKind::Custom {
             return Err(Error::unsupported(
@@ -950,8 +952,8 @@ impl Runtime {
             Error::coded(OPERATION_REFUSED, format!("{why}. Nothing was signed."))
                 .with_details(serde_json::json!({"reason": "vault_operation"}))
         })?;
-        let recent = self.chain.recent()?;
-        let expires_at = v.expires_at.min(v.now + MAX_VALIDITY_SECS);
+        let (recent, ends_at) = preparation.blockhash(&*self.chain)?;
+        let expires_at = v.expires_at.min(ends_at);
         let binding = VaultBinding {
             nonce: held.state.nonce,
             version: held.state.version,
@@ -989,8 +991,10 @@ impl Runtime {
         if let Some(operation) = request.operation {
             return self.vault_op_prepare(config, request, operation, terms, accounting, v);
         }
-        let expires_at = v.expires_at.min(v.now.saturating_add(MAX_VALIDITY_SECS));
-        let expires_at = expires_at.min(request.purchase_deadline().unwrap_or(u64::MAX));
+        let preparation = Preparation::begin(v.now);
+        let expires_at = v
+            .expires_at
+            .min(request.purchase_deadline().unwrap_or(u64::MAX));
         if expires_at <= v.now {
             return Err(Error::usage("The seller's offer already expired"));
         }
@@ -1016,7 +1020,9 @@ impl Runtime {
             ));
         }
         let recipient_owner = request.recipient.clone();
-        let recent = self.chain.recent()?;
+        // The vault's program refuses the payment from this time on, so the message binds it.
+        let (recent, ends_at) = preparation.blockhash(&*self.chain)?;
+        let expires_at = expires_at.min(ends_at);
         let binding = VaultBinding {
             nonce: held.state.nonce,
             version: held.state.version,
@@ -1108,7 +1114,7 @@ impl Runtime {
         config: &WalletConfig,
         action: &str,
         mut ixs: Vec<Instruction>,
-        now: u64,
+        preparation: Preparation,
     ) -> Result<OwnerPacket> {
         let owner: Address = config
             .owner
@@ -1116,14 +1122,16 @@ impl Runtime {
             .map_err(|_| Error::config("The owner is not an address"))?;
         let tag = format!(
             "allowit:owner:{}",
-            hex32::encode(&Sha256::digest(format!("{action}:{now}:{}", config.wallet)).into())
+            hex32::encode(
+                &Sha256::digest(format!("{action}:{}:{}", preparation.now, config.wallet)).into()
+            )
         );
         ixs.push(Instruction::new_with_bytes(
             MEMO_PROGRAM,
             tag.as_bytes(),
             vec![],
         ));
-        let recent = self.chain.recent()?;
+        let (recent, expires_at) = preparation.blockhash(&*self.chain)?;
         let message = NativePrepared::owner_step(&ixs, &owner, recent.blockhash)?;
         packets::owner_packet(&OwnerDoc {
             network: self.network.into(),
@@ -1132,7 +1140,7 @@ impl Runtime {
             message: STANDARD.encode(message.message_bytes()),
             transaction_hash: message_hash(message.message_bytes()),
             last_valid_block_height: recent.last_valid_height,
-            expires_at: now + MAX_VALIDITY_SECS,
+            expires_at,
         })
     }
 
@@ -1144,7 +1152,7 @@ impl Runtime {
         config: &WalletConfig,
         a: OwnerAction,
         fee_limit: u64,
-        now: u64,
+        preparation: Preparation,
     ) -> Result<OwnerPacket> {
         if fee_limit < MIN_FEE_LAMPORTS {
             return Err(Error::usage(
@@ -1198,7 +1206,7 @@ impl Runtime {
                     if let Some(ixs) =
                         self.creation_values_due(config, &vault, vault::ValueSizes::CURRENT)?
                     {
-                        return self.vault_owner_packet(config, "create_wallet", ixs, now);
+                        return self.vault_owner_packet(config, "create_wallet", ixs, preparation);
                     }
                 }
                 return Err(Error::usage("The vault exists already"));
@@ -1226,16 +1234,16 @@ impl Runtime {
             if *units != 0 {
                 ixs.push(vault.deposit(positive(*units)?));
             }
-            return self.vault_owner_packet(config, "create_wallet", ixs, now);
+            return self.vault_owner_packet(config, "create_wallet", ixs, preparation);
         }
         let (action, ixs, _) = self.vault_owner_steps(config, a, false)?;
-        self.vault_owner_packet(config, action, ixs, now)
+        self.vault_owner_packet(config, action, ixs, preparation)
     }
 
     pub(crate) fn vault_prepare_close(
         &self,
         config: &WalletConfig,
-        now: u64,
+        preparation: Preparation,
     ) -> Result<OwnerPacket> {
         let (_, ixs, _) = self.vault_owner_steps(
             config,
@@ -1245,7 +1253,7 @@ impl Runtime {
             },
             true,
         )?;
-        self.vault_owner_packet(config, "close", ixs, now)
+        self.vault_owner_packet(config, "close", ixs, preparation)
     }
 
     pub(crate) fn vault_owner_steps(
@@ -1439,6 +1447,7 @@ impl Runtime {
         fee_limit: u64,
         now: u64,
     ) -> Result<OwnerPacket> {
+        let preparation = Preparation::begin(now);
         let config = WalletConfig::decode(i.config.get().as_bytes())?;
         self.on_this_network(&config)?;
         if fee_limit < MIN_FEE_LAMPORTS {
@@ -1459,7 +1468,7 @@ impl Runtime {
         let ixs = self
             .share_recovery(&wallet, &state)?
             .ok_or_else(|| Error::usage("The wallet holds no share account of this vault"))?;
-        self.vault_owner_packet(&config, RECOVER_SHARES, ixs, now)
+        self.vault_owner_packet(&config, RECOVER_SHARES, ixs, preparation)
     }
 
     /// The owner's instructions of the next transaction that writes the values of the Custom
@@ -1674,7 +1683,7 @@ impl Runtime {
         config: &WalletConfig,
         update: &ParamsUpdate,
         fee_limit: u64,
-        now: u64,
+        preparation: Preparation,
     ) -> Result<OwnerPacket> {
         if fee_limit < MIN_FEE_LAMPORTS {
             return Err(Error::usage(
@@ -1708,7 +1717,7 @@ impl Runtime {
         } else {
             UPDATE_PARAMS
         };
-        self.vault_owner_packet(config, action, ixs, now)
+        self.vault_owner_packet(config, action, ixs, preparation)
     }
 
     /// The owner's instructions that move the vault of `config`, as one read of it gave `held`,

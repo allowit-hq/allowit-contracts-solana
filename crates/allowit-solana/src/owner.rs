@@ -68,8 +68,22 @@ pub trait Ledger {
     fn account(&self, address: &Address) -> Result<Option<Account>>;
     /// The deposit that keeps an account of `len` bytes: its rent-exempt minimum, in lamports.
     fn deposit(&self, len: u64) -> Result<u64>;
-    /// A recent blockhash for a new transaction.
+    /// A recent blockhash for a new transaction, from the confirmed bank. A transaction lives
+    /// from the block of its blockhash, and a finalized block is about 32 blocks old already.
     fn recent(&self) -> Result<Recent>;
+    /// The block height of the newest bank that the node has processed. It bounds how long a
+    /// transaction can still live. It proves nothing of a transaction. A ledger that cannot say
+    /// it answers an error.
+    fn tip(&self) -> Result<u64> {
+        Err(Error::uncertain(
+            "The ledger does not state its newest height",
+        ))
+    }
+    /// A low estimate of the time of a slot, in milliseconds. It never fails: a ledger that
+    /// cannot measure it answers a time below every measured one.
+    fn slot_millis(&self) -> u64 {
+        crate::lifetime::FALLBACK_SLOT_MILLIS
+    }
     /// Submit the signed `wire`. An error means that the result is unknown, not that nothing
     /// was sent.
     fn submit(&self, wire: &[u8]) -> Result<()>;
@@ -425,17 +439,21 @@ fn find(
     )
 }
 
+/// The transaction of `request` for the owner to sign.
+///
+/// The blockhash is the last read, so the other reads do not use up its life. The answer names
+/// the last block height at which the transaction is valid.
 fn prepare(
     ledger: &dyn Ledger,
     wallet: &Wallet,
     request_id: &str,
     request: &Request,
-    blockhash: Hash,
-) -> Result<Prepared> {
+) -> Result<(Prepared, u64)> {
     // The request id is the transaction's memo: two requests for the same step on one
     // blockhash would otherwise be one transaction, and one execution would settle both.
     let tag = format!("allowit:{request_id}");
-    match request {
+    let recent;
+    let prepared = match request {
         Request::Setup {
             allowance,
             decimals,
@@ -449,14 +467,27 @@ fn prepare(
             let delegate = find(ledger, &wallet.delegate(), MULTISIG_LEN, |s, d| {
                 wallet.delegate_found(s, d)
             })?;
-            wallet.setup_tagged(*allowance, *decimals, token, delegate, &tag, blockhash)
+            recent = ledger.recent()?;
+            wallet.setup_tagged(
+                *allowance,
+                *decimals,
+                token,
+                delegate,
+                &tag,
+                recent.blockhash,
+            )
         }
-        Request::Steps(steps) => wallet.owner_steps_tagged(steps, &tag, blockhash),
+        Request::Steps(steps) => {
+            recent = ledger.recent()?;
+            wallet.owner_steps_tagged(steps, &tag, recent.blockhash)
+        }
         Request::Refill { units, decimals } => {
             let step = refill_step(ledger, wallet, *units, *decimals)?;
-            wallet.owner_steps_tagged(&[step], &tag, blockhash)
+            recent = ledger.recent()?;
+            wallet.owner_steps_tagged(&[step], &tag, recent.blockhash)
         }
-    }
+    }?;
+    Ok((prepared, recent.last_valid_height))
 }
 
 /// The network fee of every owner transaction: one signature, the owner's, and no
@@ -580,9 +611,8 @@ pub fn send(
         identity(wallet, request),
         |retained| request.repeats_safely() || proven_absent(ledger, wallet, request, retained),
         || {
-            let recent = ledger.recent()?;
-            let prepared = prepare(ledger, wallet, request_id, request, recent.blockhash)?;
-            sign_step(signer, prepared, recent.last_valid_height)
+            let (prepared, last_valid_height) = prepare(ledger, wallet, request_id, request)?;
+            sign_step(signer, prepared, last_valid_height)
         },
     )
 }
@@ -639,6 +669,19 @@ pub(crate) fn send_step(
         }
     }
     let (wire, signature, last_valid_height) = sign()?;
+    // The owner can take longer to sign than the transaction lives. These bytes are new: they
+    // were never saved or sent, and an earlier transaction of this id is proven to never run.
+    // So the refusal leaves nothing that could still settle, and the step can be signed again.
+    if crate::lifetime::too_late(
+        ledger,
+        last_valid_height,
+        crate::lifetime::SEND_MARGIN_BLOCKS,
+    ) {
+        return Err(Error::coded(
+            allowit_core::vendor::runtime::OWNER_TRANSACTION_EXPIRED,
+            "The owner step was signed too late: its blockhash is about to expire. Nothing was sent. Sign the step again.",
+        ));
+    }
     journal.save(
         request_id,
         &Retained {

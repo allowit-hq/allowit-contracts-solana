@@ -7,7 +7,7 @@ import {approving, withApprovalPrompt} from '../approvals.js';
 import {isRulesProgram} from '../custom.js';
 import {OwnerStepRefused, approvalCheck, approvesDelegate, describe, ownerIntentOf, ownerStepCheck, readApproval, readStep, stepLines, stepMessage, storedSettingsOf, type ApprovalReading} from '../owner-intent.js';
 import {reviewAnswer} from '../review-answer.js';
-import {blockhashValid, onRateLimited} from '../rpc.js';
+import {blockhashConfirmed, onRateLimited} from '../rpc.js';
 import {signInAccount} from '../sign-in.js';
 import {remember} from '../signatures.js';
 import {base, emit, expiry, h, type Data} from './base.js';
@@ -271,10 +271,10 @@ export function ownerSignElement() {
         const owner = await ownerStepCheck(id, step, stated);
         let validAt: number | undefined;
         if (nativeApproval) {
-          const bank = await blockhashValid(id, tx.parsed.blockhash).catch(() => {
+          const bank = await blockhashConfirmed(id, tx.parsed.blockhash).catch(() => {
             throw new OwnerStepRefused('The network could not check the blockhash of this step. Try again.', 'network_unavailable');
           });
-          if (!bank.valid) throw new OwnerStepRefused('The finalized bank does not accept the blockhash of this step. Try again or prepare a fresh step.', 'wallet_mismatch');
+          if (!bank.valid) throw new OwnerStepRefused('The network does not accept the blockhash of this step. Try again or prepare a fresh step.', 'wallet_mismatch');
           validAt = bank.at;
         }
         // The read of the network took time: the step is not signed past its expiry, and an element that its host

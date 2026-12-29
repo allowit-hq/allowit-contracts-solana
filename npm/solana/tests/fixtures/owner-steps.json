@@ -9330,7 +9330,7 @@
             "params": [
               "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx",
               {
-                "commitment": "finalized"
+                "commitment": "confirmed"
               }
             ]
           },
@@ -9591,7 +9591,7 @@
             "params": [
               "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx",
               {
-                "commitment": "finalized"
+                "commitment": "confirmed"
               }
             ]
           },
@@ -9877,7 +9877,7 @@
             "params": [
               "US517G5965aydkZ46HS38QLi7UQiSojurfbQfKCELFx",
               {
-                "commitment": "finalized"
+                "commitment": "confirmed"
               }
             ]
           },

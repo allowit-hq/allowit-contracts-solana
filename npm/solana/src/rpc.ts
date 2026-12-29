@@ -78,6 +78,8 @@ export async function call(network: string, method: string, params: unknown[], s
 }
 
 const FINALIZED = {commitment: 'finalized'};
+/** The bank that a new transaction is built on: a finalized blockhash is about 32 blocks old already. */
+const CONFIRMED = {commitment: 'confirmed'};
 export interface Account {lamports: bigint; owner: string; data: Uint8Array; executable?: boolean}
 
 /** The account at `at` in the finalized bank, or null when there is none. */
@@ -142,18 +144,57 @@ export async function deposit(network: string, length: number, send?: Send): Pro
   return BigInt(result);
 }
 
-/** A blockhash of the finalized bank. */
+/** A blockhash of the confirmed bank. */
 export async function recentBlockhash(network: string, send?: Send): Promise<string> {
   return (await recentBlockhashContext(network, send)).blockhash;
 }
 
-/** A finalized blockhash and the slot of the bank that supplied it. */
-export async function recentBlockhashContext(network: string, send?: Send): Promise<{blockhash: string; at: number}> {
-  const result = await call(network, 'getLatestBlockhash', [FINALIZED], send);
+/**
+ * A confirmed blockhash, the slot of the bank that supplied it, and the last block height at which a transaction with
+ * it is valid (null when the node does not say).
+ */
+export async function recentBlockhashContext(network: string, send?: Send): Promise<{blockhash: string; at: number; lastValid: number | null}> {
+  const result = await call(network, 'getLatestBlockhash', [CONFIRMED], send);
   const value = object(result) ? result.value : null;
   const at = object(result) && object(result.context) ? result.context.slot : null;
   if (!object(value) || !address(value.blockhash) || !count(at)) throw new Error('The Solana RPC node gave no blockhash.');
-  return {blockhash: value.blockhash as string, at};
+  return {blockhash: value.blockhash as string, at, lastValid: count(value.lastValidBlockHeight) ? value.lastValidBlockHeight : null};
+}
+
+/**
+ * How long a transaction lives, as the rail crate counts it (`src/lifetime.rs`): the blocks that its blockhash has left,
+ * less a margin for the send, times a low estimate of the time of a slot. A slot took about 240 ms on Devnet on
+ * 2026-12-29, so a transaction lived about 36 seconds.
+ */
+const BLOCKHASH_LIFE_BLOCKS = 150, SEND_MARGIN_BLOCKS = 8, MAX_LIFE_MS = 60_000;
+/** The time of a slot when the node gives no usable samples: below every measured value, so the stated end is early. */
+const FALLBACK_SLOT_MS = 200;
+
+/** The time of a slot in the fastest of the last five minutes, in milliseconds. It never throws. */
+export async function slotMillis(network: string, send?: Send): Promise<number> {
+  const samples = await call(network, 'getRecentPerformanceSamples', [5], send).catch(() => null);
+  if (!Array.isArray(samples) || samples.length === 0) return FALLBACK_SLOT_MS;
+  const times = samples.map(sample => object(sample) && count(sample.numSlots) && count(sample.samplePeriodSecs)
+    ? Math.floor(sample.samplePeriodSecs * 1_000 / sample.numSlots) : NaN);
+  return times.every(time => time >= 50 && time <= 5_000) ? Math.min(...times) : FALLBACK_SLOT_MS;
+}
+
+/**
+ * A confirmed blockhash, the slot of its bank, and the time in milliseconds at which a transaction on it ends. The
+ * blockhash is the last read, so the reads before it do not use up its life.
+ */
+export async function freshBlockhash(network: string, now: () => number, send?: Send): Promise<{blockhash: string; at: number; endsAt: number}> {
+  const slot = await slotMillis(network, send);
+  const life = (blocks: number) => Math.max(0, blocks - SEND_MARGIN_BLOCKS) * slot;
+  const readAt = now();
+  const bank = await call(network, 'getEpochInfo', [{commitment: 'processed'}], send).catch(() => null);
+  const height = object(bank) && count(bank.blockHeight) ? bank.blockHeight : null;
+  const askedAt = now();
+  const {blockhash, at, lastValid} = await recentBlockhashContext(network, send);
+  const longest = askedAt + Math.min(life(BLOCKHASH_LIFE_BLOCKS), MAX_LIFE_MS);
+  const endsAt = height === null || lastValid === null ? longest : Math.min(longest, readAt + life(lastValid - height));
+  if (endsAt < askedAt + 1_000) throw new Error('The Solana RPC node gave a blockhash that is about to expire. Nothing was signed. Try again.');
+  return {blockhash, at, endsAt};
 }
 
 /** What the node holds for a signature: nothing, or its slot, whether it is finalized and whether it failed. */
@@ -205,15 +246,27 @@ export async function signaturesFor(network: string, at: string, minContextSlot:
 
 /** Whether `blockhash` can still carry a transaction into a block after the finalized bank, and that bank's slot. */
 export async function blockhashValid(network: string, blockhash: string, send?: Send): Promise<{at: number; valid: boolean}> {
-  const result = await call(network, 'isBlockhashValid', [blockhash, FINALIZED], send);
+  return readBlockhash(network, blockhash, FINALIZED, send);
+}
+
+/**
+ * Whether the confirmed bank takes `blockhash`, and that bank's slot. A finalized bank does not know a fresh blockhash
+ * for about 13 seconds. `valid: false` proves no lapse: only the finalized bank does (`blockhashValid`).
+ */
+export async function blockhashConfirmed(network: string, blockhash: string, send?: Send): Promise<{at: number; valid: boolean}> {
+  return readBlockhash(network, blockhash, CONFIRMED, send);
+}
+
+async function readBlockhash(network: string, blockhash: string, bank: {commitment: string}, send?: Send): Promise<{at: number; valid: boolean}> {
+  const result = await call(network, 'isBlockhashValid', [blockhash, bank], send);
   const at = object(result) && object(result.context) ? result.context.slot : null;
   if (!object(result) || !count(at) || typeof result.value !== 'boolean') throw new Error('The Solana RPC node gave no blockhash answer.');
   return {at, valid: result.value};
 }
 
-/** Sends signed transaction bytes as base64 text. The node simulates them on the finalized bank first. */
+/** Sends signed transaction bytes as base64 text. The node simulates them on the confirmed bank first, which gave their blockhash. */
 export async function sendRaw(network: string, wireBase64: string, send?: Send): Promise<string> {
-  const result = await call(network, 'sendTransaction', [wireBase64, {encoding: 'base64', preflightCommitment: 'finalized'}], send, 30_000);
+  const result = await call(network, 'sendTransaction', [wireBase64, {encoding: 'base64', preflightCommitment: 'confirmed'}], send, 30_000);
   if (typeof result !== 'string') throw new Error('The Solana RPC node gave no signature.');
   return result;
 }

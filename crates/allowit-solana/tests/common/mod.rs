@@ -108,6 +108,12 @@ pub struct State {
     pub issued: BTreeMap<[u8; 32], u64>,
     /// How many blocks the bank that gives a blockhash is behind the bank that `bank` reads.
     pub recent_lag: u64,
+    /// The time of a slot, in milliseconds, as the ledger measures it.
+    pub slot_millis: u64,
+    /// How many blocks the newest bank is ahead of the finalized one, which `height` is of.
+    pub tip_lead: u64,
+    /// The reads of a preparation, in their order.
+    pub reads: Vec<&'static str>,
     /// The history of every account is longer than the rail reads: a read lists at most this
     /// many of its newest rows, and says that it is not complete when there are more.
     pub history_bound: Option<usize>,
@@ -145,10 +151,9 @@ impl Ledger for Svm {
         Ok(state.genesis.clone())
     }
     fn account(&self, at: &Address) -> Result<Option<owner::Account>> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
+        let mut state = self.0.lock().unwrap();
+        state.reads.push("account");
+        Ok(state
             .svm
             .get_account(at)
             .filter(|a| a.lamports > 0)
@@ -168,6 +173,7 @@ impl Ledger for Svm {
     }
     fn recent(&self) -> Result<Recent> {
         let mut state = self.0.lock().unwrap();
+        state.reads.push("blockhash");
         let blockhash = state.svm.latest_blockhash();
         let last_valid_height = state.height.saturating_sub(state.recent_lag) + 150;
         let kept = state.issued.entry(blockhash.to_bytes()).or_default();
@@ -176,6 +182,16 @@ impl Ledger for Svm {
             blockhash,
             last_valid_height,
         })
+    }
+    fn tip(&self) -> Result<u64> {
+        let mut state = self.0.lock().unwrap();
+        state.reads.push("tip");
+        Ok(state.height + state.tip_lead)
+    }
+    fn slot_millis(&self) -> u64 {
+        let mut state = self.0.lock().unwrap();
+        state.reads.push("slots");
+        state.slot_millis
     }
     fn submit(&self, wire: &[u8]) -> Result<()> {
         let mut state = self.0.lock().unwrap();
@@ -473,6 +489,12 @@ impl Chain for Svm {
     }
 }
 
+/// Whether `at` is the end of a transaction that was prepared at `NOW` on a fresh blockhash: 142
+/// of its 150 blocks at 240 ms, and the seconds that the test itself took. It is never 60.
+pub fn blockhash_end(at: u64) -> bool {
+    (NOW + 34..NOW + 45).contains(&at)
+}
+
 pub struct Fixture {
     pub chain: Arc<Svm>,
     pub runtime: Runtime,
@@ -540,6 +562,9 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
         heights: BTreeMap::new(),
         issued: BTreeMap::new(),
         recent_lag: 0,
+        slot_millis: 240,
+        tip_lead: 0,
+        reads: Vec::new(),
         history_bound: None,
         stale_histories: 0,
         clock: NOW,

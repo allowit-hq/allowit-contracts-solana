@@ -53,12 +53,27 @@ export declare function accountContext(network: string, at: string, send?: Send)
 }>;
 /** The deposit that keeps an account of `length` bytes, in lamports. */
 export declare function deposit(network: string, length: number, send?: Send): Promise<bigint>;
-/** A blockhash of the finalized bank. */
+/** A blockhash of the confirmed bank. */
 export declare function recentBlockhash(network: string, send?: Send): Promise<string>;
-/** A finalized blockhash and the slot of the bank that supplied it. */
+/**
+ * A confirmed blockhash, the slot of the bank that supplied it, and the last block height at which a transaction with
+ * it is valid (null when the node does not say).
+ */
 export declare function recentBlockhashContext(network: string, send?: Send): Promise<{
     blockhash: string;
     at: number;
+    lastValid: number | null;
+}>;
+/** The time of a slot in the fastest of the last five minutes, in milliseconds. It never throws. */
+export declare function slotMillis(network: string, send?: Send): Promise<number>;
+/**
+ * A confirmed blockhash, the slot of its bank, and the time in milliseconds at which a transaction on it ends. The
+ * blockhash is the last read, so the reads before it do not use up its life.
+ */
+export declare function freshBlockhash(network: string, now: () => number, send?: Send): Promise<{
+    blockhash: string;
+    at: number;
+    endsAt: number;
 }>;
 /** What the node holds for a signature: nothing, or its slot, whether it is finalized and whether it failed. */
 export interface Status {
@@ -95,6 +110,14 @@ export declare function blockhashValid(network: string, blockhash: string, send?
     at: number;
     valid: boolean;
 }>;
-/** Sends signed transaction bytes as base64 text. The node simulates them on the finalized bank first. */
+/**
+ * Whether the confirmed bank takes `blockhash`, and that bank's slot. A finalized bank does not know a fresh blockhash
+ * for about 13 seconds. `valid: false` proves no lapse: only the finalized bank does (`blockhashValid`).
+ */
+export declare function blockhashConfirmed(network: string, blockhash: string, send?: Send): Promise<{
+    at: number;
+    valid: boolean;
+}>;
+/** Sends signed transaction bytes as base64 text. The node simulates them on the confirmed bank first, which gave their blockhash. */
 export declare function sendRaw(network: string, wireBase64: string, send?: Send): Promise<string>;
 export { base58 };

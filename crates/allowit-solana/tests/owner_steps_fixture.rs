@@ -1205,7 +1205,7 @@ fn fixture(code: &[u8]) -> Value {
                 reads.as_array_mut().unwrap().push(json!({
                     "url": RPC,
                     "body": {"jsonrpc": "2.0", "id": 1, "method": "isBlockhashValid",
-                        "params": [blockhash.to_string(), {"commitment": "finalized"}]},
+                        "params": [blockhash.to_string(), {"commitment": "confirmed"}]},
                     "reply": {"jsonrpc": "2.0", "id": 1, "result": {"context": {"slot": SLOT}, "value": true}},
                 }));
             }

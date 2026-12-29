@@ -8,7 +8,7 @@ import {readWire, wire} from '../dist/message.js';
 import {checkAsset, messageHash, prepareSetup, sendSetup, signedSetupOf} from '../dist/native-wallet.js';
 import {expiredRecord, ownerChain, transaction} from '../dist/owner-chain.js';
 import {signatureOf} from '../dist/signatures.js';
-import {USDC, forgedRefill, installation, node, roles, v, withOwnerTokens} from './helpers.mjs';
+import {USDC, forgedRefill, freshBank, installation, node, roles, v, withOwnerTokens} from './helpers.mjs';
 
 const secret = Uint8Array.from({length: 32}, (_, i) => i + 1);
 const owner = base58(ed25519.getPublicKey(secret));
@@ -20,6 +20,7 @@ async function signedSetup({elsewhere = false, ...input} = {}) {
     getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 1_488_440 : 2_810_840,
     getAccountInfo: {context: {slot: 10}, value: null},
     getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 400}},
+    ...freshBank,
   }, owner));
   const setup = await prepareSetup({network: v.network, owner, agent: v.agent, server: v.server, amount: '5', asset: USDC, fetch, now: () => NOW, ...input});
   const message = unbase64(setup.step.payload);
@@ -41,7 +42,7 @@ test('complete takes only the reviewed message with the owner signature', async 
 test('signed setup bytes state their hash, roles, token, allowance and time bound', async () => {
   const {setup, signed} = await signedSetup({amount: '12.5'});
   const read = ownerChain.keypairSetup.read(signed, v.network);
-  assert.deepEqual(read, {hash: setup.step.hash, owner, wallet: setup.wallet, agent: v.agent, server: v.server, validUntil: NOW / 1000 + 90,
+  assert.deepEqual(read, {hash: setup.step.hash, owner, wallet: setup.wallet, agent: v.agent, server: v.server, validUntil: NOW / 1000 + 34,
     asset: USDC, amount: '12.5'});
   assert.equal(ownerChain.keypairSetup.read(signed, 'solana:other'), null);
   // One changed byte of the message breaks the owner signature; one changed byte of the signature too.
@@ -187,6 +188,12 @@ test('past its time bound a step never applied only when its blockhash lapsed an
   assert.equal(await expiredRecord(v.network, hash, signed, at(null, false)), null);
   // Not proven: a valid blockhash, a transaction that is not finalized, a node behind the bank, a silent node.
   await assert.rejects(expiredRecord(v.network, hash, signed, at(null, true)), /can still run/);
+  // The finalized bank is behind the block of the blockhash and does not know it. The confirmed bank does.
+  const behind = node({
+    isBlockhashValid: ([, {commitment}]) => ({context: {slot: 50}, value: commitment === 'confirmed'}),
+    getSignatureStatuses: {context: {slot: 50}, value: [null]}, getAccountInfo: {context: {slot: 50}, value: null},
+  });
+  await assert.rejects(expiredRecord(v.network, hash, signed, behind), /can still run/);
   await assert.rejects(expiredRecord(v.network, hash, signed, at({slot: 62, err: null, confirmationStatus: 'confirmed'}, false)), /not finalized/);
   await assert.rejects(expiredRecord(v.network, hash, signed, at(null, false, [50, 49])), /behind/);
   await assert.rejects(expiredRecord(v.network, hash, signed, node({})), /refused/);

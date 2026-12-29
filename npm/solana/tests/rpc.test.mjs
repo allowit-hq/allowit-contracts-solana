@@ -1,8 +1,8 @@
 // The reads of the RPC node when it limits the page.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {MAX_RATE_LIMIT_WAIT_MS, RATE_LIMIT_WAITS_MS, call, onRateLimited, setRateLimitPause} from '../dist/rpc.js';
-import {v} from './helpers.mjs';
+import {MAX_RATE_LIMIT_WAIT_MS, RATE_LIMIT_WAITS_MS, blockhashConfirmed, blockhashValid, call, onRateLimited, recentBlockhash, sendRaw, setRateLimitPause} from '../dist/rpc.js';
+import {node, v} from './helpers.mjs';
 
 /** A node that limits the first `limited` calls, as `kind` says: HTTP 429, or a JSON-RPC error of code 429. */
 const limiting = (limited, kind = 'http', retryAfter = null) => {
@@ -74,4 +74,20 @@ test('another refusal of the node is not asked again', async () => {
   const down = await limitedRun(() => call(v.network, 'getBlock', [], async () => ({ok: false, status: 503, json: async () => null})));
   assert.match(down.result.message, /refused getBlock/);
   assert.deepEqual(down.waits, []);
+});
+
+test('a confirmed blockhash is checked and sent on the confirmed bank, and only the finalized bank proves its end', async () => {
+  const asked = [];
+  const send = node({
+    getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 400}},
+    isBlockhashValid: ([, {commitment}]) => ({context: {slot: 10}, value: commitment === 'confirmed'}),
+    sendTransaction: 'signature',
+  }, asked);
+  assert.equal(await recentBlockhash(v.network, send), v.blockhash);
+  assert.deepEqual(await blockhashConfirmed(v.network, v.blockhash, send), {at: 10, valid: true});
+  assert.deepEqual(await blockhashValid(v.network, v.blockhash, send), {at: 10, valid: false});
+  assert.equal(await sendRaw(v.network, 'AA==', send), 'signature');
+  assert.deepEqual(asked.map(({method, params}) => [method, params.at(-1).commitment ?? params.at(-1).preflightCommitment]), [
+    ['getLatestBlockhash', 'confirmed'], ['isBlockhashValid', 'confirmed'], ['isBlockhashValid', 'finalized'], ['sendTransaction', 'confirmed'],
+  ]);
 });

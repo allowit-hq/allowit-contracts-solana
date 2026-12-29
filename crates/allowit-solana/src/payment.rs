@@ -424,6 +424,16 @@ pub fn submit(
     }
     verify(&wallet.agent, message, agent_signature)?;
     if retained.wire != wire {
+        // The agent's signature arrives for the first time, so the server has sent nothing.
+        // Close to the end of the blockhash the payment is refused here. The record stays as it
+        // is, and [`status`] still reads the ledger for it: the refusal is no proof of a lapse.
+        if crate::lifetime::too_late(
+            ledger,
+            retained.last_valid_height,
+            crate::lifetime::SEND_MARGIN_BLOCKS,
+        ) {
+            return Err(Error::usage("The signed payment expired"));
+        }
         retained.wire = wire.to_vec();
         journal.save(request_id, &retained)?;
     }

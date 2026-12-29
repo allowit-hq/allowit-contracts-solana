@@ -1,7 +1,7 @@
 import { base58, base64, concat, equal, hex, readU64, sha256, u32, u64, unbase64, utf8 } from './bytes.js';
 import { MAX_TRANSACTION_BYTES, address, canSign, compileOwnerStep, ownerStepInstructions, messageBytes, programAddress, readMessage, readWire, verify, withSeed } from './message.js';
 import { assets, canonicalNetwork } from './networks.js';
-import { account, accountAt, blockHeight, deposit, recentBlockhashContext, sendRaw, status } from './rpc.js';
+import { account, accountAt, blockHeight, deposit, freshBlockhash, sendRaw, status } from './rpc.js';
 import { approvalFinalizedAt, approving } from './approvals.js';
 import { remember } from './signatures.js';
 /** The action of the owner step that sets up the agent's wallet. */
@@ -37,8 +37,6 @@ export const MAX_FEE_LAMPORTS = 20_000;
  * installation whose ceiling is lower (`MIN_FEE_LAMPORTS` of the crate's `config.rs`), since no payment fits under it.
  */
 export const MIN_FEE_LAMPORTS = 5_000;
-/** How long a prepared setup asks to be sent again, in seconds: about the life of its blockhash. */
-const SETUP_WINDOW_SECS = 90;
 /** The most that one setup approves, in base units of the wallet's token. */
 const MAX_ALLOWANCE = 0xffffffffffffffffn;
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -431,11 +429,11 @@ export async function ownerTokensOf(network, owner, mint, send) {
     return tokens && tokens.owner === TOKEN_PROGRAM && ownerTokenAccount(tokens.data, mint, owner) ? readU64(tokens.data, 64) : 0n;
 }
 /**
- * Prepares the setup of the wallet of an agent: one transaction on a finalized blockhash, built from what the
+ * Prepares the setup of the wallet of an agent: one transaction on a confirmed blockhash, built from what the
  * finalized bank holds at the wallet's two addresses. It funds the wallet with `amount` from the owner's associated
  * token account of the token and approves the same amount to the delegate, so the wallet can pay once it is set up.
  * An owner whose associated token account holds less is refused with `OWNER_BALANCE_LOW` before anything is signed.
- * Only the owner signs it.
+ * Only the owner signs it. The step expires when the blockhash does: the time that it states is the life that is left.
  */
 export async function prepareSetup({ network, owner, agent, server, amount, asset, fetch: send, now = Date.now }) {
     const id = canonicalNetwork(network);
@@ -454,8 +452,8 @@ export async function prepareSetup({ network, owner, agent, server, amount, asse
         if (balance < allowance)
             throw Object.assign(new Error(`Your account holds ${plainDecimal(balance, held.decimals)} ${held.symbol}, less than the ${plainDecimal(allowance, held.decimals)} ${held.symbol} that the setup moves into the wallet. Add ${held.symbol} to your account and try again. Nothing was signed.`), { code: OWNER_BALANCE_LOW });
     }
-    const { blockhash, at: validAt } = await recentBlockhashContext(id, send);
-    const validUntil = Math.floor(now() / 1000) + SETUP_WINDOW_SECS;
+    const { blockhash, at: validAt, endsAt } = await freshBlockhash(id, now, send);
+    const validUntil = Math.floor(endsAt / 1000);
     const message = messageBytes(setupMessage({ ...roles, allowance, funding: allowance, decimals: held.decimals, token: tokenFound, delegate: delegateFound, tag: setupTag(agent, server, validUntil), blockhash }));
     const hash = messageHash(message);
     return {

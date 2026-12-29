@@ -2679,6 +2679,49 @@ fn retention_from_another_replica_cannot_prove_lapse() {
     assert!(!read.lapsed);
 }
 
+/// The finalized bank is behind the block that gave the blockhash, and calls the blockhash
+/// invalid. The confirmed bank takes it. So the authorization has not lapsed, also when its signing
+/// time is long ago by the bank's clock, and the confirmed slot is what a later lapse must pass.
+#[test]
+fn a_finalized_bank_behind_the_blockhash_proves_no_lapse() {
+    let w = world();
+    let server = w.server();
+    let request = "call-1805";
+    let (_, _, _, signed) = authorize(&w, &server, "quickfx.1.1800000000.0f1106", request, false);
+    let prepared = server.prepared.borrow()[request].clone();
+    for index in [true, false] {
+        let rpc = history_rpc(move |method, params| match method {
+            "isBlockhashValid" if params[1]["commitment"] == "confirmed" => {
+                Ok(json!({"context":{"slot":1005},"value":true}))
+            }
+            "isBlockhashValid" => {
+                assert_eq!(params[1]["commitment"], "finalized");
+                Ok(json!({"context":{"slot":990},"value":false}))
+            }
+            "getEpochInfo" => Ok(json!({"absoluteSlot":990,"blockHeight":990})),
+            "getSignaturesForAddress" if index => Ok(json!([])),
+            "getBlockTime" => Ok(json!(NOW + 100_000)),
+            "getGenesisHash" => Ok(json!(DEVNET_GENESIS)),
+            _ => Err(Error::uncertain("unavailable")),
+        });
+        for search in [false, true] {
+            let known = allowit_solana::runtime::AuthorizationKnown {
+                signed_at: Some(NOW),
+                ..Default::default()
+            };
+            let read = rpc.read_authorization(&signed, known, search).unwrap();
+            assert_eq!(read.valid_at, Some(1_005));
+            assert!(!read.lapsed && read.receipt.is_none());
+        }
+        if index {
+            assert_eq!(rpc.status(&signed).unwrap(), Status::Submitted);
+            assert!(!rpc.lapsed(&prepared).unwrap());
+        } else {
+            assert!(rpc.status(&signed).is_err());
+        }
+    }
+}
+
 #[test]
 fn runtime_lapses_despite_overstated_height() {
     let w = world();

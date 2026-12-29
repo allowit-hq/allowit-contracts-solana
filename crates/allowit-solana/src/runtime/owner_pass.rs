@@ -17,7 +17,8 @@
 //!    installation's whole configuration: a record of other bytes or of another configuration
 //!    is refused. Before its first lookup and before a first send, a pass asks the endpoint
 //!    for its network: an endpoint of another network decides nothing and gets no signed
-//!    bytes.
+//!    bytes. Before a first send it also reads the newest block height: a step that has too few
+//!    blocks left is refused as expired, and it stays "not sent".
 //! 2. A step that possibly left is closed when the clock has reached its send cutoff, before
 //!    the lookup and again after it, and looked up. Its receipt ends it; the record keeps no
 //!    receipt, so each later pass reads it again.
@@ -38,6 +39,7 @@
 //! has no lifetime on its network that runs out, so a pass gives no notice.
 use super::Runtime;
 use crate::config::hex32;
+use crate::lifetime;
 use crate::native::Address;
 use crate::owner::Status as Seen;
 use crate::packets::OwnerDoc;
@@ -243,6 +245,18 @@ impl Runtime {
             // An endpoint of another network gets no signed bytes, and the record says nothing
             // of a send to it. A step that possibly left asked before its lookup.
             self.endpoint_network().map_err(unread_network)?;
+            // The stated end comes from a measured slot time, and the network can be faster. So
+            // the newest height is read too. This step never left: the record says "not sent", or
+            // there is no record, and no other bytes of it exist. So the refusal leaves nothing
+            // that could still settle, and the owner can sign a new step. A step that possibly
+            // left never comes here: it ends by its receipt or by the finalized proof.
+            if lifetime::too_late(
+                &*self.chain,
+                doc.original.last_valid_block_height,
+                lifetime::SEND_MARGIN_BLOCKS,
+            ) {
+                return Err(step_expired());
+            }
             // Recorded as possibly sent before the bytes leave.
             record.sent = Progress::PossiblySent;
             save(journal, &record)?;

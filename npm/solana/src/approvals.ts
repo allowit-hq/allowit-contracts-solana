@@ -18,7 +18,9 @@ const KEPT = 16;
 /** The most signing slots of lapsed approvals of one wallet that are kept: a saved setup may wait long for its end. */
 const LAPSED_KEPT = 256;
 /**
- * `validAt`: a finalized slot that accepted the blockhash, seen at the signature or later. `signedAt`: the one read before
+ * `validAt`: the slot of a bank that accepted the blockhash, seen at the signature or later. The read before the
+ * signature is of the confirmed bank, which is ahead of the finalized one. A lapse needs a finalized bank past that
+ * slot, so the newer slot only makes the proof later. `signedAt`: the slot read before
  * the signature. Only `signedAt` is older than every bank that can hold the transaction; an earlier page saved none.
  */
 interface Approving {hash: string; signature: string; blockhash: string; validAt?: number; signedAt?: number}

@@ -1097,7 +1097,10 @@ test('owner-sign opens no wallet prompt for a step that expires while the wallet
 
 test('the time of a step is in English, whatever the locale of the browser is', async () => {
   const {expiry} = await import('../dist/elements/base.js');
-  assert.match(expiry(Date.UTC(2026, 11, 15, 12) / 1000, 0), /^15 Dec 2026, \d{2}:00:00 \(/);
+  // The day and the time are those of the machine's timezone. The month name and the order are English in each one.
+  const at = new Date(Date.UTC(2026, 11, 15, 12)), two = value => String(value).padStart(2, '0');
+  const local = `${at.getDate()} Dec 2026, ${[at.getHours(), at.getMinutes(), at.getSeconds()].map(two).join(':')} (`;
+  assert.equal(expiry(at.getTime() / 1000, 0).slice(0, local.length), local);
   assert.match(expiry(1_000 + 7_200, 1_000_000), /2 h 0 min left/);
   assert.match(expiry(1, 10_000), /expired/);
 });

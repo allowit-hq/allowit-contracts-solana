@@ -118,8 +118,9 @@ instance has another `created_slot`.
 
 ## Request lifetime
 A request names `expires_at`, and the vault refuses it from that time on, as every Allowit wallet does. The vault
-also refuses an `expires_at` more than 600 seconds ahead, an outer bound: the rail signs a request for at most
-60 seconds (`MAX_VALIDITY_SECS`), and the transaction's blockhash lapses after 150 slots. The rail uses no
+also refuses an `expires_at` more than 600 seconds ahead, an outer bound: the rail signs a request for the
+time that its blockhash has left, about 34 seconds on Devnet on 2026-12-29, and never for more than 60 seconds
+(`MAX_VALIDITY_SECS`). The transaction's blockhash lapses after 150 blocks. The rail uses no
 durable nonces.
 
 ## Custom check call
