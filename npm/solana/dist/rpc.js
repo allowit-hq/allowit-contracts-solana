@@ -174,6 +174,25 @@ export async function blockHeight(network, slot, send) {
         throw new Error('The Solana RPC node gave no block height for the slot of the transaction.');
     return height;
 }
+/** The time of the finalized block at `slot`, in Unix seconds. */
+export async function blockTime(network, slot, send) {
+    const result = await call(network, 'getBlock', [slot, { commitment: 'finalized', transactionDetails: 'none', rewards: false, maxSupportedTransactionVersion: 0 }], send);
+    const time = object(result) ? result.blockTime : null;
+    if (!count(time) || time === 0)
+        throw new Error('The Solana RPC node gave no time for its finalized block.');
+    return time;
+}
+/**
+ * The finalized transactions that name `at`, newest first: at most 1000, older than the signature `before` when there is
+ * one, read by a bank at or after `minContextSlot`.
+ */
+export async function signaturesFor(network, at, minContextSlot, before, send) {
+    const result = await call(network, 'getSignaturesForAddress', [at, { limit: 1000, ...FINALIZED, minContextSlot, ...(before === undefined ? {} : { before }) }], send);
+    if (!Array.isArray(result) || !result.every(item => object(item) && typeof item.signature === 'string' && count(item.slot)))
+        throw new Error('The Solana RPC node gave no history of the account.');
+    return result.map(item => ({ signature: item.signature, slot: item.slot, time: count(item.blockTime) && item.blockTime > 0 ? item.blockTime : null,
+        failed: item.err !== null && item.err !== undefined }));
+}
 /** Whether `blockhash` can still carry a transaction into a block after the finalized bank, and that bank's slot. */
 export async function blockhashValid(network, blockhash, send) {
     const result = await call(network, 'isBlockhashValid', [blockhash, FINALIZED], send);

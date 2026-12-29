@@ -240,17 +240,22 @@ export function ownerSignElement() {
                 if (reading.kind === 'custom' && intent?.codeHash)
                     rows.push(h('dt', {}, 'Check program code hash'), h('dd', { class: 'mono' }, intent.codeHash));
                 const deposits = reading.kind === 'setup' ? reading.setup.deposits : null;
-                // The close of a Custom wallet closes the account of its values only in the shared rules program. A wallet
-                // with a check program of its own leaves that account, and its deposit, with the program.
-                const ownProgram = reading.kind === 'custom' ? !isRulesProgram(reading.custom.checkProgram)
-                    : reading.kind === 'vault' && reading.vault.step.kind === 'close' && intent?.walletKind === 'custom' && !reading.vault.step.check;
+                // The close of a Custom wallet closes the account of its values: the shared rules program does, and so does a
+                // check program of the wallet's own that this package writes values to. A close without that instruction is
+                // of an own program of an earlier build, which keeps the account and its deposit. An own program itself stays.
+                const cleaned = reading.kind === 'vault' && reading.vault.step.kind === 'close' ? reading.vault.step.check?.program : undefined;
+                const ownProgram = reading.kind === 'custom' ? !isRulesProgram(reading.custom.checkProgram) : cleaned !== undefined && !isRulesProgram(cleaned);
+                const keepsValues = reading.kind === 'vault' && reading.vault.step.kind === 'close' && intent?.walletKind === 'custom' && !reading.vault.step.check;
+                const opensDelegate = reading.kind === 'setup' && reading.setup.opens.delegate !== 'ready';
+                const delegateStays = opensDelegate ? ' The deposit of the account that names the agent and the server together stays on the network: no step returns it.' : '';
                 rows.push(h('dt', {}, 'You pay'), h('dd', {}, deposits !== null && deposits > 0n
-                    ? `${sol(deposits)} that the network locks in the accounts that this step opens, and the network fee of ${sol(5000n)}. Closing the wallet returns the deposit of its token account.`
+                    ? `${sol(deposits)} that the network locks in the accounts that this step opens, and the network fee of ${sol(5000n)}. Closing the wallet returns the deposit of its token account.${delegateStays}`
                     : reading.kind === 'custom' || (reading.kind === 'vault' && (reading.vault.step.kind === 'create_wallet' || reading.vault.step.kind === 'update_params' || reading.vault.step.kind === 'close'))
-                        ? `The network fee of ${sol(5000n)}, and the deposits of the accounts that this step opens or enlarges. ${ownProgram
+                        ? `The network fee of ${sol(5000n)}, and the deposits of the accounts that this step opens or enlarges. ${keepsValues
                             ? 'Closing the wallet returns the deposits of the wallet\'s token account and state only. The deposit of the account that holds your values stays with the wallet\'s own check program, and so does the deposit of that program: the close returns neither.'
-                            : 'Closing the wallet returns the deposits of its accounts.'}`
-                        : `The network fee of ${sol(5000n)}.`));
+                            : ownProgram ? 'Closing the wallet returns the deposits of its accounts, the account that holds your values included. The deposit of the wallet\'s own check program stays with that program.'
+                                : 'Closing the wallet returns the deposits of its accounts.'}`
+                        : `The network fee of ${sol(5000n)}.${delegateStays}`));
                 rows.push(h('dt', {}, 'Checked before you sign'), h('dd', {}, 'This step is compared with your request and with the wallet as the network holds it. A step that differs is not signed.'));
             }
             rows.push(h('dt', {}, 'Expires'), h('dd', {}, expiry(step.expiresAt)));

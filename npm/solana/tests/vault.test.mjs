@@ -957,8 +957,8 @@ test('the browser refuses a conditional close without the pinned recovery code',
 });
 
 const rulesBinary = process.env.SBF_OUT_DIR ? join(process.env.SBF_OUT_DIR, 'allowit_rules.so')
-  : new URL('../../../target/deploy/allowit_rules.so', import.meta.url);
-test('refuses_fallback_close_when_pinned_helper_is_available', {skip: !existsSync(rulesBinary)}, async () => {
+  : new URL('./fixtures/allowit_rules.so', import.meta.url);
+test('refuses_fallback_close_when_pinned_helper_is_available', async () => {
   const state = new Uint8Array(240);
   state.set([3, vault.bump, 1, 0, 3]);
   [v.owner, v.agent, v.server, v.mint].forEach((key, i) => state.set(address(key), 8 + 32 * i));

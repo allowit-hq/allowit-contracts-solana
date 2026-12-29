@@ -1,8 +1,9 @@
+import { approvalValidAt } from './approvals.js';
 import { base58, unbase64 } from './bytes.js';
 import { readWire } from './message.js';
 import { canonicalNetwork } from './networks.js';
-import { approvalHolds, approvalSignedBy, approvalStep, checkAsset, messageHash, policyApproval, prepareSetup, sendSetup, signedSetupOf, walletConfiguration, walletOwner } from './native-wallet.js';
-import { blockHeight, blockhashValid, status } from './rpc.js';
+import { approvalHolds, approvalSignedBy, approvalStep, checkAsset, messageHash, policyApproval, prepareSetup, sendSetup, signedSetupOf, TOKEN_PROGRAM, walletConfiguration, walletOwner } from './native-wallet.js';
+import { accountAt, blockHeight, blockTime, blockhashValid, signaturesFor, status } from './rpc.js';
 import { remember, signatureOf } from './signatures.js';
 /**
  * The record of the step with `hash`: its ledger and whether it succeeded once the finalized bank holds it, `'missing'`
@@ -27,6 +28,10 @@ export async function transaction(network, hash, send) {
     const ledger = await blockHeight(network, seen.status.slot, send).catch(() => null);
     return ledger === null ? null : { hash, ledger, successful: !seen.status.failed };
 }
+/** The longest time bound of a setup, and how far the clock of the browser that signed it may be off, in seconds. */
+const SETUP_LIFETIME_SECS = 300, CLOCK_ERROR_SECS = 86_400;
+/** The most pages of 1000 transactions that a check reads of a wallet's history. */
+const HISTORY_PAGES = 10;
 /**
  * For signed bytes past their time bound: the ledger (the block height, as `transaction` reads it) when they ran
  * successfully, or null when they can never take
@@ -34,6 +39,15 @@ export async function transaction(network, hash, send) {
  * longer valid at the finalized bank and a node at that bank or past it holds no transaction of their signature.
  * Anything else throws, and the SDK keeps the step: a transaction that is not finalized, a blockhash that is still
  * valid, or a node that is behind.
+ *
+ * A bank older than the blockhash never saw it, and calls it invalid too. A setup moves funds, so a second one after a
+ * setup that landed would fund the wallet twice: its bank must be past the one that accepted the blockhash when this
+ * browser signed the setup, or, for a setup that this browser holds no such slot of, past the setup's time bound.
+ * That bank then decides by the wallet itself. Without a wallet at the address, no setup holds funds there: the setup never
+ * landed, or the owner closed the wallet since and has its funds back. With one, the setup may be what opened or filled
+ * it: the wallet's own history decides. It must reach back, in the answers that lack the signature, to a transaction from
+ * before the setup; a history that ends earlier may have dropped the setup, and the step stays saved.
+ * A time bound comes from the clock of the browser that signed, so it counts with `CLOCK_ERROR_SECS` on both sides.
  */
 export async function expiredRecord(network, hash, signedPayload, send) {
     const signed = canonicalNetwork(network) ? readWire(unbase64(signedPayload) ?? new Uint8Array()) : null;
@@ -52,6 +66,32 @@ export async function expiredRecord(network, hash, signedPayload, send) {
         throw new Error('The transaction can still run: its blockhash is valid.');
     if (seen.at < lapsed.at)
         throw new Error('The node that read the signature is behind the finalized bank.');
+    const setup = signedSetupOf(signedPayload, network);
+    if (setup) {
+        const validAt = approvalValidAt(canonicalNetwork(network), setup.wallet, hash);
+        const past = validAt !== undefined ? lapsed.at > validAt : await blockTime(network, lapsed.at, send) >= setup.validUntil + CLOCK_ERROR_SECS;
+        if (!past)
+            throw new Error('The node\'s finalized bank can be older than the blockhash of the transaction.');
+        const held = await accountAt(network, setup.wallet, lapsed.at, send);
+        if (held?.owner !== TOKEN_PROGRAM)
+            return null;
+        const older = (item) => validAt !== undefined ? item.slot <= validAt
+            : item.time !== null && item.time <= setup.validUntil - SETUP_LIFETIME_SECS - CLOCK_ERROR_SECS;
+        const signature = base58(signed.signatures[0]);
+        let before;
+        for (let page = 0; page < HISTORY_PAGES; page++) {
+            const listed = await signaturesFor(network, setup.wallet, lapsed.at, before, send);
+            const own = listed.find(item => item.signature === signature);
+            if (own)
+                return own.failed ? null : { ledger: await blockHeight(network, own.slot, send) };
+            if (listed.some(older))
+                return null;
+            if (listed.length === 0)
+                break;
+            before = listed.at(-1).signature;
+        }
+        throw new Error('The history of the wallet does not reach back to before the transaction.');
+    }
     return null;
 }
 /** The hooks of the SDK's owner workflows. */

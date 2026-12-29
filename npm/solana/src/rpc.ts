@@ -181,6 +181,28 @@ export async function blockHeight(network: string, slot: number, send?: Send): P
   return height;
 }
 
+/** The time of the finalized block at `slot`, in Unix seconds. */
+export async function blockTime(network: string, slot: number, send?: Send): Promise<number> {
+  const result = await call(network, 'getBlock', [slot, {commitment: 'finalized', transactionDetails: 'none', rewards: false, maxSupportedTransactionVersion: 0}], send);
+  const time = object(result) ? result.blockTime : null;
+  if (!count(time) || time === 0) throw new Error('The Solana RPC node gave no time for its finalized block.');
+  return time;
+}
+
+/** One transaction that names an account: `time` is the Unix time of its block, when the node knows it. */
+export interface Listed {signature: string; slot: number; time: number | null; failed: boolean}
+/**
+ * The finalized transactions that name `at`, newest first: at most 1000, older than the signature `before` when there is
+ * one, read by a bank at or after `minContextSlot`.
+ */
+export async function signaturesFor(network: string, at: string, minContextSlot: number, before?: string, send?: Send): Promise<Listed[]> {
+  const result = await call(network, 'getSignaturesForAddress', [at, {limit: 1000, ...FINALIZED, minContextSlot, ...(before === undefined ? {} : {before})}], send);
+  if (!Array.isArray(result) || !result.every(item => object(item) && typeof item.signature === 'string' && count(item.slot)))
+    throw new Error('The Solana RPC node gave no history of the account.');
+  return result.map(item => ({signature: item.signature, slot: item.slot, time: count(item.blockTime) && item.blockTime > 0 ? item.blockTime : null,
+    failed: item.err !== null && item.err !== undefined}));
+}
+
 /** Whether `blockhash` can still carry a transaction into a block after the finalized bank, and that bank's slot. */
 export async function blockhashValid(network: string, blockhash: string, send?: Send): Promise<{at: number; valid: boolean}> {
   const result = await call(network, 'isBlockhashValid', [blockhash, FINALIZED], send);

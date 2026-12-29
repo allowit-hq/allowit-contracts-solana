@@ -830,7 +830,9 @@ fn connect(network: &str, endpoint: &str) -> Result<Rpc> {
 }
 
 impl SettlementProvider for Service {
-    fn supported(&self, network: &str) -> Result<Supported> {
+    /// A seller copies `extra.feePayer` into its payment requirements: the client builds the
+    /// transaction for that fee payer, and `verify` refuses another one.
+    fn supported(&self, network: &str, signer: &str) -> Result<Supported> {
         if network != DEVNET {
             return Err(Error::unsupported(
                 "The Solana settlement service settles Solana Devnet only",
@@ -841,9 +843,15 @@ impl SettlementProvider for Service {
                 "x402Version": VERSION,
                 "scheme": x402::SCHEME,
                 "network": DEVNET,
+                "extra": {"feePayer": signer},
             })],
             signers_key: "solana:*".into(),
         })
+    }
+
+    /// A transaction names a recent blockhash and no sequence number of the fee payer.
+    fn sequenced(&self) -> bool {
+        false
     }
 
     fn verify(
@@ -917,6 +925,11 @@ mod tests {
     fn rpc(answers: Vec<(&'static str, Value)>) -> (Rpc, Arc<Node>) {
         let node = Arc::new(Node(answers, Mutex::new(Vec::new())));
         (Rpc(node.clone()), node)
+    }
+
+    #[test]
+    fn a_settlement_takes_no_sequence_number_of_the_service() {
+        assert!(!Service.sequenced());
     }
 
     #[test]

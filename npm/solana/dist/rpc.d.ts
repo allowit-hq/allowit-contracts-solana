@@ -76,6 +76,20 @@ export declare function status(network: string, signature: string, send?: Send):
  * names it. Heights count blocks and slots count leader turns, so the two differ wherever a slot was skipped.
  */
 export declare function blockHeight(network: string, slot: number, send?: Send): Promise<number>;
+/** The time of the finalized block at `slot`, in Unix seconds. */
+export declare function blockTime(network: string, slot: number, send?: Send): Promise<number>;
+/** One transaction that names an account: `time` is the Unix time of its block, when the node knows it. */
+export interface Listed {
+    signature: string;
+    slot: number;
+    time: number | null;
+    failed: boolean;
+}
+/**
+ * The finalized transactions that name `at`, newest first: at most 1000, older than the signature `before` when there is
+ * one, read by a bank at or after `minContextSlot`.
+ */
+export declare function signaturesFor(network: string, at: string, minContextSlot: number, before?: string, send?: Send): Promise<Listed[]>;
 /** Whether `blockhash` can still carry a transaction into a block after the finalized bank, and that bank's slot. */
 export declare function blockhashValid(network: string, blockhash: string, send?: Send): Promise<{
     at: number;

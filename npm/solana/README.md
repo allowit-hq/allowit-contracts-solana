@@ -185,7 +185,8 @@ wallet signs. The message is the rail's own text: its JSON has no space, no key 
 every string and number in its plain form, and its keys stand in the rail's order, which is the order of their code
 units (`"10"` before `"2"`), not the order in which `JSON.stringify` writes them (`plainJson`). A Native approval has
 no tier and includes a 32-byte module digest encoded as lowercase hex. Right before the wallet signs, the wallet must name the delegate of the approval's agent
-and server on the network (`approvalCheck`). The fee ceiling ranges from 5,000 to 20,000 lamports. An approval
+and server on the network, or the address of their pause (`approvalCheck`): the owner of a paused wallet can approve
+changed values before it pays again. The fee ceiling ranges from 5,000 to 20,000 lamports. An approval
 without an intent is not signed: `data.expected` binds
 neither the rules nor the tier nor the fee ceiling of the message.
 
@@ -197,7 +198,8 @@ What the check does not establish:
 - The intent is the host's statement. The check compares the step with it and cannot tell where the host took a
   value from. A host that takes the policy, the agent's key, the installation or the code hash from a service's reply
   gives that service the same word in the comparison.
-- The amount of a return and the server's key at a creation are the step's. The check reads no balance.
+- The server's key at a creation is the step's, and the fields `irHash`, `moduleDigest`, `language` and `policyId` of a
+  Native approval are held to their form only.
 - A Native wallet names its server on the network only by its delegate. The rail's payments leave the last base unit
   of the allowance, so that SPL Token keeps the delegate: each one carries, after its transfer, a transfer of nothing
   from the wallet to itself by the delegate, which fails, and the payment with it, when the wallet no longer names the delegate, also
@@ -220,6 +222,8 @@ What the check does not establish:
   `checkAsset`, and hands the intent to the signer of an approval. It passes no policy instance, so `holds` takes the
   approval's own and the element holds it to the intent's `installation`.
 
+`tests/fixtures/allowit_rules*.so` are the shared rules programs as Solana Devnet holds them: the current one and the
+two earlier builds. A test holds each earlier one to the digest that the package names (`RULES_CODES`).
 `tests/fixtures/owner-steps.json` holds every honest step and steps with a changed agent, amount, recipient, value
 or action; the crate's test `tests/owner_steps_fixture.rs` writes it (`ALLOWIT_WRITE_VECTORS=1`). The package ships
 it for a host's own browser tests of the real element: each case holds the step, the owner's intent, what the
@@ -248,7 +252,8 @@ as before.
 its pins; with `--update` it writes them. A change of `custom_plan.rs` or of its module `custom_plan/earlier.rs`, of
 the translator or of the Core revision needs a new build. The gates of a source before its plan (`custom_build::onchain_part`, `vault::kept_keys` of the
 crate) are stated again in the translator, because their files in the crate hold what no browser build holds; the
-fixture of owner steps holds the build to what the crate makes.
+fixture of owner steps holds the build to what the crate makes. The `Browser package` job of the `Vault program`
+workflow runs the comparison and the package's tests.
 
 The network is read before the signature, and the ledger takes the transaction after it. An approval states the
 delegate that it approves and no condition on the one before, so a stop or a change of the delegate that lands in
@@ -280,13 +285,16 @@ of two, at an address derived from the owner, the agent and the server. No Allow
   accepts the bytes only when the setup builder makes exactly them from what was read, so the wallet and the delegate
   that the owner signs are the addresses of those roles. `validUntil` is the Unix time until which the workflow sends
   the same bytes again, about the life of a blockhash. It is not what decides whether the bytes can still run: the
-  blockhash does, and `expiredRecord` reads it.
+  blockhash does, and `expiredRecord` reads it. A setup lapsed when the finalized bank then holds no
+  wallet at its address. While it holds one, the wallet's own history
+  (`getSignaturesForAddress`) must reach back to a transaction from before the setup without naming the setup. A
+  history that ends earlier proves nothing, and the setup stays saved.
 - `amount` is what the setup moves into the wallet and the **allowance**: what the agent and the server may spend
   together. So the wallet can pay once it is set up, and the SDK's workflow runs no funding step after it. An owner
   whose associated token account holds less than the amount is refused with `owner_balance_low` before anything is
   signed. `read` states the amount that the signed bytes move into the wallet. The element says what the step moves.
 - SPL Token closes no multisig: when the owner closes the wallet, the delegate's deposit stays, and a later wallet of
-  the same agent and server reuses the delegate.
+  the same agent and server reuses the delegate. The signing element says so when a setup opens the delegate.
 - `checkAsset` reads the mint of signed setup bytes, or of the refill step that the server prepares (a refill as
   above: an approval alone is none), and refuses
   another mint than the reviewed policy's with `asset_mismatch`. A policy without a listed token is refused too: a
@@ -299,7 +307,9 @@ of two, at an address derived from the owner, the agent and the server. No Allow
 `ownerChain.expiredRecord` answers for signed bytes past their time bound. They ran when the finalized bank holds
 their transaction without an error. They can never take effect when the finalized bank holds it as failed, or when
 their blockhash is no longer valid at the finalized bank and a node at that bank or past it holds no transaction of
-their signature. Anything else rejects, and the SDK keeps the step.
+their signature. Anything else rejects, and the SDK keeps the step. A bank older than the blockhash calls it invalid
+too: for a setup, the bank must be past the slot that accepted the blockhash when this browser signed it, or, without
+a record of that slot, its block time must be at or past the setup's time bound.
 
 `ownerChain.approval` is the owner's approval of a policy: a message signature and no transaction. `read` reads the
 exact text that the server writes, a title line and one line of JSON. `holds` checks every field against the policy
@@ -454,7 +464,9 @@ plan must be a whole plan (`planKeys`; each key 1 to 32 ASCII letters, digits or
 it), and the reviewed values must hold every param that it reads among their own enumerable keys, which are the ones
 written: without one, every payment would stop at that step, and neither the creation nor the write is signed. The
 package checks the reviewed code digest against the known rules deployments and the vault programs each digest
-supports (`RULES_CODES`). Creation and updates require a deployment that accepts the versioned writes. Before signing
+supports (`RULES_CODES`). A deposit and a resume of a wallet of an earlier rules program run as before, in the layout of
+its check state, when the plan of the reviewed source is the one that it holds: this package has only the current
+translator, so it refuses a wallet whose plan the earlier translator made otherwise. Creation and updates require a deployment that accepts the versioned writes. Before signing
 an update or its staging steps, the element checks that each typed integer read can use the reviewed value. Its close
 is the close of every wallet of its vault program, including recovery of the listed vaults' shares. The browser
 checks the immutable helper's digest before signing a conditional recovery that opens share accounts only when
@@ -464,16 +476,15 @@ instruction only for the shared rules program and only for the vault's creation 
 close of a wallet that pins the shared program without it, whose check state would keep its deposit. The shared program
 closes the check state only of a paused wallet: the close of a wallet that is not paused pauses it first, one version
 before the vault's own close, and the page signs that pause only in such a close and only for a wallet that is not
-paused on the network. A wallet with a check program of its own keeps its check state after the close: no close
-of the rail returns the deposit of that account or of the program. The signing element says so under "You pay" on
-every step of such a wallet that pays into them and on its close, and promises the return of the deposits of the
-wallet's token account and state only.
+paused on the network. No close returns the deposit of a check program of the wallet's own. The signing element says
+so under "You pay" on every step that writes such a wallet's values, creates it or closes it.
 
 Closing a Custom wallet of its own check program returns the check-state and staging deposits when the pinned program
 supports cleanup, in the same way. For such a wallet the host supplies the installed `codeHash` in `expected` to
 authorize the cleanup instruction. The page checks the immutable executable and simulates the cleanup instructions
 separately to identify older programs. A supported cleanup is required even when the server supplies a Close without
-it. Every close starts with an assertion of the vault's creation slot.
+it. A program of an earlier build that has no cleanup keeps the check state and its deposit: the element says on that
+close that neither returns. Every close starts with an assertion of the vault's creation slot.
 
 The page holds the owner's values to the bounds of Core and of the check program (`storedValues`): keys of 1 to 32
 ASCII letters, digits or underscores, at most 32 params, texts of at most 256 bytes, at most 64 list items in one value,

@@ -39,6 +39,10 @@ enum Fault {
     LoseSubmitAnswer,
     /// It takes the agent's signature, sends nothing and says that the payment is confirmed.
     ClaimConfirmed,
+    /// It takes the agent's signature, sends nothing and says that the payment failed.
+    ClaimFailed,
+    /// It sends the payment and hands over a receipt that says the transaction failed.
+    ForgeFailure,
 }
 
 struct Server<'a> {
@@ -64,11 +68,18 @@ impl<'a> Server<'a> {
         let prepared = self.prepared.borrow().get(id).cloned().unwrap();
         let signed = self.signed.borrow().get(id).cloned();
         let receipt = match &signed {
-            Some(signed) if self.fault.get() != Fault::ClaimConfirmed => {
+            Some(signed)
+                if !matches!(self.fault.get(), Fault::ClaimConfirmed | Fault::ClaimFailed) =>
+            {
                 self.f.runtime.observe(signed)?
             }
             _ => None,
         };
+        let mut receipt = json!(receipt);
+        if self.fault.get() == Fault::ForgeFailure && receipt.is_object() {
+            receipt["failed"] = true.into();
+            receipt["transfer"] = Value::Null;
+        }
         Ok(
             json!({"prepared": prepared, "operation": {"status": status},
             "signedOperation": signed, "receipt": receipt, "walletKind": "native"}),
@@ -82,6 +93,7 @@ impl<'a> Server<'a> {
         if path == STATUS_PATH {
             let status = match self.signed.borrow().get(&id) {
                 Some(_) if self.fault.get() == Fault::ClaimConfirmed => Status::Confirmed,
+                Some(_) if self.fault.get() == Fault::ClaimFailed => Status::Failed,
                 Some(signed) => rt.status(signed)?,
                 None => Status::Prepared,
             };
@@ -119,6 +131,9 @@ impl<'a> Server<'a> {
                 self.signed.borrow_mut().insert(id.clone(), signed.clone());
                 if self.fault.get() == Fault::ClaimConfirmed {
                     return self.answer(&id, Status::Confirmed);
+                }
+                if self.fault.get() == Fault::ClaimFailed {
+                    return self.answer(&id, Status::Failed);
                 }
                 let status = rt.broadcast(&signed, NOW)?;
                 self.answer(&id, status)
@@ -466,6 +481,72 @@ fn a_servers_word_is_not_a_receipt() {
     assert_eq!(lapsed.status, Status::Prepared);
     assert_eq!(lapsed.document["lapsed"], true);
     assert_eq!(w.f.balance(&w.f.payee), 0);
+}
+
+#[test]
+fn a_released_payment_failed_only_when_the_agents_own_read_agrees() {
+    let w = world();
+    let server = Server::new(&w.f);
+    server.fault.set(Fault::ClaimFailed);
+    // The server's word alone ends nothing: the signed payment may still land.
+    let blind = w.client(&server, false);
+    let outcome = blind
+        .execute("pay-1", &payee(&w), 2 * TOKEN, Duration::ZERO)
+        .unwrap();
+    assert_eq!(outcome.status, Status::SubmissionUnknown);
+    let sighted = w.client(&server, true);
+    let open = sighted.status("pay-1", Duration::ZERO).unwrap();
+    assert_eq!(open.status, Status::SubmissionUnknown);
+    assert!(open.document.get("lapsed").is_none());
+    // The height that the server gave and a missing signature prove nothing by themselves: no
+    // new payment may follow while the ledger does not prove that this one ended.
+    w.f.chain.0.lock().unwrap().height = 1_151;
+    w.f.chain.0.lock().unwrap().history_bound = Some(0);
+    let unproved = sighted.status("pay-1", Duration::ZERO).unwrap();
+    assert_eq!(unproved.status, Status::SubmissionUnknown);
+    assert!(unproved.document.get("lapsed").is_none());
+    // The message's own blockhash expired and the history holds no such message: it paid
+    // nothing and never will.
+    w.f.chain.0.lock().unwrap().history_bound = None;
+    let ended = sighted.status("pay-1", Duration::ZERO).unwrap();
+    assert_eq!(ended.status, Status::Failed);
+    assert_eq!(ended.document["lapsed"], true);
+    let again = sighted
+        .execute("pay-1", &payee(&w), 2 * TOKEN, Duration::ZERO)
+        .unwrap();
+    assert_eq!(again.status, Status::Failed);
+    assert_eq!(w.f.balance(&w.f.payee), 0);
+    // A new request ID pays once.
+    server.fault.set(Fault::None);
+    w.f.chain.0.lock().unwrap().height = 1_000;
+    let paid = sighted
+        .execute("pay-2", &payee(&w), 2 * TOKEN, Duration::ZERO)
+        .unwrap();
+    assert_eq!(paid.status, Status::Confirmed);
+    assert_eq!(w.f.balance(&w.f.payee), 2 * TOKEN);
+}
+
+#[test]
+fn a_servers_failure_receipt_does_not_end_a_payment_that_landed() {
+    let w = world();
+    let server = Server::new(&w.f);
+    server.fault.set(Fault::ForgeFailure);
+    // The receipt binds the signed bytes, but only the server says that they failed.
+    let blind = w.client(&server, false);
+    for _ in 0..2 {
+        let outcome = blind
+            .execute("pay-1", &payee(&w), 2 * TOKEN, Duration::ZERO)
+            .unwrap();
+        assert!(matches!(
+            outcome.status,
+            Status::Submitted | Status::SubmissionUnknown
+        ));
+    }
+    assert_eq!(w.f.balance(&w.f.payee), 2 * TOKEN);
+    // The agent's own ledger shows the payment.
+    let sighted = w.client(&server, true);
+    let paid = sighted.status("pay-1", Duration::ZERO).unwrap();
+    assert_eq!(paid.status, Status::Confirmed);
 }
 
 #[test]

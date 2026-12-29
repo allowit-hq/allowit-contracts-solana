@@ -8,7 +8,7 @@
 import { hex, sha256, utf8 } from './bytes.js';
 /** The most bytes of a source and of an answer: the buffer of the translator. */
 const BUFFER_BYTES = 512 * 1024;
-const translatorHash = 'b97873516933e1f3481fe5fb6dfd323f8d329c6f0c8867802b72313cea5a242a';
+const translatorHash = 'cfdc6b3d1cc63fc3bca628094e7966b12cb612ecdcd5a74142e3314d7b39ce7c';
 let translator;
 const unavailable = (message) => Object.assign(new Error(message), { code: 'network_unavailable' });
 async function load(send) {

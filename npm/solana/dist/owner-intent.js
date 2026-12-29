@@ -1,6 +1,6 @@
 import { approvalFinalizedAt, earlierApproval } from './approvals.js';
 import { base58, hex, readU32, readU64, sha256, unbase64, utf8 } from './bytes.js';
-import { checkCodeRefusal, customParamsOnChain, customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram, rulesCodeOf } from './custom.js';
+import { checkCodeRefusal, customParamsOnChain, customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram, rulesCodeOf, rulesServe } from './custom.js';
 import { MAX_TRANSACTION_BYTES, address, canSign, readMessage } from './message.js';
 import { APPROVE_POLICY, MAX_FEE_LAMPORTS, MIN_FEE_LAMPORTS, SET_UP_WALLET, SYSTEM_PROGRAM, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, canonical, delegateIsSetUp, messageHash, ownerStepsOf, OWNER_BALANCE_LOW, ownerTokensOf, pausedDelegateOf, plainDecimal, policyApproval, nativePolicyInstance, sameFound, setupFound, setupOf, stepsAre, units, walletAddressOf, walletOnChain } from './native-wallet.js';
 import { SOL_MINT, assets, canonicalNetwork } from './networks.js';
@@ -213,7 +213,8 @@ export function stepLines(network, reading) {
             const moves = setup.funding > 0n
                 ? `This step moves ${of(setup.funding)} from your account's token account ${associatedTokenAccount(setup.owner, setup.mint)} into the wallet.`
                 : 'This step moves no tokens.';
-            return [`Set up the wallet ${setup.wallet} for the agent ${setup.agent}, and let that agent and the server ${setup.server} spend up to ${of(setup.allowance)} from it, only together. ${moves}`];
+            return [`Set up the wallet ${setup.wallet} for the agent ${setup.agent}, and let that agent and the server ${setup.server} spend up to ${of(setup.allowance)} from it, only together. ${moves}`,
+                ...(setup.opens.token === 'ready' ? ['This wallet exists already: if it is paused, this step resumes it.'] : [])];
         }
         case 'native': return describe(reading.steps, network).slice(0, -1);
         case 'vault': return describeVaultStep(reading.vault, network);
@@ -356,6 +357,9 @@ async function compare(id, step, tx, intent, send, now, installed) {
             throw mismatch('The account at the wallet\'s address has another owner or another token than this setup names.');
         if (held.installation && (held.installation.agent !== setup.agent || held.installation.server !== setup.server))
             throw mismatch('This wallet exists on the network with another server than the one of this step: a setup would hand its allowance to that other server.');
+        // A paused wallet names its server by the address of its pause: a setup, which ends the pause, keeps that server.
+        if (!held.installation && held.delegateAddress !== undefined && held.delegateAddress !== pausedDelegateOf(roles))
+            throw mismatch('This wallet exists on the network and is paused with another server than the one of this step, or names a delegate that is not its own: a setup would end that and let the server of this step spend from it.');
         if (!held.installation && !await delegateIsSetUp(id, roles, send))
             throw mismatch('This wallet exists on the network and names no agent and server there, and your account never set it up with the server of this step.');
         return;
@@ -588,7 +592,8 @@ async function compare(id, step, tx, intent, send, now, installed) {
             }
             else {
                 const custom = await customExpected(intent, send, differs);
-                if ((custom.plan !== undefined) !== isRulesProgram(stored.checkProgram) || (custom.plan !== undefined && RULES_PROGRAMS[id] !== stored.checkProgram))
+                // A wallet of an earlier shared rules program keeps that program: its deposit and its resume run as before.
+                if ((custom.plan !== undefined) !== isRulesProgram(stored.checkProgram) || (custom.plan !== undefined && !rulesServe(stored.checkProgram, facts.program)))
                     throw other('runs another check program');
                 // The check program runs the policy on every payment: its code is the owner's build, as at the creation.
                 if (intent.codeHash === undefined || !HASH.test(intent.codeHash))
@@ -901,7 +906,8 @@ function approvalDifference(approval, intent, mint, feeLiteral) {
 /**
  * The check of the network right before the wallet signs an approval that `readApproval` read: the wallet is the
  * token account of `signer` and of the approval's token, and the delegate that it names on the network is the
- * approval's agent and server. A wallet that names no delegate of its own takes no approval.
+ * approval's agent and server, or the address of the pause of that agent and server. A wallet that names neither takes
+ * no approval.
  */
 export async function approvalCheck(network, read, signer, send) {
     try {
@@ -914,7 +920,14 @@ export async function approvalCheck(network, read, signer, send) {
             throw mismatch('This wallet belongs to another owner than the account that signs.');
         // The wallet keeps the server of the delegate that it names. SPL Token keeps the multisig of every server that the
         // owner ever set the wallet up with, so a wallet that names no delegate of its own cannot tell its server from an
-        // earlier one: it takes no approval until the owner sets it up again.
+        // earlier one: it takes no approval until the owner sets it up again. A paused wallet names its agent and server by
+        // the address of its pause: its owner can approve changed values before the wallet pays again.
+        if (!held.installation && held.delegateAddress !== undefined) {
+            const roles = { owner: held.owner, mint: held.mint, agent: read.agent, server: read.server };
+            if (held.delegateAddress === pausedDelegateOf(roles) && await delegateIsSetUp(network, roles, send))
+                return;
+            throw mismatch('The server that the approval names is not the server of this paused wallet on the network, or the wallet names a delegate that is not its own.');
+        }
         if (!held.installation)
             throw mismatch('This wallet names no agent and server on the network: its delegate was revoked, or never approved. Set the wallet up again before you approve its policy.');
         if (held.installation.agent !== read.agent || held.installation.server !== read.server)

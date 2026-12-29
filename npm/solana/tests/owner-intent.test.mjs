@@ -48,6 +48,17 @@ test('the translator of the package reads a source as the crate reads it', async
   }
 });
 
+test('the translator plans allowit::param and an empty branch as the crate does', async () => {
+  // The crate's own tests state these plans (`custom_plan.rs`): a build of older sources makes none.
+  const source = body => `use allowit::prelude::*;\npub fn execute(ctx: &AllowitContext) -> allowit::Result {\n${body}\n    Ok(())\n}\n`;
+  const read = '    let t: i128 = allowit::param(ctx, "t");\n';
+  for (const body of [read, `${read}    if ctx.request.amount > t {}`])
+    assert.equal((await translate(source(body), ledger([]))).custom.plan, '010101000174', body);
+  // The Wasm has a 32-bit `usize`, and the crate a 64-bit one: a length is counted in 64 bits in both.
+  const loop = length => source(`    for key in ["a b"; ${length}] { let _x: u64 = ctx.params[key].ok(); }`);
+  assert.deepEqual(await translate(loop('4294967296 - 4294967296'), ledger([])), await translate(loop('0'), ledger([])));
+});
+
 test('every honest step of the crate passes the check for its intent, with the reads that the fixture states', async () => {
   const cases = fixture.cases.filter(c => !c.refusal);
   assert.ok(cases.length >= 20, `the fixture holds ${cases.length} honest steps`);
@@ -1076,6 +1087,18 @@ test('a deposit and the write of a creation are signed for the version of the wa
   assert.equal(readStep(network, stepMessage(written.step), ownerIntentOf(written.intent)).custom.step.version, 0);
 });
 
+/** `send`, with every answer from the bank `slot` or a later one. */
+const from = (slot, send) => async (url, init) => {
+  const body = JSON.parse(init.body);
+  const config = body.params?.[1];
+  // The recorded answers are matched by their request, which asked for no bank.
+  if (config?.minContextSlot > slot) throw new Error(`no bank ${config.minContextSlot}`);
+  if (config && typeof config === 'object') delete config.minContextSlot;
+  const reply = await (await send(url, {...init, body: JSON.stringify(body)})).json();
+  if (reply.result?.context) reply.result.context.slot = Math.max(slot, reply.result.context.slot);
+  return {ok: true, json: async () => reply};
+};
+
 test('an approval of a Native wallet is not signed while another approval of it that this browser signed can still land', async () => {
   // SPL Token sets the delegate and the allowance anew with each approval: a refill that lands after a pause lets the
   // wallet pay again, and one that lands after a setup with another server hands the wallet back to the earlier one.
@@ -1091,7 +1114,7 @@ test('an approval of a Native wallet is not signed while another approval of it 
     const answer = method === 'getSignatureStatuses' && params[0][0] === signatureText
       ? {context: {slot: statusAt}, value: [held && {slot: 4_242, confirmations: null, err: null, confirmationStatus: held}]}
       : method === 'isBlockhashValid' && params[0] === blockhash ? {context: {slot: bankAt}, value: valid} : undefined;
-    if (answer === undefined) return ledger(entry.reads)(url, init);
+    if (answer === undefined) return from(5_200, ledger(entry.reads))(url, init);
     asked.push(method);
     return {ok: true, json: async () => ({jsonrpc: '2.0', id: 1, result: answer})};
   };
@@ -1141,7 +1164,11 @@ test('native_pause_waits_when_rpc_has_not_seen_refill_blockhash', async () => {
   const error = await refusal(() => checkPause(read(4_999, 5_001)));
   assert.equal(error.code, 'wallet_mismatch');
   assert.match(error.message, /can still reach the network/);
-  assert.equal(await checkPause(read(5_200, 5_201)), fixture.owner);
+  // The node may have forgotten a refill that landed: the wallet is read past every bank that could take it.
+  approving(network, fund.intent.wallet, fund.step.hash, blockhash, signature, 5_000);
+  const stale = await refusal(() => checkPause(read(5_250, 5_251)));
+  assert.equal(stale.code, 'network_unavailable');
+  assert.equal(await checkPause(from(5_250, read(5_250, 5_251))), fixture.owner);
 });
 
 test('native_refill_rejects_wallet_read_older_than_finalized_setup', async () => {
@@ -1167,21 +1194,21 @@ test('native_refill_rejects_wallet_read_older_than_finalized_setup', async () =>
     getSignatureStatuses: ([signatures]) => {
       assert.deepEqual(signatures, [v.signedSetupSignature]);
       statuses++;
-      return {context: {slot: 5_020}, value: [{slot: 5_001, err: null, confirmationStatus: 'finalized'}]};
+      return {context: {slot: 5_320}, value: [{slot: 5_301, err: null, confirmationStatus: 'finalized'}]};
     },
     getAccountInfo: ([at, config]) => {
       if (at === intent.wallet) slots.push(config.minContextSlot);
-      return {context: {slot: at === intent.wallet ? slot : 5_001}, value: at === intent.wallet ? value : at === delegateA ? multisigA : at === home ? valueAt(home) : multisigB};
+      return {context: {slot: at === intent.wallet ? slot : 5_301}, value: at === intent.wallet ? value : at === delegateA ? multisigA : at === home ? valueAt(home) : multisigB};
     },
   }), now);
   for (let attempt = 0; attempt < 2; attempt++) {
     const stale = await refusal(() => run(refillA, 4_999, walletA));
     assert.equal(stale.code, 'network_unavailable');
   }
-  assert.deepEqual(slots, [5_001, 5_001]);
+  assert.deepEqual(slots, [5_301, 5_301]);
   assert.equal(statuses, 1);
-  assert.match((await refusal(() => run(refillA, 5_001, walletB))).message, /server of this wallet on the network differs/);
-  assert.equal(await run(entry.step, 5_001, walletB), fixture.owner);
+  assert.match((await refusal(() => run(refillA, 5_301, walletB))).message, /server of this wallet on the network differs/);
+  assert.equal(await run(entry.step, 5_301, walletB), fixture.owner);
 });
 
 test('a changed fixture step cannot also carry an unused signed key', () => {

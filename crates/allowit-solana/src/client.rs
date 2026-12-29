@@ -555,6 +555,8 @@ impl Client<'_> {
         let mut authorization = None;
         let mut receipt = None;
         let mut lapsed = false;
+        // Whether the agent's own ledger proves that a payment the server released cannot land.
+        let mut ended = false;
         if let Some(signed) = &reply.signed_operation {
             let transaction = signed.validate()?;
             let ours = record
@@ -583,8 +585,18 @@ impl Client<'_> {
                         .observe(&packet)?
                         .map(|receipt| packets::decode::<ReceiptDoc>(&receipt.0))
                         .transpose()?;
-                    // The lapse: a payment that the server sends is `prepared` again.
-                    lapsed = receipt.is_none() && chain.status(&packet)? == Status::Prepared;
+                    if receipt.is_none() {
+                        if reply.operation.status == Status::Failed {
+                            // A new payment may follow a released one, so its lapse needs a
+                            // proof that rests neither on the server's height nor on the node's
+                            // memory of the signature.
+                            ended = chain.payment_ended(signed, &packet).unwrap_or(false);
+                            lapsed = ended;
+                        } else {
+                            // The lapse: a payment that the server sends is `prepared` again.
+                            lapsed = chain.status(&packet)? == Status::Prepared;
+                        }
+                    }
                 }
             } else if let Some(claimed) = &reply.receipt {
                 PACKETS.verify_receipt(&packets::receipt(claimed)?.0, &packet.0)?;
@@ -595,8 +607,9 @@ impl Client<'_> {
                     self.keep(record, Some(claimed.signature.clone()), None)?;
                 }
                 // Signed vault operations bind the minimum output. The actual credit and
-                // finality need the agent's own observation of the ledger.
-                if prepared.request.operation.is_none() {
+                // finality need the agent's own observation of the ledger. So does a failure: the
+                // server's word for it does not show that the signed bytes can no longer land.
+                if prepared.request.operation.is_none() && !claimed.failed {
                     receipt = Some(claimed.clone());
                 }
             }
@@ -607,10 +620,14 @@ impl Client<'_> {
         }
         // Execute and status can include the wallet's live counters alongside a receipt.
         // Only the ledger receipt is bound to this operation's settlement.
+        let status = match &reply.operation.status {
+            Status::Failed if !seller_settles && !ended => Status::SubmissionUnknown,
+            status => status.clone(),
+        };
         Self::payment_outcome(
             record,
             &prepared,
-            reply.operation.status.clone(),
+            status,
             signature,
             authorization,
             receipt,
@@ -639,6 +656,9 @@ impl Client<'_> {
             (Some(_), _) => Status::Confirmed,
             // The lapse that the agent's own RPC proved: the bytes never ran and cannot run.
             (None, _) if lapsed && seller_settles => Status::Failed,
+            // The server released the payment, and the agent's own ledger proves its end: it
+            // paid nothing, and its request ID never pays.
+            (None, Status::Failed) if lapsed => Status::Failed,
             (None, _) if lapsed => Status::Prepared,
             // A final status needs its receipt. Without one the outcome is still open.
             (None, Status::Confirmed | Status::Failed) => Status::SubmissionUnknown,

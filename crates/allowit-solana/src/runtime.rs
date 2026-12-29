@@ -1646,6 +1646,20 @@ impl Runtime {
         )
     }
 
+    /// Whether the ledger proves that the signed payment never ran and can no longer run,
+    /// whatever height the server gave for its blockhash and whether or not the node still knows
+    /// its signature. A vault refuses it from the expiry that the message binds, and its nonce
+    /// shows that it did not run. Another wallet's proof is [`RuntimeProvider::lapsed`]: the
+    /// message's own blockhash expired, and the linked blocks since it hold no such message.
+    pub(crate) fn payment_ended(&self, doc: &SignedDoc, packet: &Signed) -> Result<bool> {
+        let prepared = packets::prepared(&doc.prepared)?;
+        if doc.prepared.vault.is_some() {
+            self.reservation_lapsed(&prepared, Some(packet), Some(Status::Prepared))
+        } else {
+            self.lapsed(&prepared)
+        }
+    }
+
     fn owner_doc(&self, p: &OwnerSigned) -> Result<(OwnerSignedDoc, Vec<u8>, [u8; 64])> {
         let doc: OwnerSignedDoc = decode(&p.0)?;
         let signature = doc.validate()?;
