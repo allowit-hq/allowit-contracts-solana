@@ -1,8 +1,8 @@
 // The reads of the RPC node when it limits the page.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {MAX_RATE_LIMIT_WAIT_MS, RATE_LIMIT_WAITS_MS, blockhashConfirmed, blockhashValid, call, onRateLimited, recentBlockhash, sendRaw, setRateLimitPause} from '../dist/rpc.js';
-import {node, v} from './helpers.mjs';
+import {MAX_RATE_LIMIT_WAIT_MS, RATE_LIMIT_WAITS_MS, blockhashConfirmed, blockhashValid, call, freshBlockhash, onRateLimited, recentBlockhash, sendRaw, setRateLimitPause} from '../dist/rpc.js';
+import {freshBank, node, v} from './helpers.mjs';
 
 /** A node that limits the first `limited` calls, as `kind` says: HTTP 429, or a JSON-RPC error of code 429. */
 const limiting = (limited, kind = 'http', retryAfter = null) => {
@@ -90,4 +90,66 @@ test('a confirmed blockhash is checked and sent on the confirmed bank, and only 
   assert.deepEqual(asked.map(({method, params}) => [method, params.at(-1).commitment ?? params.at(-1).preflightCommitment]), [
     ['getLatestBlockhash', 'confirmed'], ['isBlockhashValid', 'confirmed'], ['isBlockhashValid', 'finalized'], ['sendTransaction', 'confirmed'],
   ]);
+});
+
+/**
+ * A fresh blockhash from a node of 240 ms a slot on a clock that only the waits move. The node limits the first
+ * `limits[method]` calls of a method, each with the wait `retryAfter` in seconds.
+ */
+async function limitedBlockhash(limits, retryAfter = null) {
+  const start = 1_800_000_000_000, left = {...limits}, asked = [];
+  let clock = start;
+  const height = () => 250 + Math.floor((clock - start) / 240);
+  const answers = node({...freshBank, getEpochInfo: () => ({blockHeight: height()}),
+    getLatestBlockhash: () => ({context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: height() + 150}})});
+  const send = async (url, init) => {
+    const {method} = JSON.parse(init.body);
+    asked.push(method);
+    if ((left[method] ?? 0) <= 0) return answers(url, init);
+    left[method]--;
+    return {ok: false, status: 429, headers: {get: () => retryAfter}, json: async () => null};
+  };
+  const previous = setRateLimitPause(async ms => void (clock += ms));
+  try {
+    const read = () => freshBlockhash(v.network, () => clock, send);
+    const {endsAt} = await read();
+    return {waited: clock - start, left: endsAt - clock, asked, read, later: ms => void (clock += ms)};
+  } finally {
+    setRateLimitPause(previous);
+  }
+}
+const READS = ['getRecentPerformanceSamples', 'getEpochInfo', 'getLatestBlockhash'];
+
+test('a node that limits a read that the blockhash can do without delays nothing', async () => {
+  for (const retryAfter of [null, '10']) {
+    const samples = await limitedBlockhash({getRecentPerformanceSamples: Infinity}, retryAfter);
+    // The low slot time of 200 ms counts then: 142 blocks of it.
+    assert.deepEqual([samples.waited, samples.left, samples.asked], [0, 28_400, READS]);
+    for (const limited of [4, Infinity]) {
+      const height = await limitedBlockhash({getEpochInfo: limited}, retryAfter);
+      assert.deepEqual([height.waited, height.left, height.asked], [0, 34_080, READS]);
+    }
+  }
+});
+
+test('the waits of a limited blockhash read do not use up the life of the blockhash', async () => {
+  // The height was read before the waits, and it counts whole blocks: 62 passed in 15 s and 166 in 40 s. The end is
+  // therefore less than one block of 240 ms before the full 34.08 s.
+  const own = await limitedBlockhash({getLatestBlockhash: 4});
+  assert.deepEqual([own.waited, own.left], [15_000, 33_960]);
+  const named = await limitedBlockhash({getLatestBlockhash: 4}, '10');
+  assert.deepEqual([named.waited, named.left], [40_000, 33_920]);
+});
+
+test('the slot time of a network is read once a minute, also when the node gave none', async () => {
+  for (const limits of [{}, {getRecentPerformanceSamples: 1}]) {
+    const {asked, read, later} = await limitedBlockhash(limits);
+    const reads = () => asked.filter(method => method === 'getRecentPerformanceSamples').length;
+    later(59_999);
+    await read();
+    assert.equal(reads(), 1);
+    later(1);
+    await read();
+    assert.equal(reads(), 2);
+  }
 });

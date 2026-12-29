@@ -29,8 +29,9 @@ export declare function setRateLimitPause(next: (ms: number) => Promise<void>): 
  * One JSON-RPC call. Throws on a transport failure, an error reply or a reply without a result. A call that the node
  * limits (HTTP 429, or an error of code 429) is made again after the waits of `RATE_LIMIT_WAITS_MS`, and each wait is
  * told to the listeners of `onRateLimited` first; once they are spent, it throws an error whose code is `rate_limited`.
+ * With no `waits`, the first limited reply is that error.
  */
-export declare function call(network: string, method: string, params: unknown[], send?: Send, timeoutMs?: number): Promise<unknown>;
+export declare function call(network: string, method: string, params: unknown[], send?: Send, timeoutMs?: number, waits?: readonly number[]): Promise<unknown>;
 export interface Account {
     lamports: bigint;
     owner: string;
@@ -64,11 +65,12 @@ export declare function recentBlockhashContext(network: string, send?: Send): Pr
     at: number;
     lastValid: number | null;
 }>;
-/** The time of a slot in the fastest of the last five minutes, in milliseconds. It never throws. */
-export declare function slotMillis(network: string, send?: Send): Promise<number>;
+/** The time of a slot in the fastest of the last five minutes, in milliseconds, read once a minute. It never throws. */
+export declare function slotMillis(network: string, send?: Send, now?: () => number): Promise<number>;
 /**
  * A confirmed blockhash, the slot of its bank, and the time in milliseconds at which a transaction on it ends. The
- * blockhash is the last read, so the reads before it do not use up its life.
+ * blockhash is the last read, so the reads before it do not use up its life. Its life counts from the attempt that the
+ * node answered, so the waits of a limited read do not use it up either.
  */
 export declare function freshBlockhash(network: string, now: () => number, send?: Send): Promise<{
     blockhash: string;

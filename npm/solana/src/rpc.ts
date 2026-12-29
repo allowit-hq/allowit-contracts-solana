@@ -41,16 +41,18 @@ function namedWait(response: Response): number | null {
   const text = typeof response.headers?.get === 'function' ? response.headers.get('Retry-After') : null;
   return text !== null && /^[0-9]{1,6}$/.test(text.trim()) ? Math.min(Number(text.trim()) * 1_000, MAX_RATE_LIMIT_WAIT_MS) : null;
 }
-const rateLimited = (method: string) => Object.assign(
-  new Error(`The Solana RPC node limits the requests of this page and refused ${method} again after ${RATE_LIMIT_WAITS_MS.length} waits. Wait a minute, then try again.`),
+const rateLimited = (method: string, waits: number) => Object.assign(
+  new Error(`The Solana RPC node limits the requests of this page and refused ${method} ${waits === 0 ? 'at once' : `again after ${waits} waits`}. Wait a minute, then try again.`),
   {code: 'rate_limited', rpc: null});
 
 /**
  * One JSON-RPC call. Throws on a transport failure, an error reply or a reply without a result. A call that the node
  * limits (HTTP 429, or an error of code 429) is made again after the waits of `RATE_LIMIT_WAITS_MS`, and each wait is
  * told to the listeners of `onRateLimited` first; once they are spent, it throws an error whose code is `rate_limited`.
+ * With no `waits`, the first limited reply is that error.
  */
-export async function call(network: string, method: string, params: unknown[], send: Send = fetch, timeoutMs = 15_000): Promise<unknown> {
+export async function call(network: string, method: string, params: unknown[], send: Send = fetch, timeoutMs = 15_000,
+  waits: readonly number[] = RATE_LIMIT_WAITS_MS): Promise<unknown> {
   const url = rpcUrl(network);
   if (!url) throw new Error('Select a supported Solana network.');
   for (let attempt = 0; ; attempt++) {
@@ -61,8 +63,8 @@ export async function call(network: string, method: string, params: unknown[], s
     const body: unknown = response.ok || response.status === 429 ? await response.json().catch(() => null) : null;
     const limited = response.status === 429 || (object(body) && object(body.error) && body.error.code === 429);
     if (limited) {
-      if (attempt >= RATE_LIMIT_WAITS_MS.length) throw rateLimited(method);
-      const waitMs = namedWait(response) ?? RATE_LIMIT_WAITS_MS[attempt];
+      if (attempt >= waits.length) throw rateLimited(method, waits.length);
+      const waitMs = namedWait(response) ?? waits[attempt];
       for (const listener of [...limitedListeners]) {
         try {listener({method, attempt: attempt + 1, waitMs});} catch {/* a listener's failure stops no call */}
       }
@@ -170,9 +172,32 @@ const BLOCKHASH_LIFE_BLOCKS = 150, SEND_MARGIN_BLOCKS = 8, MAX_LIFE_MS = 60_000;
 /** The time of a slot when the node gives no usable samples: below every measured value, so the stated end is early. */
 const FALLBACK_SLOT_MS = 200;
 
-/** The time of a slot in the fastest of the last five minutes, in milliseconds. It never throws. */
-export async function slotMillis(network: string, send?: Send): Promise<number> {
-  const samples = await call(network, 'getRecentPerformanceSamples', [5], send).catch(() => null);
+/** The longest wait for an answer that the rail can do without. */
+const OPTIONAL_TIMEOUT_MS = 3_000;
+/** One attempt of a read that has a fallback: null when the node limits it, refuses it or is slow. It never throws. */
+const optional = (network: string, method: string, params: unknown[], send?: Send): Promise<unknown> =>
+  call(network, method, params, send, OPTIONAL_TIMEOUT_MS, []).catch(() => null);
+
+/** How long the slot time of a network is used. */
+const SLOT_TIME_AGE_MS = 60_000;
+/**
+ * The last slot time of each network, for each transport that read it. The fallback is kept too, so a node that limits
+ * or lacks the samples is not asked before every transaction.
+ */
+const slotTimes = new WeakMap<Send, Map<string, {at: number; slot: number}>>();
+
+/** The time of a slot in the fastest of the last five minutes, in milliseconds, read once a minute. It never throws. */
+export async function slotMillis(network: string, send: Send = fetch, now: () => number = Date.now): Promise<number> {
+  const kept = slotTimes.get(send) ?? new Map<string, {at: number; slot: number}>();
+  slotTimes.set(send, kept);
+  const at = now(), last = kept.get(network);
+  if (last && at >= last.at && at - last.at < SLOT_TIME_AGE_MS) return last.slot;
+  const slot = slotMillisOf(await optional(network, 'getRecentPerformanceSamples', [5], send));
+  kept.set(network, {at, slot});
+  return slot;
+}
+
+function slotMillisOf(samples: unknown): number {
   if (!Array.isArray(samples) || samples.length === 0) return FALLBACK_SLOT_MS;
   const times = samples.map(sample => object(sample) && count(sample.numSlots) && count(sample.samplePeriodSecs)
     ? Math.floor(sample.samplePeriodSecs * 1_000 / sample.numSlots) : NaN);
@@ -181,16 +206,20 @@ export async function slotMillis(network: string, send?: Send): Promise<number> 
 
 /**
  * A confirmed blockhash, the slot of its bank, and the time in milliseconds at which a transaction on it ends. The
- * blockhash is the last read, so the reads before it do not use up its life.
+ * blockhash is the last read, so the reads before it do not use up its life. Its life counts from the attempt that the
+ * node answered, so the waits of a limited read do not use it up either.
  */
-export async function freshBlockhash(network: string, now: () => number, send?: Send): Promise<{blockhash: string; at: number; endsAt: number}> {
-  const slot = await slotMillis(network, send);
+export async function freshBlockhash(network: string, now: () => number, send: Send = fetch): Promise<{blockhash: string; at: number; endsAt: number}> {
+  const slot = await slotMillis(network, send, now);
   const life = (blocks: number) => Math.max(0, blocks - SEND_MARGIN_BLOCKS) * slot;
   const readAt = now();
-  const bank = await call(network, 'getEpochInfo', [{commitment: 'processed'}], send).catch(() => null);
+  const bank = await optional(network, 'getEpochInfo', [{commitment: 'processed'}], send);
   const height = object(bank) && count(bank.blockHeight) ? bank.blockHeight : null;
-  const askedAt = now();
-  const {blockhash, at, lastValid} = await recentBlockhashContext(network, send);
+  let askedAt = now();
+  const {blockhash, at, lastValid} = await recentBlockhashContext(network, (url, init) => {
+    askedAt = now();
+    return send(url, init);
+  });
   const longest = askedAt + Math.min(life(BLOCKHASH_LIFE_BLOCKS), MAX_LIFE_MS);
   const endsAt = height === null || lastValid === null ? longest : Math.min(longest, readAt + life(lastValid - height));
   if (endsAt < askedAt + 1_000) throw new Error('The Solana RPC node gave a blockhash that is about to expire. Nothing was signed. Try again.');

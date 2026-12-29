@@ -49,7 +49,9 @@ Without that height a record is no clear answer.
 The element reads the public RPC node of the network. A node that limits the page (HTTP 429, or an error of code 429)
 is asked again after 1, 2, 4 and 8 seconds, or after the wait that its `Retry-After` names, up to 30 seconds
 (`call` in `src/rpc.ts`). `owner-sign` shows the owner each wait (`onRateLimited`). When the waits are spent, the
-call fails with the code `rate_limited`, and the element says so and signs nothing.
+call fails with the code `rate_limited`, and the element says so and signs nothing. The slot time and the newest block
+height, which only sharpen the stated end of a wallet setup, get one attempt of at most 3 seconds and then their
+fallback (`freshBlockhash`). The slot time is kept for a minute.
 
 `owner-sign` signs only a message that one key signs, whose hash is the reviewed `step.hash`, before `step.expiresAt`.
 The wallet gets the transaction without a signature and must return exactly that message with the owner's valid
