@@ -1083,3 +1083,10 @@ test('owner-sign opens no wallet prompt for a step that expires while the wallet
     Date.now = nowBefore;
   }
 });
+
+test('the time of a step is in English, whatever the locale of the browser is', async () => {
+  const {expiry} = await import('../dist/elements/base.js');
+  assert.match(expiry(Date.UTC(2026, 11, 15, 12) / 1000, 0), /^15 Dec 2026, \d{2}:00:00 \(/);
+  assert.match(expiry(1_000 + 7_200, 1_000_000), /2 h 0 min left/);
+  assert.match(expiry(1, 10_000), /expired/);
+});
