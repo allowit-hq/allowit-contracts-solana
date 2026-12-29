@@ -482,15 +482,17 @@ impl Ledger for Rpc {
         })
     }
 
-    /// The node checks the transaction against its finalized bank and does not send it again by
-    /// itself: the rail sends the identical bytes again while they are valid. The node
+    /// The node checks the transaction against its finalized bank. The network can drop a
+    /// transaction, so the call names no `maxRetries`: the node then sends the identical bytes
+    /// again until they are finalized or their blockhash expires. The same signed bytes run at
+    /// most once. The rail can also send them again while they are valid. The node
     /// acknowledges the transaction by its first signature; any other answer is no
     /// acknowledgment.
     fn submit(&self, wire: &[u8]) -> Result<()> {
         let answer = self.call(
             "sendTransaction",
             json!([STANDARD.encode(wire), {"encoding":"base64","skipPreflight":false,
-                "preflightCommitment":"finalized","maxRetries":0}]),
+                "preflightCommitment":"finalized"}]),
         )?;
         // The wire starts with the count of signatures (one byte below 128), then the first one.
         let signature = wire
@@ -1312,7 +1314,7 @@ mod tests {
     }
 
     #[test]
-    fn a_submission_sends_the_exact_bytes_once() {
+    fn a_submission_hands_the_exact_bytes_to_a_node_that_repeats_them() {
         // One signature, then the message.
         let mut wire = vec![1];
         wire.extend([7; 64]);
@@ -1344,7 +1346,9 @@ mod tests {
         }
         let asked = node.asked.lock().unwrap();
         assert_eq!(asked[0].1[0], STANDARD.encode(&wire));
-        assert_eq!(asked[0].1[1]["maxRetries"], 0);
+        // One call. A limit on the node's own retries would leave a dropped packet unsent.
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].1[1].get("maxRetries").is_none());
         assert_eq!(asked[0].1[1]["skipPreflight"], false);
         assert!(rpc(vec![]).0.submit(&[1]).is_err());
     }
