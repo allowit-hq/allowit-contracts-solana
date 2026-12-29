@@ -81,9 +81,22 @@ test('a Native pause keeps the allowance for the same installation and return pa
   assert.equal(stepsAre(resumed, 'resume'), true);
   assert.equal(stepsAre(read([{...pause, kind: 'approve'}]), 'resume'), false);
   const nativePause = ownerStepsMessage(roles, [pause], 'owner-step', v.blockhash);
-  const [delegate, allowance, approve, memo] = instructionsOf(nativePause);
+  const [price, delegate, allowance, approve, memo] = instructionsOf(nativePause);
+  // The assertions as the rail makes them are read, with the price of zero and, as an earlier release, without it.
+  for (const first of [[price], []]) {
+    const same = compile([...first, delegate, allowance, approve, memo], roles.owner, v.blockhash);
+    assert.equal(stepsAre(ownerStepsOf(messageBytes(same), same, v.network), 'pause'), true);
+  }
+  // Another price, a second one, one in another place and a unit limit: none is a step of the rail.
+  const budget = (...data) => ({...price, data: Uint8Array.from(data)});
+  const body = [delegate, allowance, approve];
+  for (const ixs of [[budget(3, 1, 0, 0, 0, 0, 0, 0, 0), ...body, memo], [budget(3, 0, 0, 0, 0, 0, 0, 0, 1), ...body, memo], [price, price, ...body, memo],
+    [...body, price, memo], [...body, memo, price], [price, budget(2, 64, 13, 3, 0), ...body, memo], [budget(2, 64, 13, 3, 0), price, ...body, memo], [budget(3, 0), ...body, memo]]) {
+    const altered = compile(ixs, roles.owner, v.blockhash);
+    assert.equal(ownerStepsOf(messageBytes(altered), altered, v.network), null);
+  }
   for (const guards of [[delegate], [allowance], [allowance, delegate], [delegate, {...allowance, data: Uint8Array.of(9, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0)}]]) {
-    const altered = compile([...guards, approve, memo], roles.owner, v.blockhash);
+    const altered = compile([price, ...guards, approve, memo], roles.owner, v.blockhash);
     assert.equal(ownerStepsOf(messageBytes(altered), altered, v.network), null);
   }
   const to = associatedTokenAccount(roles.owner, roles.mint);

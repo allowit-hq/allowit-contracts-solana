@@ -776,7 +776,8 @@ impl Prepared {
     /// no price, so it returns another transaction than the one that the owner reviewed, which the
     /// rail refuses. A named price keeps the wallet from it, and a price of zero costs nothing: the
     /// fee stays the fee of the owner's one signature. A step that has no room for the price goes
-    /// without it: a wallet's own addition is larger and has no room either.
+    /// without it: a wallet's own addition is as large and has no room either. The rail's steps
+    /// have the room, but for a vault whose policy lists many addresses.
     pub fn owner_step(
         instructions: &[Instruction],
         owner: &Address,

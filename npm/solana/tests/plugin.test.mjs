@@ -1022,7 +1022,7 @@ test('owner-sign tells the owner that the step expired while the wallet prompt i
       assert.deepEqual(seen.map(([type, detail]) => [type, detail.code]), [['allowit-error', 'expired']], JSON.stringify(seen));
       assert.deepEqual(page.asked, [fund.step.payload]);
       assert.match(made.textContent, /\(expired\)/);
-      assert.match(made.textContent, /This owner step expired\. Prepare it again\./);
+      assert.match(made.textContent, /This owner step expired\. Close the open request in your wallet, then prepare the step again\./);
       await clicked;
     }, {onSign: () => new Promise(() => {})});
   } finally {

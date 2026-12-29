@@ -4019,6 +4019,12 @@ fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
             .decode(String::from_utf8(info.signing_payload).unwrap())
             .unwrap();
         assert!(1 + 64 + message.len() <= 1_232, "{} bytes", message.len());
+        // Each part has room for the price of zero, which keeps a wallet from adding its own.
+        let decoded: Message = wincode::deserialize(&message).unwrap();
+        assert_eq!(
+            decoded.account_keys[usize::from(decoded.instructions[0].program_id_index)],
+            allowit_solana::native::COMPUTE_BUDGET_PROGRAM
+        );
         // The owner's client signs each step only as the rail builds it for the approved values.
         allowit_solana::vault_client::check_custom_update(
             &f.runtime, &f.config, &approved, &message,

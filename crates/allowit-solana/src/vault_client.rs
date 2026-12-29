@@ -435,7 +435,9 @@ pub(crate) fn message_is(
     if expected.message_bytes() == message {
         return Ok(());
     }
-    // A server of an earlier release names no compute-unit price: the same step without it.
+    // A server of an earlier release names no compute-unit price: the same step without it. Such
+    // a server also splits long values of a Custom wallet at other sizes; those steps are refused
+    // here, and nothing is signed, until the server is updated.
     if Prepared::new(&ixs, &roles.owner, blockhash)?.message_bytes() == message {
         return Ok(());
     }

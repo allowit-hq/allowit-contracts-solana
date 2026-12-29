@@ -110,6 +110,9 @@ export function ownerSignElement() {
             const named = typeof data.owner === 'string' && canSign(data.owner) ? data.owner : null;
             const expired = () => Object.assign(new Error('This owner step expired. Prepare it again.'), { code: 'expired' });
             const lapsed = () => step.expiresAt <= Date.now() / 1000;
+            /** Whether the wallet was asked: its prompt can still be open when the step expires, and blocks the next step. */
+            let asked = false;
+            const outOfTime = () => asked ? Object.assign(new Error('This owner step expired. Close the open request in your wallet, then prepare the step again.'), { code: 'expired' }) : expired();
             /**
              * `work`, or the expiry of the step where that comes first: a wallet's prompt can stay open past the step's time,
              * and the owner reads then that the step expired. What the wallet answers later is reported nowhere.
@@ -120,7 +123,7 @@ export function ownerSignElement() {
                     const wait = () => {
                         const left = step.expiresAt * 1000 - Date.now();
                         if (left <= 0)
-                            reject(expired());
+                            reject(outOfTime());
                         // A timer holds at most 2^31-1 ms.
                         else
                             timer = setTimeout(wait, Math.min(left, 2_147_483_647));
@@ -154,6 +157,7 @@ export function ownerSignElement() {
             const signer = (label, sign) => {
                 const node = button(label, async () => {
                     node.disabled = true;
+                    asked = false;
                     status.textContent = 'Checking the step…';
                     // A read that the network's node limits is asked again after a wait: the owner reads why nothing happens.
                     const quiet = onRateLimited(({ waitMs }) => {
@@ -217,6 +221,7 @@ export function ownerSignElement() {
                     await approvalCheck(id, read, account);
                     if (!open())
                         return null;
+                    asked = true;
                     status.textContent = 'Waiting for the wallet…';
                     const signature = await signWalletMessage(read.message, account, id, open);
                     return live() ? signature : null;
@@ -306,6 +311,7 @@ export function ownerSignElement() {
                 // removed or gave other data in between opens no wallet.
                 if (!open())
                     return null;
+                asked = true;
                 status.textContent = 'Waiting for the wallet…';
                 const { signWalletTransaction } = await import('../wallet.js');
                 const signedPayload = await signWalletTransaction(tx.bytes, owner, id, open);
