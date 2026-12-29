@@ -251,7 +251,7 @@ test('vault_creation_rejects_off_curve_server', async () => {
   for (const kind of ['standard', 'simple', 'custom']) {
     const entry = honest(`${kind} create_wallet`);
     const parsed = stepMessage(entry.step).parsed;
-    const initialize = parsed.instructions[0];
+    const initialize = parsed.instructions[1]; // The price of zero comes first.
     const vault = parsed.keys[initialize.accounts[0]];
     initialize.data = Uint8Array.from(initialize.data);
     initialize.data.set(address(vault), 66); // Server follows the opcode, instance, kind and agent.
@@ -991,7 +991,7 @@ test('a staged part of a change of values is named stage_params, and the change 
   const stored = blob(params), held = blob({...params, payment_limit: {Int: '8000000'}});
   assert.ok(stored.length > 600 && stored.length < 1_500, String(stored.length));
   const {custom} = reading, ids = {program: custom.program, wallet: custom.wallet, owner: custom.owner, mint: custom.mint, checkProgram: custom.checkProgram};
-  const part = {kind: 'stage_values', funding: 1_500_000n, created: custom.step.created, id: hex(sha256(stored)), total: stored.length, offset: 0, part: Uint8Array.from(stored.subarray(0, 760))};
+  const part = {kind: 'stage_values', funding: 1_500_000n, created: custom.step.created, id: hex(sha256(stored)), total: stored.length, offset: 0, part: Uint8Array.from(stored.subarray(0, 716))};
   const bytes = messageBytes(customStepMessage(ids, part, `allowit:owner:${'cd'.repeat(32)}`, v.blockhash));
   const staged = action => ({action, payload: base64(bytes), hash: messageHash(bytes), expiresAt: now + 240});
   const staging = programAddress([address(custom.wallet), utf8('staging')], custom.checkProgram).address;

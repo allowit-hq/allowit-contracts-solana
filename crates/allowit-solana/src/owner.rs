@@ -879,12 +879,12 @@ mod tests {
     }
 
     /// Each owner transaction costs what the fee limit is checked against: the owner's one
-    /// signature, with no compute-budget instruction that would add a priority fee.
+    /// signature. It names a compute-unit price of zero as its first instruction and no other
+    /// compute-budget instruction: a browser wallet adds a priority fee only to a transaction
+    /// that names no price.
     #[test]
-    fn an_owner_transaction_costs_one_signature_and_no_priority_fee() {
-        let budget: Address = "ComputeBudget111111111111111111111111111111"
-            .parse()
-            .unwrap();
+    fn an_owner_transaction_costs_one_signature_and_names_a_price_of_zero() {
+        let budget = crate::native::COMPUTE_BUDGET_PROGRAM;
         // A refill is the transaction of one `Approve` step, which this ledger needs no account
         // to build.
         let refill = Request::Steps(vec![OwnerStep::Approve {
@@ -898,9 +898,17 @@ mod tests {
             pending(send(DEVNET, &chain, &book, &owner, &wallet(&owner), id, request).unwrap());
             let wire = book.load(id).unwrap().unwrap().wire;
             assert_eq!(wire[0], 1, "{id}: one signature");
-            assert!(
-                !wire.windows(32).any(|w| w == budget.to_bytes()),
-                "{id}: no compute-budget instruction"
+            // The header, the keys, the blockhash and the instruction count come before the first
+            // instruction: the budget program, no account and the nine bytes of the price.
+            let message = &wire[65..];
+            let keys = usize::from(message[3]);
+            let first = 4 + 32 * keys + 32 + 1;
+            let program = usize::from(message[first]);
+            assert_eq!(message[4 + 32 * program..][..32], budget.to_bytes(), "{id}");
+            assert_eq!(
+                message[first + 1..][..11],
+                [0, 9, 3, 0, 0, 0, 0, 0, 0, 0, 0],
+                "{id}"
             );
         }
         assert_eq!(OWNER_FEE_LAMPORTS, 5_000);

@@ -295,7 +295,7 @@ impl Wallet {
         blockhash: Hash,
     ) -> Result<Prepared> {
         let ixs = self.setup_ixs(allowance, decimals, token, delegate, 0)?;
-        Prepared::new(&ixs, &self.owner, blockhash)
+        Prepared::owner_step(&ixs, &self.owner, blockhash)
     }
     /// [`Wallet::setup`] with a UTF-8 `tag` as its memo, which makes the transaction of one
     /// request differ from the same setup of another request on the same blockhash.
@@ -310,7 +310,7 @@ impl Wallet {
     ) -> Result<Prepared> {
         let mut ixs = self.setup_ixs(allowance, decimals, token, delegate, 0)?;
         ixs.push(tag_ix(tag)?);
-        Prepared::new(&ixs, &self.owner, blockhash)
+        Prepared::owner_step(&ixs, &self.owner, blockhash)
     }
     /// [`Wallet::setup_tagged`] that also funds the wallet: a `TransferChecked` of `funding` from
     /// the owner's associated token account of the mint to the wallet's token account, before the
@@ -332,7 +332,7 @@ impl Wallet {
         }
         let mut ixs = self.setup_ixs(allowance, decimals, token, delegate, funding)?;
         ixs.push(tag_ix(tag)?);
-        Prepared::new(&ixs, &self.owner, blockhash)
+        Prepared::owner_step(&ixs, &self.owner, blockhash)
     }
     fn setup_ixs(
         &self,
@@ -594,7 +594,7 @@ impl Wallet {
 
     /// Steps that the owner takes alone, in one transaction that the owner signs and pays.
     pub fn owner_steps(&self, steps: &[OwnerStep], blockhash: Hash) -> Result<Prepared> {
-        Prepared::new(&self.owner_step_ixs(steps)?, &self.owner, blockhash)
+        Prepared::owner_step(&self.owner_step_ixs(steps)?, &self.owner, blockhash)
     }
     /// [`Wallet::owner_steps`] with a memo that names the wallet's agent and server, then the
     /// UTF-8 `tag`: `allowit:steps:<agent>:<server>:<tag>`. The owner, the mint, the token account
@@ -614,7 +614,7 @@ impl Wallet {
             "allowit:steps:{}:{}:{tag}",
             self.agent, self.server
         ))?);
-        Prepared::new(&ixs, &self.owner, blockhash)
+        Prepared::owner_step(&ixs, &self.owner, blockhash)
     }
     fn owner_step_ixs(&self, steps: &[OwnerStep]) -> Result<Vec<Instruction>> {
         self.check()?;
@@ -769,6 +769,23 @@ impl Prepared {
             )));
         }
         Ok(prepared)
+    }
+    /// The message of an owner's step: a compute-unit price of zero, then `instructions`.
+    ///
+    /// A browser wallet such as Phantom adds a priority fee of its own to a transaction that names
+    /// no price, so it returns another transaction than the one that the owner reviewed, which the
+    /// rail refuses. A named price keeps the wallet from it, and a price of zero costs nothing: the
+    /// fee stays the fee of the owner's one signature. A step that has no room for the price goes
+    /// without it: a wallet's own addition is larger and has no room either.
+    pub fn owner_step(
+        instructions: &[Instruction],
+        owner: &Address,
+        blockhash: Hash,
+    ) -> Result<Self> {
+        let mut priced = Vec::with_capacity(1 + instructions.len());
+        priced.push(compute_unit_price(0));
+        priced.extend_from_slice(instructions);
+        Self::new(&priced, owner, blockhash).or_else(|_| Self::new(instructions, owner, blockhash))
     }
     fn signature_count(&self) -> usize {
         usize::from(self.message.header.num_required_signatures)
@@ -1373,8 +1390,9 @@ mod tests {
             let prepared = w.owner_steps(&[fund], Hash::default()).unwrap();
             assert_eq!(prepared.signers(), [w.owner]);
             let message = prepared.message();
-            let ixs = &message.instructions;
-            assert_eq!(ixs.len(), 4);
+            // The price of zero comes first, then the four instructions of the refill.
+            assert_eq!(message.instructions.len(), 5);
+            let ixs = &message.instructions[1..];
             let program = |at: usize| message.account_keys[ixs[at].program_id_index as usize];
             // The transfer from the owner's associated token account into the wallet.
             assert_eq!(program(0), TOKEN_PROGRAM);
@@ -1540,6 +1558,51 @@ mod tests {
     }
 
     #[test]
+    fn an_owner_step_names_a_price_of_zero_where_it_has_room() {
+        let owner = key(1);
+        let step = |len: usize| {
+            [Instruction::new_with_bytes(
+                MEMO_PROGRAM,
+                &vec![b'm'; len],
+                vec![],
+            )]
+        };
+        let build = |ixs: &[Instruction]| Prepared::owner_step(ixs, &owner, Hash::default());
+        let priced = build(&step(8)).unwrap();
+        let programs: Vec<Address> = priced
+            .message()
+            .instructions
+            .iter()
+            .map(|ix| priced.message().account_keys[usize::from(ix.program_id_index)])
+            .collect();
+        assert_eq!(programs, [COMPUTE_BUDGET_PROGRAM, MEMO_PROGRAM]);
+        assert_eq!(
+            priced.message().instructions[0].data,
+            [3, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        // The price takes its program's address and its instruction of 12 bytes. The largest step
+        // that has room for it names it; a longer one goes as it is, and one that does not fit
+        // alone is refused.
+        let plain = |len| Prepared::new(&step(len), &owner, Hash::default());
+        let (mut named, mut unnamed) = (0, 0);
+        for len in 1_000..1_100 {
+            let Ok(alone) = plain(len) else {
+                assert!(build(&step(len)).is_err());
+                continue;
+            };
+            let built = build(&step(len)).unwrap();
+            if alone.wire_size() + 44 <= MAX_TRANSACTION_BYTES {
+                assert_eq!(built.wire_size(), alone.wire_size() + 44);
+                named += 1;
+            } else {
+                assert_eq!(built.message_bytes(), alone.message_bytes());
+                unnamed += 1;
+            }
+        }
+        assert!(named > 0 && unnamed == 44, "{named} {unnamed}");
+    }
+
+    #[test]
     fn memos_are_bounded_and_every_built_transaction_fits() {
         let w = wallet();
         let payer = signer_key(9);
@@ -1578,8 +1641,16 @@ mod tests {
             amount: 1,
             decimals: 6,
         }; MAX_OWNER_STEPS];
-        assert!(
-            w.owner_steps(&steps, Hash::default()).unwrap().wire_size() <= MAX_TRANSACTION_BYTES
-        );
+        let q = w.owner_steps(&steps, Hash::default()).unwrap();
+        assert!(q.wire_size() <= MAX_TRANSACTION_BYTES);
+        // The largest steps of the owner have room for the price of zero.
+        for step in [p, q] {
+            let message = step.message();
+            let first = &message.instructions[0];
+            assert_eq!(
+                message.account_keys[usize::from(first.program_id_index)],
+                COMPUTE_BUDGET_PROGRAM
+            );
+        }
     }
 }

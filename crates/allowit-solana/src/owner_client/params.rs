@@ -1356,7 +1356,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         let runtime = Runtime::new(crate::DEVNET, Arc::new(Rpc(Arc::new(node)))).unwrap();
         let message = |version| {
             let roles = config.roles().unwrap();
-            crate::native::Prepared::new(
+            crate::native::Prepared::owner_step(
                 &[
                     vault.update_policy(
                         version,
@@ -1426,9 +1426,12 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                 vec![],
             ),
         ];
-        let transaction =
-            crate::native::Prepared::new(&instructions, &roles.owner, solana_hash::Hash::default())
-                .unwrap();
+        let transaction = crate::native::Prepared::owner_step(
+            &instructions,
+            &roles.owner,
+            solana_hash::Hash::default(),
+        )
+        .unwrap();
         let refused = crate::vault_client::check_custom_update(
             &runtime,
             &config,

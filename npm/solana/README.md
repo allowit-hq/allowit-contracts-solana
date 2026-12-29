@@ -53,7 +53,9 @@ call fails with the code `rate_limited`, and the element says so and signs nothi
 
 `owner-sign` signs only a message that one key signs, whose hash is the reviewed `step.hash`, before `step.expiresAt`.
 The wallet gets the transaction without a signature and must return exactly that message with the owner's valid
-signature. A wallet that changes the transaction, for example by adding its own instruction, is refused with
+signature. Every owner step names a compute-unit price of zero as its first instruction: a wallet such as Phantom adds a
+priority fee of its own only to a transaction that names no price, and a price of zero leaves the fee as it is. A step
+of an earlier release has no price and is still read. A wallet that changes the transaction, for example by adding its own instruction, is refused with
 `wallet_signed_other_transaction` and nothing is reported as signed. The signed payload is the base64 text of the whole
 signed transaction, which is what the server's `native/owner/submit` reads.
 

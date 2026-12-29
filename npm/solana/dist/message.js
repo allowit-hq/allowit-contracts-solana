@@ -114,6 +114,25 @@ export function compile(instructions, payer, blockhash) {
         instructions: instructions.map(ix => ({ program: keys.indexOf(ix.program), accounts: ix.accounts.map(a => keys.indexOf(a.address)), data: ix.data })),
     };
 }
+const COMPUTE_BUDGET_PROGRAM = 'ComputeBudget111111111111111111111111111111';
+/** SetComputeUnitPrice of zero micro-lamports a unit. */
+const isZeroPrice = (ix) => ix.program === COMPUTE_BUDGET_PROGRAM && ix.accounts.length === 0 && ix.data.length === 9 && ix.data[0] === 3 && ix.data.slice(1).every(byte => byte === 0);
+/**
+ * Compile an owner's step: a compute-unit price of zero, then `instructions` (the crate's `Prepared::owner_step`). A
+ * wallet such as Phantom adds a priority fee of its own to a transaction that names no price, which would change the
+ * step that the owner reviewed. A price of zero costs nothing. `priced: false` makes the step without it, as an earlier
+ * release and a step that has no room for it.
+ */
+export function compileOwnerStep(instructions, owner, blockhash, priced = true) {
+    const price = { program: COMPUTE_BUDGET_PROGRAM, accounts: [], data: Uint8Array.of(3, 0, 0, 0, 0, 0, 0, 0, 0) };
+    return compile(priced ? [price, ...instructions] : instructions, owner, blockhash);
+}
+/** The instructions of an owner's step without its price of zero, and whether the step names that price first. */
+export function ownerStepInstructions(message) {
+    const instructions = instructionsOf(message);
+    const priced = instructions.length > 0 && isZeroPrice(instructions[0]);
+    return { instructions: priced ? instructions.slice(1) : instructions, priced };
+}
 /** The bytes of a message: what every signer signs. */
 export function messageBytes(message) {
     return concat([message.signers, message.readonlySigners, message.readonlyOthers], compact(message.keys.length), ...message.keys.map(key => address(key)), address(message.blockhash), compact(message.instructions.length), ...message.instructions.flatMap(ix => [[ix.program], compact(ix.accounts.length), ix.accounts, compact(ix.data.length), ix.data]));

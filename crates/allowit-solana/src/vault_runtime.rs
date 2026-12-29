@@ -1124,7 +1124,7 @@ impl Runtime {
             vec![],
         ));
         let recent = self.chain.recent()?;
-        let message = NativePrepared::new(&ixs, &owner, recent.blockhash)?;
+        let message = NativePrepared::owner_step(&ixs, &owner, recent.blockhash)?;
         packets::owner_packet(&OwnerDoc {
             network: self.network.into(),
             action: action.into(),

@@ -1729,9 +1729,9 @@ fn a_native_wallet_closes_with_and_without_funds_left() {
         let close = f.runtime.prepare_close(&i, 5_000, NOW + 2).unwrap();
         let message = owner_message(&close);
         let token = token_instructions(&message);
-        // One CloseAccount and the memo.
-        assert_eq!(message.instructions.len(), 2);
-        assert_eq!(message.instructions[0].data, [9]);
+        // The price of zero, one CloseAccount and the memo.
+        assert_eq!(message.instructions.len(), 3);
+        assert_eq!(message.instructions[1].data, [9]);
         assert_eq!(token.len(), 1);
         assert_eq!(token[0].1[..2], [f.wallet.token_account(), f.wallet.owner]);
         assert_eq!(send(&f, &i, close), Status::Confirmed);

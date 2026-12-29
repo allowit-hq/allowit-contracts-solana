@@ -56,10 +56,10 @@ export function withOwnerTokens(answers, owner = v.owner, balance = undefined, m
  */
 export async function forgedRefill({account = v.tokenAccount, delegate = v.delegate, memo} = {}) {
   const {base64, unbase64, utf8} = await import('../dist/bytes.js');
-  const {compile, instructionsOf, messageBytes, readMessage} = await import('../dist/message.js');
-  const [transfer, delegateGuard, allowanceGuard, approve, note] = instructionsOf(readMessage(unbase64(v.refill.message)));
+  const {compileOwnerStep, ownerStepInstructions, messageBytes, readMessage} = await import('../dist/message.js');
+  const [transfer, delegateGuard, allowanceGuard, approve, note] = ownerStepInstructions(readMessage(unbase64(v.refill.message))).instructions;
   const swap = (ix, at, address) => ({...ix, accounts: ix.accounts.map((meta, i) => i === at ? {...meta, address} : meta)});
-  return base64(messageBytes(compile([
+  return base64(messageBytes(compileOwnerStep([
     swap(transfer, 2, account), swap(delegateGuard, 0, account), swap(allowanceGuard, 0, account), swap(swap(approve, 0, account), 2, delegate),
     memo === undefined ? note : {...note, data: utf8(memo)},
   ], v.owner, v.blockhash)));

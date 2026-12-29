@@ -430,15 +430,16 @@ pub(crate) fn message_is(
     }
     let roles = config.roles()?;
     ixs.push(Instruction::new_with_bytes(MEMO_PROGRAM, &memo, vec![]));
-    let expected = Prepared::new(
-        &ixs,
-        &roles.owner,
-        crate::payment::blockhash(message).map_err(|_| refused("its blockhash"))?,
-    )?;
-    if expected.message_bytes() != message {
-        return Err(refused("its instructions differ"));
+    let blockhash = crate::payment::blockhash(message).map_err(|_| refused("its blockhash"))?;
+    let expected = Prepared::owner_step(&ixs, &roles.owner, blockhash)?;
+    if expected.message_bytes() == message {
+        return Ok(());
     }
-    Ok(())
+    // A server of an earlier release names no compute-unit price: the same step without it.
+    if Prepared::new(&ixs, &roles.owner, blockhash)?.message_bytes() == message {
+        return Ok(());
+    }
+    Err(refused("its instructions differ"))
 }
 
 /// What a deployment retains under its request ID for one transaction of the owner: the signed

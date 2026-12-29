@@ -49,6 +49,18 @@ export interface Message {
  * writable signers, read-only signers, writable others and read-only others, each in the order of its key bytes.
  */
 export declare function compile(instructions: readonly Instruction[], payer: string, blockhash: string): Message;
+/**
+ * Compile an owner's step: a compute-unit price of zero, then `instructions` (the crate's `Prepared::owner_step`). A
+ * wallet such as Phantom adds a priority fee of its own to a transaction that names no price, which would change the
+ * step that the owner reviewed. A price of zero costs nothing. `priced: false` makes the step without it, as an earlier
+ * release and a step that has no room for it.
+ */
+export declare function compileOwnerStep(instructions: readonly Instruction[], owner: string, blockhash: string, priced?: boolean): Message;
+/** The instructions of an owner's step without its price of zero, and whether the step names that price first. */
+export declare function ownerStepInstructions(message: Message): {
+    instructions: Instruction[];
+    priced: boolean;
+};
 /** The bytes of a message: what every signer signs. */
 export declare function messageBytes(message: Message): Uint8Array;
 /** Read the bytes of a legacy message. Null for a versioned message, bytes that end early, or bytes left over. */

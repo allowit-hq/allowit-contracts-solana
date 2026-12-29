@@ -219,7 +219,7 @@ export declare function dataGuardInstruction({ account, start, length, digest }:
 export declare function readDataGuard(ix: Instruction): DataGuard;
 export declare function dataGuardHolds(guard: DataGuard, account: string, start: number, bytes: Uint8Array): boolean;
 /** The message of one owner step: its instructions, then the memo `tag`. Only the owner signs, and the owner pays the fee. */
-export declare function vaultStepMessage(ids: VaultIds, step: VaultStep, tag: string, blockhash: string): Message;
+export declare function vaultStepMessage(ids: VaultIds, step: VaultStep, tag: string, blockhash: string, priced?: boolean): Message;
 /** What an owner step of a vault does, read from its bytes. */
 export interface VaultStepFacts extends VaultIds {
     /** The vault's token account and the owner's own, both of the mint. */

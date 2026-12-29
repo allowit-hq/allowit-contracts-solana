@@ -1919,7 +1919,7 @@ fn a_custom_vault_pays_through_a_check_program_built_from_an_authored_policy() {
         .runtime
         .prepare_params_update(&i, &update(changes.clone()), 10_000, NOW)
         .unwrap();
-    assert!(room(&step, vault::check_values(&changes).unwrap().len()) >= 600);
+    assert!(room(&step, vault::check_values(&changes).unwrap().len()) >= vault::DIRECT_VALUES);
     // The owner's client signs only the update that it builds itself: to exactly the values
     // that the owner approved, of the same installation.
     {
@@ -5397,9 +5397,9 @@ fn a_rules_wallet_is_created_pays_refuses_and_closes() -> VaultFixture {
     assert!(size <= 1_232, "{size} bytes");
     let decoded: Message = wincode::deserialize(&message).unwrap();
     let instructions = decoded.instructions.len();
-    // The creation assertion, the recovery of three vaults, the owner's token account, the
-    // pause, the check state's close, the vault's close and the memo.
-    assert_eq!(instructions, if recovers { 3 + 6 } else { 6 });
+    // The price of zero, the creation assertion, the recovery of three vaults, the owner's token
+    // account, the pause, the check state's close, the vault's close and the memo.
+    assert_eq!(instructions, if recovers { 3 + 7 } else { 7 });
     assert_eq!(owner_step(&f, &close), Status::Confirmed);
     assert_eq!(lamports(&f.vault.check_state()), 0);
     assert_eq!(lamports(&staging), 0);
@@ -6701,8 +6701,9 @@ fn custom_first_stage_refuses_values_installed_after_preparation() {
         f.vault.check_program()
     );
     assert_eq!(stage.data[0], vault::STAGE_CHECK_VALUES);
+    // The price of zero comes first, then the assertion.
     assert_eq!(
-        message.account_keys[usize::from(message.instructions[0].program_id_index)],
+        message.account_keys[usize::from(message.instructions[1].program_id_index)],
         allowit_solana::native::LIGHTHOUSE_PROGRAM
     );
     // The same values are installed for this creation before the step runs.

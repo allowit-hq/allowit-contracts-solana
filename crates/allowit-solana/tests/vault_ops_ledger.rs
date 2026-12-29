@@ -1515,8 +1515,8 @@ fn a_wallet_of_the_earlier_program_pays_withdraws_and_closes() {
     let message: Message = wincode::deserialize(&bytes).unwrap();
     assert_eq!(
         message.instructions.len(),
-        4,
-        "assert creation, open, close, memo"
+        5,
+        "price of zero, assert creation, open, close, memo"
     );
     assert_eq!(f.owner_step(&close), Status::Confirmed);
     assert!(!f.exists(&f.vault.state()));

@@ -13,7 +13,7 @@
  */
 import { canonicalFunctions } from '@allowit/core';
 import { Reader, base58, concat, equal, hex, readU32, readU64, sha256, statedUnits, u32, u64, utf8 } from './bytes.js';
-import { address, compile, instructionsOf, messageBytes, withSeed } from './message.js';
+import { address, compileOwnerStep, ownerStepInstructions, messageBytes, withSeed } from './message.js';
 import { LIGHTHOUSE_PROGRAM, MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM } from './native-wallet.js';
 import { assets } from './networks.js';
 import { account, accountAt, accounts, deposit as rentOf } from './rpc.js';
@@ -25,7 +25,12 @@ const RENT_SYSVAR = 'SysvarRent111111111111111111111111111111111';
 const CLOCK_SYSVAR = 'SysvarC1ock11111111111111111111111111111111';
 const INSTRUCTIONS_SYSVAR = 'Sysvar1nstructions1111111111111111111111111';
 /** The most bytes of a check state, and of the stored values that one instruction writes and that one part stages. */
-const MAX_CHECK_STATE = 2_048, DIRECT_VALUES = 600, STAGED_PART = 760, FIRST_STAGED_PART = STAGED_PART - 128;
+const MAX_CHECK_STATE = 2_048, DIRECT_VALUES = 556;
+/**
+ * The bytes of one staged part, now and in an earlier release, whose steps name no compute-unit price and write up to 600
+ * bytes with one instruction. A creation's first part carries an assertion and is 128 bytes shorter.
+ */
+const STAGED_PARTS = [716, 760], EARLIER_DIRECT_VALUES = 600, FIRST_PART_ROOM = 128;
 /**
  * The layout byte of a check state, and its bytes before the values: the layout, the vault, its creation slot, the
  * vault's version at the last write of the values (`u32`) and the length.
@@ -362,10 +367,10 @@ function stepInstructions(ids, step) {
     }
 }
 /** The message of one step: its instructions, then the memo `tag`. Only the owner signs, and the owner pays the fee. */
-export function customStepMessage(ids, step, tag, blockhash) {
+export function customStepMessage(ids, step, tag, blockhash, priced = true) {
     if (!OWNER_TAG.test(tag))
         throw new Error('The step has no owner tag.');
-    return compile([...stepInstructions(ids, step), { program: MEMO_PROGRAM, accounts: [], data: utf8(tag) }], ids.owner, blockhash);
+    return compileOwnerStep([...stepInstructions(ids, step), { program: MEMO_PROGRAM, accounts: [], data: utf8(tag) }], ids.owner, blockhash, priced);
 }
 const isTransfer = (ix) => !!ix && ix.program === SYSTEM_PROGRAM && ix.data.length === 12 && readU32(ix.data, 0) === 2 && ix.accounts.length === 2;
 /**
@@ -476,7 +481,7 @@ export function customStepOf(messageBytesIn, parsed, network, wallet, mint) {
 /** `customStepOf` for a wallet of the vault program `program`. */
 function stepOfProgram(messageBytesIn, parsed, network, program, wallet, mint) {
     try {
-        const ixs = instructionsOf(parsed);
+        const { instructions: ixs, priced } = ownerStepInstructions(parsed);
         const memo = ixs.at(-1), body = ixs.slice(0, -1);
         if (!address(wallet) || parsed.signers !== 1 || !memo || memo.program !== MEMO_PROGRAM || memo.accounts.length !== 0
             || body.length === 0 || body.length > 6)
@@ -490,7 +495,7 @@ function stepOfProgram(messageBytesIn, parsed, network, program, wallet, mint) {
         if (!named || !tokens.some(asset => asset.id === named))
             return null;
         const ids = { program, wallet, owner: parsed.keys[0], mint: named, checkProgram: read.checkProgram };
-        if (!equal(messageBytes(customStepMessage(ids, read.step, tag, parsed.blockhash)), messageBytesIn))
+        if (!equal(messageBytes(customStepMessage(ids, read.step, tag, parsed.blockhash, priced)), messageBytesIn))
             return null;
         return { ...ids, step: read.step };
     }
@@ -833,7 +838,7 @@ function keptBytes(expected, shared) {
 }
 /** Whether a write of the values writes exactly `stored`: the bytes themselves, or the commit of their id. */
 const writes = (write, stored) => 'values' in write
-    ? stored.length <= DIRECT_VALUES && equal(write.values, stored)
+    ? stored.length <= EARLIER_DIRECT_VALUES && equal(write.values, stored)
     : stored.length > DIRECT_VALUES && write.commit === hex(sha256(stored));
 /**
  * Whether the step is the one that the request asked for: its action, and what the host states of the request in
@@ -890,7 +895,7 @@ export function customStepHolds(facts, action, installation, expected) {
     const part = (staged) => !!stored && stored.length > DIRECT_VALUES && staged.total === stored.length
         && staged.id === hex(sha256(stored)) && staged.offset >= 0 && staged.offset < stored.length
         // The creation's first part carries the assertion of its own write, which takes room: it is shorter.
-        && staged.part.length === Math.min(staged.first ? FIRST_STAGED_PART : STAGED_PART, stored.length - staged.offset)
+        && STAGED_PARTS.some(size => staged.part.length === Math.min(staged.first ? size - FIRST_PART_ROOM : size, stored.length - staged.offset))
         && equal(staged.part, stored.subarray(staged.offset, staged.offset + staged.part.length));
     switch (step.kind) {
         case 'create_wallet':

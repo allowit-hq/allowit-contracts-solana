@@ -283,7 +283,7 @@ impl Step<'_> {
                         vec![],
                     ));
                     (
-                        Prepared::new(&instructions, &wallet.owner, recent.blockhash)?,
+                        Prepared::owner_step(&instructions, &wallet.owner, recent.blockhash)?,
                         amount,
                     )
                 };

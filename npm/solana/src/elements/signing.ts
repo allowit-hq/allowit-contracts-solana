@@ -111,6 +111,23 @@ export function ownerSignElement() {
       const expired = () => Object.assign(new Error('This owner step expired. Prepare it again.'), {code: 'expired'});
       const lapsed = () => step.expiresAt <= Date.now() / 1000;
       /**
+       * `work`, or the expiry of the step where that comes first: a wallet's prompt can stay open past the step's time,
+       * and the owner reads then that the step expired. What the wallet answers later is reported nowhere.
+       */
+      const inTime = <T>(work: Promise<T>): Promise<T> => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const late = new Promise<never>((_, reject) => {
+          const wait = () => {
+            const left = step.expiresAt * 1000 - Date.now();
+            if (left <= 0) reject(expired());
+            // A timer holds at most 2^31-1 ms.
+            else timer = setTimeout(wait, Math.min(left, 2_147_483_647));
+          };
+          wait();
+        });
+        return Promise.race([work, late]).finally(() => clearTimeout(timer));
+      };
+      /**
        * Whether the wallet may open its prompt now: the review is still shown, and the step is still in its time. The
        * wallet can take the owner's time to connect first; a step that expired in between opens no prompt.
        */
@@ -139,7 +156,7 @@ export function ownerSignElement() {
           });
           try {
             if (lapsed()) throw expired();
-            const signedPayload = await sign();
+            const signedPayload = await inTime(sign());
             if (signedPayload === null || !live()) return;
             // A signature that the wallet returns after the step's time is of no step that the host can still use.
             if (lapsed()) throw expired();
@@ -235,7 +252,15 @@ export function ownerSignElement() {
             : `The network fee of ${sol(5_000n)}.${delegateStays}`));
         rows.push(h('dt', {}, 'Checked before you sign'), h('dd', {}, 'This step is compared with your request and with the wallet as the network holds it. A step that differs is not signed.'));
       }
-      rows.push(h('dt', {}, 'Expires'), h('dd', {}, expiry(step.expiresAt)));
+      // The time left counts down while this review is shown.
+      const left = h('dd', {}, expiry(step.expiresAt));
+      rows.push(h('dt', {}, 'Expires'), left);
+      const tick = setInterval(() => {
+        if (live()) left.textContent = expiry(step.expiresAt);
+        if (!live() || lapsed()) clearInterval(tick);
+      }, 1_000);
+      // Outside a browser a timer is an object that would hold its process.
+      (tick as unknown as {unref?: () => void}).unref?.();
       const nativeApproval = approvesDelegate(reading) ? reading : null;
       const signTransaction = async () => {
         // The step is compared with what the owner asked for before the wallet opens. The owner's account of that

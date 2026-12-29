@@ -17,7 +17,7 @@
  */
 import type {ReviewedPolicy, WalletAsset} from '@allowit/core';
 import {base58, base64, concat, equal, hex, readU64, sha256, u32, u64, unbase64, utf8} from './bytes.js';
-import {MAX_TRANSACTION_BYTES, address, canSign, compile, instructionsOf, messageBytes, programAddress, readMessage, readWire, verify, withSeed, type Instruction, type Message} from './message.js';
+import {MAX_TRANSACTION_BYTES, address, canSign, compileOwnerStep, ownerStepInstructions, messageBytes, programAddress, readMessage, readWire, verify, withSeed, type Instruction, type Message} from './message.js';
 import {assets, canonicalNetwork} from './networks.js';
 import {account, accountAt, blockHeight, deposit, recentBlockhashContext, sendRaw, status, type Send} from './rpc.js';
 import {approvalFinalizedAt, approving} from './approvals.js';
@@ -147,7 +147,7 @@ export interface SetupTerms extends Roles {allowance: bigint; decimals: number; 
  * `funded_setup_tagged`, or `setup_tagged` without funding). Only the owner signs, and the owner pays the fee and the
  * deposits.
  */
-export function setupMessage(terms: SetupTerms): Message {
+export function setupMessage(terms: SetupTerms, priced = true): Message {
   const {owner, mint, agent, server, allowance, decimals} = terms;
   const own = walletOf(terms);
   if (allowance < 0n || allowance > MAX_ALLOWANCE || !Number.isInteger(decimals) || decimals < 0 || decimals > 255) throw new Error('The allowance is out of range.');
@@ -166,7 +166,7 @@ export function setupMessage(terms: SetupTerms): Message {
   if (funding > 0n) ixs.push(token(12, [w(associatedTokenAccount(owner, mint)), r(mint), w(own.tokenAccount), rs(owner)], concat(u64(funding), [decimals])));
   ixs.push(token(13, [w(own.tokenAccount), r(mint), r(own.delegate), rs(owner)], concat(u64(allowance), [decimals])));
   ixs.push({program: MEMO_PROGRAM, accounts: [], data: memo});
-  const message = compile(ixs, owner, terms.blockhash);
+  const message = compileOwnerStep(ixs, owner, terms.blockhash, priced);
   if (1 + 64 * message.signers + messageBytes(message).length > MAX_TRANSACTION_BYTES) throw new Error('The setup transaction is too large.');
   return message;
 }
@@ -201,7 +201,7 @@ export interface SetupFacts extends Roles {
  */
 export function setupOf(messageBytesIn: Uint8Array, parsed: Message): SetupFacts | null {
   try {
-    const ixs = instructionsOf(parsed);
+    const {instructions: ixs, priced} = ownerStepInstructions(parsed);
     const memo = ixs.at(-1), approve = ixs.at(-2);
     if (parsed.signers !== 1 || !memo || !approve || memo.program !== MEMO_PROGRAM || memo.accounts.length !== 0
       || approve.program !== TOKEN_PROGRAM || approve.data.length !== 10 || approve.data[0] !== 13 || approve.accounts.length !== 4) return null;
@@ -228,7 +228,7 @@ export function setupOf(messageBytesIn: Uint8Array, parsed: Message): SetupFacts
     // The funding, when the instruction before the approval is a token transfer; the rebuilt bytes decide its accounts.
     const fund = ixs.at(-3);
     const funding = fund && fund.program === TOKEN_PROGRAM && fund.data.length === 10 && fund.data[0] === 12 ? readU64(fund.data, 1) : 0n;
-    const rebuilt = setupMessage({...roles, allowance, decimals, token: tokenFound, delegate: delegateFound, tag, blockhash: parsed.blockhash, funding});
+    const rebuilt = setupMessage({...roles, allowance, decimals, token: tokenFound, delegate: delegateFound, tag, blockhash: parsed.blockhash, funding}, priced);
     if (!equal(messageBytes(rebuilt), messageBytesIn)) return null;
     const lamports = (f: Found) => f === 'ready' ? 0n : 'nothing' in f ? f.nothing : f.funded;
     return {...roles, wallet, delegate, allowance, funding, decimals, deposits: lamports(tokenFound) + lamports(delegateFound), opens: {token: tokenFound, delegate: delegateFound},
@@ -277,7 +277,7 @@ export function isTokenBalanceGuard(ix: Instruction | undefined): boolean {
  * The message of owner steps, as the crate's `Wallet::owner_steps_tagged` makes it: each step on the wallet of
  * `roles`, then a memo that names the agent and the server. Only the owner signs, and the owner pays the fee.
  */
-export function ownerStepsMessage(roles: Roles, steps: readonly OwnerStepFact[], tag: string, blockhash: string): Message {
+export function ownerStepsMessage(roles: Roles, steps: readonly OwnerStepFact[], tag: string, blockhash: string, priced = true): Message {
   const own = walletOf(roles);
   if (steps.length === 0 || steps.length > MAX_OWNER_STEPS) throw new Error(`An owner transaction has 1 to ${MAX_OWNER_STEPS} steps.`);
   const checked = (value: bigint, decimals: number) => {
@@ -327,7 +327,7 @@ export function ownerStepsMessage(roles: Roles, steps: readonly OwnerStepFact[],
   const memo = utf8(`allowit:steps:${roles.agent}:${roles.server}:${tag}`);
   if (tag.length === 0 || memo.length > 256) throw new Error('A transaction tag has 1 to 256 bytes.');
   ixs.push({program: MEMO_PROGRAM, accounts: [], data: memo});
-  return compile(ixs, roles.owner, blockhash);
+  return compileOwnerStep(ixs, roles.owner, blockhash, priced);
 }
 
 /** What an owner-steps message does, read from its bytes. */
@@ -347,7 +347,7 @@ export interface OwnerStepsFacts extends Roles {
 export function ownerStepsOf(messageBytesIn: Uint8Array, parsed: Message, network: string): OwnerStepsFacts | null {
   try {
     const id = canonicalNetwork(network);
-    const ixs = instructionsOf(parsed);
+    const {instructions: ixs, priced} = ownerStepInstructions(parsed);
     const memo = ixs.at(-1), body = ixs.slice(0, -1);
     if (!id || parsed.signers !== 1 || !memo || memo.program !== MEMO_PROGRAM || memo.accounts.length !== 0
       || body.length === 0 || body.some(ix => ix.accounts.length === 0)) return null;
@@ -375,7 +375,7 @@ export function ownerStepsOf(messageBytesIn: Uint8Array, parsed: Message, networ
       && approval.program === TOKEN_PROGRAM && approval.data[0] === 13) {
       const step: OwnerStepFact = {kind: 'fund', amount: readU64(fund.data, 1), allowance: readU64(allowanceGuard.data, 3), decimals: fund.data[9],
         paused: base58(delegateGuard.data.subarray(4, 36)) === paused};
-      const rebuilt = ownerStepsMessage(roles, [step], tag, parsed.blockhash);
+      const rebuilt = ownerStepsMessage(roles, [step], tag, parsed.blockhash, priced);
       if (!equal(messageBytes(rebuilt), messageBytesIn)) return null;
       const own = walletOf(roles);
       return {...roles, wallet: own.tokenAccount, delegate: own.delegate, steps: [step]};
@@ -395,7 +395,7 @@ export function ownerStepsOf(messageBytesIn: Uint8Array, parsed: Message, networ
       return null;
     });
     if (steps.some(step => step === null)) return null;
-    const rebuilt = ownerStepsMessage(roles, steps as OwnerStepFact[], tag, parsed.blockhash);
+    const rebuilt = ownerStepsMessage(roles, steps as OwnerStepFact[], tag, parsed.blockhash, priced);
     if (!equal(messageBytes(rebuilt), messageBytesIn)) return null;
     const own = walletOf(roles);
     return {...roles, wallet: own.tokenAccount, delegate: own.delegate, steps: steps as OwnerStepFact[]};

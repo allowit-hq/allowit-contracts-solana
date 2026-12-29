@@ -101,7 +101,7 @@ export interface SetupTerms extends Roles {
  * `funded_setup_tagged`, or `setup_tagged` without funding). Only the owner signs, and the owner pays the fee and the
  * deposits.
  */
-export declare function setupMessage(terms: SetupTerms): Message;
+export declare function setupMessage(terms: SetupTerms, priced?: boolean): Message;
 /** What a setup message does, read from its bytes. */
 export interface SetupFacts extends Roles {
     /** The wallet address: the owner's token account. */
@@ -181,7 +181,7 @@ export declare function isTokenBalanceGuard(ix: Instruction | undefined): boolea
  * The message of owner steps, as the crate's `Wallet::owner_steps_tagged` makes it: each step on the wallet of
  * `roles`, then a memo that names the agent and the server. Only the owner signs, and the owner pays the fee.
  */
-export declare function ownerStepsMessage(roles: Roles, steps: readonly OwnerStepFact[], tag: string, blockhash: string): Message;
+export declare function ownerStepsMessage(roles: Roles, steps: readonly OwnerStepFact[], tag: string, blockhash: string, priced?: boolean): Message;
 /** What an owner-steps message does, read from its bytes. */
 export interface OwnerStepsFacts extends Roles {
     /** The wallet address: the owner's token account. */

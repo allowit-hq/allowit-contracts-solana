@@ -6,7 +6,9 @@ import {keccak_256} from '@noble/hashes/sha3';
 import {creationGuard, node, snapshot, v} from './helpers.mjs';
 
 const {base64, concat, hex, sha256, u32, u64, unbase64} = await import('../dist/bytes.js');
-const {address, compile, instructionsOf, messageBytes, readMessage} = await import('../dist/message.js');
+const {address, compileOwnerStep: compile, messageBytes, ownerStepInstructions, readMessage} = await import('../dist/message.js');
+/** The instructions of an owner's step after its price of zero, which every step of the crate names first. */
+const instructionsOf = message => ownerStepInstructions(message).instructions;
 const {UPGRADEABLE_LOADER, checkBufferOf, checkProgramOf, checkStagingOf, checkStateOf, customStepHolds, customStepMessage, customStepOf,
   customStepRefusal, describeCustomStep, planKeys, storedValues} = await import('../dist/custom.js');
 const {VAULT_CODES, isRulesCode, isVaultCode, programAddress, vaultPrograms, vaultState} = await import('../dist/vault.js');
@@ -365,7 +367,7 @@ test('refuses_custom_update_that_changes_installed_param_type', () => {
   const holds = (params, action = 'update_params', stage = false) => {
     const expected = {...reviewed, codeHash: rules.codeHash, plan: hex(plan), currentParams, params};
     const values = concat(u16(plan.length), plan, storedValues(params));
-    const step = stage ? {...facts(8).step, total: values.length, offset: 0, id: hex(sha256(values)), part: values.subarray(0, 760)}
+    const step = stage ? {...facts(8).step, total: values.length, offset: 0, id: hex(sha256(values)), part: values.subarray(0, 716)}
       : {...facts(6).step, write: {values}};
     const ids = {...facts(6), checkProgram: rules.program};
     const update = read(base64(messageBytes(customStepMessage(ids, step, vault.tag, v.blockhash))));
@@ -394,7 +396,7 @@ test('values that do not fit one instruction are held part by part and by the id
   const ids = {program: vault.program, wallet: vault.wallet, owner: v.owner, mint: v.mint, checkProgram: custom.checkProgram};
   const params = {...custom.params, ...notes(4, 225)};
   const long = storedValues(params), id = hex(sha256(long));
-  assert.ok(long.length > 760 && long.length < 1_520);
+  assert.ok(long.length > 716 && long.length < 1_520);
   const expected = {...reviewed, params, currentParams: {...custom.params, ...notes(4, 224)}};
   const made = (step, action, review = expected) => {
     const bytes = messageBytes(customStepMessage(ids, step, vault.tag, v.blockhash));
@@ -405,24 +407,32 @@ test('values that do not fit one instruction are held part by part and by the id
   // The creation's first part carries the assertion of the creation's own write; no other part does.
   const part = (offset, end, of = id) => ({kind: 'stage_values', ...(offset === 0 ? {first: {notOwned: true}} : {}),
     funding: offset === 0 ? 7_000_000n : 0n, created: 77n, id: of, total: long.length, offset, part: long.subarray(offset, end)});
-  // The assertion takes room in the transaction: the creation's first part is 632 bytes, the others 760.
-  assert.equal(made(part(0, 632), 'create_wallet'), true);
-  assert.equal(made(part(632, long.length), 'create_wallet'), true);
-  assert.equal(made(part(0, 760), 'create_wallet'), false);
-  const {first, ...unbound} = part(0, 760);
+  // The assertion takes room in the transaction: the creation's first part is 588 bytes, the others 716.
+  assert.equal(made(part(0, 588), 'create_wallet'), true);
+  assert.equal(made(part(588, long.length), 'create_wallet'), true);
+  assert.equal(made(part(0, 716), 'create_wallet'), false);
+  const {first, ...unbound} = part(0, 716);
   assert.equal(made(unbound, 'stage_params'), true);
-  assert.equal(made(part(760, long.length), 'stage_params'), true);
+  assert.equal(made(part(716, long.length), 'stage_params'), true);
+  // The parts of an earlier release name no price and are 44 bytes longer: they still hold. No other length does.
+  const earlier = (step, action) => {
+    const bytes = messageBytes(customStepMessage(ids, step, vault.tag, v.blockhash, false));
+    return customStepHolds(customStepOf(bytes, readMessage(bytes), v.network, vault.wallet), action, installation, expected);
+  };
+  assert.equal(earlier(part(0, 632), 'create_wallet'), true);
+  assert.equal(earlier({...part(0, 760), first: undefined}, 'stage_params'), true);
+  assert.equal(earlier({...part(0, 759), first: undefined}, 'stage_params'), false);
   // A first part of a creation without the assertion, a later part with it, and a part of an update with it.
-  assert.equal(made({...part(0, 632), first: undefined}, 'create_wallet'), false);
-  assert.equal(made({...part(632, long.length), first}, 'create_wallet'), false);
-  assert.equal(made({...part(760, long.length), first}, 'stage_params'), false);
-  assert.equal(made({...part(0, 632), first: {slot: hex(keccak_256(u64(76n)))}}, 'create_wallet'), true);
+  assert.equal(made({...part(0, 588), first: undefined}, 'create_wallet'), false);
+  assert.equal(made({...part(588, long.length), first}, 'create_wallet'), false);
+  assert.equal(made({...part(716, long.length), first}, 'stage_params'), false);
+  assert.equal(made({...part(0, 588), first: {slot: hex(keccak_256(u64(76n)))}}, 'create_wallet'), true);
   assert.equal(made({kind: 'commit_values', first: {notOwned: true}, funding: 1n, created: 77n, version: 4, id}, 'create_wallet'), true);
   assert.equal(made({kind: 'update_params', version: 5, agent: v.agent, server: v.server, sourceHash: vault.sourceHash, funding: 0n, created: 77n, write: {commit: id}}, 'update_params'), true);
   // A part under another id, a part of other bytes, a part at another place, a part that is too long.
-  assert.equal(made(part(0, 632, 'cd'.repeat(32)), 'create_wallet'), false);
-  assert.equal(made({...part(0, 632), part: long.subarray(1, 633)}, 'create_wallet'), false);
-  assert.equal(made({...part(632, long.length), offset: 631}, 'create_wallet'), false);
+  assert.equal(made(part(0, 588, 'cd'.repeat(32)), 'create_wallet'), false);
+  assert.equal(made({...part(0, 588), part: long.subarray(1, 589)}, 'create_wallet'), false);
+  assert.equal(made({...part(588, long.length), offset: 587}, 'create_wallet'), false);
   assert.equal(made(part(0, 633), 'create_wallet'), false);
   // The commit of another id, and the one write of values that must be staged.
   assert.equal(made({kind: 'commit_values', first: {notOwned: true}, funding: 0n, created: 77n, version: 4, id: 'cd'.repeat(32)}, 'create_wallet'), false);
@@ -455,7 +465,7 @@ test('values that do not fit one instruction are held part by part and by the id
     assert.equal(made(facts(0).step, 'create_wallet', {...expected, stateKeys}), false, `${stateKeys}`);
   }
   // The reviewed values are others.
-  assert.equal(made(part(0, 760), 'create_wallet', reviewed), false);
+  assert.equal(made(part(0, 716), 'create_wallet', reviewed), false);
   assert.equal(made({kind: 'commit_values', first: {notOwned: true}, funding: 0n, created: 77n, version: 4, id}, 'create_wallet', reviewed), false);
 });
 
@@ -602,12 +612,12 @@ test('a step is signed only for the code and the wallet that the network holds',
     assert.equal(blob.length, 800);
     const id = hex(sha256(blob));
     const ids = {program: vault.program, wallet: vault.wallet, owner: v.owner, mint: v.mint, checkProgram: custom.checkProgram};
-    const part = {...facts(3).step, total: blob.length, id, part: blob.subarray(0, 632), funding: 0n};
+    const part = {...facts(3).step, total: blob.length, id, part: blob.subarray(0, 588), funding: 0n};
     const first = read(base64(messageBytes(customStepMessage(ids, part, vault.tag, v.blockhash))));
     assert.ok(customStepHolds(first, 'create_wallet', installation, expected));
     const send = (written, slot = CREATED) => ledger(whole(staging({id, slot, total: blob.length, written, bytes: blob, lamports: 20_000_000})));
     assert.match(await customStepRefusal(v.network, first, installation, expected, 'create_wallet', send(800)), /not the ones that this step goes on with/);
-    assert.match(await customStepRefusal(v.network, first, installation, expected, 'create_wallet', send(632)), /not the ones that this step goes on with/);
+    assert.match(await customStepRefusal(v.network, first, installation, expected, 'create_wallet', send(588)), /not the ones that this step goes on with/);
     assert.equal(await customStepRefusal(v.network, first, installation, expected, 'create_wallet', send(800, 9n)), null);
   });
   assert.equal(await refusal(1, beforeCreation()), null);
@@ -1049,8 +1059,8 @@ function dedicatedUpdate() {
   // The first staged part of an update whose values do not fit one instruction, and whether the step holds.
   const stage = async (params, on = rpc, stated = {}) => {
     const values = storedValues(params);
-    assert.ok(values.length > 760);
-    const step = {kind: 'stage_values', funding: 1_500_000n, created, id: hex(sha256(values)), total: values.length, offset: 0, part: values.subarray(0, 760)};
+    assert.ok(values.length > 716);
+    const step = {kind: 'stage_values', funding: 1_500_000n, created, id: hex(sha256(values)), total: values.length, offset: 0, part: values.subarray(0, 716)};
     const part = read(base64(messageBytes(customStepMessage(facts(8), step, vault.tag, v.blockhash))));
     assert.equal(part.step.kind, 'stage_values');
     const review = {...reviewed, params, currentParams: on.installed, ...stated};

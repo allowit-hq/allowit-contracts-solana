@@ -1242,11 +1242,13 @@ pub const CHECK_STAGING_SEED: &[u8] = b"staging";
 /// far, each as `u16`.
 pub const CHECK_STAGING_HEAD: usize = 44;
 /// The most stored bytes of values that the owner writes with one instruction
-/// ([`Vault::set_check_values`]): they fit the creation's transaction and an update's. More
-/// are staged in parts and committed.
-pub const DIRECT_VALUES: usize = 600;
-/// The most bytes of one staged part: a part, its deposit and the owner's tag fit one packet.
-pub const STAGED_PART: usize = 760;
+/// ([`Vault::set_check_values`]): they fit the creation's transaction and an update's, beside
+/// the compute-unit price of zero that every owner's step names. More are staged in parts and
+/// committed.
+pub const DIRECT_VALUES: usize = 556;
+/// The most bytes of one staged part: a part, its deposit, the owner's tag and the step's
+/// compute-unit price of zero fit one packet.
+pub const STAGED_PART: usize = 716;
 /// The most bytes of the first staged part of a creation: the part, its deposit, the
 /// assertion that the check state holds no values of the creation and the owner's tag fit one
 /// packet.

@@ -5,7 +5,7 @@ import test from 'node:test';
 import {ed25519} from '@noble/curves/ed25519';
 import {keccak_256} from '@noble/hashes/sha3';
 import {base58, base64, unbase64, utf8} from '../dist/bytes.js';
-import {compile, instructionsOf, messageBytes, readWire, verify, wire} from '../dist/message.js';
+import {compile, compileOwnerStep, instructionsOf, messageBytes, ownerStepInstructions, readMessage, readWire, verify, wire} from '../dist/message.js';
 import {approvalStep, canonical, installationOnChain, messageHash, ownerStepsMessage, ownerStepsOf, prepareSetup, walletOf} from '../dist/native-wallet.js';
 import {address} from '../dist/message.js';
 import {signatureOf} from '../dist/signatures.js';
@@ -392,6 +392,17 @@ function fixtureWallet({onConnect = null, onSign = null} = {}) {
   const announce = event => event.detail.register(standard);
   window.addEventListener('wallet-standard:app-ready', announce);
   return {asked, remove: () => window.removeEventListener('wallet-standard:app-ready', announce)};
+}
+const COMPUTE_BUDGET = 'ComputeBudget111111111111111111111111111111';
+/**
+ * The message as a wallet with a priority fee of its own signs it, as Phantom 26.49.0 does: a message that names a
+ * compute-unit price stays as it is, and any other gets a unit limit and a price first.
+ */
+function withWalletFee(payload) {
+  const message = readMessage(unbase64(payload)), instructions = instructionsOf(message);
+  if (instructions.some(ix => ix.program === COMPUTE_BUDGET && ix.data[0] === 3)) return payload;
+  const budget = data => ({program: COMPUTE_BUDGET, accounts: [], data: Uint8Array.from(data)});
+  return base64(messageBytes(compile([budget([2, 64, 13, 3, 0]), budget([3, 160, 134, 1, 0, 0, 0, 0, 0]), ...instructions], message.keys[0], message.blockhash)));
 }
 /**
  * Runs `run` at the time of the fixture, with the network of `entry`. The network also holds each honest step of the
@@ -865,8 +876,19 @@ test('owner-sign signs the setup of a Native wallet for the intent of its creati
     assert.deepEqual(refused.map(([type, detail]) => [type, detail.code]), [['allowit-error', 'owner_step_differs']]);
     assert.match(refused[0][1].message, /its funding is not the amount of your request\. You asked to create the Native wallet.*with 6 USDC\. This step was not signed\./);
     assert.equal(page.asked.filter(([kind]) => kind === 'transaction').length, 1);
-    // A wallet that changes the transaction is refused.
+    // A wallet that adds a priority fee of its own returns this step as it is: the step names a price of zero.
     page.remove();
+    const adding = wallet({tamper: (signed, key) => {
+      const message = unbase64(withWalletFee(base64(readWire(signed).message)));
+      return wire([ed25519.sign(message, key)], message);
+    }});
+    try {
+      const again = element('owner-sign', {network, step: prepared.step, summary: [], owner, intent});
+      const got = events(again, 'allowit-signed', 'allowit-error');
+      await click(again, 'Sign in wallet');
+      assert.deepEqual(got.map(([type, detail]) => [type, detail.hash]), [['allowit-signed', prepared.step.hash]], JSON.stringify(got));
+    } finally {adding.remove();}
+    // A wallet that changes the transaction is refused.
     const tampering = wallet({tamper: (signed, key) => {
       const {message} = readWire(signed);
       const changed = Uint8Array.from(message);
@@ -965,6 +987,46 @@ test('the wallet opens its prompt in the turn of the check that the review is st
     assert.equal(atPrompt, null);
   } finally {
     page.remove();
+  }
+});
+
+test('a wallet that adds a priority fee of its own leaves every owner step of the crate as it is', () => {
+  const steps = fixture.cases.filter(entry => entry.signed && entry.step.action !== 'approve_policy');
+  assert.ok(steps.length > 10, `${steps.length} steps`);
+  for (const entry of steps) {
+    assert.equal(withWalletFee(entry.step.payload), entry.step.payload, entry.name);
+    // The same step without its price of zero is what such a wallet changes: the owner's signature is of another step.
+    const message = readMessage(unbase64(entry.step.payload));
+    const {instructions, priced} = ownerStepInstructions(message);
+    assert.equal(priced, true, entry.name);
+    const plain = base64(messageBytes(compileOwnerStep(instructions, fixture.owner, message.blockhash, false)));
+    assert.notEqual(plain, entry.step.payload, entry.name);
+    assert.notEqual(withWalletFee(plain), plain, entry.name);
+  }
+});
+
+test('owner-sign tells the owner that the step expired while the wallet prompt is still open, and counts the time down', async () => {
+  const fund = honest('standard fund');
+  const [real, nowBefore] = [Date.now, Date.now], began = real();
+  // A step with 1.3 s left on a clock that runs, and a wallet whose prompt nobody answers.
+  const clock = () => fund.step.expiresAt * 1000 - 1_300 + (real() - began);
+  Date.now = clock;
+  try {
+    await atFixture(fund.reads, async page => {
+      Date.now = clock;
+      const made = ownerSign(fund);
+      const seen = events(made, 'allowit-signed', 'allowit-error');
+      assert.match(made.textContent, /\(1 s left\)/);
+      const clicked = click(made, 'Sign in wallet');
+      await new Promise(resolve => setTimeout(resolve, 2_300));
+      assert.deepEqual(seen.map(([type, detail]) => [type, detail.code]), [['allowit-error', 'expired']], JSON.stringify(seen));
+      assert.deepEqual(page.asked, [fund.step.payload]);
+      assert.match(made.textContent, /\(expired\)/);
+      assert.match(made.textContent, /This owner step expired\. Prepare it again\./);
+      await clicked;
+    }, {onSign: () => new Promise(() => {})});
+  } finally {
+    Date.now = nowBefore;
   }
 });
 
