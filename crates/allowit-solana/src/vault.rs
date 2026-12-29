@@ -1254,6 +1254,33 @@ pub const STAGED_PART: usize = 716;
 /// packet.
 pub const FIRST_STAGED_PART: usize = STAGED_PART - 128;
 
+/// How a rail splits the stored bytes of a Custom wallet's values over the owner's steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ValueSizes {
+    /// The most bytes that one instruction writes.
+    pub direct: usize,
+    /// The most bytes of one staged part.
+    pub part: usize,
+}
+impl ValueSizes {
+    /// The sizes of the steps that this rail prepares.
+    pub const CURRENT: Self = Self {
+        direct: DIRECT_VALUES,
+        part: STAGED_PART,
+    };
+    /// The sizes of an earlier release, whose steps name no compute-unit price. The owner's
+    /// client still takes the steps of such a server; this rail prepares none.
+    pub const EARLIER: Self = Self {
+        direct: 600,
+        part: 760,
+    };
+
+    /// The most bytes of the first staged part of a creation ([`FIRST_STAGED_PART`]).
+    pub const fn first_part(self) -> usize {
+        self.part - (STAGED_PART - FIRST_STAGED_PART)
+    }
+}
+
 /// The id of the staging of the stored values `values`: their SHA-256. Every part and the
 /// commit name it, and the check program commits only a staging of the id that the commit
 /// names. The owner's client signs a part or a commit only with the id of the installation's

@@ -4103,6 +4103,343 @@ fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
     assert_eq!(f.balance(&f.payee), 3 * TOKEN);
 }
 
+/// The instructions of `message` before the owner's tag, without the compute-unit price.
+fn unpriced_instructions(message: &Message) -> Vec<Instruction> {
+    let mut ixs: Vec<Instruction> = message
+        .instructions
+        .iter()
+        .map(|ix| {
+            let metas = ix
+                .accounts
+                .iter()
+                .map(|at| {
+                    let at = usize::from(*at);
+                    AccountMeta {
+                        pubkey: message.account_keys[at],
+                        is_signer: message.is_signer(at),
+                        is_writable: message.is_maybe_writable_with_reserved_addresses(
+                            at,
+                            None::<&std::collections::HashSet<Address>>,
+                        ),
+                    }
+                })
+                .collect();
+            Instruction::new_with_bytes(
+                message.account_keys[usize::from(ix.program_id_index)],
+                &ix.data,
+                metas,
+            )
+        })
+        .collect();
+    assert_eq!(
+        ixs.remove(0).program_id,
+        allowit_solana::native::COMPUTE_BUDGET_PROGRAM
+    );
+    ixs.pop().expect("the owner's tag");
+    ixs
+}
+
+/// The owner's client deploys a Custom wallet of long values through a server of an earlier
+/// release: each step names no price, and the parts take 632 and then 760 bytes. A step that an
+/// earlier client signed and kept under its own record is sent again and not signed twice.
+#[test]
+fn the_owners_client_deploys_long_values_through_an_earlier_server() {
+    use sha2::Digest as _;
+    let d = custom_deployment_with(12);
+    let f = &d.f;
+    let stored = vault::check_values(&f.config.params).unwrap();
+    assert!(stored.len() > 632 + 760, "{}", stored.len());
+    d.hand_over_the_buffer();
+    let server = d.server();
+    let kept = Kept::default();
+    let parts = std::cell::RefCell::new(Vec::new());
+    let away = std::cell::Cell::new(false);
+    // The due step of the current server, rewritten as the earlier one prepared it.
+    let post = |path: &str, body: &serde_json::Value| -> Result<serde_json::Value> {
+        if path == "/api/native/deploy/prepare" {
+            let mut reply = server.post(path, body)?;
+            let Some(payload) = reply["step"]["payload"].as_str() else {
+                return Ok(reply);
+            };
+            let current: Message =
+                wincode::deserialize(&STANDARD.decode(payload).unwrap()).unwrap();
+            let mut ixs = unpriced_instructions(&current);
+            let last = ixs.last_mut().unwrap();
+            if last.program_id == f.vault.check_program()
+                && last.data[0] == vault::STAGE_CHECK_VALUES
+            {
+                let head = 1 + vault::CHECK_STAGING_HEAD;
+                let from = usize::from(u16::from_le_bytes(
+                    last.data[head - 2..head].try_into().unwrap(),
+                ));
+                let to = stored.len().min(from + if from == 0 { 632 } else { 760 });
+                last.data.truncate(head);
+                last.data.extend_from_slice(&stored[from..to]);
+                parts.borrow_mut().push(to - from);
+            }
+            let memo = current.instructions.last().unwrap().data.clone();
+            ixs.push(Instruction::new_with_bytes(
+                allowit_solana::native::MEMO_PROGRAM,
+                &memo,
+                vec![],
+            ));
+            let message = Message::new_with_blockhash(
+                &ixs,
+                Some(&address(&f.owner)),
+                &current.recent_blockhash,
+            )
+            .serialize();
+            reply["step"]["payload"] = STANDARD.encode(&message).into();
+            reply["step"]["transactionHash"] = allowit_solana::packets::message_hash(&message)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+                .into();
+            return Ok(reply);
+        }
+        if away.get() && !parts.borrow().is_empty() {
+            return Err(Error::uncertain("The server is away"));
+        }
+        let wire = STANDARD.decode(body["payload"].as_str().unwrap()).unwrap();
+        assert!(wire.len() <= 1_232, "{} bytes", wire.len());
+        let signature: [u8; 64] = wire[1..65].try_into().unwrap();
+        f.chain
+            .0
+            .lock()
+            .unwrap()
+            .svm
+            .send_transaction(Transaction {
+                signatures: vec![Signature::from(signature)],
+                message: wincode::deserialize(&wire[65..]).unwrap(),
+            })
+            .unwrap();
+        if f.runtime.resources(&server.i)?.wallet_present {
+            Ok(server.installed())
+        } else {
+            Err(Error::usage("The wallet is not whole yet"))
+        }
+    };
+    let deploy = |key: &OwnerKey<'_>| {
+        allowit_solana::vault_client::deploy_with(
+            &allowit_solana::vault_client::Host {
+                server: &post,
+                records: &kept,
+                signer: key,
+                runtime: Some(&f.runtime),
+            },
+            DEVNET,
+            &f.config.server,
+            allowit_core::vendor::owner::Deploy {
+                draft: &d.draft,
+                agent: &f.config.agent,
+                server: &f.config.server,
+                executable: &d.code,
+                request_id: "deploy-1",
+                fee_limit: "10000",
+                amount: Some("5"),
+                fee_asset_amount: None,
+            },
+        )
+    };
+
+    // The creation is sent; the first part is signed and kept, and the server does not send it.
+    away.set(true);
+    let key = OwnerKey(&f.owner, Default::default());
+    let error = deploy(&key).unwrap_err();
+    assert!(error.message.contains("away"), "{}", error.message);
+    assert_eq!(key.signed(), 2);
+    // An earlier client kept that part under the name of its own split.
+    {
+        let mut records = kept.0.borrow_mut();
+        let name = records
+            .keys()
+            .find(|name| name.starts_with("vault-values-"))
+            .unwrap()
+            .clone();
+        let record = records.remove(&name).unwrap();
+        let wire = STANDARD.decode(record["signed"].as_str().unwrap()).unwrap();
+        let message: Message = wincode::deserialize(&wire[65..]).unwrap();
+        let mut due = Sha256::new();
+        for ix in &message.instructions[..message.instructions.len() - 1] {
+            due.update(message.account_keys[usize::from(ix.program_id_index)]);
+            due.update((ix.data.len() as u64).to_le_bytes());
+            due.update(&ix.data);
+        }
+        let due: String = due.finalize()[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let earlier = format!("vault-values-{due}{}", &name["vault-values-".len() + 16..]);
+        assert_ne!(earlier, name);
+        records.insert(earlier, record);
+    }
+    // The same request sends the kept part, then signs the 760 bytes, the rest and the commit.
+    away.set(false);
+    let key = OwnerKey(&f.owner, Default::default());
+    let done = deploy(&key).unwrap();
+    assert_eq!(done["installed"], true);
+    assert_eq!(*parts.borrow(), [632, 760, stored.len() - 632 - 760]);
+    assert_eq!(key.signed(), 3);
+    assert_eq!(values_on_the_ledger(f), Some(stored.clone()));
+    assert!(account_on_the_ledger(f, &f.vault.check_staging()).is_none());
+}
+
+/// A server of an earlier release writes up to 600 bytes of values directly, stages parts of 760
+/// bytes and names no price. The owner's client takes exactly those steps, so that it can be
+/// updated before the server and the server can go back; it takes no other split.
+#[test]
+fn the_owners_client_takes_the_split_of_an_earlier_server() {
+    use allowit_solana::vault_client::{check_custom_update, check_custom_values};
+    CHECK.set("authored_policy.so");
+    VALUES.set(false);
+    SOURCE.set(include_str!("../../../programs/check/policy/policy.rs"));
+    let int = |units: u64| allowit_core::policy::PolicyValue(AllowitValue::Int(i128::from(units)));
+    let note = |text: String| {
+        allowit_core::policy::PolicyValue(AllowitValue::Str(allowit_core::String::from(
+            text.as_str(),
+        )))
+    };
+    let mut f = custom_fixture(40 * TOKEN);
+    f.config.params = BTreeMap::from([
+        ("payment_limit".to_string(), int(5 * TOKEN)),
+        ("daily_spending_limit".to_string(), int(5 * TOKEN)),
+        ("daily_volume_limit".to_string(), int(6 * TOKEN)),
+        ("payment_cap".to_string(), int(3 * TOKEN)),
+        ("day_payments".to_string(), int(3)),
+    ]);
+    for at in 0..8 {
+        f.config
+            .params
+            .insert(format!("note_{at}"), note(format!("{at}").repeat(100)));
+    }
+    f.config.validate().unwrap();
+    let owner = address(&f.owner);
+    let message = |ixs: &[Instruction]| {
+        let mut ixs = ixs.to_vec();
+        ixs.push(Instruction::new_with_bytes(
+            allowit_solana::native::MEMO_PROGRAM,
+            format!("allowit:owner:{}", "0".repeat(64)).as_bytes(),
+            vec![],
+        ));
+        let message = Message::new_with_blockhash(&ixs, Some(&owner), &Default::default());
+        assert!(1 + 64 + message.serialize().len() <= 1_232);
+        message.serialize()
+    };
+    let staging_deposit = |stored: &[u8]| {
+        allowit_solana::loader::transfer(
+            &owner,
+            &f.vault.check_staging(),
+            f.chain
+                .deposit((vault::CHECK_STAGING_HEAD + stored.len()) as u64)
+                .unwrap(),
+        )
+    };
+    let part = |stored: &[u8], from: usize, to: usize| {
+        f.vault.stage_check_values(
+            f.state().created_slot,
+            &vault::staging_id(stored),
+            stored.len() as u16,
+            from as u16,
+            &stored[from..to],
+        )
+    };
+
+    // The creation: a first part of 632 bytes, the rest, and the commit.
+    let stored = vault::check_values(&f.config.params).unwrap();
+    assert!(stored.len() > 760 && stored.len() <= 632 + 760);
+    let first = |to: usize| {
+        vec![
+            f.vault.first_values_guard(None),
+            staging_deposit(&stored),
+            part(&stored, 0, to),
+        ]
+    };
+    check_custom_values(&f.runtime, &f.config, &message(&first(632))).unwrap();
+    check_custom_values(
+        &f.runtime,
+        &f.config,
+        &message(&first(vault::FIRST_STAGED_PART)),
+    )
+    .unwrap();
+    for to in [600, 631] {
+        let refused = check_custom_values(&f.runtime, &f.config, &message(&first(to))).unwrap_err();
+        assert!(refused.message.contains("differ"), "{}", refused.message);
+    }
+    let mut other = f.config.clone();
+    other.params.insert("payment_cap".to_string(), int(TOKEN));
+    assert!(check_custom_values(&f.runtime, &other, &message(&first(632))).is_err());
+    // Without the assertion of the creation's first write it is another step.
+    assert!(check_custom_values(&f.runtime, &f.config, &message(&first(632)[1..])).is_err());
+    assert!(try_send(&f.chain, &first(632), &f.owner));
+    let rest = [part(&stored, 632, stored.len())];
+    check_custom_values(&f.runtime, &f.config, &message(&rest)).unwrap();
+    assert!(try_send(&f.chain, &rest, &f.owner));
+    let i = f.installed();
+    let commit = f
+        .runtime
+        .prepare_owner(
+            &i,
+            OwnerAction::Create {
+                wasm: Vec::new(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            10_000,
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(owner_step(&f, &commit), Status::Confirmed);
+    assert_eq!(values_on_the_ledger(&f), Some(stored));
+
+    // An update to other long values: a first part of 760 bytes.
+    let mut updated = f.config.clone();
+    for at in 0..8 {
+        updated
+            .params
+            .insert(format!("note_{at}"), note("x".repeat(100)));
+    }
+    let stored = vault::check_values(&updated.params).unwrap();
+    let staged = |to: usize| message(&[staging_deposit(&stored), part(&stored, 0, to)]);
+    for to in [760, vault::STAGED_PART] {
+        check_custom_update(&f.runtime, &f.config, &updated, &staged(to)).unwrap();
+    }
+    assert!(check_custom_update(&f.runtime, &f.config, &updated, &staged(700)).is_err());
+
+    // An update to values that the earlier server writes directly and this rail stages.
+    let mut direct = f.config.clone();
+    let mut length = 0;
+    while vault::check_values(&direct.params).unwrap().len() > 600 {
+        for at in 0..8 {
+            direct
+                .params
+                .insert(format!("note_{at}"), note("y".repeat(60 - length)));
+        }
+        length += 1;
+    }
+    let stored = vault::check_values(&direct.params).unwrap();
+    assert!(stored.len() > vault::DIRECT_VALUES, "{}", stored.len());
+    let next = f.state().version + 1;
+    let write = |values: &[u8]| {
+        message(&[
+            f.vault.update_policy(
+                next,
+                &address(&f.agent),
+                &address(&f.server),
+                &direct.stored_policy().unwrap(),
+            ),
+            vault::bind_check_values_update(f.vault.set_check_values(
+                f.state().created_slot,
+                next,
+                values,
+            )),
+        ])
+    };
+    check_custom_update(&f.runtime, &f.config, &direct, &write(&stored)).unwrap();
+    let mut wrong = stored.clone();
+    *wrong.last_mut().unwrap() ^= 1;
+    assert!(check_custom_update(&f.runtime, &f.config, &direct, &write(&wrong)).is_err());
+}
+
 /// A Custom wallet that its owner closed and creates again is a new wallet at the same
 /// addresses: the vault, the check program and the check state all follow from the owner and
 /// the instance. The check state of the closed wallet stays on the ledger, and it is not the

@@ -17,6 +17,7 @@ use crate::config::{self, WalletConfig, hex32};
 use crate::native::{MEMO_PROGRAM, Prepared};
 use crate::networks;
 use crate::packets::message_hash;
+use crate::vault::ValueSizes;
 use allowit_core::{
     policy::PolicyValue,
     transport::http::Method,
@@ -324,12 +325,43 @@ pub fn check_custom_values(
     custom_on(runtime, config)?;
     runtime.check_program_ready(config)?;
     let vault = config.vault()?.expect("a vault document");
-    let Some(due) = runtime.creation_values_due(config, &vault)? else {
-        return Err(Error::usage(
-            "The ledger holds the values of this wallet already: its creation is complete. Nothing was signed.",
-        ));
+    values_message_is(config, config, message, "wallet creation", |sizes| {
+        runtime
+            .creation_values_due(config, &vault, sizes)?
+            .ok_or_else(|| {
+                Error::usage(
+                    "The ledger holds the values of this wallet already: its creation is complete. Nothing was signed.",
+                )
+            })
+    })
+    .map(drop)
+}
+
+/// `message` is the step `what` that writes the values of `updated`, exactly as `build` makes
+/// it: at the sizes of this rail, or, where the values are long enough to be split otherwise by
+/// a server of an earlier release, at the sizes of that release and without a price, as that
+/// server prepares it. The instructions that `message` was found to be.
+pub(crate) fn values_message_is(
+    config: &WalletConfig,
+    updated: &WalletConfig,
+    message: &[u8],
+    what: &str,
+    build: impl Fn(ValueSizes) -> Result<Vec<Instruction>>,
+) -> Result<Vec<Instruction>> {
+    let current = build(ValueSizes::CURRENT)?;
+    let refused = match message_is(config, message, current.clone(), what) {
+        Ok(()) => return Ok(current),
+        Err(refused) => refused,
     };
-    message_is(config, message, due, "wallet creation")
+    if config.kind() == WalletKind::Custom
+        && updated.check_values()?.len() > ValueSizes::CURRENT.direct
+    {
+        let earlier = build(ValueSizes::EARLIER)?;
+        if owner_message(config, message, &earlier, what)?.1 == message {
+            return Ok(earlier);
+        }
+    }
+    Err(refused)
 }
 
 /// `message` is the step that is due of the update of `config`'s Custom vault to the values of
@@ -372,12 +404,10 @@ pub fn check_custom_update(
     let held = runtime
         .vault_held(config)?
         .ok_or_else(|| Error::usage("The wallet's vault is closed"))?;
-    message_is(
-        config,
-        message,
-        runtime.params_update_instructions(config, updated, &held.state)?,
-        "params update",
-    )
+    values_message_is(config, updated, message, "params update", |sizes| {
+        runtime.params_update_instructions(config, updated, &held.state, sizes)
+    })
+    .map(drop)
 }
 
 /// `message` is `deployment`, then the creation of `config`'s vault with a first deposit of
@@ -411,9 +441,28 @@ fn creation_is(
 pub(crate) fn message_is(
     config: &WalletConfig,
     message: &[u8],
-    mut ixs: Vec<Instruction>,
+    ixs: Vec<Instruction>,
     what: &str,
 ) -> Result<()> {
+    // A server of an earlier release names no compute-unit price: the same step without it.
+    let (priced, unpriced) = owner_message(config, message, &ixs, what)?;
+    if priced == message || unpriced == message {
+        return Ok(());
+    }
+    Err(Error::usage(format!(
+        "The server's {what} is not the vault of this draft: its instructions differ. Nothing was signed."
+    )))
+}
+
+/// The owner's step `what` of the instructions `ixs` with the tag memo and the blockhash of
+/// `message`: as this rail prepares it, with a compute-unit price of zero, and as an earlier
+/// release did, without a price.
+fn owner_message(
+    config: &WalletConfig,
+    message: &[u8],
+    ixs: &[Instruction],
+    what: &str,
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let refused = |why: &str| {
         Error::usage(format!(
             "The server's {what} is not the vault of this draft: {why}. Nothing was signed."
@@ -429,19 +478,17 @@ pub(crate) fn message_is(
         return Err(refused("it ends with no owner tag"));
     }
     let roles = config.roles()?;
+    let mut ixs = ixs.to_vec();
     ixs.push(Instruction::new_with_bytes(MEMO_PROGRAM, &memo, vec![]));
     let blockhash = crate::payment::blockhash(message).map_err(|_| refused("its blockhash"))?;
-    let expected = Prepared::owner_step(&ixs, &roles.owner, blockhash)?;
-    if expected.message_bytes() == message {
-        return Ok(());
-    }
-    // A server of an earlier release names no compute-unit price: the same step without it. Such
-    // a server also splits long values of a Custom wallet at other sizes; those steps are refused
-    // here, and nothing is signed, until the server is updated.
-    if Prepared::new(&ixs, &roles.owner, blockhash)?.message_bytes() == message {
-        return Ok(());
-    }
-    Err(refused("its instructions differ"))
+    Ok((
+        Prepared::owner_step(&ixs, &roles.owner, blockhash)?
+            .message_bytes()
+            .to_vec(),
+        Prepared::new(&ixs, &roles.owner, blockhash)?
+            .message_bytes()
+            .to_vec(),
+    ))
 }
 
 /// What a deployment retains under its request ID for one transaction of the owner: the signed
@@ -775,12 +822,18 @@ impl Deployment<'_> {
     }
 
     /// The record of the transaction of the wallet's values that is due now, as the ledger of
-    /// the owner's endpoint says: the one write, a staged part at its offset, or the commit.
-    fn values_record(&self, runtime: &crate::runtime::Runtime, request_id: &str) -> Result<String> {
+    /// the owner's endpoint says: the one write, a staged part at its offset, or the commit. An
+    /// earlier release of this client split long values at other sizes and named its records so.
+    fn values_record(
+        &self,
+        runtime: &crate::runtime::Runtime,
+        request_id: &str,
+        sizes: ValueSizes,
+    ) -> Result<String> {
         use sha2::Digest as _;
         let vault = self.config.vault()?.expect("a vault document");
         let mut due = sha2::Sha256::new();
-        for ix in runtime.check_values_write(self.config, &vault)? {
+        for ix in runtime.check_values_write(self.config, &vault, sizes)? {
             due.update(ix.program_id);
             due.update((ix.data.len() as u64).to_le_bytes());
             due.update(&ix.data);
@@ -837,7 +890,7 @@ impl Deployment<'_> {
             if runtime.check_values_held(config)?.is_some() {
                 break;
             }
-            let name = self.values_record(runtime, request_id)?;
+            let name = self.values_record(runtime, request_id, ValueSizes::CURRENT)?;
             // The transaction that was sent last is due again: the owner's endpoint does not
             // show it. It is not signed or sent a second time in this run.
             if let Some((sent, refusal)) = last.take()
@@ -849,7 +902,15 @@ impl Deployment<'_> {
                     )
                 }));
             }
-            let signed = match self.retained(&name)? {
+            // A step that an earlier release of this client signed for the request is sent
+            // again, never signed as another one.
+            let kept = match self.retained(&name)? {
+                None => {
+                    self.retained(&self.values_record(runtime, request_id, ValueSizes::EARLIER)?)?
+                }
+                kept => kept,
+            };
+            let signed = match kept {
                 Some((signed, message)) => {
                     check_custom_values(runtime, config, &message)?;
                     signed

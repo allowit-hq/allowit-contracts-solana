@@ -1195,7 +1195,9 @@ impl Runtime {
                 // move no tokens.
                 if config.kind() == WalletKind::Custom {
                     self.check_program_ready(config)?;
-                    if let Some(ixs) = self.creation_values_due(config, &vault)? {
+                    if let Some(ixs) =
+                        self.creation_values_due(config, &vault, vault::ValueSizes::CURRENT)?
+                    {
                         return self.vault_owner_packet(config, "create_wallet", ixs, now);
                     }
                 }
@@ -1481,12 +1483,13 @@ impl Runtime {
         &self,
         config: &WalletConfig,
         vault: &vault::Vault,
+        sizes: vault::ValueSizes,
     ) -> Result<Vec<Instruction>> {
         let held = self
             .vault_held(config)?
             .ok_or_else(|| Error::usage("The wallet is not on the ledger yet"))?
             .state;
-        self.check_values_write_of(config, vault, held.created_slot, held.version, true)
+        self.check_values_write_of(config, vault, held.created_slot, held.version, true, sizes)
     }
 
     /// The owner's instructions of the creation's next transaction that writes the values of
@@ -1498,6 +1501,7 @@ impl Runtime {
         &self,
         config: &WalletConfig,
         vault: &vault::Vault,
+        sizes: vault::ValueSizes,
     ) -> Result<Option<Vec<Instruction>>> {
         let held = self
             .vault_held(config)?
@@ -1509,7 +1513,7 @@ impl Runtime {
         {
             return Ok(None);
         }
-        self.check_values_write_of(config, vault, held.created_slot, held.version, true)
+        self.check_values_write_of(config, vault, held.created_slot, held.version, true, sizes)
             .map(Some)
     }
 
@@ -1533,6 +1537,7 @@ impl Runtime {
         created: u64,
         version: u32,
         first: bool,
+        sizes: vault::ValueSizes,
     ) -> Result<Vec<Instruction>> {
         if config.rules_program().is_some_and(|rules| !rules.writes) {
             return Err(Error::unsupported(
@@ -1545,7 +1550,7 @@ impl Runtime {
         let check_state = vault.check_state();
         // Refused before anything is staged: values that the check state cannot hold.
         vault::check_state_len(&config.policy_source, values.len())?;
-        if values.len() > vault::DIRECT_VALUES {
+        if values.len() > sizes.direct {
             let total = u16::try_from(values.len())
                 .map_err(|_| Error::usage("The wallet's values are too long"))?;
             let staging = vault.check_staging();
@@ -1572,9 +1577,9 @@ impl Runtime {
                 // room in the transaction, so this part is shorter.
                 let guarded = first && written == 0;
                 let room = if guarded {
-                    vault::FIRST_STAGED_PART
+                    sizes.first_part()
                 } else {
-                    vault::STAGED_PART
+                    sizes.part
                 };
                 let end = values.len().min(written + room);
                 let mut ixs = Vec::new();
@@ -1621,7 +1626,7 @@ impl Runtime {
                 deposit - lamports,
             ));
         }
-        ixs.push(if values.len() > vault::DIRECT_VALUES {
+        ixs.push(if values.len() > sizes.direct {
             vault.commit_check_values(created, version, &vault::staging_id(&values))
         } else {
             vault.set_check_values(created, version, &values)
@@ -1688,7 +1693,12 @@ impl Runtime {
             ));
         }
         let updated = config::with_params_of(config, update)?;
-        let ixs = self.params_update_instructions(config, &updated, &held.state)?;
+        let ixs = self.params_update_instructions(
+            config,
+            &updated,
+            &held.state,
+            vault::ValueSizes::CURRENT,
+        )?;
         // A transaction that only stages a part of the new values updates nothing yet: it has
         // an action of its own, so that a host does not take it for the update. The host
         // prepares the update again after it, until the step is the update itself.
@@ -1712,6 +1722,7 @@ impl Runtime {
         config: &WalletConfig,
         updated: &WalletConfig,
         held: &VaultState,
+        sizes: vault::ValueSizes,
     ) -> Result<Vec<Instruction>> {
         let next = held
             .version
@@ -1747,7 +1758,7 @@ impl Runtime {
                 "The wallet's values on the ledger are not the ones that this installation holds: another update changed them. Read the wallet again before this update; nothing was signed",
             ));
         }
-        let mut ixs = self.check_values_write_of(updated, &vault, created, next, false)?;
+        let mut ixs = self.check_values_write_of(updated, &vault, created, next, false, sizes)?;
         // Values that do not fit one transaction are staged first. A staged part changes
         // nothing that a payment reads, so its transaction leaves the vault's version. The
         // last transaction moves the version and commits the staged values together.
