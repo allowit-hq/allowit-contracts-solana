@@ -23,7 +23,7 @@ tags. `define()` registers the elements once; importing the module touches no DO
 | `explorer-link` | `allowit-solana-explorer-link` | `{network, kind, id, text?}` | none |
 | `amount` | `allowit-solana-amount` | `{network, asset, units}` | none |
 | `wallet-sign-in` | `allowit-solana-wallet-sign-in` | `{network, message}` | `allowit-signed-in {address, signature}`, `allowit-error` |
-| `owner-sign` | `allowit-solana-owner-sign` | `{network, step, summary, intent, owner?, installed?}` | `allowit-signed {signedPayload, hash}`, `allowit-cancel`, `allowit-error` |
+| `owner-sign` | `allowit-solana-owner-sign` | `{network, step, summary, intent, owner?, installed?}` | `allowit-signed {signedPayload, hash}`, `allowit-renew {hash, respond}`, `allowit-cancel`, `allowit-error` |
 | `owner-answer` | `allowit-solana-owner-answer` | `{network, owner, message}` | `allowit-signed {signature, answer, snapshot}`, `allowit-cancel`, `allowit-error` |
 | `receipt` | `allowit-solana-receipt` | `{network, receipt}` | none |
 | `binding-review` | `allowit-solana-binding-review` | `{network, installation}` | `allowit-verified {ok, detail}` |
@@ -58,6 +58,29 @@ priority fee of its own only to a transaction that names no price, and a price o
 of an earlier release has no price and is still read. A wallet that changes the transaction, for example by adding its own instruction, is refused with
 `wallet_signed_other_transaction` and nothing is reported as signed. The signed payload is the base64 text of the whole
 signed transaction, which is what the server's `native/owner/submit` reads.
+
+#### A fresh step inside the click
+
+A transaction step lives 28 to 34 seconds from its preparation. When the owner clicks `Sign in wallet` with less than
+22 seconds left, or less than 15 seconds are left when the wallet would open its prompt, or the step expired before
+that, the element emits `allowit-renew` with `{hash, respond}`. `hash` is the hash of the step to replace. A host that
+can prepare the same step again calls `respond(step)` **while the event runs**, with the new owner step or a promise of
+it. The click then goes on with the new step.
+
+- 15 seconds are for the owner to read and confirm in the wallet and for the host to send the bytes. The 22 seconds at
+  the click add about 7 seconds for the check of the step and for the wallet to connect. A step that was just prepared
+  has more than that, so it is not renewed.
+- The new step gets the whole check below, against the same copy of the intent, before the wallet is asked.
+- When the facts that the owner read changed, such as the amount of a return, the element shows the new step and waits
+  for a new click. The expiry is no such fact.
+- A step that a wallet of this page was asked to sign is never replaced, whatever the owner answered there.
+- One click asks for at most two new steps. After that the last one is used for what is left of it.
+- `allowit-signed` names the hash of the step that was signed. A host that answers `allowit-renew` must keep every step
+  that it gave, save and submit the one that `hash` names, and must not replace `.data` for a renewal: that starts a new
+  review and ends the click.
+- A rejected `respond` ends the click with `allowit-error`. When no host answers, a short step is used as it is, and an
+  expired one is reported with the code `expired`.
+- An approval message (`approve_policy`) has no blockhash and is never renewed.
 
 #### The check against the owner's intent
 

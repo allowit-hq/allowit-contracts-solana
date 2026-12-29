@@ -89,6 +89,31 @@ export function walletSignInElement() {
  * wallet and reports nothing.
  */
 const reviews = new WeakMap();
+/**
+ * A Solana step lives 28 to 34 seconds from the moment that it is prepared, and an owner often reads for longer. So a
+ * click on a step with little life left asks the host for a fresh one (`allowit-renew`) and goes on with that.
+ *
+ * `FLOOR_SECS`: the least life for which the wallet opens. The owner reads and confirms in the wallet (about 10 s), and
+ * the host then sends the bytes, which the rail refuses for a step that is about to expire.
+ * `ENOUGH_SECS`: the least life at the click. It is the floor and about 7 s for the check of the step and for the
+ * wallet to connect. It stays below the 28 s of a fresh step: a click right after the preparation renews nothing.
+ */
+const FLOOR_SECS = 15, ENOUGH_SECS = 22;
+/** The most fresh steps of one click: a clock that runs ahead makes every step look short. */
+const RENEWALS = 2;
+/**
+ * The hashes of the transactions that this page asked a wallet to sign. Such a step is never replaced: its signature
+ * can still come, and a second step beside it could run the same request twice.
+ */
+const offered = new Set();
+/** Ends an attempt whose step has too little life left before the wallet opens. `fresh` is the host's answer. */
+class Stale extends Error {
+    fresh;
+    constructor(fresh) {
+        super('This owner step is about to expire.');
+        this.fresh = fresh;
+    }
+}
 export function ownerSignElement() {
     return class extends base() {
         render() {
@@ -97,33 +122,40 @@ export function ownerSignElement() {
             reviews.set(this, review);
             /** Whether the review that this render shows is still the element's own, on the page. */
             const live = () => this.isConnected && reviews.get(this) === review;
-            const id = canonicalNetwork(data.network), step = ownerStep(data.step);
+            const id = canonicalNetwork(data.network), given = ownerStep(data.step);
             const summary = Array.isArray(data.summary) ? data.summary : [];
             const invalid = () => this.replaceChildren(h('p', { class: 'invalid' }, 'This owner step is invalid.'));
-            if (!id || !step) {
+            if (!id || !given) {
                 invalid();
                 return;
             }
-            const rows = summary.flatMap(row => [h('dt', {}, String(row.label ?? '')), h('dd', {}, String(row.value ?? ''))]);
-            const cancel = button('Cancel', () => emit(this, 'allowit-cancel'));
+            /** The step that this review shows now. Only `renewed` below changes it. */
+            let step = given;
+            const summaryRows = () => summary.flatMap(row => [h('dt', {}, String(row.label ?? '')), h('dd', {}, String(row.value ?? ''))]);
+            /** Whether the owner cancelled the click that runs now: it opens no wallet after that, whatever the host does. */
+            let cancelled = false;
+            const cancel = button('Cancel', () => { cancelled = true; emit(this, 'allowit-cancel'); });
             const status = h('p', { class: 'status', role: 'status' });
             const named = typeof data.owner === 'string' && canSign(data.owner) ? data.owner : null;
             const expired = () => Object.assign(new Error('This owner step expired. Prepare it again.'), { code: 'expired' });
             const lapsed = () => step.expiresAt <= Date.now() / 1000;
-            /** Whether the wallet was asked: its prompt can still be open when the step expires, and blocks the next step. */
-            let asked = false;
-            const outOfTime = () => asked ? Object.assign(new Error('This owner step expired. Close the open request in your wallet, then prepare the step again.'), { code: 'expired' }) : expired();
+            /** Whether the wallet was opened: its window can still be open when the step expires, and blocks the next step. */
+            let opened = false;
+            const outOfTime = () => opened ? Object.assign(new Error('This owner step expired. Close the open request in your wallet, then prepare the step again.'), { code: 'expired' }) : expired();
+            /** Ends the click that runs now with an error, while the wallet's prompt can still be open. */
+            let end = () => { };
             /**
-             * `work`, or the expiry of the step where that comes first: a wallet's prompt can stay open past the step's time,
-             * and the owner reads then that the step expired. What the wallet answers later is reported nowhere.
+             * `work`, or the expiry of the step `of` where that comes first. When the wallet was already asked to sign, the
+             * expiry ends the click instead, and `work` goes on until the prompt closes: it can hold the wallet's reservation
+             * until then. What the wallet answers later is reported nowhere.
              */
-            const inTime = (work) => {
+            const inTime = (work, of) => {
                 let timer;
                 const late = new Promise((_, reject) => {
                     const wait = () => {
-                        const left = step.expiresAt * 1000 - Date.now();
+                        const left = of.expiresAt * 1000 - Date.now();
                         if (left <= 0)
-                            reject(outOfTime());
+                            (offered.has(of.hash) ? end : reject)(outOfTime());
                         // A timer holds at most 2^31-1 ms.
                         else
                             timer = setTimeout(wait, Math.min(left, 2_147_483_647));
@@ -152,12 +184,14 @@ export function ownerSignElement() {
             /**
              * A signing button: it runs `sign`, reports the signed payload, and shows a failure as the wallet states it. A
              * wallet's prompt can stay open while the host replaces the review: a signature that the owner gives there after
-             * is of a review that the element no longer shows, and it is reported nowhere.
+             * is of a review that the element no longer shows, and it is reported nowhere. `sign` gives null when it signed
+             * nothing and there is nothing to report.
              */
             const signer = (label, sign) => {
                 const node = button(label, async () => {
                     node.disabled = true;
-                    asked = false;
+                    opened = false;
+                    cancelled = false;
                     status.textContent = 'Checking the step…';
                     // A read that the network's node limits is asked again after a wait: the owner reads why nothing happens.
                     const quiet = onRateLimited(({ waitMs }) => {
@@ -165,16 +199,19 @@ export function ownerSignElement() {
                             status.textContent = rateLimitNotice(waitMs);
                     });
                     try {
-                        if (lapsed())
-                            throw expired();
-                        const signedPayload = await inTime(sign());
-                        if (signedPayload === null || !live())
+                        const ended = new Promise((_, reject) => { end = reject; });
+                        const signed = await Promise.race([sign(), ended]);
+                        if (!live())
                             return;
+                        if (signed === null) {
+                            status.textContent = '';
+                            return;
+                        }
                         // A signature that the wallet returns after the step's time is of no step that the host can still use.
                         if (lapsed())
                             throw expired();
                         status.textContent = 'Signed.';
-                        emit(this, 'allowit-signed', { signedPayload, hash: step.hash });
+                        emit(this, 'allowit-signed', signed);
                     }
                     catch (error) {
                         // A review that the host replaced reports nothing: its failure is not one of the step that is shown now.
@@ -197,6 +234,8 @@ export function ownerSignElement() {
                 // `data.intent`, for the wallet of the owner's account, the policy's token and its agent; an approval without
                 // an intent is not signed. The comparison is made once, for the data as it is now; a step that differs shows
                 // what the page states of it and is refused when the owner asks to sign.
+                // An approval message has no blockhash and lives for minutes, so it is never renewed.
+                const rows = summaryRows();
                 let read = null, problem = null;
                 try {
                     read = readApproval(id, step, data.intent, data.owner);
@@ -213,7 +252,7 @@ export function ownerSignElement() {
                     rows.push(h('dt', {}, 'Values hash'), h('dd', { class: 'mono' }, read.approval.paramsHash));
                     rows.push(h('dt', {}, 'What you sign'), h('dd', {}, 'A message that approves this policy for the wallet. The server then checks every payment of your agent against it. It moves no funds.'));
                 }
-                const sign = signer('Sign the approval', async () => {
+                const approve = async () => {
                     if (!read)
                         throw problem;
                     const { connectWallet, signWalletMessage } = await import('../wallet.js');
@@ -221,20 +260,20 @@ export function ownerSignElement() {
                     await approvalCheck(id, read, account);
                     if (!open())
                         return null;
-                    asked = true;
+                    opened = true;
                     status.textContent = 'Waiting for the wallet…';
                     const signature = await signWalletMessage(read.message, account, id, open);
-                    return live() ? signature : null;
+                    return live() ? { signedPayload: signature, hash: step.hash } : null;
+                };
+                const sign = signer('Sign the approval', async () => {
+                    if (lapsed())
+                        throw expired();
+                    return inTime(approve(), step);
                 });
                 this.replaceChildren(h('dl', { class: 'owner-step' }, ...rows), h('div', { class: 'actions' }, sign, cancel), status);
                 return;
             }
             // Every other step is a transaction that only the owner signs, with the hash of the reviewed step.
-            const tx = stepMessage(step);
-            if (!tx || (named !== null && named !== tx.owner)) {
-                invalid();
-                return;
-            }
             // The owner reads what the step does before the wallet opens, where its bytes are a step of the wallet of the
             // owner's request. The comparison with that request is made when the owner asks to sign, with the network's own
             // word on the wallet: `ownerStepCheck`. A step that differs is refused there, and the wallet is not asked.
@@ -246,89 +285,204 @@ export function ownerSignElement() {
             const installed = typeof data.installed === 'function' ? data.installed
                 : data.installed === undefined || data.installed === null ? undefined : storedSettingsOf(data.installed) ?? { unreadable: true };
             const stated = { intent: intent ?? undefined, owner: typeof data.owner === 'string' ? data.owner : undefined, installed };
-            const reading = intent ? readStep(id, tx, intent) : null;
-            if (reading) {
-                const server = reading.kind === 'setup' ? reading.setup.server : reading.kind === 'native' ? reading.steps.server
-                    : reading.kind === 'vault' ? (reading.vault.step.kind === 'create_wallet' || reading.vault.step.kind === 'update_params' ? reading.vault.step.server : null)
-                        : reading.custom.step.kind === 'create_wallet' || reading.custom.step.kind === 'update_params' ? reading.custom.step.server : null;
-                const policy = reading.kind === 'vault' && (reading.vault.step.kind === 'create_wallet' || reading.vault.step.kind === 'update_params') ? reading.vault.step.policy.sourceHash
-                    : reading.kind === 'custom' && (reading.custom.step.kind === 'create_wallet' || reading.custom.step.kind === 'update_params') ? reading.custom.step.sourceHash : null;
-                rows.push(h('dt', {}, 'Wallet'), h('dd', {}, link(id, 'address', reading.wallet, reading.wallet)));
-                if (intent?.agent)
-                    rows.push(h('dt', {}, 'Agent'), h('dd', {}, link(id, 'address', intent.agent, intent.agent)));
-                if (server)
-                    rows.push(h('dt', {}, 'Server'), h('dd', {}, link(id, 'address', server, server)));
-                rows.push(h('dt', {}, 'What you sign'), h('dd', {}, h('ul', {}, ...[...stepLines(id, reading), 'A note that names this request.'].map(line => h('li', {}, line)))));
-                if (policy)
-                    rows.push(h('dt', {}, 'Policy source hash'), h('dd', { class: 'mono' }, policy));
-                if (reading.kind === 'custom' && intent?.codeHash)
-                    rows.push(h('dt', {}, 'Check program code hash'), h('dd', { class: 'mono' }, intent.codeHash));
-                const deposits = reading.kind === 'setup' ? reading.setup.deposits : null;
-                // The close of a Custom wallet closes the account of its values: the shared rules program does, and so does a
-                // check program of the wallet's own that this package writes values to. A close without that instruction is
-                // of an own program of an earlier build, which keeps the account and its deposit. An own program itself stays.
-                const cleaned = reading.kind === 'vault' && reading.vault.step.kind === 'close' ? reading.vault.step.check?.program : undefined;
-                const ownProgram = reading.kind === 'custom' ? !isRulesProgram(reading.custom.checkProgram) : cleaned !== undefined && !isRulesProgram(cleaned);
-                const keepsValues = reading.kind === 'vault' && reading.vault.step.kind === 'close' && intent?.walletKind === 'custom' && !reading.vault.step.check;
-                const opensDelegate = reading.kind === 'setup' && reading.setup.opens.delegate !== 'ready';
-                const delegateStays = opensDelegate ? ' The deposit of the account that names the agent and the server together stays on the network: no step returns it.' : '';
-                rows.push(h('dt', {}, 'You pay'), h('dd', {}, deposits !== null && deposits > 0n
-                    ? `${sol(deposits)} that the network locks in the accounts that this step opens, and the network fee of ${sol(5000n)}. Closing the wallet returns the deposit of its token account.${delegateStays}`
-                    : reading.kind === 'custom' || (reading.kind === 'vault' && (reading.vault.step.kind === 'create_wallet' || reading.vault.step.kind === 'update_params' || reading.vault.step.kind === 'close'))
-                        ? `The network fee of ${sol(5000n)}, and the deposits of the accounts that this step opens or enlarges. ${keepsValues
-                            ? 'Closing the wallet returns the deposits of the wallet\'s token account and state only. The deposit of the account that holds your values stays with the wallet\'s own check program, and so does the deposit of that program: the close returns neither.'
-                            : ownProgram ? 'Closing the wallet returns the deposits of its accounts, the account that holds your values included. The deposit of the wallet\'s own check program stays with that program.'
-                                : 'Closing the wallet returns the deposits of its accounts.'}`
-                        : `The network fee of ${sol(5000n)}.${delegateStays}`));
-                rows.push(h('dt', {}, 'Checked before you sign'), h('dd', {}, 'This step is compared with your request and with the wallet as the network holds it. A step that differs is not signed.'));
+            /** What the page shows of `of`, or null when it is no transaction that the owner alone signs. */
+            const factsOf = (of) => {
+                const tx = stepMessage(of);
+                if (!tx || (named !== null && named !== tx.owner))
+                    return null;
+                const rows = summaryRows();
+                const reading = intent ? readStep(id, tx, intent) : null;
+                if (reading) {
+                    const server = reading.kind === 'setup' ? reading.setup.server : reading.kind === 'native' ? reading.steps.server
+                        : reading.kind === 'vault' ? (reading.vault.step.kind === 'create_wallet' || reading.vault.step.kind === 'update_params' ? reading.vault.step.server : null)
+                            : reading.custom.step.kind === 'create_wallet' || reading.custom.step.kind === 'update_params' ? reading.custom.step.server : null;
+                    const policy = reading.kind === 'vault' && (reading.vault.step.kind === 'create_wallet' || reading.vault.step.kind === 'update_params') ? reading.vault.step.policy.sourceHash
+                        : reading.kind === 'custom' && (reading.custom.step.kind === 'create_wallet' || reading.custom.step.kind === 'update_params') ? reading.custom.step.sourceHash : null;
+                    rows.push(h('dt', {}, 'Wallet'), h('dd', {}, link(id, 'address', reading.wallet, reading.wallet)));
+                    if (intent?.agent)
+                        rows.push(h('dt', {}, 'Agent'), h('dd', {}, link(id, 'address', intent.agent, intent.agent)));
+                    if (server)
+                        rows.push(h('dt', {}, 'Server'), h('dd', {}, link(id, 'address', server, server)));
+                    rows.push(h('dt', {}, 'What you sign'), h('dd', {}, h('ul', {}, ...[...stepLines(id, reading), 'A note that names this request.'].map(line => h('li', {}, line)))));
+                    if (policy)
+                        rows.push(h('dt', {}, 'Policy source hash'), h('dd', { class: 'mono' }, policy));
+                    if (reading.kind === 'custom' && intent?.codeHash)
+                        rows.push(h('dt', {}, 'Check program code hash'), h('dd', { class: 'mono' }, intent.codeHash));
+                    const deposits = reading.kind === 'setup' ? reading.setup.deposits : null;
+                    // The close of a Custom wallet closes the account of its values: the shared rules program does, and so does a
+                    // check program of the wallet's own that this package writes values to. A close without that instruction is
+                    // of an own program of an earlier build, which keeps the account and its deposit. An own program itself stays.
+                    const cleaned = reading.kind === 'vault' && reading.vault.step.kind === 'close' ? reading.vault.step.check?.program : undefined;
+                    const ownProgram = reading.kind === 'custom' ? !isRulesProgram(reading.custom.checkProgram) : cleaned !== undefined && !isRulesProgram(cleaned);
+                    const keepsValues = reading.kind === 'vault' && reading.vault.step.kind === 'close' && intent?.walletKind === 'custom' && !reading.vault.step.check;
+                    const opensDelegate = reading.kind === 'setup' && reading.setup.opens.delegate !== 'ready';
+                    const delegateStays = opensDelegate ? ' The deposit of the account that names the agent and the server together stays on the network: no step returns it.' : '';
+                    rows.push(h('dt', {}, 'You pay'), h('dd', {}, deposits !== null && deposits > 0n
+                        ? `${sol(deposits)} that the network locks in the accounts that this step opens, and the network fee of ${sol(5000n)}. Closing the wallet returns the deposit of its token account.${delegateStays}`
+                        : reading.kind === 'custom' || (reading.kind === 'vault' && (reading.vault.step.kind === 'create_wallet' || reading.vault.step.kind === 'update_params' || reading.vault.step.kind === 'close'))
+                            ? `The network fee of ${sol(5000n)}, and the deposits of the accounts that this step opens or enlarges. ${keepsValues
+                                ? 'Closing the wallet returns the deposits of the wallet\'s token account and state only. The deposit of the account that holds your values stays with the wallet\'s own check program, and so does the deposit of that program: the close returns neither.'
+                                : ownProgram ? 'Closing the wallet returns the deposits of its accounts, the account that holds your values included. The deposit of the wallet\'s own check program stays with that program.'
+                                    : 'Closing the wallet returns the deposits of its accounts.'}`
+                            : `The network fee of ${sol(5000n)}.${delegateStays}`));
+                    rows.push(h('dt', {}, 'Checked before you sign'), h('dd', {}, 'This step is compared with your request and with the wallet as the network holds it. A step that differs is not signed.'));
+                }
+                return { step: of, tx, approves: approvesDelegate(reading) ? reading.wallet : null, rows, text: rows.map(row => row.textContent).join('\n') };
+            };
+            const first = factsOf(given);
+            if (!first) {
+                invalid();
+                return;
             }
-            // The time left counts down while this review is shown.
-            const left = h('dd', {}, expiry(step.expiresAt));
-            rows.push(h('dt', {}, 'Expires'), left);
+            /** The step that a click signs, and the facts that the owner reads. They differ only while a fresh step is checked. */
+            let current = first, shown = first.text;
+            // The time left counts down while this review is shown. It is the time of the step that a click signs.
+            const left = h('dd', {});
+            const list = h('dl', { class: 'owner-step' });
+            const show = (facts) => {
+                shown = facts.text;
+                left.textContent = expiry(facts.step.expiresAt);
+                list.replaceChildren(...facts.rows, h('dt', {}, 'Expires'), left);
+            };
+            show(first);
             const tick = setInterval(() => {
                 if (live())
                     left.textContent = expiry(step.expiresAt);
-                if (!live() || lapsed())
+                else
                     clearInterval(tick);
             }, 1_000);
             // Outside a browser a timer is an object that would hold its process.
             tick.unref?.();
-            const nativeApproval = approvesDelegate(reading) ? reading : null;
+            const lifeLeft = (of) => of.expiresAt - Date.now() / 1000;
             const signTransaction = async () => {
-                // The step is compared with what the owner asked for before the wallet opens. The owner's account of that
-                // request signs: the wallet must hold it.
-                const owner = await ownerStepCheck(id, step, stated);
-                let validAt;
-                if (nativeApproval) {
-                    const bank = await blockhashConfirmed(id, tx.parsed.blockhash).catch(() => {
-                        throw new OwnerStepRefused('The network could not check the blockhash of this step. Try again.', 'network_unavailable');
-                    });
-                    if (!bank.valid)
-                        throw new OwnerStepRefused('The network does not accept the blockhash of this step. Try again or prepare a fresh step.', 'wallet_mismatch');
-                    validAt = bank.at;
+                let renewals = 0, asked = false;
+                /** Whether this click may still open the wallet. */
+                const going = () => live() && !cancelled;
+                /**
+                 * Asks the host for a fresh step in place of the current one. Null when none may replace it or no host answers:
+                 * the step is then used as it is, for as long as it lives. A host answers with `respond` while the event runs.
+                 */
+                const renewal = () => {
+                    if (offered.has(step.hash) || renewals >= RENEWALS)
+                        return null;
+                    let answer = null;
+                    emit(this, 'allowit-renew', { hash: step.hash, respond: (fresh) => { answer ??= Promise.resolve(fresh); } });
+                    const given = answer;
+                    if (!given)
+                        return null;
+                    renewals++;
+                    // The answer is awaited a few turns later; a refusal that comes sooner is not left unhandled.
+                    given.catch(() => { });
+                    return given;
+                };
+                /** Takes the host's fresh step. It is only read here: each attempt below checks its step in full. */
+                const renewed = async (answer) => {
+                    status.textContent = 'Checking the step…';
+                    const fresh = ownerStep(await answer);
+                    if (!going())
+                        return;
+                    const facts = fresh && fresh.action === step.action ? factsOf(fresh) : null;
+                    if (!facts)
+                        throw new OwnerStepRefused('The service prepared another step than the one that you reviewed.');
+                    current = facts;
+                    step = facts.step;
+                };
+                /** The wallet's access, asked once in a click: an attempt that follows waits for the window that is open. */
+                let access;
+                const attempt = async (mine) => {
+                    /** `open`, for this attempt: a fresh step that came in between ends it. */
+                    const usable = () => going() && current === mine && open();
+                    // The step is compared with what the owner asked for before the wallet opens. The owner's account of that
+                    // request signs: the wallet must hold it.
+                    const owner = await ownerStepCheck(id, mine.step, stated);
+                    let validAt;
+                    if (mine.approves !== null) {
+                        const bank = await blockhashConfirmed(id, mine.tx.parsed.blockhash).catch(() => {
+                            throw new OwnerStepRefused('The network could not check the blockhash of this step. Try again.', 'network_unavailable');
+                        });
+                        if (!bank.valid)
+                            throw new OwnerStepRefused('The network does not accept the blockhash of this step. Try again or prepare a fresh step.', 'wallet_mismatch');
+                        validAt = bank.at;
+                    }
+                    // The read of the network took time: the step is not signed past its expiry, and an element that its host
+                    // removed or gave other data in between opens no wallet.
+                    if (!usable())
+                        return null;
+                    // A fresh step with other facts is a new decision: the owner reads it and clicks again.
+                    if (mine.text !== shown) {
+                        show(mine);
+                        return null;
+                    }
+                    opened = true;
+                    status.textContent = 'Waiting for the wallet…';
+                    const { connectWallet, signWalletTransaction } = await import('../wallet.js');
+                    await (access ??= connectWallet(id));
+                    if (!usable())
+                        return null;
+                    // This runs in the turn that opens the prompt. The step counts as offered from here on.
+                    const prompt = () => {
+                        if (!usable())
+                            return false;
+                        const fresh = lifeLeft(mine.step) < FLOOR_SECS ? renewal() : null;
+                        if (fresh)
+                            throw new Stale(fresh);
+                        // A host can replace or remove the review while it hears the event.
+                        if (!usable())
+                            return false;
+                        asked = true;
+                        offered.add(mine.step.hash);
+                        return true;
+                    };
+                    const signedPayload = await signWalletTransaction(mine.tx.bytes, owner, id, prompt);
+                    if (!open())
+                        return null;
+                    const signed = readWire(unbase64(signedPayload) ?? new Uint8Array());
+                    if (signed) {
+                        remember(mine.step.hash, signed.signatures[0]);
+                        if (mine.approves !== null && validAt !== undefined)
+                            approving(id, mine.approves, mine.step.hash, mine.tx.parsed.blockhash, signed.signatures[0], validAt);
+                    }
+                    return { signedPayload, hash: mine.step.hash };
+                };
+                let fresh = lifeLeft(step) < ENOUGH_SECS ? renewal() : null;
+                for (;;) {
+                    try {
+                        // A host that cannot prepare a fresh step says why: that ends the click.
+                        if (fresh)
+                            await renewed(fresh);
+                    }
+                    catch (error) {
+                        if (!going())
+                            return null;
+                        throw error;
+                    }
+                    if (!going())
+                        return null;
+                    try {
+                        if (lapsed())
+                            throw expired();
+                        return await inTime(attempt(current), step);
+                    }
+                    catch (error) {
+                        if (!going() && !asked)
+                            return null;
+                        // A step that expired before any wallet was asked to sign it is renewed, where a host answers.
+                        fresh = error instanceof Stale ? error.fresh : error?.code === 'expired' ? renewal() : null;
+                        if (!fresh)
+                            throw error;
+                    }
                 }
-                // The read of the network took time: the step is not signed past its expiry, and an element that its host
-                // removed or gave other data in between opens no wallet.
-                if (!open())
-                    return null;
-                asked = true;
-                status.textContent = 'Waiting for the wallet…';
-                const { signWalletTransaction } = await import('../wallet.js');
-                const signedPayload = await signWalletTransaction(tx.bytes, owner, id, open);
-                if (!open())
-                    return null;
-                const signed = readWire(unbase64(signedPayload) ?? new Uint8Array());
-                if (signed) {
-                    remember(step.hash, signed.signatures[0]);
-                    if (nativeApproval && validAt !== undefined)
-                        approving(id, nativeApproval.wallet, step.hash, tx.parsed.blockhash, signed.signatures[0], validAt);
-                }
-                return signedPayload;
             };
-            const sign = signer('Sign in wallet', () => nativeApproval
-                ? withApprovalPrompt(id, nativeApproval.wallet, signTransaction)
-                : signTransaction());
-            this.replaceChildren(h('dl', { class: 'owner-step' }, ...rows), h('div', { class: 'actions' }, sign, cancel), status);
+            const sign = signer('Sign in wallet', async () => {
+                // A step that a wallet was asked to sign gets no fresh one: past its time there is nothing to wait for.
+                if (lapsed() && offered.has(step.hash))
+                    throw expired();
+                const { approves } = current;
+                // One reservation of the wallet holds for the whole click, fresh steps included. A fresh step of another wallet
+                // has other facts, so this click never signs it.
+                return approves !== null ? withApprovalPrompt(id, approves, signTransaction) : signTransaction();
+            });
+            this.replaceChildren(list, h('div', { class: 'actions' }, sign, cancel), status);
         }
     };
 }

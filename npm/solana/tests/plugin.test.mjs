@@ -379,21 +379,25 @@ test('the installation of a wallet is read from its delegate on the network', as
 // The owner-sign element with the owner's intent. The steps are the crate's (`tests/fixtures/owner-steps.json`); the
 // network answers what the fixture states for the reads of each step, and the wallet returns the fixture's signed
 // bytes of the step that it is asked to sign, as a host's browser test does.
-/** A wallet of the fixture's owner: it returns the signed bytes of the honest step whose message it is asked to sign. */
-function fixtureWallet({onConnect = null, onSign = null} = {}) {
+/**
+ * A wallet of the fixture's owner: it returns the signed bytes of the honest step whose message it is asked to sign, or
+ * what `signs` makes of the message.
+ */
+function fixtureWallet({onConnect = null, onSign = null, signs = null} = {}) {
   const asked = [];
   const publicKey = address(fixture.owner);
   const account = {address: fixture.owner, publicKey, chains: ['solana:devnet'], features: []};
   const standard = {
     name: 'Fixture Wallet', chains: ['solana:devnet'], accounts: [],
     features: {
-      'standard:connect': {connect: async () => (onConnect?.(), {accounts: [account]})},
+      'standard:connect': {connect: async () => (await onConnect?.(), {accounts: [account]})},
       'solana:signMessage': {signMessage: async () => {throw new Error('The fixture wallet signs no message.');}},
       'solana:signTransaction': {signTransaction: async input => {
         const payload = base64(readWire(input.transaction).message);
         asked.push(payload);
         // The owner can take any time in the wallet's prompt: the page goes on meanwhile.
         await onSign?.(payload);
+        if (signs) return [{signedTransaction: unbase64(signs(payload), 4_096)}];
         const entry = fixture.cases.find(c => c.step.payload === payload && c.signed);
         if (!entry) throw new Error('The fixture wallet signs no such transaction.');
         return [{signedTransaction: unbase64(entry.signed, 4_096)}];
@@ -1103,4 +1107,320 @@ test('the time of a step is in English, whatever the locale of the browser is', 
   assert.equal(expiry(at.getTime() / 1000, 0).slice(0, local.length), local);
   assert.match(expiry(1_000 + 7_200, 1_000_000), /2 h 0 min left/);
   assert.match(expiry(1, 10_000), /expired/);
+});
+
+// A step with little life left: the element asks its host for a fresh one inside the click (`allowit-renew`).
+const fixtureKey = Uint8Array.from({length: 32}, () => 1);
+const signedBy = payload => {
+  const message = unbase64(payload);
+  return base64(wire([ed25519.sign(message, fixtureKey)], message));
+};
+let prepared = 0;
+/** The step of `entry` as the service prepares it once more: the same instructions on another blockhash, `life` seconds long. */
+function again(entry, life, now = Date.now()) {
+  const {instructions, priced} = ownerStepInstructions(readMessage(unbase64(entry.step.payload)));
+  const blockhash = base58(keccak_256(utf8(`blockhash ${prepared++}`)));
+  const bytes = messageBytes(compileOwnerStep(instructions, fixture.owner, blockhash, priced));
+  return {...entry.step, payload: base64(bytes), hash: messageHash(bytes), expiresAt: Math.floor(now / 1000) + life};
+}
+/**
+ * Runs `run` with a clock that the test moves, the network of `entries` (each blockhash is valid there) and a wallet
+ * that signs every message. `sign` shows a step, with a host that answers each `allowit-renew` with `host(n, detail)`.
+ */
+async function renewing(entries, run, hooks = {}) {
+  const time = {now: fixture.now * 1000};
+  return atFixture(entries.flatMap(entry => entry.reads), async page => {
+    Date.now = () => time.now;
+    const reads = globalThis.fetch;
+    globalThis.fetch = async (url, init) => init && JSON.parse(init.body).method === 'isBlockhashValid'
+      ? {ok: true, json: async () => ({jsonrpc: '2.0', id: 1, result: {context: {slot: 5_000}, value: true}})} : reads(url, init);
+    const sign = (step, host = null, entry = entries[0]) => {
+      const made = ownerSign(entry, {step}), renews = [];
+      const seen = events(made, 'allowit-signed', 'allowit-error');
+      if (host) made.addEventListener('allowit-renew', ({detail}) => {
+        renews.push(detail.hash);
+        detail.respond(host(renews.length, detail));
+      });
+      return {made, seen, renews};
+    };
+    return run({page, time, sign, fresh: (life, entry = entries[0]) => again(entry, life, time.now)});
+  }, {signs: signedBy, ...hooks});
+}
+const signedStep = step => ['allowit-signed', {signedPayload: signedBy(step.payload), hash: step.hash}];
+const codes = seen => seen.map(([type, detail]) => [type, detail.code]);
+
+test('owner-sign asks the host for a fresh step when the shown one is short or expired, and signs only the fresh one', async () => {
+  for (const life of [21, 1, 0, -300]) {
+    await renewing([honest('standard fund')], async ({page, sign, fresh}) => {
+      const old = fresh(life), next = fresh(30);
+      const {made, seen, renews} = sign(old, async () => next);
+      const button = made.all('button').find(b => b.textContent === 'Sign in wallet');
+      await click(made, 'Sign in wallet');
+      assert.deepEqual(renews, [old.hash], `${life} s`);
+      assert.deepEqual(page.asked, [next.payload], `${life} s`);
+      assert.deepEqual(seen, [signedStep(next)], `${life} s`);
+      // The same review goes on: the owner's button stays, and the time left is the time of the fresh step.
+      assert.equal(made.all('button').find(b => b.textContent === 'Sign in wallet'), button);
+    });
+  }
+  // A step with enough life left is signed as it is.
+  await renewing([honest('standard fund')], async ({page, sign, fresh}) => {
+    const step = fresh(22);
+    const {made, seen, renews} = sign(step, () => assert.fail('no fresh step is needed'));
+    await click(made, 'Sign in wallet');
+    assert.deepEqual([renews, page.asked, seen], [[], [step.payload], [signedStep(step)]]);
+  });
+});
+
+test('owner-sign renews a step that runs short while the wallet connects', async () => {
+  for (const passes of [20_000, 45_000]) {
+    let connects = 0, clock = null;
+    await renewing([honest('standard fund')], async ({page, time, sign, fresh}) => {
+      clock = time;
+      const old = fresh(30);
+      const {made, seen, renews} = sign(old, () => fresh(30));
+      await click(made, 'Sign in wallet');
+      assert.deepEqual([renews, page.asked.length], [[old.hash], 1], `${passes} ms`);
+      assert.notEqual(page.asked[0], old.payload);
+      assert.equal(seen[0][0], 'allowit-signed', JSON.stringify(seen));
+      assert.equal(seen[0][1].signedPayload, signedBy(page.asked[0]));
+      assert.notEqual(seen[0][1].hash, old.hash);
+    }, {onConnect: () => {if (connects++ === 0) clock.now += passes;}});
+  }
+});
+
+test('owner-sign waits for one connect window while the step expires, and asks for access once', async () => {
+  const connected = Promise.withResolvers();
+  let connects = 0;
+  await renewing([honest('standard fund')], async ({page, time, sign, fresh}) => {
+    // The clock runs: the first step ends 200 ms after the click, while the wallet waits for the owner's access.
+    const began = clock(), from = time.now;
+    const old = fresh(23), renewed = Promise.withResolvers();
+    time.now = from;
+    const next = fresh(60);
+    Date.now = () => from + 22_800 * Number(connects > 0) + (clock() - began);
+    const {made, seen, renews} = sign(old, () => {renewed.resolve(); return next;});
+    // The connect window opens before the timer of the first step is armed anew, so the page's own timer must end it.
+    const timer = globalThis.setTimeout;
+    globalThis.setTimeout = (run, ms, ...rest) => timer(run, Math.min(ms, 250), ...rest);
+    try {
+      const done = click(made, 'Sign in wallet');
+      await renewed.promise;
+      assert.equal(connects, 1);
+      for (let i = 0; i < 20; i++) await new Promise(turn => setImmediate(turn));
+      assert.equal(connects, 1, 'a second window beside the open one');
+      connected.resolve();
+      await done;
+    } finally {globalThis.setTimeout = timer;}
+    assert.deepEqual([renews, page.asked, seen], [[old.hash], [next.payload], [signedStep(next)]]);
+  }, {onConnect: () => {connects++; return connected.promise;}});
+});
+
+test('owner-sign never replaces a step that a wallet was asked to sign', async () => {
+  // The step expires with the prompt open: the owner reads today's text, and no click asks for another step.
+  let time = null;
+  await renewing([honest('standard fund')], async ({page, time: clock, sign, fresh}) => {
+    time = clock;
+    const step = fresh(30);
+    const {made, seen, renews} = sign(step, () => fresh(30));
+    await click(made, 'Sign in wallet');
+    assert.deepEqual(codes(seen), [['allowit-error', 'expired']]);
+    await click(made, 'Sign in wallet');
+    assert.deepEqual(codes(seen), [['allowit-error', 'expired'], ['allowit-error', 'expired']]);
+    // The same step in a new review is the same step: its signature can still come.
+    const later = sign(step, () => fresh(30));
+    await click(later.made, 'Sign in wallet');
+    assert.deepEqual(codes(later.seen), [['allowit-error', 'expired']]);
+    assert.deepEqual([renews, later.renews, page.asked], [[], [], [step.payload]]);
+  }, {onSign: () => {time.now += 31_000;}});
+  // The owner declines in the wallet: the refusal is reported, and a later click past the expiry renews nothing.
+  await renewing([honest('standard fund')], async ({page, time: clock, sign, fresh}) => {
+    const step = fresh(30);
+    const {made, seen, renews} = sign(step, () => fresh(30));
+    await click(made, 'Sign in wallet');
+    assert.deepEqual(seen.map(([type, detail]) => [type, detail.message]), [['allowit-error', 'The owner declined.']]);
+    clock.now += 31_000;
+    await click(made, 'Sign in wallet');
+    assert.deepEqual([codes(seen).at(-1), renews, page.asked], [['allowit-error', 'expired'], [], [step.payload]]);
+  }, {onSign: () => {throw new Error('The owner declined.');}});
+});
+
+test('owner-sign tells the owner at the expiry to close the open prompt, with a host that answers', async () => {
+  const closed = Promise.withResolvers();
+  await renewing([honest('standard fund')], async ({page, time, sign, fresh}) => {
+    const step = fresh(30), from = time.now;
+    let began = null;
+    const {made, seen, renews} = sign(step, () => fresh(30));
+    Date.now = () => page.asked.length === 0 ? from : from + 29_900 + (clock() - (began ??= clock()));
+    const timer = globalThis.setTimeout;
+    globalThis.setTimeout = (run, ms, ...rest) => timer(run, Math.min(ms, 50), ...rest);
+    try {
+      await click(made, 'Sign in wallet');
+    } finally {globalThis.setTimeout = timer;}
+    assert.deepEqual([renews, page.asked, codes(seen)], [[], [step.payload], [['allowit-error', 'expired']]]);
+    assert.match(made.textContent, /Close the open request in your wallet, then prepare the step again\./);
+    // The owner answers the old prompt now: that is reported nowhere.
+    closed.resolve();
+    for (let i = 0; i < 20; i++) await new Promise(turn => setImmediate(turn));
+    assert.equal(seen.length, 1);
+  }, {onSign: () => closed.promise});
+});
+
+test('owner-sign refuses a fresh step that is another step than the owner asked for', async () => {
+  for (const entry of fixture.cases.filter(c => c.refusal && (c.name.startsWith('standard fund:') || c.name.startsWith('native fund USDC:')))) {
+    const base = honest(entry.name.split(':')[0]);
+    await renewing([base, entry], async ({page, sign, fresh}) => {
+      const {made, seen, renews} = sign(fresh(5), () => fresh(30, entry));
+      const before = made.all('dl')[0].textContent;
+      for (let clicks = 1; clicks <= 2; clicks++) {
+        await click(made, 'Sign in wallet');
+        // A step of another action is never taken: the next click asks again.
+        const asked = entry.step.action === base.step.action ? 1 : clicks;
+        assert.deepEqual([renews.length, page.asked, codes(seen).at(-1), seen.length], [asked, [], ['allowit-error', 'owner_step_differs'], clicks], entry.name);
+      }
+      assert.match(seen[0][1].message, /This step was not signed\.$/);
+      assert.equal(made.all('dl')[0].textContent.split('Expires')[0], before.split('Expires')[0], 'a refused step is not shown');
+    });
+  }
+  // No step at all, a step of another name, and a host that fails.
+  for (const [answer, code] of [[() => null, 'owner_step_differs'], [step => ({...step, action: 'close'}), 'owner_step_differs'],
+    [() => Promise.reject(Object.assign(new Error('The service is down.'), {code: 'expired'})), 'expired']]) {
+    await renewing([honest('standard fund')], async ({page, sign, fresh}) => {
+      const {made, seen, renews} = sign(fresh(5), () => answer(fresh(30)));
+      await click(made, 'Sign in wallet');
+      assert.deepEqual([renews.length, page.asked, codes(seen)], [1, [], [['allowit-error', code]]]);
+    });
+  }
+});
+
+test('owner-sign shows a fresh step whose facts changed, and signs it only after a new click', async () => {
+  // A return without an amount in the request: how much moves is a fact of the step.
+  const entry = honest('standard return');
+  const message = readMessage(unbase64(entry.step.payload)), {instructions, priced} = ownerStepInstructions(message);
+  const {vaultStepMessage} = await import('../dist/vault.js');
+  const {step: old, ...ids} = readStep(network, stepMessage(entry.step), ownerIntentOf(entry.intent)).vault;
+  assert.ok(instructions.length > 0 && priced && typeof old.amount === 'bigint', JSON.stringify(Object.keys(old)));
+  const less = messageBytes(vaultStepMessage(ids, {...old, amount: old.amount - 1_000_000n}, `allowit:owner:${'ef'.repeat(32)}`, v.blockhash));
+  await renewing([entry], async ({page, time, sign, fresh}) => {
+    const next = {...entry.step, payload: base64(less), hash: messageHash(less), expiresAt: Math.floor(time.now / 1000) + 30};
+    const {made, seen, renews} = sign(fresh(5), () => next);
+    assert.match(made.textContent, /7 USDC/);
+    await click(made, 'Sign in wallet');
+    assert.deepEqual([renews.length, page.asked, seen], [1, [], []]);
+    assert.match(made.textContent, /6 USDC.*\(30 s left\)/);
+    assert.doesNotMatch(made.textContent, /7 USDC/);
+    assert.equal(made.all('p').at(-1).textContent, '');
+    await click(made, 'Sign in wallet');
+    assert.deepEqual([renews.length, page.asked, seen], [1, [next.payload], [signedStep(next)]]);
+  });
+});
+
+test('owner-sign opens no wallet and reports nothing when the owner or the host ends the review during a renewal', async () => {
+  const pause = honest('standard pause');
+  for (const how of ['cancel', 'data', 'removed']) for (const fails of [false, true]) {
+    await renewing([honest('standard fund'), pause], async ({page, sign, fresh}) => {
+      const answer = Promise.withResolvers(), heard = Promise.withResolvers();
+      const {made, seen} = sign(fresh(5), () => {heard.resolve(); return answer.promise;});
+      const button = made.all('button').find(b => b.textContent === 'Sign in wallet');
+      button.dispatchEvent(new Event('click'));
+      await heard.promise;
+      if (how === 'cancel') await click(made, 'Cancel');
+      else if (how === 'data') made.data = {network, step: pause.step, summary: [], owner: fixture.owner, intent: pause.intent};
+      else made.isConnected = false;
+      if (fails) answer.reject(new Error('too late'));
+      else answer.resolve(fresh(30));
+      await settled(button, 'Sign in wallet');
+      assert.deepEqual([page.asked, seen], [[], []], `${how} ${fails}`);
+      if (how !== 'cancel' || fails) return;
+      // The element still works after a cancel that its host ignored.
+      await click(made, 'Sign in wallet');
+      assert.deepEqual([page.asked.length, codes(seen)], [1, [['allowit-signed', undefined]]]);
+    });
+  }
+});
+
+test('owner-sign without a host that answers uses a short step for what is left of it, and says when it expired', async () => {
+  await renewing([honest('standard fund')], async ({page, sign, fresh}) => {
+    const short = fresh(3), {made, seen} = sign(short);
+    await click(made, 'Sign in wallet');
+    assert.deepEqual([page.asked, seen], [[short.payload], [signedStep(short)]]);
+    const old = sign(fresh(0));
+    await click(old.made, 'Sign in wallet');
+    assert.deepEqual([page.asked.length, codes(old.seen)], [1, [['allowit-error', 'expired']]]);
+    assert.match(old.made.textContent, /This owner step expired\. Prepare it again\./);
+  });
+});
+
+test('owner-sign asks for at most two fresh steps in one click', async () => {
+  await renewing([honest('standard fund')], async ({page, sign, fresh}) => {
+    // A clock that runs ahead makes each step look short: the last one is used for what is left of it.
+    const steps = [fresh(5), fresh(6), fresh(7)];
+    const {made, seen, renews} = sign(steps[0], n => steps[n]);
+    await click(made, 'Sign in wallet');
+    assert.deepEqual([renews, page.asked, seen], [[steps[0].hash, steps[1].hash], [steps[2].payload], [signedStep(steps[2])]]);
+  });
+  await renewing([honest('standard fund')], async ({page, sign, fresh}) => {
+    const {made, seen, renews} = sign(fresh(0), () => fresh(0));
+    await click(made, 'Sign in wallet');
+    assert.deepEqual([renews.length, page.asked, codes(seen)], [2, [], [['allowit-error', 'expired']]]);
+  });
+});
+
+test('a renewed Native refill holds one reservation of the wallet and leaves one record, of the step that was signed', async () => {
+  const fund = honest('native fund USDC');
+  const storage = new Map(), locks = [];
+  const saved = ['localStorage', 'navigator'].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  Object.defineProperty(globalThis, 'localStorage', {configurable: true, value: {
+    getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key),
+  }});
+  Object.defineProperty(globalThis, 'navigator', {configurable: true, value: {locks: {request: async (key, _options, run) => {
+    locks.push(['taken', key]);
+    try {return await run({name: key});} finally {locks.push(['released', key]);}
+  }}}});
+  try {
+    let connects = 0, clock = null;
+    await renewing([fund], async ({page, time, sign, fresh}) => {
+      clock = time;
+      // Short at the click, and short again after the wallet connected.
+      const steps = [fresh(5), fresh(30)];
+      const {made, seen, renews} = sign(steps[0], n => steps[n] ??= fresh(30));
+      await click(made, 'Sign in wallet');
+      const signed = steps[2];
+      assert.deepEqual([renews, page.asked, seen], [[steps[0].hash, steps[1].hash], [signed.payload], [signedStep(signed)]]);
+      const key = `allowit-solana:approving:${network}:${v.tokenAccount}`;
+      assert.deepEqual(locks, [['taken', key], ['released', key]]);
+      const {pending} = JSON.parse(storage.get(key));
+      assert.deepEqual(pending.map(item => [item.hash, item.blockhash]), [[signed.hash, stepMessage(signed).parsed.blockhash]]);
+    }, {onConnect: () => {if (connects++ === 0) clock.now += 20_000;}});
+  } finally {
+    for (const [name, before] of saved) {
+      if (before) Object.defineProperty(globalThis, name, before);
+      else delete globalThis[name];
+    }
+  }
+});
+
+test('an expired Native approval keeps its reservation while its prompt is open', async () => {
+  const fund = honest('native fund USDC'), pause = honest('native pause USDC');
+  const closed = Promise.withResolvers();
+  await renewing([fund, pause], async ({page, time, sign, fresh}) => {
+    const step = fresh(30), stop = fresh(300, pause), from = time.now;
+    let began = null;
+    const {made, seen} = sign(step, () => assert.fail('the wallet was asked'));
+    Date.now = () => page.asked.length === 0 ? from : from + 29_900 + (clock() - (began ??= clock()));
+    const timer = globalThis.setTimeout;
+    globalThis.setTimeout = (run, ms, ...rest) => timer(run, Math.min(ms, 50), ...rest);
+    try {
+      await click(made, 'Sign in wallet');
+    } finally {globalThis.setTimeout = timer;}
+    assert.deepEqual(codes(seen), [['allowit-error', 'expired']]);
+    const other = sign(stop, null, pause);
+    await click(other.made, 'Sign in wallet');
+    assert.deepEqual(codes(other.seen), [['allowit-error', 'wallet_mismatch']]);
+    assert.match(other.seen[0][1].message, /Another step for this wallet is being signed/);
+    closed.resolve();
+    for (let i = 0; i < 20; i++) await new Promise(turn => setImmediate(turn));
+    await click(other.made, 'Sign in wallet');
+    assert.deepEqual([page.asked, codes(other.seen).at(-1)], [[step.payload, stop.payload], ['allowit-signed', undefined]]);
+  }, {onSign: () => closed.promise});
 });
