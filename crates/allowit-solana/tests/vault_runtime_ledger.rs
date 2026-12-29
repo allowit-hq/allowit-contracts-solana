@@ -371,6 +371,7 @@ fn fixture_of(tier: Tier, balance: u64, created: bool) -> VaultFixture {
         history_reads: 0,
         transaction_reads: 0,
         refuse_blockhash_reads: false,
+        refuse_newest_reads: false,
     })));
     if created {
         let policy: StoredPolicy = config.stored_policy().unwrap();
@@ -1265,6 +1266,19 @@ fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
         None
     );
 
+    // An owner without the SOL of the fee and of the two deposits signs no creation.
+    owner_sol_agrees(&f.chain, &f.owner, true, &|| {
+        f.runtime.prepare_owner(
+            &i,
+            OwnerAction::Create {
+                wasm: vec![],
+                units: i128::from(10 * TOKEN),
+                fee_asset_units: 0,
+            },
+            10_000,
+            NOW,
+        )
+    });
     // Create with a first deposit of 10, in one transaction of the owner.
     let create = f
         .runtime
@@ -1300,6 +1314,21 @@ fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
     assert_eq!(owner_step(&f, &create), Status::Confirmed);
     assert!(f.runtime.wallet_closed(&i, 0).unwrap().is_none());
     assert_eq!(f.balance(&vault.token_account()), 10 * TOKEN);
+    // Every later step needs the SOL of its fee.
+    for action in [
+        OwnerAction::SetPause { paused: true },
+        OwnerAction::Fund {
+            units: i128::from(TOKEN),
+        },
+        OwnerAction::Recover {
+            units: None,
+            recipient: None,
+        },
+    ] {
+        owner_sol_agrees(&f.chain, &f.owner, true, &|| {
+            f.runtime.prepare_owner(&i, action.clone(), 10_000, NOW)
+        });
+    }
     // A second creation is refused before it is built.
     assert!(
         f.runtime
@@ -1381,6 +1410,9 @@ fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
             .prepare_params_update(&i, &stale, 10_000, NOW)
             .is_err()
     );
+    owner_sol_agrees(&f.chain, &f.owner, false, &|| {
+        f.runtime.prepare_params_update(&i, &update, 10_000, NOW)
+    });
     let step = f
         .runtime
         .prepare_params_update(&i, &update, 10_000, NOW)
@@ -1473,6 +1505,9 @@ fn the_owner_creates_funds_pauses_updates_withdraws_and_closes_a_vault_alone() {
 
     // Close: the balance returns to the owner and the vault leaves the ledger.
     f.chain.0.lock().unwrap().svm.warp_to_slot(600);
+    owner_sol_agrees(&f.chain, &f.owner, false, &|| {
+        f.runtime.prepare_close(&i, 10_000, NOW)
+    });
     let close = f.runtime.prepare_close(&i, 10_000, NOW).unwrap();
     assert_eq!(owner_step(&f, &close), Status::Confirmed);
     assert_eq!(f.balance(&owner_ata), 30 * TOKEN);
@@ -2435,6 +2470,34 @@ fn the_owner_deploys_the_check_program_and_creates_the_custom_vault_in_one_trans
     }
 
     set_buffer(Some(address(&f.owner)), &code);
+    // The owner pays the deposit of the code too. The buffer's deposit goes back to the server.
+    owner_sol_agrees(&f.chain, &f.owner, false, &create);
+    {
+        let owner = address(&f.owner);
+        let hold = |account: Account| {
+            let mut state = f.chain.0.lock().unwrap();
+            state.svm.set_account(owner, account).unwrap();
+        };
+        let before = f.chain.0.lock().unwrap().svm.get_account(&owner).unwrap();
+        let deposits = [
+            allowit_solana::loader::PROGRAM_LEN,
+            (allowit_solana::loader::PROGRAM_DATA_HEAD + code.len()) as u64,
+            TOKEN_ACCOUNT_LEN,
+        ]
+        .map(|len| f.chain.deposit(len).unwrap());
+        hold(Account {
+            lamports: deposits.iter().sum::<u64>(),
+            ..before.clone()
+        });
+        let low = create().unwrap_err();
+        assert_eq!(low.api_code.as_deref(), Some("owner_balance_low"));
+        assert!(
+            low.message.contains(" SOL for account deposits, "),
+            "{}",
+            low.message
+        );
+        hold(before);
+    }
     let step = create().unwrap();
     // One transaction that only the owner signs, within the size of a packet.
     let info = step.0.provider().owner_info(&step.0).unwrap();
@@ -3976,6 +4039,18 @@ fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
     f.config.validate().unwrap();
     let i = f.installed();
     // The creation's second transaction writes the first values with one instruction.
+    owner_sol_agrees(&f.chain, &f.owner, false, &|| {
+        f.runtime.prepare_owner(
+            &i,
+            OwnerAction::Create {
+                wasm: Vec::new(),
+                units: i128::from(TOKEN),
+                fee_asset_units: 0,
+            },
+            10_000,
+            NOW,
+        )
+    });
     let second = f
         .runtime
         .prepare_owner(
@@ -4025,6 +4100,9 @@ fn an_update_to_values_that_do_not_fit_one_transaction_stages_them_first() {
     let mut replayed = false;
     let mut actions = Vec::new();
     for round in 0..8u8 {
+        owner_sol_agrees(&f.chain, &f.owner, false, &|| {
+            f.runtime.prepare_params_update(&i, &update, 10_000, NOW)
+        });
         let step = f
             .runtime
             .prepare_params_update(&i, &update, 10_000, NOW)

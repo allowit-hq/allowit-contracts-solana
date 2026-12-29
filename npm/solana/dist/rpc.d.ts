@@ -65,6 +65,13 @@ export declare function recentBlockhashContext(network: string, send?: Send): Pr
     at: number;
     lastValid: number | null;
 }>;
+/**
+ * The lamports of the account at `at` on the confirmed bank, 0 for no account: the bank on which the node checks a
+ * transaction before it takes it. Null when the node limits the read, refuses it or is slow. It never throws.
+ */
+export declare function newestLamports(network: string, at: string, send?: Send): Promise<bigint | null>;
+/** The least lamports that an account without data keeps, or null when the node does not say. It never throws. */
+export declare function leastLamports(network: string, send?: Send): Promise<bigint | null>;
 /** The time of a slot in the fastest of the last five minutes, in milliseconds, read once a minute. It never throws. */
 export declare function slotMillis(network: string, send?: Send, now?: () => number): Promise<number>;
 /**

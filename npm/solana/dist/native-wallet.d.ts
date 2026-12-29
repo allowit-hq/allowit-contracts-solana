@@ -245,8 +245,18 @@ export interface PreparedSetup {
 }
 /** The hash of a step: the SHA-256 of the message that the owner signs, as lowercase hexadecimal. */
 export declare const messageHash: (message: Uint8Array) => string;
-/** The refusal of a setup or a refill whose owner holds less of the wallet's token than the amount: Core's `OWNER_BALANCE_LOW`. */
+/**
+ * The refusal of a step whose owner holds less than it takes: Core's `OWNER_BALANCE_LOW`. It is less of the wallet's
+ * token than a setup or a refill moves, or less SOL than the network fee and the deposits of the step.
+ */
 export declare const OWNER_BALANCE_LOW = "owner_balance_low";
+/**
+ * Why the account `owner` cannot pay for a step that costs the network fee of one signature and `deposits` lamports, or
+ * null when it can. The same rules as the crate's `owner_sol.rs`: the account must hold what the step takes, and an
+ * account at or above the network's minimum for an account stays there or ends at exactly 0. A read that fails refuses
+ * nothing: the node decides then. `balance` is a read of `newestLamports` that the caller started already.
+ */
+export declare function solRefusal(network: string, owner: string, deposits: bigint, send?: Send, balance?: Promise<bigint | null>): Promise<string | null>;
 /**
  * What the owner's associated token account of `mint` holds, in base units: 0 when it is not open, or holds another
  * account than a token account of the owner and the mint. A setup and a refill move their tokens from it. An
@@ -257,7 +267,8 @@ export declare function ownerTokensOf(network: string, owner: string, mint: stri
  * Prepares the setup of the wallet of an agent: one transaction on a confirmed blockhash, built from what the
  * finalized bank holds at the wallet's two addresses. It funds the wallet with `amount` from the owner's associated
  * token account of the token and approves the same amount to the delegate, so the wallet can pay once it is set up.
- * An owner whose associated token account holds less is refused with `OWNER_BALANCE_LOW` before anything is signed.
+ * An owner whose associated token account holds less is refused with `OWNER_BALANCE_LOW` before anything is signed, and
+ * so is an owner whose account holds less SOL than the fee and the deposits of the setup.
  * Only the owner signs it. The step expires when the blockhash does: the time that it states is the life that is left.
  */
 export declare function prepareSetup({ network, owner, agent, server, amount, asset, fetch: send, now }: SetupInput): Promise<PreparedSetup>;

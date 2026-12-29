@@ -1859,3 +1859,126 @@ fn a_native_wallet_closes_with_and_without_funds_left() {
         assert_eq!(f.balance(&ata(&f)), 10 * TOKEN);
     }
 }
+
+/// The owner's account had no SOL on Devnet on 2026-12-29. The close was signed, the node refused
+/// it, and the owner read only that it expired. Each step says what is missing before a signature.
+#[test]
+fn an_owner_step_without_the_sol_that_it_needs_is_refused_before_a_signature() {
+    let owner_action = |f: &Fixture, action: OwnerAction, exact: bool| {
+        let i = f.installed();
+        owner_sol_agrees(&f.chain, &f.owner, exact, &|| {
+            f.runtime.prepare_owner(&i, action.clone(), 5_000, NOW)
+        });
+    };
+    let set_pause = |paused| OwnerAction::SetPause { paused };
+    let f = fixture(5 * TOKEN, 10 * TOKEN);
+    owner_action(&f, set_pause(true), true);
+    // The owner's token account is not open yet: the return and the close pay its deposit.
+    let back = OwnerAction::Recover {
+        units: None,
+        recipient: None,
+    };
+    owner_action(&f, back, true);
+    // The close gives the deposit of the wallet back at its end, after the owner paid the other.
+    let i = f.installed();
+    owner_sol_agrees(&f.chain, &f.owner, false, &|| {
+        f.runtime.prepare_close(&i, 5_000, NOW)
+    });
+    let empty = fixture(5 * TOKEN, 0);
+    let i = empty.installed();
+    owner_sol_agrees(&empty.chain, &empty.owner, false, &|| {
+        empty.runtime.prepare_close(&i, 5_000, NOW)
+    });
+    // The text of the case that was seen: an account that does not exist.
+    empty
+        .chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .set_account(empty.wallet.owner, Account::default())
+        .unwrap();
+    let refused = empty.runtime.prepare_close(&i, 5_000, NOW).unwrap_err();
+    // This ledger asks 650,240 lamports of an account without data: the text has its figure.
+    assert_eq!(empty.chain.deposit(0).unwrap(), 650_240);
+    assert_eq!(
+        refused.message,
+        "The owner's account holds 0 SOL, and this step needs 0.00065524 SOL in it: 0.000005 SOL for the network fee and 0.00065024 SOL that the network requires an account to keep. Add SOL to the owner's account and try again. Nothing was signed."
+    );
+    // The server gives the owner that code and that text for every action.
+    let problem = empty.runtime.problem(&refused);
+    assert_eq!((problem.status, problem.code), (409, "owner_balance_low"));
+    assert!(
+        problem.message.contains("holds 0 SOL"),
+        "{}",
+        problem.message
+    );
+}
+
+/// The SOL is read before the slot time, the height and the blockhash.
+#[test]
+fn the_owners_sol_is_read_once_and_before_the_blockhash() {
+    let f = fixture(5 * TOKEN, 10 * TOKEN);
+    let i = f.installed();
+    f.chain.0.lock().unwrap().reads.clear();
+    f.runtime
+        .prepare_owner(&i, OwnerAction::SetPause { paused: true }, 5_000, NOW)
+        .unwrap();
+    let reads = std::mem::take(&mut f.chain.0.lock().unwrap().reads);
+    assert_eq!(reads.iter().filter(|read| **read == "newest").count(), 1);
+    let at = reads.iter().position(|read| *read == "newest").unwrap();
+    let slots = reads.iter().position(|read| *read == "slots").unwrap();
+    assert!(at < slots, "{reads:?}");
+}
+
+/// The owner's client asks nothing of an owner who cannot pay for the step: no confirmation, no
+/// signature and no journal entry. A balance that cannot be read stops no pause.
+#[test]
+fn the_owners_client_refuses_a_step_without_its_sol_before_the_owner_confirms() {
+    use allowit_core::vendor::owner::{WalletStep, WalletStepAction};
+    use allowit_solana::owner_client::steps::wallet_step_on;
+    let f = fixture(3 * TOKEN, 5 * TOKEN);
+    let book = Book::default();
+    let asked = std::cell::Cell::new(0);
+    let confirm = |_: &str| {
+        asked.set(asked.get() + 1);
+        Err(Error::usage("not confirmed"))
+    };
+    let run = |action| {
+        let step = WalletStep {
+            document: b"",
+            request_id: "step",
+            fee_limit: "5000",
+            action,
+            confirm: &confirm,
+        };
+        wallet_step_on(&f.runtime, &book, &f.owner, &f.config, step).unwrap_err()
+    };
+    let hold = |lamports: u64| {
+        let account = Account {
+            lamports,
+            ..Account::default()
+        };
+        let mut state = f.chain.0.lock().unwrap();
+        state.svm.set_account(f.wallet.owner, account).unwrap();
+    };
+    for lamports in [0, 4_999] {
+        hold(lamports);
+        for action in [
+            WalletStepAction::Pause,
+            WalletStepAction::Withdraw { amount: None },
+            WalletStepAction::Close,
+        ] {
+            let refused = run(action);
+            assert_eq!(refused.api_code.as_deref(), Some("owner_balance_low"));
+        }
+    }
+    assert_eq!(asked.get(), 0);
+    f.chain.0.lock().unwrap().refuse_newest_reads = true;
+    assert_eq!(run(WalletStepAction::Pause).message, "not confirmed");
+    f.chain.0.lock().unwrap().refuse_newest_reads = false;
+    hold(1_000_000);
+    assert_eq!(run(WalletStepAction::Pause).message, "not confirmed");
+    assert_eq!(asked.get(), 2);
+    assert!(book.0.lock().unwrap().is_empty());
+}

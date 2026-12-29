@@ -224,7 +224,7 @@ test('a prepared setup opens what the finalized bank lacks and is read back from
   // What the setup is built from is read of the finalized bank. The blockhash is the last read, from the confirmed bank.
   assert.deepEqual(asked.slice(-3).map(call => [call.method, call.params.at(-1).commitment]),
     [['getRecentPerformanceSamples', undefined], ['getEpochInfo', 'processed'], ['getLatestBlockhash', 'confirmed']]);
-  for (const call of asked.slice(0, -3)) assert.equal((call.params.at(-1)).commitment, 'finalized', call.method);
+  for (const call of asked.slice(0, -3)) assert.equal((call.params.at(-1)).commitment, call.method === 'getBalance' ? 'confirmed' : 'finalized', call.method);
   // The step's payload is the message that the owner signs, and its hash names that message.
   const message = unbase64(setup.step.payload);
   assert.equal(messageHash(message), setup.step.hash);
@@ -414,4 +414,22 @@ test('the owner of a wallet is the owner of its token account in the finalized b
   assert.equal(await read({}), null);
   assert.equal(await read({[v.tokenAccount]: rpcAccount(v.agent, tokenAccountData(v.mint, v.owner))}), null);
   assert.equal(await walletOwner(v.network, v.tokenAccount, node({})), null);
+});
+
+test('a setup whose owner lacks the SOL of the fee and the deposits is refused before a signature', async () => {
+  const deposits = 1_488_440 + 2_810_840, least = 890_880, spent = deposits + 5_000;
+  const rent = ([length]) => length === 165 ? 1_488_440 : length === 0 ? least : 2_810_840;
+  const holding = (lamports, more = {}) => prepared({answers: {getBalance: {context: {slot: 10}, value: lamports}, getMinimumBalanceForRentExemption: rent, ...more}});
+  // No account, the fee alone, and what would leave the account below the network's minimum.
+  for (const lamports of [0, 4_999, 5_000, spent - 1, spent + 1, spent + least - 1])
+    await assert.rejects(holding(lamports), error => {
+      assert.equal(error.code, 'owner_balance_low');
+      assert.match(error.message, /^Your account holds 0[.0-9]* SOL, and this step needs 0\.00519516 SOL in it: 0\.00429928 SOL for account deposits, 0\.000005 SOL for the network fee and 0\.00089088 SOL that .* Add SOL to your account and try again\. Nothing was signed\.$/);
+      return true;
+    });
+  // Exactly everything, or enough to keep the minimum.
+  for (const lamports of [spent, spent + least]) assert.ok((await holding(lamports)).setup.step);
+  // A read that fails refuses nothing, nor does a minimum that the node does not say.
+  assert.ok((await holding(null)).setup.step);
+  assert.ok((await holding(spent + 1, {getMinimumBalanceForRentExemption: ([length]) => length === 0 ? null : rent([length])})).setup.step);
 });

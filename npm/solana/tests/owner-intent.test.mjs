@@ -1287,3 +1287,29 @@ test('a change of values is held to the wallet\'s stored settings before it, for
   const custom = honest('custom update_params');
   for (const installed of [undefined, {...before, wallet: simple.intent.wallet}]) assert.equal(await outcome(custom, installed), fixture.owner);
 });
+
+// Its bank is newer than the slots that the tests above remembered for the Native wallet.
+test('a step whose owner has no SOL for the network fee is refused before a signature, and an unread balance stops no pause', async () => {
+  const least = 890_880;
+  for (const name of ['standard pause', 'native pause USDC', 'native return USDC']) {
+    const entry = honest(name), asked = [];
+    const holding = answer => async (url, init) => {
+      const {method, params} = JSON.parse(init.body);
+      if (method === 'getBalance') {
+        asked.push(params);
+        return answer === 429 ? {ok: false, status: 429, headers: {get: () => null}, json: async () => null}
+          : {ok: true, json: async () => ({jsonrpc: '2.0', id: 1, result: {context: {slot: 10}, value: answer}})};
+      }
+      if (method === 'getMinimumBalanceForRentExemption' && params[0] === 0) return {ok: true, json: async () => ({jsonrpc: '2.0', id: 1, result: least})};
+      return from(10_000, ledger(entry.reads))(url, init);
+    };
+    const run = answer => ownerStepCheck(network, entry.step, {intent: entry.intent, owner: fixture.owner, installed: entry.installed}, holding(answer), now);
+    for (const lamports of [0, 4_999, least + 4_999]) {
+      const error = await refusal(() => run(lamports));
+      assert.equal(error.code, 'owner_balance_low', `${name}: ${error.message}`);
+      assert.match(error.message, /^Your account holds .* this step needs 0\.00089588 SOL in it: 0\.000005 SOL for the network fee and .* Nothing was signed\.$/);
+    }
+    for (const lamports of [5_000, least + 5_000, 429]) assert.equal(await run(lamports), fixture.owner, `${name}: ${lamports}`);
+    assert.deepEqual(asked[0], [fixture.owner, {commitment: 'confirmed'}]);
+  }
+});

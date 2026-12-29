@@ -26,6 +26,7 @@ pub mod networks;
 pub mod owner;
 pub mod owner_client;
 pub mod owner_runtime;
+mod owner_sol;
 pub mod packets;
 pub mod payment;
 pub mod paysh;

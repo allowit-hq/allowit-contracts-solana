@@ -96,18 +96,18 @@ impl Rpc {
         }))
     }
 
-    /// The accounts at `addresses` as one finalized bank holds them, with that bank's slot: one
-    /// read, so every account is of the same ledger state.
-    pub fn accounts_of_one_bank(
+    /// The accounts at `addresses` in one bank of `commitment`, with that bank's slot.
+    fn accounts_in(
         &self,
         addresses: &[Address],
+        commitment: &str,
     ) -> Result<(u64, Vec<Option<Account>>)> {
         let method = "getMultipleAccounts";
         let bad = || malformed(method);
         let named: Vec<String> = addresses.iter().map(Address::to_string).collect();
         let reply = self.call(
             method,
-            json!([named, {"encoding":"base64","commitment":"finalized"}]),
+            json!([named, {"encoding":"base64","commitment":commitment}]),
         )?;
         let slot = reply["context"]["slot"].as_u64().ok_or_else(bad)?;
         let values = reply["value"]
@@ -119,6 +119,15 @@ impl Rpc {
             .map(|value| account_of(value, method, true))
             .collect::<Result<_>>()?;
         Ok((slot, accounts))
+    }
+
+    /// The accounts at `addresses` as one finalized bank holds them, with that bank's slot: one
+    /// read, so every account is of the same ledger state.
+    pub fn accounts_of_one_bank(
+        &self,
+        addresses: &[Address],
+    ) -> Result<(u64, Vec<Option<Account>>)> {
+        self.accounts_in(addresses, "finalized")
     }
 
     fn account_read_height(&self, slot: u64) -> Result<u64> {
@@ -466,6 +475,11 @@ impl Ledger for Rpc {
 
     fn account(&self, address: &Address) -> Result<Option<Account>> {
         self.account_reply(address).map(|(_, account)| account)
+    }
+
+    fn newest_accounts(&self, addresses: &[Address]) -> Result<Vec<Option<Account>>> {
+        self.accounts_in(addresses, "confirmed")
+            .map(|(_, accounts)| accounts)
     }
 
     fn deposit(&self, len: u64) -> Result<u64> {
@@ -1325,6 +1339,23 @@ mod tests {
             let ledger = rpc(vec![("getAccountInfo", bad.clone())]).0;
             assert!(ledger.account(&address).is_err(), "{bad}");
         }
+    }
+
+    /// SOL that arrived is on the confirmed bank before the finalized one, and the node checks a
+    /// transaction on the confirmed bank.
+    #[test]
+    fn the_newest_accounts_are_of_the_confirmed_bank() {
+        let at = Address::new_from_array([1; 32]);
+        let row = json!({"lamports": 7, "owner": crate::native::SYSTEM_PROGRAM.to_string(), "data": ["", "base64"]});
+        let (rpc, node) = rpc(vec![(
+            "getMultipleAccounts",
+            json!({"context": {"slot": 1}, "value": [row, null]}),
+        )]);
+        let held = rpc.newest_accounts(&[at, at]).unwrap();
+        assert_eq!(held[0].as_ref().unwrap().lamports, 7);
+        assert!(held[1].is_none());
+        let asked = node.asked.lock().unwrap();
+        assert_eq!(asked[0].1[1]["commitment"], "confirmed");
     }
 
     #[test]

@@ -167,6 +167,19 @@ const FALLBACK_SLOT_MS = 200;
 const OPTIONAL_TIMEOUT_MS = 3_000;
 /** One attempt of a read that has a fallback: null when the node limits it, refuses it or is slow. It never throws. */
 const optional = (network, method, params, send) => call(network, method, params, send, OPTIONAL_TIMEOUT_MS, []).catch(() => null);
+/**
+ * The lamports of the account at `at` on the confirmed bank, 0 for no account: the bank on which the node checks a
+ * transaction before it takes it. Null when the node limits the read, refuses it or is slow. It never throws.
+ */
+export async function newestLamports(network, at, send) {
+    const result = await optional(network, 'getBalance', [at, CONFIRMED], send);
+    return object(result) && count(result.value) ? BigInt(result.value) : null;
+}
+/** The least lamports that an account without data keeps, or null when the node does not say. It never throws. */
+export async function leastLamports(network, send) {
+    const result = await optional(network, 'getMinimumBalanceForRentExemption', [0, FINALIZED], send);
+    return count(result) && result > 0 ? BigInt(result) : null;
+}
 /** How long the slot time of a network is used. */
 const SLOT_TIME_AGE_MS = 60_000;
 /**

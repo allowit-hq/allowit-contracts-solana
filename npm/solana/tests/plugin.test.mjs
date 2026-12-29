@@ -484,7 +484,8 @@ test('owner-sign tells the owner when the network node limits its reads, waits a
     // The node refuses the first two reads of the check with HTTP 429; the element then shows why nothing happens.
     const ledger = globalThis.fetch;
     let limited = 0;
-    globalThis.fetch = async (url, init) => limited++ < 2
+    // The read of the owner's SOL runs beside the check and is not repeated.
+    globalThis.fetch = async (url, init) => JSON.parse(init.body).method !== 'getBalance' && limited++ < 2
       ? {ok: false, status: 429, headers: {get: () => null}, json: async () => ({jsonrpc: '2.0', id: 1, error: {code: 429, message: 'Too many requests'}})}
       : ledger(url, init);
     const made = ownerSign(entry);

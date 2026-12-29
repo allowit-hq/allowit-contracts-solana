@@ -66,6 +66,14 @@ pub struct Observation {
 pub trait Ledger {
     /// The account at `address`, if any.
     fn account(&self, address: &Address) -> Result<Option<Account>>;
+    /// The accounts at `addresses`, in one read of the confirmed bank: the bank on which the node
+    /// checks a transaction before it takes it. SOL that arrived is there some 13 seconds before
+    /// the finalized bank shows it. A ledger that cannot answer it gives an error.
+    fn newest_accounts(&self, _addresses: &[Address]) -> Result<Vec<Option<Account>>> {
+        Err(Error::uncertain(
+            "The ledger does not read its confirmed bank",
+        ))
+    }
     /// The deposit that keeps an account of `len` bytes: its rent-exempt minimum, in lamports.
     fn deposit(&self, len: u64) -> Result<u64>;
     /// A recent blockhash for a new transaction, from the confirmed bank. A transaction lives
@@ -339,7 +347,8 @@ pub fn remaining(ledger: &dyn Ledger, wallet: &Wallet) -> Result<u64> {
     })
 }
 
-/// The refusal of a refill whose owner holds less of the wallet's token than the amount.
+/// The refusal of an owner step whose owner holds less than it takes: less of the wallet's token
+/// than a refill moves, or less SOL than the network fee and the deposits of the step.
 pub const OWNER_BALANCE_LOW: &str = "owner_balance_low";
 
 /// What the owner's associated token account of the wallet's mint holds, in base units: 0 when
@@ -467,6 +476,8 @@ fn prepare(
             let delegate = find(ledger, &wallet.delegate(), MULTISIG_LEN, |s, d| {
                 wallet.delegate_found(s, d)
             })?;
+            let ixs = wallet.setup_ixs(*allowance, *decimals, token, delegate, 0)?;
+            crate::owner_sol::check(ledger, &wallet.owner, None, &ixs)?;
             recent = ledger.recent()?;
             wallet.setup_tagged(
                 *allowance,
@@ -478,11 +489,15 @@ fn prepare(
             )
         }
         Request::Steps(steps) => {
+            let ixs = wallet.owner_step_ixs(steps)?;
+            crate::owner_sol::check(ledger, &wallet.owner, None, &ixs)?;
             recent = ledger.recent()?;
             wallet.owner_steps_tagged(steps, &tag, recent.blockhash)
         }
         Request::Refill { units, decimals } => {
             let step = refill_step(ledger, wallet, *units, *decimals)?;
+            let ixs = wallet.owner_step_ixs(std::slice::from_ref(&step))?;
+            crate::owner_sol::check(ledger, &wallet.owner, None, &ixs)?;
             recent = ledger.recent()?;
             wallet.owner_steps_tagged(&[step], &tag, recent.blockhash)
         }

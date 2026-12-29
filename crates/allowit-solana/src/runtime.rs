@@ -1761,7 +1761,8 @@ impl RuntimeProvider for Runtime {
 
     /// A ledger read that the network did not answer, or that its node turned away before it
     /// read it (HTTP 429), decided nothing: the server answers 503 `network_unavailable`, and
-    /// the caller sends the same request ID again. Any other error is Core's default refusal.
+    /// the caller sends the same request ID again. An owner step that the owner's account cannot
+    /// pay for keeps its code. Any other error is Core's default refusal.
     fn problem(&self, error: &Error) -> Problem {
         if error.code == crate::plugin::NETWORK_UNAVAILABLE && error.api_code.is_none() {
             return Problem {
@@ -1771,9 +1772,14 @@ impl RuntimeProvider for Runtime {
                 details: Some(json!({"retry": "same_request_id"})),
             };
         }
+        let low = error.api_code.as_deref() == Some(crate::owner::OWNER_BALANCE_LOW);
         Problem {
             status: 409,
-            code: "",
+            code: if low {
+                crate::owner::OWNER_BALANCE_LOW
+            } else {
+                ""
+            },
             message: error.to_string(),
             details: None,
         }
@@ -2718,7 +2724,7 @@ impl RuntimeProvider for Runtime {
     /// allowance that it raises, so what the delegate spends while the owner signs is not
     /// approved again. A refill of a paused wallet resumes it. An owner whose associated token
     /// account holds less than the amount is refused with `owner_balance_low` before anything is
-    /// signed.
+    /// signed. So is every step of an owner whose account holds less SOL than the step needs.
     fn prepare_owner(
         &self,
         i: &Installation,
@@ -2737,6 +2743,7 @@ impl RuntimeProvider for Runtime {
             ));
         }
         let (action, steps) = self.native_owner_steps(&config, &wallet, a, false)?;
+        self.check_native_owner_sol(&wallet, &steps)?;
         let (recent, expires_at) = preparation.blockhash(&*self.chain)?;
         // The tag separates this step from the same step prepared on the same blockhash.
         let tag = format!(
@@ -3019,6 +3026,7 @@ impl RuntimeProvider for Runtime {
             recipient: None,
         };
         let (_, steps) = self.native_owner_steps(&config, &wallet, action, true)?;
+        self.check_native_owner_sol(&wallet, &steps)?;
         let (recent, expires_at) = preparation.blockhash(&*self.chain)?;
         let tag = format!("allowit:owner:close:{now}");
         let message = wallet.owner_steps_tagged(&steps, &tag, recent.blockhash)?;
@@ -3166,6 +3174,17 @@ impl Runtime {
             }
         };
         Ok((step.0, vec![step.1]))
+    }
+
+    /// The owner of `wallet` holds the SOL that `steps` need, or they are refused with
+    /// `owner_balance_low` before a signature.
+    pub(crate) fn check_native_owner_sol(
+        &self,
+        wallet: &Wallet,
+        steps: &[OwnerStep],
+    ) -> Result<()> {
+        let ixs = wallet.owner_step_ixs(steps)?;
+        crate::owner_sol::check(&*self.chain, &wallet.owner, None, &ixs)
     }
 
     pub(crate) fn check_native_update_installation(&self, wallet: &Wallet) -> Result<()> {

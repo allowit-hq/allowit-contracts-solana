@@ -156,7 +156,8 @@ as `ownerSignComparesIntent`: a host offers the owner steps of a rail only when 
   approval states an absolute allowance; the assertions make the step fail when the delegate spent while the owner
   signed, so nothing is approved twice and nothing moves. The element compares the amount with the intent, and the
   delegate and the allowance with the network, and refuses an owner whose associated token account holds less than
-  the amount with `owner_balance_low`, before signing. It says what the step moves. An approval alone moves no tokens
+  the amount with `owner_balance_low`, before signing. The same code refuses every step whose owner holds less SOL than
+  the network fee, and a setup whose owner lacks its deposits; a balance that cannot be read refuses nothing. It says what the step moves. An approval alone moves no tokens
   and is no refill. A Native pause moves the whole allowance that
   the wallet's own delegate may still spend to an address that cannot sign and that names the wallet's agent and
   server (`pausedDelegateOf`): the wallet keeps naming its server. A resume moves that allowance back to the wallet's
@@ -320,7 +321,7 @@ of two, at an address derived from the owner, the agent and the server. No Allow
 - `amount` is what the setup moves into the wallet and the **allowance**: what the agent and the server may spend
   together. So the wallet can pay once it is set up, and the SDK's workflow runs no funding step after it. An owner
   whose associated token account holds less than the amount is refused with `owner_balance_low` before anything is
-  signed. `read` states the amount that the signed bytes move into the wallet. The element says what the step moves.
+  signed. So is an owner whose account holds less SOL than the fee and the deposits of the setup. `read` states the amount that the signed bytes move into the wallet. The element says what the step moves.
 - SPL Token closes no multisig: when the owner closes the wallet, the delegate's deposit stays, and a later wallet of
   the same agent and server reuses the delegate. The signing element says so when a setup opens the delegate.
 - `checkAsset` reads the mint of signed setup bytes, or of the refill step that the server prepares (a refill as

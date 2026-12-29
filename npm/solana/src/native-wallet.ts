@@ -19,7 +19,7 @@ import type {ReviewedPolicy, WalletAsset} from '@allowit/core';
 import {base58, base64, concat, equal, hex, readU64, sha256, u32, u64, unbase64, utf8} from './bytes.js';
 import {MAX_TRANSACTION_BYTES, address, canSign, compileOwnerStep, ownerStepInstructions, messageBytes, programAddress, readMessage, readWire, verify, withSeed, type Instruction, type Message} from './message.js';
 import {assets, canonicalNetwork} from './networks.js';
-import {account, accountAt, blockHeight, deposit, freshBlockhash, sendRaw, status, type Send} from './rpc.js';
+import {account, accountAt, blockHeight, deposit, freshBlockhash, leastLamports, newestLamports, sendRaw, status, type Send} from './rpc.js';
 import {approvalFinalizedAt, approving} from './approvals.js';
 import {remember} from './signatures.js';
 
@@ -501,8 +501,29 @@ export interface PreparedSetup {
 /** The hash of a step: the SHA-256 of the message that the owner signs, as lowercase hexadecimal. */
 export const messageHash = (message: Uint8Array): string => hex(sha256(message));
 
-/** The refusal of a setup or a refill whose owner holds less of the wallet's token than the amount: Core's `OWNER_BALANCE_LOW`. */
+/**
+ * The refusal of a step whose owner holds less than it takes: Core's `OWNER_BALANCE_LOW`. It is less of the wallet's
+ * token than a setup or a refill moves, or less SOL than the network fee and the deposits of the step.
+ */
 export const OWNER_BALANCE_LOW = 'owner_balance_low';
+/** The least lamports that a plain account keeps, at the rate that Solana started with. The network can lower it. */
+const LEAST_LAMPORTS = 890_880n;
+
+/**
+ * Why the account `owner` cannot pay for a step that costs the network fee of one signature and `deposits` lamports, or
+ * null when it can. The same rules as the crate's `owner_sol.rs`: the account must hold what the step takes, and an
+ * account at or above the network's minimum for an account stays there or ends at exactly 0. A read that fails refuses
+ * nothing: the node decides then. `balance` is a read of `newestLamports` that the caller started already.
+ */
+export async function solRefusal(network: string, owner: string, deposits: bigint, send?: Send,
+  balance: Promise<bigint | null> = newestLamports(network, owner, send)): Promise<string | null> {
+  const held = await balance, fee = BigInt(MIN_FEE_LAMPORTS), spent = fee + deposits;
+  if (held === null || held >= spent + LEAST_LAMPORTS) return null;
+  const least = await leastLamports(network, send);
+  if (held >= spent && (least === null || held === spent || held < least || held - spent >= least)) return null;
+  const sol = (lamports: bigint) => `${plainDecimal(lamports, 9)} SOL`, kept = least ?? LEAST_LAMPORTS;
+  return `Your account holds ${sol(held)}, and this step needs ${sol(spent + kept)} in it: ${deposits > 0n ? `${sol(deposits)} for account deposits, ` : ''}${sol(fee)} for the network fee and ${sol(kept)} that the network requires an account to keep. Add SOL to your account and try again. Nothing was signed.`;
+}
 
 /**
  * What the owner's associated token account of `mint` holds, in base units: 0 when it is not open, or holds another
@@ -518,7 +539,8 @@ export async function ownerTokensOf(network: string, owner: string, mint: string
  * Prepares the setup of the wallet of an agent: one transaction on a confirmed blockhash, built from what the
  * finalized bank holds at the wallet's two addresses. It funds the wallet with `amount` from the owner's associated
  * token account of the token and approves the same amount to the delegate, so the wallet can pay once it is set up.
- * An owner whose associated token account holds less is refused with `OWNER_BALANCE_LOW` before anything is signed.
+ * An owner whose associated token account holds less is refused with `OWNER_BALANCE_LOW` before anything is signed, and
+ * so is an owner whose account holds less SOL than the fee and the deposits of the setup.
  * Only the owner signs it. The step expires when the blockhash does: the time that it states is the life that is left.
  */
 export async function prepareSetup({network, owner, agent, server, amount, asset, fetch: send, now = Date.now}: SetupInput): Promise<PreparedSetup> {
@@ -537,6 +559,9 @@ export async function prepareSetup({network, owner, agent, server, amount, asset
       throw Object.assign(new Error(`Your account holds ${plainDecimal(balance, held.decimals)} ${held.symbol}, less than the ${plainDecimal(allowance, held.decimals)} ${held.symbol} that the setup moves into the wallet. Add ${held.symbol} to your account and try again. Nothing was signed.`),
         {code: OWNER_BALANCE_LOW});
   }
+  const pays = (opened: Found) => opened === 'ready' ? 0n : 'nothing' in opened ? opened.nothing : opened.funded;
+  const short = await solRefusal(id, owner, pays(tokenFound) + pays(delegateFound), send);
+  if (short !== null) throw Object.assign(new Error(short), {code: OWNER_BALANCE_LOW});
   const {blockhash, at: validAt, endsAt} = await freshBlockhash(id, now, send);
   const validUntil = Math.floor(endsAt / 1000);
   const message = messageBytes(setupMessage({...roles, allowance, funding: allowance, decimals: held.decimals, token: tokenFound, delegate: delegateFound, tag: setupTag(agent, server, validUntil), blockhash}));

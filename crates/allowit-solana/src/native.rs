@@ -334,7 +334,7 @@ impl Wallet {
         ixs.push(tag_ix(tag)?);
         Prepared::owner_step(&ixs, &self.owner, blockhash)
     }
-    fn setup_ixs(
+    pub(crate) fn setup_ixs(
         &self,
         allowance: u64,
         decimals: u8,
@@ -616,7 +616,7 @@ impl Wallet {
         ))?);
         Prepared::owner_step(&ixs, &self.owner, blockhash)
     }
-    fn owner_step_ixs(&self, steps: &[OwnerStep]) -> Result<Vec<Instruction>> {
+    pub(crate) fn owner_step_ixs(&self, steps: &[OwnerStep]) -> Result<Vec<Instruction>> {
         self.check()?;
         if steps.is_empty() || steps.len() > MAX_OWNER_STEPS {
             return Err(Error::usage(format!(

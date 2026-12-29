@@ -265,6 +265,7 @@ impl Step<'_> {
                         action.runtime_action(),
                         close,
                     )?;
+                    self.runtime.check_native_owner_sol(&wallet, &steps)?;
                     let amount = steps.iter().find_map(|step| match step {
                         OwnerStep::Approve { allowance, .. }
                         | OwnerStep::Pause { allowance, .. }
@@ -279,6 +280,8 @@ impl Step<'_> {
                     let (_, mut instructions, amount) =
                         self.runtime
                             .vault_owner_steps(config, action.runtime_action(), close)?;
+                    self.runtime
+                        .check_vault_owner_sol(config, &wallet.owner, &instructions)?;
                     instructions.push(Instruction::new_with_bytes(
                         MEMO_PROGRAM,
                         tag.as_bytes(),

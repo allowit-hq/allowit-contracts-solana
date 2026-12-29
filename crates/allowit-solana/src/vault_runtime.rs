@@ -1120,6 +1120,7 @@ impl Runtime {
             .owner
             .parse()
             .map_err(|_| Error::config("The owner is not an address"))?;
+        self.check_vault_owner_sol(config, &owner, &ixs)?;
         let tag = format!(
             "allowit:owner:{}",
             hex32::encode(
@@ -1142,6 +1143,18 @@ impl Runtime {
             last_valid_block_height: recent.last_valid_height,
             expires_at,
         })
+    }
+
+    /// The owner holds the SOL that the instructions `ixs` need, or they are refused with
+    /// `owner_balance_low` before a signature.
+    pub(crate) fn check_vault_owner_sol(
+        &self,
+        config: &WalletConfig,
+        owner: &Address,
+        ixs: &[Instruction],
+    ) -> Result<()> {
+        let program = config.vault()?.map(|vault| vault.program);
+        crate::owner_sol::check(&*self.chain, owner, program.as_ref(), ixs)
     }
 
     /// The owner's steps of a vault, each at the state's next version where the vault binds

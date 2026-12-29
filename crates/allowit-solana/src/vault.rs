@@ -336,6 +336,30 @@ pub struct VaultState {
 }
 
 impl VaultState {
+    /// The bytes of a state that stores `rules` and `params`: every other field has one size.
+    pub(crate) fn stored_len(rules: Vec<u8>, params: Vec<Param>) -> u64 {
+        let state = Self {
+            abi: ABI,
+            bump: 0,
+            kind: 0,
+            paused: false,
+            version: 0,
+            owner: [0; 32],
+            agent: [0; 32],
+            server: [0; 32],
+            mint: [0; 32],
+            instance_id: [0; 32],
+            created_slot: 0,
+            source_hash: [0; 32],
+            check_program: [0; 32],
+            nonce: 0,
+            figures: Figures::default(),
+            rules,
+            params,
+        };
+        borsh::to_vec(&state).expect("a state is encoded").len() as u64
+    }
+
     /// The state that `data` holds: exactly one ABI 3 state, nothing before or after it.
     pub fn decode(data: &[u8]) -> Result<Self> {
         let state = Self::try_from_slice(data)

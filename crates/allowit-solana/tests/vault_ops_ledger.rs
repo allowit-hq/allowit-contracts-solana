@@ -313,6 +313,7 @@ fn fixture_of(
         history_reads: 0,
         transaction_reads: 0,
         refuse_blockhash_reads: false,
+        refuse_newest_reads: false,
     })));
     let create = vault
         .initialize(
