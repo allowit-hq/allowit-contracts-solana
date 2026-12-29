@@ -107,7 +107,7 @@ the deadline with its vault. A transaction at or past the deadline fails even wh
 
 An `exact` request also names the facilitator's key, the purchase memo and the seller's settlement time. The
 rail selects the first live Devnet `exact` requirement with a representable deadline that allows at least 75 seconds, the
-estimated life of a fresh blockhash at 500 ms per block. The server signs on the newest finalized blockhash.
+estimated life of a fresh blockhash at 500 ms per block. The server signs on the newest confirmed blockhash.
 The agent requires the same minimum even when the server reports fewer blocks left. The outcome is `submitted`
 with the authorization. The server then reads the wallet's history for the transaction that carried
 the authorization: its receipt settles the operation, and the facilitator paid its fee. Past the blockhash's last
@@ -138,6 +138,15 @@ when a reply that starts as a version 1 transaction is not one that its fee paye
 signature. A receipt can establish settlement when the
 blockhash validity RPC is unavailable. A fresh authorization goes to the seller after a blockhash read, without
 searching history.
+
+A prepared payment, owner step or code transaction states the time at which it ends. The rail reads the blockhash
+last, at commitment `confirmed`, counts the blocks from the newest bank to its last valid height, takes off 8 blocks
+for the send and multiplies by the time of a slot. It measures that time with `getRecentPerformanceSamples`, takes the
+fastest of the last five minutes and keeps the samples for a minute. An endpoint without usable samples counts as 200
+ms a slot. On 2026-12-29 a slot took about 240 ms on Devnet, so a transaction lived about 36 seconds and the stated
+time was about 34. The stated time is never more than 60 seconds after the start of the preparation. Before a first
+send the rail also reads the newest block height, and refuses a transaction that is about to expire. That refusal and
+the stated time prove no lapse: only the finalized bank does.
 
 The server counts a payment in the UTC day in which it is signed, so the rail signs none in the last two minutes
 of a UTC day. The seller's facilitator can settle an authorization for as long as its blockhash lives, which a

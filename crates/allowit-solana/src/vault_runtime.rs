@@ -13,6 +13,7 @@
 //! payment prepared against the same state fails on chain as stale; it is refused before signing
 //! when the state already moved.
 use crate::config::{self, MIN_FEE_LAMPORTS, WalletConfig, hex32};
+use crate::lifetime::Preparation;
 use crate::loader;
 use crate::native::{
     Address, MEMO_PROGRAM, Prepared as NativePrepared, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM,
@@ -22,7 +23,7 @@ use crate::packets::{
     message_hash, packet, payment_message, request_hash,
 };
 use crate::price::TestVault;
-use crate::runtime::{MAX_VALIDITY_SECS, OPERATION_REFUSED, Runtime, day_end};
+use crate::runtime::{OPERATION_REFUSED, Runtime, day_end};
 use crate::vault::{self, VaultState};
 use allowit_core::vendor::kinds::WalletKind;
 use allowit_core::vendor::{
@@ -916,6 +917,7 @@ impl Runtime {
         accounting: Option<&Accounting>,
         v: Validity,
     ) -> Result<Prepared> {
+        let preparation = Preparation::begin(v.now);
         let wallet = config.roles()?;
         if config.kind() == WalletKind::Custom {
             return Err(Error::unsupported(
@@ -950,8 +952,8 @@ impl Runtime {
             Error::coded(OPERATION_REFUSED, format!("{why}. Nothing was signed."))
                 .with_details(serde_json::json!({"reason": "vault_operation"}))
         })?;
-        let recent = self.chain.recent()?;
-        let expires_at = v.expires_at.min(v.now + MAX_VALIDITY_SECS);
+        let (recent, ends_at) = preparation.blockhash(&*self.chain)?;
+        let expires_at = v.expires_at.min(ends_at);
         let binding = VaultBinding {
             nonce: held.state.nonce,
             version: held.state.version,
@@ -989,8 +991,10 @@ impl Runtime {
         if let Some(operation) = request.operation {
             return self.vault_op_prepare(config, request, operation, terms, accounting, v);
         }
-        let expires_at = v.expires_at.min(v.now.saturating_add(MAX_VALIDITY_SECS));
-        let expires_at = expires_at.min(request.purchase_deadline().unwrap_or(u64::MAX));
+        let preparation = Preparation::begin(v.now);
+        let expires_at = v
+            .expires_at
+            .min(request.purchase_deadline().unwrap_or(u64::MAX));
         if expires_at <= v.now {
             return Err(Error::usage("The seller's offer already expired"));
         }
@@ -1016,7 +1020,9 @@ impl Runtime {
             ));
         }
         let recipient_owner = request.recipient.clone();
-        let recent = self.chain.recent()?;
+        // The vault's program refuses the payment from this time on, so the message binds it.
+        let (recent, ends_at) = preparation.blockhash(&*self.chain)?;
+        let expires_at = expires_at.min(ends_at);
         let binding = VaultBinding {
             nonce: held.state.nonce,
             version: held.state.version,
@@ -1108,23 +1114,26 @@ impl Runtime {
         config: &WalletConfig,
         action: &str,
         mut ixs: Vec<Instruction>,
-        now: u64,
+        preparation: Preparation,
     ) -> Result<OwnerPacket> {
         let owner: Address = config
             .owner
             .parse()
             .map_err(|_| Error::config("The owner is not an address"))?;
+        self.check_vault_owner_sol(config, &owner, &ixs)?;
         let tag = format!(
             "allowit:owner:{}",
-            hex32::encode(&Sha256::digest(format!("{action}:{now}:{}", config.wallet)).into())
+            hex32::encode(
+                &Sha256::digest(format!("{action}:{}:{}", preparation.now, config.wallet)).into()
+            )
         );
         ixs.push(Instruction::new_with_bytes(
             MEMO_PROGRAM,
             tag.as_bytes(),
             vec![],
         ));
-        let recent = self.chain.recent()?;
-        let message = NativePrepared::new(&ixs, &owner, recent.blockhash)?;
+        let (recent, expires_at) = preparation.blockhash(&*self.chain)?;
+        let message = NativePrepared::owner_step(&ixs, &owner, recent.blockhash)?;
         packets::owner_packet(&OwnerDoc {
             network: self.network.into(),
             action: action.into(),
@@ -1132,8 +1141,19 @@ impl Runtime {
             message: STANDARD.encode(message.message_bytes()),
             transaction_hash: message_hash(message.message_bytes()),
             last_valid_block_height: recent.last_valid_height,
-            expires_at: now + MAX_VALIDITY_SECS,
+            expires_at,
         })
+    }
+
+    /// The owner holds the SOL that the instructions `ixs` need, or they are refused with
+    /// `owner_balance_low` before a signature.
+    pub(crate) fn check_vault_owner_sol(
+        &self,
+        config: &WalletConfig,
+        owner: &Address,
+        ixs: &[Instruction],
+    ) -> Result<()> {
+        crate::owner_sol::check(&*self.chain, owner, config.vault()?.as_ref(), ixs)
     }
 
     /// The owner's steps of a vault, each at the state's next version where the vault binds
@@ -1144,7 +1164,7 @@ impl Runtime {
         config: &WalletConfig,
         a: OwnerAction,
         fee_limit: u64,
-        now: u64,
+        preparation: Preparation,
     ) -> Result<OwnerPacket> {
         if fee_limit < MIN_FEE_LAMPORTS {
             return Err(Error::usage(
@@ -1195,8 +1215,10 @@ impl Runtime {
                 // move no tokens.
                 if config.kind() == WalletKind::Custom {
                     self.check_program_ready(config)?;
-                    if let Some(ixs) = self.creation_values_due(config, &vault)? {
-                        return self.vault_owner_packet(config, "create_wallet", ixs, now);
+                    if let Some(ixs) =
+                        self.creation_values_due(config, &vault, vault::ValueSizes::CURRENT)?
+                    {
+                        return self.vault_owner_packet(config, "create_wallet", ixs, preparation);
                     }
                 }
                 return Err(Error::usage("The vault exists already"));
@@ -1224,16 +1246,16 @@ impl Runtime {
             if *units != 0 {
                 ixs.push(vault.deposit(positive(*units)?));
             }
-            return self.vault_owner_packet(config, "create_wallet", ixs, now);
+            return self.vault_owner_packet(config, "create_wallet", ixs, preparation);
         }
         let (action, ixs, _) = self.vault_owner_steps(config, a, false)?;
-        self.vault_owner_packet(config, action, ixs, now)
+        self.vault_owner_packet(config, action, ixs, preparation)
     }
 
     pub(crate) fn vault_prepare_close(
         &self,
         config: &WalletConfig,
-        now: u64,
+        preparation: Preparation,
     ) -> Result<OwnerPacket> {
         let (_, ixs, _) = self.vault_owner_steps(
             config,
@@ -1243,7 +1265,7 @@ impl Runtime {
             },
             true,
         )?;
-        self.vault_owner_packet(config, "close", ixs, now)
+        self.vault_owner_packet(config, "close", ixs, preparation)
     }
 
     pub(crate) fn vault_owner_steps(
@@ -1437,6 +1459,7 @@ impl Runtime {
         fee_limit: u64,
         now: u64,
     ) -> Result<OwnerPacket> {
+        let preparation = Preparation::begin(now);
         let config = WalletConfig::decode(i.config.get().as_bytes())?;
         self.on_this_network(&config)?;
         if fee_limit < MIN_FEE_LAMPORTS {
@@ -1457,7 +1480,7 @@ impl Runtime {
         let ixs = self
             .share_recovery(&wallet, &state)?
             .ok_or_else(|| Error::usage("The wallet holds no share account of this vault"))?;
-        self.vault_owner_packet(&config, RECOVER_SHARES, ixs, now)
+        self.vault_owner_packet(&config, RECOVER_SHARES, ixs, preparation)
     }
 
     /// The owner's instructions of the next transaction that writes the values of the Custom
@@ -1481,12 +1504,13 @@ impl Runtime {
         &self,
         config: &WalletConfig,
         vault: &vault::Vault,
+        sizes: vault::ValueSizes,
     ) -> Result<Vec<Instruction>> {
         let held = self
             .vault_held(config)?
             .ok_or_else(|| Error::usage("The wallet is not on the ledger yet"))?
             .state;
-        self.check_values_write_of(config, vault, held.created_slot, held.version, true)
+        self.check_values_write_of(config, vault, held.created_slot, held.version, true, sizes)
     }
 
     /// The owner's instructions of the creation's next transaction that writes the values of
@@ -1498,6 +1522,7 @@ impl Runtime {
         &self,
         config: &WalletConfig,
         vault: &vault::Vault,
+        sizes: vault::ValueSizes,
     ) -> Result<Option<Vec<Instruction>>> {
         let held = self
             .vault_held(config)?
@@ -1509,7 +1534,7 @@ impl Runtime {
         {
             return Ok(None);
         }
-        self.check_values_write_of(config, vault, held.created_slot, held.version, true)
+        self.check_values_write_of(config, vault, held.created_slot, held.version, true, sizes)
             .map(Some)
     }
 
@@ -1533,6 +1558,7 @@ impl Runtime {
         created: u64,
         version: u32,
         first: bool,
+        sizes: vault::ValueSizes,
     ) -> Result<Vec<Instruction>> {
         if config.rules_program().is_some_and(|rules| !rules.writes) {
             return Err(Error::unsupported(
@@ -1545,7 +1571,7 @@ impl Runtime {
         let check_state = vault.check_state();
         // Refused before anything is staged: values that the check state cannot hold.
         vault::check_state_len(&config.policy_source, values.len())?;
-        if values.len() > vault::DIRECT_VALUES {
+        if values.len() > sizes.direct {
             let total = u16::try_from(values.len())
                 .map_err(|_| Error::usage("The wallet's values are too long"))?;
             let staging = vault.check_staging();
@@ -1572,9 +1598,9 @@ impl Runtime {
                 // room in the transaction, so this part is shorter.
                 let guarded = first && written == 0;
                 let room = if guarded {
-                    vault::FIRST_STAGED_PART
+                    sizes.first_part()
                 } else {
-                    vault::STAGED_PART
+                    sizes.part
                 };
                 let end = values.len().min(written + room);
                 let mut ixs = Vec::new();
@@ -1621,7 +1647,7 @@ impl Runtime {
                 deposit - lamports,
             ));
         }
-        ixs.push(if values.len() > vault::DIRECT_VALUES {
+        ixs.push(if values.len() > sizes.direct {
             vault.commit_check_values(created, version, &vault::staging_id(&values))
         } else {
             vault.set_check_values(created, version, &values)
@@ -1669,7 +1695,7 @@ impl Runtime {
         config: &WalletConfig,
         update: &ParamsUpdate,
         fee_limit: u64,
-        now: u64,
+        preparation: Preparation,
     ) -> Result<OwnerPacket> {
         if fee_limit < MIN_FEE_LAMPORTS {
             return Err(Error::usage(
@@ -1688,7 +1714,12 @@ impl Runtime {
             ));
         }
         let updated = config::with_params_of(config, update)?;
-        let ixs = self.params_update_instructions(config, &updated, &held.state)?;
+        let ixs = self.params_update_instructions(
+            config,
+            &updated,
+            &held.state,
+            vault::ValueSizes::CURRENT,
+        )?;
         // A transaction that only stages a part of the new values updates nothing yet: it has
         // an action of its own, so that a host does not take it for the update. The host
         // prepares the update again after it, until the step is the update itself.
@@ -1698,7 +1729,7 @@ impl Runtime {
         } else {
             UPDATE_PARAMS
         };
-        self.vault_owner_packet(config, action, ixs, now)
+        self.vault_owner_packet(config, action, ixs, preparation)
     }
 
     /// The owner's instructions that move the vault of `config`, as one read of it gave `held`,
@@ -1712,6 +1743,7 @@ impl Runtime {
         config: &WalletConfig,
         updated: &WalletConfig,
         held: &VaultState,
+        sizes: vault::ValueSizes,
     ) -> Result<Vec<Instruction>> {
         let next = held
             .version
@@ -1747,7 +1779,7 @@ impl Runtime {
                 "The wallet's values on the ledger are not the ones that this installation holds: another update changed them. Read the wallet again before this update; nothing was signed",
             ));
         }
-        let mut ixs = self.check_values_write_of(updated, &vault, created, next, false)?;
+        let mut ixs = self.check_values_write_of(updated, &vault, created, next, false, sizes)?;
         // Values that do not fit one transaction are staged first. A staged part changes
         // nothing that a payment reads, so its transaction leaves the vault's version. The
         // last transaction moves the version and commits the staged values together.

@@ -124,7 +124,7 @@ export interface CustomStepFacts extends CustomIds {
     step: CustomStep;
 }
 /** The message of one step: its instructions, then the memo `tag`. Only the owner signs, and the owner pays the fee. */
-export declare function customStepMessage(ids: CustomIds, step: CustomStep, tag: string, blockhash: string): Message;
+export declare function customStepMessage(ids: CustomIds, step: CustomStep, tag: string, blockhash: string, priced?: boolean): Message;
 /**
  * Reads the step of the Custom wallet `wallet` on `network`. The fee payer is the owner. A step that names no mint
  * acts on the wallet whatever it holds; `mint` is then the listed token that the caller states, or the first listed

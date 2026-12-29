@@ -23,10 +23,10 @@ import {base58, hex, readU32, readU64, sha256, unbase64, utf8} from './bytes.js'
 import {checkCodeRefusal, customParamsOnChain, customStepHolds, customStepOf, customStepRefusal, customValuesRefusal, describeCustomStep, isRulesProgram, rulesCodeOf, rulesServe, type CustomExpected, type CustomStepFacts} from './custom.js';
 import {MAX_TRANSACTION_BYTES, address, canSign, readMessage, type Message} from './message.js';
 import {APPROVE_POLICY, MAX_FEE_LAMPORTS, MIN_FEE_LAMPORTS, SET_UP_WALLET, SYSTEM_PROGRAM, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, approvalHolds, approvalMessage, canonical, delegateIsSetUp, messageHash, ownerStepsOf,
-  OWNER_BALANCE_LOW, ownerTokensOf, pausedDelegateOf, plainDecimal, policyApproval, nativePolicyInstance, sameFound, setupFound, setupOf, stepsAre, units, walletAddressOf, walletOnChain, type OwnerStepsFacts, type PolicyApproval, type SetupFacts} from './native-wallet.js';
+  OWNER_BALANCE_LOW, ownerTokensOf, pausedDelegateOf, plainDecimal, policyApproval, nativePolicyInstance, sameFound, setupFound, setupOf, solRefusal, stepsAre, units, walletAddressOf, walletOnChain, type OwnerStepsFacts, type PolicyApproval, type SetupFacts} from './native-wallet.js';
 import {SOL_MINT, assets, canonicalNetwork, type AssetInfo} from './networks.js';
 import {translate, type Translated} from './policy-translator.js';
-import {account, accountContext, type Account, type Send} from './rpc.js';
+import {account, accountContext, newestLamports, type Account, type Send} from './rpc.js';
 import {RULE_TYPES, RULES_PROGRAMS, STANDARD_PARAMS, VAULT_DECIMALS, associatedTokenAccount, describeVaultStep, policyIsReviewed, storedPolicyOf, vaultProgram, vaultPrograms,
   vaultInitializationRefusal, vaultState, vaultStepHolds, vaultStepOf, vaultStepRefusal, type VaultExpected, type VaultParam, type VaultStepFacts} from './vault.js';
 
@@ -716,8 +716,9 @@ function labelsOf(intent: OwnerIntent, reading: StepReading | null): readonly st
  * The check that every transaction step passes before the wallet opens: the step is the owner's request. `data.intent`
  * says what the owner asked for; a step without one is not signed. Resolves with the owner's account, which signs.
  * Rejects with `OwnerStepRefused`: `owner_step_differs` with a text that says what the step does and what the owner
- * asked for, `wallet_mismatch` when the wallet on the network does not fit the step, and `network_unavailable` when
- * the network or the translator could not be read. `data.installed` gives the wallet's stored settings before a change
+ * asked for, `wallet_mismatch` when the wallet on the network does not fit the step, `owner_balance_low` when the
+ * owner's account holds less than the step takes, and `network_unavailable` when the network or the translator could
+ * not be read. `data.installed` gives the wallet's stored settings before a change
  * of a vault's values (`StoredSettings`), or a read of them: a change of a Simple wallet's values is signed only with
  * them, and a Standard wallet's change is held to them when the page states them. `send` and `now` (Unix seconds) are
  * for tests.
@@ -732,11 +733,15 @@ export async function ownerStepCheck(network: string, step: OwnerStep, data: {in
   const tx = stepMessage(step);
   if (!tx) throw new OwnerStepRefused(`The step is no transaction that your account alone signs, or its bytes are not the bytes of its hash. ${request}`);
   if (tx.owner !== intent.owner) throw new OwnerStepRefused(`The step is a transaction of the account ${tx.owner}, which is not the signed-in owner. ${request}`);
+  // The owner pays the fee of the step. The read runs beside the comparison and never fails, so it delays no pause.
+  const balance = newestLamports(id, intent.owner, send);
   try {
     await compare(id, step, tx, intent, send, now, data.installed);
     // The bytes are the owner's request. The name of the step is the service's word for it, and must fit them.
     const reading = readStep(id, tx, intent);
     if (!labelsOf(intent, reading).includes(step.action)) throw new OwnerStepRefused(`The step is named ${step.action}. ${request}`);
+    const short = await solRefusal(id, intent.owner, reading?.kind === 'setup' ? reading.setup.deposits : 0n, send, balance);
+    if (short !== null) throw new OwnerStepRefused(short, OWNER_BALANCE_LOW);
   } catch (error) {
     if (error instanceof OwnerStepRefused) throw error;
     // Anything else is a read that failed: the step was compared with nothing.

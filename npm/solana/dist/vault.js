@@ -11,7 +11,7 @@
 import { canonicalFunctions } from '@allowit/core';
 import { keccak_256 } from '@noble/hashes/sha3';
 import { Reader, base58, base64, compact, concat, equal, hex, readU32, readU64, sha256, statedUnits, u32, u64, utf8 } from './bytes.js';
-import { address, canSign, compile, instructionsOf, messageBytes, programAddress, wire } from './message.js';
+import { address, canSign, compile, compileOwnerStep, ownerStepInstructions, messageBytes, programAddress, wire } from './message.js';
 import { DEVNET, assets, canonicalNetwork } from './networks.js';
 import { account, call } from './rpc.js';
 import { MAX_CODE, PROGRAM_DATA_HEAD, PROGRAM_LEN, UPGRADEABLE_LOADER, checkProgramDigest, checkProgramOf } from './check-program.js';
@@ -407,10 +407,10 @@ function closeCheckInstructions(ids, check, closeVersion) {
     return [pause, cleanup];
 }
 /** The message of one owner step: its instructions, then the memo `tag`. Only the owner signs, and the owner pays the fee. */
-export function vaultStepMessage(ids, step, tag, blockhash) {
+export function vaultStepMessage(ids, step, tag, blockhash, priced = true) {
     if (!OWNER_TAG.test(tag))
         throw new Error('The step has no owner tag.');
-    return compile([...stepInstructions(ids, step), { program: MEMO_PROGRAM, accounts: [], data: utf8(tag) }], ids.owner, blockhash);
+    return compileOwnerStep([...stepInstructions(ids, step), { program: MEMO_PROGRAM, accounts: [], data: utf8(tag) }], ids.owner, blockhash, priced);
 }
 /** The step that the instructions before the memo state for a vault of `program`, or null. The caller rebuilds and compares. */
 function readStep(body, program) {
@@ -527,7 +527,7 @@ export function vaultStepOf(messageBytesIn, parsed, network, wallet, mint) {
 /** `vaultStepOf` for a vault of `program`. */
 function stepOfProgram(messageBytesIn, parsed, network, program, wallet, mint) {
     try {
-        const ixs = instructionsOf(parsed);
+        const { instructions: ixs, priced } = ownerStepInstructions(parsed);
         const memo = ixs.at(-1), body = ixs.slice(0, -1);
         if (!address(wallet) || parsed.signers !== 1 || !memo || memo.program !== MEMO_PROGRAM || memo.accounts.length !== 0
             || body.length === 0 || body.length > MAX_BODY)
@@ -545,7 +545,7 @@ function stepOfProgram(messageBytesIn, parsed, network, program, wallet, mint) {
         if (step.kind === 'recover_shares' && assets(network).some(asset => asset.id === step.shareMint))
             return null;
         const ids = { program, wallet, owner: parsed.keys[0], mint: named };
-        if (!equal(messageBytes(vaultStepMessage(ids, read.step, tag, parsed.blockhash)), messageBytesIn))
+        if (!equal(messageBytes(vaultStepMessage(ids, read.step, tag, parsed.blockhash, priced)), messageBytesIn))
             return null;
         return { ...ids, tokenAccount: associatedTokenAccount(wallet, named), ownerTokenAccount: associatedTokenAccount(ids.owner, named), step: read.step };
     }

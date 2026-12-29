@@ -118,8 +118,9 @@ instance has another `created_slot`.
 
 ## Request lifetime
 A request names `expires_at`, and the vault refuses it from that time on, as every Allowit wallet does. The vault
-also refuses an `expires_at` more than 600 seconds ahead, an outer bound: the rail signs a request for at most
-60 seconds (`MAX_VALIDITY_SECS`), and the transaction's blockhash lapses after 150 slots. The rail uses no
+also refuses an `expires_at` more than 600 seconds ahead, an outer bound: the rail signs a request for the
+time that its blockhash has left, about 34 seconds on Devnet on 2026-12-29, and never for more than 60 seconds
+(`MAX_VALIDITY_SECS`). The transaction's blockhash lapses after 150 blocks. The rail uses no
 durable nonces.
 
 ## Custom check call
@@ -230,7 +231,8 @@ or continues a staging of another id, which the commit of the approved values re
   offset of the part, each as `u16`, then the part. Accounts: state PDA (read-only), owner (signer), staging account (writable), System. A
   part at offset 0 starts the staging again under its slot and id, whatever the account held. Another part must
   name the slot and the id of the staging and start where its last part ended. The owner funds the staging account for the whole
-  values before the first part, in the same transaction. The rail stages at most 760 bytes a transaction. The program
+  values before the first part, in the same transaction. The rail stages at most 716 bytes a transaction. The owner's
+  client also takes the steps of an earlier release, which staged at most 760 bytes and named no price. The program
   stages no values that would make a check state of more than 2,048 bytes: no commit would take them.
 - Commit, first data byte 2, then the slot of the vault's creation, the vault's version (`u32`, as a write names it)
   and the id. Accounts: state PDA (read-only),

@@ -108,6 +108,12 @@ pub struct State {
     pub issued: BTreeMap<[u8; 32], u64>,
     /// How many blocks the bank that gives a blockhash is behind the bank that `bank` reads.
     pub recent_lag: u64,
+    /// The time of a slot, in milliseconds, as the ledger measures it.
+    pub slot_millis: u64,
+    /// How many blocks the newest bank is ahead of the finalized one, which `height` is of.
+    pub tip_lead: u64,
+    /// The reads of a preparation, in their order.
+    pub reads: Vec<&'static str>,
     /// The history of every account is longer than the rail reads: a read lists at most this
     /// many of its newest rows, and says that it is not complete when there are more.
     pub history_bound: Option<usize>,
@@ -123,6 +129,9 @@ pub struct State {
     /// Every read of a blockhash is refused, as the RPC answers a node's refusal other than
     /// one for a bank that it has not reached.
     pub refuse_blockhash_reads: bool,
+    /// Every read of the confirmed bank's accounts is refused, as a node that limits its callers
+    /// refuses it.
+    pub refuse_newest_reads: bool,
 }
 impl State {
     /// The answer of a read of a transaction: the stated error of a ledger that cannot be read.
@@ -145,10 +154,9 @@ impl Ledger for Svm {
         Ok(state.genesis.clone())
     }
     fn account(&self, at: &Address) -> Result<Option<owner::Account>> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
+        let mut state = self.0.lock().unwrap();
+        state.reads.push("account");
+        Ok(state
             .svm
             .get_account(at)
             .filter(|a| a.lamports > 0)
@@ -157,6 +165,16 @@ impl Ledger for Svm {
                 owner: a.owner,
                 data: a.data,
             }))
+    }
+    fn newest_accounts(&self, addresses: &[Address]) -> Result<Vec<Option<owner::Account>>> {
+        {
+            let mut state = self.0.lock().unwrap();
+            state.reads.push("newest");
+            if state.refuse_newest_reads {
+                return Err(Error::uncertain("rate limited (HTTP 429)"));
+            }
+        }
+        addresses.iter().map(|at| self.account(at)).collect()
     }
     fn deposit(&self, len: u64) -> Result<u64> {
         Ok(self
@@ -168,6 +186,7 @@ impl Ledger for Svm {
     }
     fn recent(&self) -> Result<Recent> {
         let mut state = self.0.lock().unwrap();
+        state.reads.push("blockhash");
         let blockhash = state.svm.latest_blockhash();
         let last_valid_height = state.height.saturating_sub(state.recent_lag) + 150;
         let kept = state.issued.entry(blockhash.to_bytes()).or_default();
@@ -176,6 +195,16 @@ impl Ledger for Svm {
             blockhash,
             last_valid_height,
         })
+    }
+    fn tip(&self) -> Result<u64> {
+        let mut state = self.0.lock().unwrap();
+        state.reads.push("tip");
+        Ok(state.height + state.tip_lead)
+    }
+    fn slot_millis(&self) -> u64 {
+        let mut state = self.0.lock().unwrap();
+        state.reads.push("slots");
+        state.slot_millis
     }
     fn submit(&self, wire: &[u8]) -> Result<()> {
         let mut state = self.0.lock().unwrap();
@@ -473,6 +502,12 @@ impl Chain for Svm {
     }
 }
 
+/// Whether `at` is the end of a transaction that was prepared at `NOW` on a fresh blockhash: 142
+/// of its 150 blocks at 240 ms, and the seconds that the test itself took. It is never 60.
+pub fn blockhash_end(at: u64) -> bool {
+    (NOW + 34..NOW + 45).contains(&at)
+}
+
 pub struct Fixture {
     pub chain: Arc<Svm>,
     pub runtime: Runtime,
@@ -540,12 +575,16 @@ pub fn fixture(allowance: u64, balance: u64) -> Fixture {
         heights: BTreeMap::new(),
         issued: BTreeMap::new(),
         recent_lag: 0,
+        slot_millis: 240,
+        tip_lead: 0,
+        reads: Vec::new(),
         history_bound: None,
         stale_histories: 0,
         clock: NOW,
         history_reads: 0,
         transaction_reads: 0,
         refuse_blockhash_reads: false,
+        refuse_newest_reads: false,
     })));
     let setup = Request::Setup {
         allowance,
@@ -750,4 +789,98 @@ impl Fixture {
             expires_at: NOW + 600,
         }
     }
+}
+
+/// Holds the rail's check of the owner's SOL against the network's own rules, for the step that
+/// `prepare` makes. A step that the rail refuses fails on the ledger, and with `exact` a step that
+/// it prepares runs there. A balance that cannot be read refuses nothing. The owner's account is
+/// left as it was.
+#[track_caller]
+pub fn owner_sol_agrees(
+    chain: &Svm,
+    owner: &KeySigner,
+    exact: bool,
+    prepare: &dyn Fn() -> Result<allowit_core::vendor::runtime::OwnerPacket>,
+) {
+    let at = address(owner);
+    let before = chain.0.lock().unwrap().svm.get_account(&at).unwrap();
+    let packet = prepare().unwrap();
+    let info = packet.0.provider().owner_info(&packet.0).unwrap();
+    let bytes = STANDARD
+        .decode(String::from_utf8(info.signing_payload).unwrap())
+        .unwrap();
+    let signature: [u8; 64] = owner.sign_bytes(&bytes).unwrap().try_into().unwrap();
+    let mut wire = vec![1u8];
+    wire.extend_from_slice(&signature);
+    wire.extend_from_slice(&bytes);
+    let hold = |svm: &mut LiteSVM, lamports: u64| {
+        let account = Account {
+            lamports,
+            ..before.clone()
+        };
+        svm.set_account(at, account).unwrap();
+    };
+    let sent = |lamports: u64| {
+        let mut svm = chain.0.lock().unwrap().svm.clone();
+        hold(&mut svm, lamports);
+        svm.send_transaction(wincode::deserialize::<Transaction>(&wire).unwrap())
+            .map_err(|failed| failed.err)
+    };
+    let runs = |lamports: u64| sent(lamports).is_ok();
+    let least = chain.deposit(0).unwrap();
+    // The least balance above the minimum of an account with which the step runs.
+    let (mut fails, mut works) = (least, before.lamports);
+    sent(works).unwrap();
+    assert!(!runs(fails));
+    while works - fails > 1 {
+        let middle = fails + (works - fails) / 2;
+        if runs(middle) {
+            works = middle;
+        } else {
+            fails = middle;
+        }
+    }
+    let total = works - least;
+    let mut balances = vec![0, 1, 4_999, 5_000, 5_001, least - 1, least, least + 4_999];
+    balances.extend([
+        least + 5_000,
+        total - 1,
+        total,
+        total + 1,
+        works - 1,
+        works,
+        works + 1,
+    ]);
+    for lamports in balances {
+        hold(&mut chain.0.lock().unwrap().svm, lamports);
+        let (answer, ran) = (prepare(), runs(lamports));
+        match &answer {
+            Ok(_) => assert!(
+                // This ledger has SIMD-0392, under which a payer below the minimum pays nothing.
+                ran || !exact || lamports < least,
+                "prepared with {lamports} lamports, and it fails"
+            ),
+            Err(error) => {
+                assert!(!ran, "refused with {lamports} lamports: {}", error.message);
+                assert_eq!(error.api_code.as_deref(), Some(owner::OWNER_BALANCE_LOW));
+                for part in [
+                    "The owner's account holds 0",
+                    " SOL in it: ",
+                    " SOL for the network fee",
+                ] {
+                    assert!(error.message.contains(part), "{}", error.message);
+                }
+                assert!(error.message.ends_with(
+                    "Add SOL to the owner's account and try again. Nothing was signed."
+                ));
+            }
+        }
+        // No account and less than the fee never pass.
+        assert!(lamports >= 5_000 || answer.is_err(), "{lamports}");
+        chain.0.lock().unwrap().refuse_newest_reads = true;
+        let unread = prepare().map(|_| ());
+        chain.0.lock().unwrap().refuse_newest_reads = false;
+        assert!(unread.is_ok(), "{unread:?}");
+    }
+    chain.0.lock().unwrap().svm.set_account(at, before).unwrap();
 }

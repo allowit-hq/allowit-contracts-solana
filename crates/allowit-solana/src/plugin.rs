@@ -7,6 +7,7 @@ mod boundary_fixture;
 
 use crate::client::{Client, HttpBackend, Record};
 use crate::config::{Route, WalletConfig, source_hash};
+use crate::lifetime;
 use crate::networks::{self, DEVNET, USDC_DEVNET};
 use crate::owner_runtime::OWNER_RUNTIME;
 use crate::packets::{self, Facilitator, OpKind, PACKETS, VaultOp};
@@ -253,10 +254,26 @@ impl MessageSignature for Messages {
 }
 
 /// The caller's bounded HTTP transport to a Solana RPC endpoint.
-struct HttpTransport(RpcClient);
+struct HttpTransport {
+    client: RpcClient,
+    endpoint: String,
+}
+/// The performance samples of each endpoint. A server makes a transport for each request, so
+/// the samples are kept outside it.
+static SAMPLES: lifetime::SampleCache = lifetime::SampleCache::new();
 impl Transport for HttpTransport {
     fn call(&self, method: &str, params: Value) -> Result<Value> {
-        self.0.call(method, &params).map_err(|error| match error.kind {
+        if method == lifetime::SAMPLES_METHOD {
+            return SAMPLES.read(&self.endpoint, std::time::Instant::now(), || {
+                self.ask(method, &params)
+            });
+        }
+        self.ask(method, &params)
+    }
+}
+impl HttpTransport {
+    fn ask(&self, method: &str, params: &Value) -> Result<Value> {
+        self.client.call(method, params).map_err(|error| match error.kind {
             // Nothing was observed, and a deadline that expires before the send sent nothing:
             // the same request may be sent again.
             ErrorKind::Timeout | ErrorKind::Connection | ErrorKind::Deadline => {
@@ -460,7 +477,10 @@ impl RailPlugin for Plugin {
         networks::network(network)?;
         let client = RpcClient::new(endpoint, Duration::from_secs(15), 2 * 1024 * 1024)
             .map_err(|_| Error::config("Invalid Solana RPC endpoint"))?;
-        Ok(Arc::new(HttpTransport(client)))
+        Ok(Arc::new(HttpTransport {
+            client,
+            endpoint: endpoint.into(),
+        }))
     }
     fn runtime(
         &self,

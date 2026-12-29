@@ -47,14 +47,24 @@ impl Journal for Book {
 struct Svm {
     svm: RefCell<LiteSVM>,
     height: Cell<u64>,
+    /// How many blocks the newest bank is ahead of the finalized one.
+    tip_lead: Cell<u64>,
     lose: Cell<bool>,
     submissions: Cell<usize>,
     /// A node that keeps a short history: it answers no status for a transaction that ran.
     forgets: Cell<bool>,
     /// Whether the wallet's history proves that a lapsed transaction never ran.
     absent: Cell<bool>,
+    /// The node refuses every read of its confirmed bank.
+    unread: Cell<bool>,
 }
 impl Ledger for Svm {
+    fn newest_accounts(&self, addresses: &[Address]) -> Result<Vec<Option<owner::Account>>> {
+        if self.unread.get() {
+            return Err(Error::uncertain("rate limited (HTTP 429)"));
+        }
+        addresses.iter().map(|at| self.account(at)).collect()
+    }
     fn network_genesis(&self) -> Result<String> {
         Ok("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG".into())
     }
@@ -76,6 +86,9 @@ impl Ledger for Svm {
             blockhash: self.svm.borrow().latest_blockhash(),
             last_valid_height: self.height.get() + 150,
         })
+    }
+    fn tip(&self) -> Result<u64> {
+        Ok(self.height.get() + self.tip_lead.get())
     }
     fn submit(&self, wire: &[u8]) -> Result<()> {
         self.submissions.set(self.submissions.get() + 1);
@@ -169,10 +182,12 @@ fn fixture() -> Fixture {
         ledger: Svm {
             svm: RefCell::new(svm),
             height: Cell::new(1_000),
+            tip_lead: Cell::new(0),
             lose: Cell::new(false),
             submissions: Cell::new(0),
             forgets: Cell::new(false),
             absent: Cell::new(false),
+            unread: Cell::new(false),
         },
         book: Book::default(),
         owner,
@@ -290,6 +305,33 @@ fn a_lapsed_setup_is_prepared_again_and_the_old_bytes_cannot_run() {
     assert_eq!(f.approval(), Some((Some(f.wallet.delegate()), 5_000_000)));
     // The ledger refuses the lapsed bytes.
     assert!(f.ledger.submit(&old).is_err());
+}
+
+/// The owner takes so long to sign that the blockhash is about to expire. The finalized bank is
+/// behind and would still take the step. It is refused before it is saved or sent, so a new
+/// step can be signed.
+#[test]
+fn a_step_that_is_signed_shortly_before_its_end_is_not_sent() {
+    let f = fixture();
+    f.ledger.tip_lead.set(142);
+    let late = owner::send(
+        allowit_solana::DEVNET,
+        &f.ledger,
+        &f.book,
+        &f.owner,
+        &f.wallet,
+        "setup",
+        &SETUP,
+    )
+    .unwrap_err();
+    assert_eq!(late.api_code.as_deref(), Some("owner_transaction_expired"));
+    assert_eq!(f.ledger.submissions.get(), 0);
+    assert!(f.book.load("setup").unwrap().is_none());
+    f.ledger.tip_lead.set(141);
+    assert!(matches!(f.send("setup", &SETUP), Outcome::Pending { .. }));
+    // The step was sent. The newest height now holds nothing back: the ledger decides.
+    f.ledger.tip_lead.set(150);
+    assert!(matches!(f.send("setup", &SETUP), Outcome::Settled { .. }));
 }
 
 #[test]
@@ -548,4 +590,80 @@ fn the_owner_stops_and_a_failed_step_is_final() {
         f.approval().is_some(),
         "a failed transaction closed nothing"
     );
+}
+
+/// The setup pays two deposits and its fee, and a refill pays its fee. An owner who holds less
+/// SOL is refused before a signature: nothing is sent and nothing is kept.
+#[test]
+fn a_setup_and_a_refill_without_their_sol_are_refused_before_a_signature() {
+    let f = fixture();
+    let hold = |lamports: u64| {
+        let account = Account {
+            lamports,
+            ..Account::default()
+        };
+        let mut svm = f.ledger.svm.borrow_mut();
+        svm.set_account(f.wallet.owner, account).unwrap();
+    };
+    let send = |id: &str, request: &Request| {
+        owner::send(
+            allowit_solana::DEVNET,
+            &f.ledger,
+            &f.book,
+            &f.owner,
+            &f.wallet,
+            id,
+            request,
+        )
+    };
+    let refused = |request: &Request| {
+        let error = send("low", request).unwrap_err();
+        assert_eq!(
+            error.api_code.as_deref(),
+            Some("owner_balance_low"),
+            "{}",
+            error.message
+        );
+        error.message
+    };
+    let deposit = |len| f.ledger.deposit(len).unwrap();
+    let (opens, least) = (deposit(TOKEN_ACCOUNT_LEN) + deposit(355), deposit(0));
+    // No account, the fee alone, and the deposits without what the account must keep.
+    for lamports in [
+        0,
+        5_000,
+        opens + 4_999,
+        opens + 5_001,
+        opens + 5_000 + least - 1,
+    ] {
+        hold(lamports);
+        assert!(refused(&SETUP).contains(" SOL for account deposits, "));
+    }
+    assert_eq!(
+        (f.ledger.submissions.get(), f.book.0.borrow().len()),
+        (0, 0)
+    );
+    // Exactly enough, and the account keeps its minimum.
+    hold(opens + 5_000 + least);
+    assert!(matches!(send("setup", &SETUP), Ok(Outcome::Pending { .. })));
+    let refill = Request::Refill {
+        units: 1_000_000,
+        decimals: DECIMALS,
+    };
+    for lamports in [0, 4_999, least + 4_999] {
+        hold(lamports);
+        refused(&refill);
+    }
+    // A balance that cannot be read refuses nothing: the node decides.
+    hold(0);
+    f.ledger.unread.set(true);
+    let sent = f.ledger.submissions.get();
+    assert!(send("unread", &refill).is_ok());
+    assert_eq!(f.ledger.submissions.get(), sent + 1);
+    f.ledger.unread.set(false);
+    hold(least + 5_000);
+    assert!(matches!(
+        send("refill", &refill),
+        Ok(Outcome::Pending { .. })
+    ));
 }

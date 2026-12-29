@@ -6,7 +6,9 @@ import {keccak_256} from '@noble/hashes/sha3';
 import {creationGuard, node, v} from './helpers.mjs';
 
 const {base64, concat, hex, u64, unbase64, utf8} = await import('../dist/bytes.js');
-const {address, compile, instructionsOf, messageBytes, readMessage} =await import('../dist/message.js');
+const {address, compileOwnerStep: compile, messageBytes, ownerStepInstructions, readMessage} = await import('../dist/message.js');
+/** The instructions of an owner's step after its price of zero, which every step of the crate names first. */
+const instructionsOf = message => ownerStepInstructions(message).instructions;
 const {MEMO_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM} = await import('../dist/native-wallet.js');
 const SYSTEM = SYSTEM_PROGRAM;
 const {RULES_PROGRAMS, UPGRADEABLE_LOADER, associatedTokenAccount, closeRecovers, describeVaultStep, policyLines, programAddress, programDataOf, shareMint, vaultStepRefusal, vaultProgram, vaultPrograms,

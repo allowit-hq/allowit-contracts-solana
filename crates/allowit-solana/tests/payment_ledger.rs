@@ -57,6 +57,8 @@ fn amount_of(svm: &LiteSVM, at: &Address) -> Option<(Address, u64)> {
 struct Svm {
     svm: RefCell<LiteSVM>,
     height: Cell<u64>,
+    /// How many blocks the newest bank is ahead of the finalized one.
+    tip_lead: Cell<u64>,
     lose: Cell<bool>,
     submissions: Cell<usize>,
     finalized: RefCell<BTreeMap<[u8; 64], Finalized>>,
@@ -83,6 +85,9 @@ impl Ledger for Svm {
             blockhash: self.svm.borrow().latest_blockhash(),
             last_valid_height: self.height.get() + 150,
         })
+    }
+    fn tip(&self) -> Result<u64> {
+        Ok(self.height.get() + self.tip_lead.get())
     }
     fn submit(&self, wire: &[u8]) -> Result<()> {
         self.submissions.set(self.submissions.get() + 1);
@@ -196,6 +201,7 @@ fn fixture(allowance: u64, balance: u64) -> Fixture {
         ledger: Svm {
             svm: RefCell::new(svm),
             height: Cell::new(1_000),
+            tip_lead: Cell::new(0),
             lose: Cell::new(false),
             submissions: Cell::new(0),
             finalized: RefCell::default(),
@@ -443,6 +449,36 @@ fn a_lost_payment_goes_again_as_the_same_bytes_and_a_lapsed_one_ends() {
     assert_eq!(f.balance(&f.payee), TOKEN);
     // The id keeps its lapsed bytes: a new payment is a new request.
     assert_eq!(f.authorize("late", &payment), complete);
+}
+
+/// The agent signs shortly before the end of the blockhash. The first send is refused, and the
+/// record keeps the payment without the agent's signature. A payment that was sent already goes
+/// again as the same bytes, whatever the newest height is.
+#[test]
+fn a_payment_that_is_signed_shortly_before_its_end_is_not_sent() {
+    let f = fixture(5 * TOKEN, 10 * TOKEN);
+    let payment = f.pay(TOKEN);
+    let complete = f
+        .countersign("late", &f.authorize("late", &payment), &payment)
+        .unwrap();
+    f.ledger.tip_lead.set(142);
+    let late = f.submit("late", &complete).unwrap_err();
+    assert!(late.message.contains("expired"), "{}", late.message);
+    assert_eq!(f.ledger.submissions.get(), 0);
+    assert!(matches!(f.status("late"), Outcome::Unsigned { .. }));
+    f.ledger.tip_lead.set(141);
+    f.ledger.lose.set(true);
+    let Outcome::Pending { signature } = f.submit("late", &complete).unwrap() else {
+        panic!("a lost payment is pending");
+    };
+    f.ledger.lose.set(false);
+    f.ledger.tip_lead.set(149);
+    assert_eq!(
+        f.submit("late", &complete).unwrap(),
+        Outcome::Pending { signature }
+    );
+    assert_eq!(f.ledger.submissions.get(), 2);
+    assert_eq!(f.status("late"), Outcome::Settled { signature });
 }
 
 #[test]

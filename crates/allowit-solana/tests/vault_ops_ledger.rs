@@ -304,12 +304,16 @@ fn fixture_of(
         heights: BTreeMap::new(),
         issued: BTreeMap::new(),
         recent_lag: 0,
+        slot_millis: 240,
+        tip_lead: 0,
+        reads: Vec::new(),
         history_bound: None,
         stale_histories: 0,
         clock: NOW,
         history_reads: 0,
         transaction_reads: 0,
         refuse_blockhash_reads: false,
+        refuse_newest_reads: false,
     })));
     let create = vault
         .initialize(
@@ -1365,6 +1369,79 @@ fn a_close_without_shares_needs_only_the_signature_fee_with_an_existing_asset_ac
     assert!(g.runtime.wallet_closed(&i, 0).unwrap().is_some());
 }
 
+/// The close counts the deposits that the recovery of the shares leaves to the owner: the one of
+/// the owner's token account when the wallet has no share account, and first the one of the
+/// owner's share account when the wallet holds shares.
+#[test]
+fn a_close_that_recovers_shares_needs_the_deposits_that_nothing_returns() {
+    let f = standard(10 * TOKEN);
+    let i = f.installed();
+    f.chain.0.lock().unwrap().svm.warp_to_slot(600);
+    let prepare = || f.runtime.prepare_close(&i, 10_000, NOW);
+    // The owner's token account is closed, and no share account returns SOL before it opens.
+    assert!(!f.exists(&f.vault.owner_token_account()));
+    owner_sol_agrees(&f.chain, &f.owner, true, &prepare);
+    {
+        let owner = address(&f.owner);
+        let mut ledger = f.chain.0.lock().unwrap();
+        let before = ledger.svm.get_account(&owner).unwrap();
+        let account = Account {
+            lamports: 1_000_000,
+            ..before.clone()
+        };
+        ledger.svm.set_account(owner, account).unwrap();
+        drop(ledger);
+        let refused = prepare().unwrap_err();
+        assert!(
+            refused
+                .message
+                .contains("holds 0.001 SOL, and this step needs 0.00214368 SOL"),
+            "{}",
+            refused.message
+        );
+        let mut ledger = f.chain.0.lock().unwrap();
+        ledger.svm.set_account(owner, before).unwrap();
+    }
+    let (prepared, _) = f.prepare(&i, 1, deposit(&f.tv, TOKEN, TOKEN)).unwrap();
+    assert_eq!(f.run(&f.sign(&i, &prepared)).0, Status::Confirmed);
+    owner_sol_agrees(&f.chain, &f.owner, true, &prepare);
+}
+
+/// An update to a longer list of addresses only takes from the owner, so the owner keeps the
+/// minimum of an account on top of the larger deposit. An update to a shorter list returns a part
+/// of the deposit.
+#[test]
+fn an_update_that_makes_the_state_longer_needs_its_deposit_and_the_minimum() {
+    let list = |ids: &[u8]| {
+        PolicyValue(AllowitValue::List(
+            ids.iter()
+                .map(|id| {
+                    AllowitValue::Addr(allowit_core::Address::new(
+                        Address::new_from_array([*id; 32]).to_string(),
+                    ))
+                })
+                .collect(),
+        ))
+    };
+    for (ids, longer) in [(&[7, 8, 9][..], true), (&[7][..], false)] {
+        let f = fixture(
+            Tier::Standard,
+            DESTINATIONS_SOURCE,
+            BTreeMap::from([("destinations".to_string(), list(&[7, 8]))]),
+            TOKEN,
+        );
+        let i = f.installed();
+        let update = allowit_core::vendor::runtime::ParamsUpdate {
+            policy_id: "policy-1".into(),
+            expected_revision: Some(0),
+            changes: BTreeMap::from([("destinations".to_string(), list(ids))]),
+        };
+        owner_sol_agrees(&f.chain, &f.owner, longer, &|| {
+            f.runtime.prepare_params_update(&i, &update, 10_000, NOW)
+        });
+    }
+}
+
 /// The close of a wallet that holds shares of every vault that the rail lists recovers them all
 /// in one transaction, which fits a packet.
 #[test]
@@ -1515,8 +1592,8 @@ fn a_wallet_of_the_earlier_program_pays_withdraws_and_closes() {
     let message: Message = wincode::deserialize(&bytes).unwrap();
     assert_eq!(
         message.instructions.len(),
-        4,
-        "assert creation, open, close, memo"
+        5,
+        "price of zero, assert creation, open, close, memo"
     );
     assert_eq!(f.owner_step(&close), Status::Confirmed);
     assert!(!f.exists(&f.vault.state()));

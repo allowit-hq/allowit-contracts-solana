@@ -251,7 +251,7 @@ test('vault_creation_rejects_off_curve_server', async () => {
   for (const kind of ['standard', 'simple', 'custom']) {
     const entry = honest(`${kind} create_wallet`);
     const parsed = stepMessage(entry.step).parsed;
-    const initialize = parsed.instructions[0];
+    const initialize = parsed.instructions[1]; // The price of zero comes first.
     const vault = parsed.keys[initialize.accounts[0]];
     initialize.data = Uint8Array.from(initialize.data);
     initialize.data.set(address(vault), 66); // Server follows the opcode, instance, kind and agent.
@@ -991,7 +991,7 @@ test('a staged part of a change of values is named stage_params, and the change 
   const stored = blob(params), held = blob({...params, payment_limit: {Int: '8000000'}});
   assert.ok(stored.length > 600 && stored.length < 1_500, String(stored.length));
   const {custom} = reading, ids = {program: custom.program, wallet: custom.wallet, owner: custom.owner, mint: custom.mint, checkProgram: custom.checkProgram};
-  const part = {kind: 'stage_values', funding: 1_500_000n, created: custom.step.created, id: hex(sha256(stored)), total: stored.length, offset: 0, part: Uint8Array.from(stored.subarray(0, 760))};
+  const part = {kind: 'stage_values', funding: 1_500_000n, created: custom.step.created, id: hex(sha256(stored)), total: stored.length, offset: 0, part: Uint8Array.from(stored.subarray(0, 716))};
   const bytes = messageBytes(customStepMessage(ids, part, `allowit:owner:${'cd'.repeat(32)}`, v.blockhash));
   const staged = action => ({action, payload: base64(bytes), hash: messageHash(bytes), expiresAt: now + 240});
   const staging = programAddress([address(custom.wallet), utf8('staging')], custom.checkProgram).address;
@@ -1286,4 +1286,30 @@ test('a change of values is held to the wallet\'s stored settings before it, for
   // A Custom wallet's values are on the network: its change is held to them, and settings change nothing there.
   const custom = honest('custom update_params');
   for (const installed of [undefined, {...before, wallet: simple.intent.wallet}]) assert.equal(await outcome(custom, installed), fixture.owner);
+});
+
+// Its bank is newer than the slots that the tests above remembered for the Native wallet.
+test('a step whose owner has no SOL for the network fee is refused before a signature, and an unread balance stops no pause', async () => {
+  const least = 890_880;
+  for (const name of ['standard pause', 'native pause USDC', 'native return USDC']) {
+    const entry = honest(name), asked = [];
+    const holding = answer => async (url, init) => {
+      const {method, params} = JSON.parse(init.body);
+      if (method === 'getBalance') {
+        asked.push(params);
+        return answer === 429 ? {ok: false, status: 429, headers: {get: () => null}, json: async () => null}
+          : {ok: true, json: async () => ({jsonrpc: '2.0', id: 1, result: {context: {slot: 10}, value: answer}})};
+      }
+      if (method === 'getMinimumBalanceForRentExemption' && params[0] === 0) return {ok: true, json: async () => ({jsonrpc: '2.0', id: 1, result: least})};
+      return from(10_000, ledger(entry.reads))(url, init);
+    };
+    const run = answer => ownerStepCheck(network, entry.step, {intent: entry.intent, owner: fixture.owner, installed: entry.installed}, holding(answer), now);
+    for (const lamports of [0, 4_999, least + 4_999]) {
+      const error = await refusal(() => run(lamports));
+      assert.equal(error.code, 'owner_balance_low', `${name}: ${error.message}`);
+      assert.match(error.message, /^Your account holds .* this step needs 0\.00089588 SOL in it: 0\.000005 SOL for the network fee and .* Nothing was signed\.$/);
+    }
+    for (const lamports of [5_000, least + 5_000, 429]) assert.equal(await run(lamports), fixture.owner, `${name}: ${lamports}`);
+    assert.deepEqual(asked[0], [fixture.owner, {commitment: 'confirmed'}]);
+  }
 });

@@ -7,7 +7,7 @@ import {APPROVE_POLICY, SET_UP_WALLET, approvalHolds, approvalMessage, approvalS
   associatedTokenAccount, ownerStepsMessage, ownerStepsOf, pausedDelegateOf, policyApproval, prepareSetup,
   setupMessage, setupOf, signedSetupOf, stepsAre, walletConfiguration, walletOf, walletOwner} from '../dist/native-wallet.js';
 
-import {USDC, installation, found, node, ownerTokens, roles, v} from './helpers.mjs';
+import {freshBank, USDC, installation, found, node, ownerTokens, roles, v} from './helpers.mjs';
 
 test('native_pause_rejects_revoke_that_discards_allowance', () => {
   const message = ownerStepsMessage(roles, [{kind: 'stop'}], 'owner-step', v.blockhash);
@@ -41,7 +41,7 @@ test('a Native refill moves its amount from the owner and raises the allowance t
     assert.equal(stepsAre(facts, 'resume'), false);
     // The tokens come from the owner's associated token account into the wallet; the wallet's own delegate is approved
     // for what was left and the amount, after the assertions of the delegate that the wallet names and its allowance.
-    const [transfer, delegateGuard, allowanceGuard, approve] = instructionsOf(made);
+    const [, transfer, delegateGuard, allowanceGuard, approve] = instructionsOf(made);
     assert.deepEqual(transfer.accounts.map(meta => meta.address), [associatedTokenAccount(roles.owner, roles.mint), roles.mint, v.tokenAccount, roles.owner]);
     assert.equal(base58(delegateGuard.data.subarray(4, 36)), step.paused ? pausedDelegateOf(roles) : v.delegate);
     assert.equal(Buffer.from(allowanceGuard.data).readBigUInt64LE(3), step.allowance);
@@ -51,7 +51,7 @@ test('a Native refill moves its amount from the owner and raises the allowance t
   // An approval alone moves no tokens: it is no refill. A refill without its assertions, or that moves nothing, is none.
   const approval = ownerStepsMessage(roles, [{kind: 'approve', allowance: 9_500_000n, decimals: 6}], 'allowit:owner:fund', v.blockhash);
   assert.equal(stepsAre(read(messageBytes(approval)), 'fund'), false);
-  const [transfer, delegateGuard, allowanceGuard, approve, memo] = instructionsOf(ownerStepsMessage(roles, [fund], 'allowit:owner:fund', v.blockhash));
+  const [, transfer, delegateGuard, allowanceGuard, approve, memo] = instructionsOf(ownerStepsMessage(roles, [fund], 'allowit:owner:fund', v.blockhash));
   for (const ixs of [[transfer, approve, memo], [transfer, allowanceGuard, delegateGuard, approve, memo], [transfer, delegateGuard, delegateGuard, approve, memo]]) {
     assert.equal(read(messageBytes(compile(ixs, roles.owner, v.blockhash))), null);
   }
@@ -81,9 +81,22 @@ test('a Native pause keeps the allowance for the same installation and return pa
   assert.equal(stepsAre(resumed, 'resume'), true);
   assert.equal(stepsAre(read([{...pause, kind: 'approve'}]), 'resume'), false);
   const nativePause = ownerStepsMessage(roles, [pause], 'owner-step', v.blockhash);
-  const [delegate, allowance, approve, memo] = instructionsOf(nativePause);
+  const [price, delegate, allowance, approve, memo] = instructionsOf(nativePause);
+  // The assertions as the rail makes them are read, with the price of zero and, as an earlier release, without it.
+  for (const first of [[price], []]) {
+    const same = compile([...first, delegate, allowance, approve, memo], roles.owner, v.blockhash);
+    assert.equal(stepsAre(ownerStepsOf(messageBytes(same), same, v.network), 'pause'), true);
+  }
+  // Another price, a second one, one in another place and a unit limit: none is a step of the rail.
+  const budget = (...data) => ({...price, data: Uint8Array.from(data)});
+  const body = [delegate, allowance, approve];
+  for (const ixs of [[budget(3, 1, 0, 0, 0, 0, 0, 0, 0), ...body, memo], [budget(3, 0, 0, 0, 0, 0, 0, 0, 1), ...body, memo], [price, price, ...body, memo],
+    [...body, price, memo], [...body, memo, price], [price, budget(2, 64, 13, 3, 0), ...body, memo], [budget(2, 64, 13, 3, 0), price, ...body, memo], [budget(3, 0), ...body, memo]]) {
+    const altered = compile(ixs, roles.owner, v.blockhash);
+    assert.equal(ownerStepsOf(messageBytes(altered), altered, v.network), null);
+  }
   for (const guards of [[delegate], [allowance], [allowance, delegate], [delegate, {...allowance, data: Uint8Array.of(9, 0, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0)}]]) {
-    const altered = compile([...guards, approve, memo], roles.owner, v.blockhash);
+    const altered = compile([price, ...guards, approve, memo], roles.owner, v.blockhash);
     assert.equal(ownerStepsOf(messageBytes(altered), altered, v.network), null);
   }
   const to = associatedTokenAccount(roles.owner, roles.mint);
@@ -182,6 +195,7 @@ async function prepared(state = {}, now = 1_800_000_000_000) {
     getMinimumBalanceForRentExemption: ([length]) => length === 165 ? 1_488_440 : 2_810_840,
     getAccountInfo: ([at]) => ({context: {slot: 10}, value: accounts[at] ?? null}),
     getLatestBlockhash: {context: {slot: 10}, value: {blockhash: v.blockhash, lastValidBlockHeight: 400}},
+    ...freshBank, ...state.answers,
   }, asked);
   const setup = await prepareSetup({network: v.network, owner: v.owner, agent: v.agent, server: v.server, amount: '5', asset: USDC, fetch, now: () => now, ...state.input});
   return {setup, asked};
@@ -205,21 +219,48 @@ test('a prepared setup opens what the finalized bank lacks and is read back from
   const {setup, asked} = await prepared();
   assert.equal(setup.wallet, v.tokenAccount);
   assert.equal(setup.step.action, SET_UP_WALLET);
-  assert.equal(setup.step.expiresAt, 1_800_000_090);
+  assert.equal(setup.step.expiresAt, 1_800_000_034);
   assert.ok(asked.every(call => call.url === 'https://api.devnet.solana.com'));
-  // Every read is of the finalized bank.
-  for (const call of asked) assert.equal((call.params.at(-1)).commitment, 'finalized', call.method);
+  // What the setup is built from is read of the finalized bank. The blockhash is the last read, from the confirmed bank.
+  assert.deepEqual(asked.slice(-3).map(call => [call.method, call.params.at(-1).commitment]),
+    [['getRecentPerformanceSamples', undefined], ['getEpochInfo', 'processed'], ['getLatestBlockhash', 'confirmed']]);
+  for (const call of asked.slice(0, -3)) assert.equal((call.params.at(-1)).commitment, call.method === 'getBalance' ? 'confirmed' : 'finalized', call.method);
   // The step's payload is the message that the owner signs, and its hash names that message.
   const message = unbase64(setup.step.payload);
   assert.equal(messageHash(message), setup.step.hash);
   const facts = setupOf(message, readMessage(message));
   assert.deepEqual({...facts, allowance: String(facts.allowance), funding: String(facts.funding), deposits: String(facts.deposits)}, {
     ...roles, wallet: v.tokenAccount, delegate: v.delegate, allowance: '5000000', funding: '5000000', decimals: 6, deposits: String(1_488_440 + 2_810_840),
-    opens: {token: {nothing: 1_488_440n}, delegate: {nothing: 2_810_840n}}, validUntil: 1_800_000_090, blockhash: v.blockhash,
+    opens: {token: {nothing: 1_488_440n}, delegate: {nothing: 2_810_840n}}, validUntil: 1_800_000_034, blockhash: v.blockhash,
   });
   // The same roles on the crate's tag and deposits give the crate's first message.
   const same = setupMessage({...roles, allowance: 5_000_000n, funding: 5_000_000n, decimals: 6, token: {nothing: 1_488_440n}, delegate: {nothing: 2_810_840n}, tag: v.tag, blockhash: v.blockhash});
   assert.equal(base64(messageBytes(same)), v.fundedSetups[0].message);
+});
+
+test('a setup states the life that its blockhash has left', async () => {
+  const life = async (answers, now) => {
+    const {setup} = await prepared({answers, ...(now ? {input: {now}} : {})});
+    return setup.step.expiresAt - 1_800_000_000;
+  };
+  const samples = (...slots) => ({getRecentPerformanceSamples: slots.map(numSlots => ({numSlots, samplePeriodSecs: 60}))});
+  // The fastest of the samples counts: 210 ms.
+  assert.equal(await life(samples(250, 285, 260)), 29);
+  // Fifty blocks passed since the block of the blockhash.
+  assert.equal(await life({getEpochInfo: {blockHeight: 300}}), 22);
+  // Slow slots never give more than 60 seconds. A node that is behind gives no more than a whole life.
+  assert.equal(await life(samples(60)), 60);
+  assert.equal(await life({getEpochInfo: {blockHeight: 10}}), 34);
+  // A node without samples or without a height breaks nothing.
+  for (const answer of [new Error('no such method'), [], [{numSlots: 0, samplePeriodSecs: 60}], 'busy'])
+    assert.equal(await life({getRecentPerformanceSamples: answer}), 28);
+  assert.equal(await life({getEpochInfo: new Error('busy')}), 34);
+  // A blockhash at its end gives no step.
+  await assert.rejects(life({getEpochInfo: {blockHeight: 391}}), /about to expire. Nothing was signed/);
+  // Reads that took 20 seconds before the blockhash do not use up its life.
+  let clock = 1_800_000_000_000;
+  const slow = {getMinimumBalanceForRentExemption: ([length]) => (clock += 10_000, length === 165 ? 1_488_440 : 2_810_840)};
+  assert.equal(await life(slow, () => clock), 54);
 });
 
 test('a setup reuses accounts that are ready, tops up a funded address and refuses any other account', async () => {
@@ -373,4 +414,22 @@ test('the owner of a wallet is the owner of its token account in the finalized b
   assert.equal(await read({}), null);
   assert.equal(await read({[v.tokenAccount]: rpcAccount(v.agent, tokenAccountData(v.mint, v.owner))}), null);
   assert.equal(await walletOwner(v.network, v.tokenAccount, node({})), null);
+});
+
+test('a setup whose owner lacks the SOL of the fee and the deposits is refused before a signature', async () => {
+  const deposits = 1_488_440 + 2_810_840, least = 890_880, spent = deposits + 5_000;
+  const rent = ([length]) => length === 165 ? 1_488_440 : length === 0 ? least : 2_810_840;
+  const holding = (lamports, more = {}) => prepared({answers: {getBalance: {context: {slot: 10}, value: lamports}, getMinimumBalanceForRentExemption: rent, ...more}});
+  // No account, the fee alone, and what would leave the account below the network's minimum.
+  for (const lamports of [0, 4_999, 5_000, spent - 1, spent + 1, spent + least - 1])
+    await assert.rejects(holding(lamports), error => {
+      assert.equal(error.code, 'owner_balance_low');
+      assert.match(error.message, /^Your account holds 0[.0-9]* SOL, and this step needs 0\.00519516 SOL in it: 0\.00429928 SOL for account deposits, 0\.000005 SOL for the network fee and 0\.00089088 SOL that .* Add SOL to your account and try again\. Nothing was signed\.$/);
+      return true;
+    });
+  // Exactly everything, or enough to keep the minimum.
+  for (const lamports of [spent, spent + least]) assert.ok((await holding(lamports)).setup.step);
+  // A read that fails refuses nothing, nor does a minimum that the node does not say.
+  assert.ok((await holding(null)).setup.step);
+  assert.ok((await holding(spent + 1, {getMinimumBalanceForRentExemption: ([length]) => length === 0 ? null : rent([length])})).setup.step);
 });

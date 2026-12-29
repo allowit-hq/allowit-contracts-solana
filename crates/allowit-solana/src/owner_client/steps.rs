@@ -204,6 +204,12 @@ struct Step<'a> {
     config: &'a WalletConfig,
 }
 
+/// What the owner's transaction does, before it names a blockhash.
+enum OwnerSteps {
+    Native(Vec<OwnerStep>),
+    Vault(Vec<Instruction>),
+}
+
 impl Step<'_> {
     fn run(
         &self,
@@ -251,15 +257,15 @@ impl Step<'_> {
                     "allowit:owner:{}",
                     hex32::encode(&Sha256::digest(id.as_bytes()).into())
                 );
-                let recent = chain.recent()?;
                 let close = matches!(action, Action::Close);
-                let (prepared, amount) = if config.route == Route::Native {
+                let (owner_step, amount) = if config.route == Route::Native {
                     let (_, steps) = self.runtime.native_owner_steps(
                         config,
                         &wallet,
                         action.runtime_action(),
                         close,
                     )?;
+                    self.runtime.check_native_owner_sol(&wallet, &steps)?;
                     let amount = steps.iter().find_map(|step| match step {
                         OwnerStep::Approve { allowance, .. }
                         | OwnerStep::Pause { allowance, .. }
@@ -269,23 +275,19 @@ impl Step<'_> {
                         | OwnerStep::Fund { amount, .. } => Some(*amount),
                         _ => None,
                     });
-                    (
-                        wallet.owner_steps_tagged(&steps, &tag, recent.blockhash)?,
-                        amount,
-                    )
+                    (OwnerSteps::Native(steps), amount)
                 } else {
                     let (_, mut instructions, amount) =
                         self.runtime
                             .vault_owner_steps(config, action.runtime_action(), close)?;
+                    self.runtime
+                        .check_vault_owner_sol(config, &wallet.owner, &instructions)?;
                     instructions.push(Instruction::new_with_bytes(
                         MEMO_PROGRAM,
                         tag.as_bytes(),
                         vec![],
                     ));
-                    (
-                        Prepared::new(&instructions, &wallet.owner, recent.blockhash)?,
-                        amount,
-                    )
+                    (OwnerSteps::Vault(instructions), amount)
                 };
                 let amount =
                     amount.map(|units| format!("{units} base units of {}", config.asset_symbol));
@@ -337,6 +339,17 @@ impl Step<'_> {
                     config.wallet,
                     owner::OWNER_FEE_LAMPORTS
                 ))?;
+                // The blockhash is read after the other reads and after the owner confirmed: both
+                // can take long, and the transaction lives only about half a minute.
+                let recent = chain.recent()?;
+                let prepared = match owner_step {
+                    OwnerSteps::Native(steps) => {
+                        wallet.owner_steps_tagged(&steps, &tag, recent.blockhash)?
+                    }
+                    OwnerSteps::Vault(instructions) => {
+                        Prepared::owner_step(&instructions, &wallet.owner, recent.blockhash)?
+                    }
+                };
                 owner::sign_step(self.signer, prepared, recent.last_valid_height)
             },
         )?;

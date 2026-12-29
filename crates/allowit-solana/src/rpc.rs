@@ -5,6 +5,7 @@
 //! lapse come from two calls, so [`Rpc::observe`] refuses a status answered by a node that is
 //! behind the bank whose height it read: an older node cannot report "no status" for a
 //! transaction that the newer bank holds.
+use crate::lifetime;
 use crate::loader;
 use crate::owner::{
     Account, BLOCKHASH_LIFE_BLOCKS, Journal, Ledger, Observation, Recent, Retained, Status,
@@ -95,18 +96,18 @@ impl Rpc {
         }))
     }
 
-    /// The accounts at `addresses` as one finalized bank holds them, with that bank's slot: one
-    /// read, so every account is of the same ledger state.
-    pub fn accounts_of_one_bank(
+    /// The accounts at `addresses` in one bank of `commitment`, with that bank's slot.
+    fn accounts_in(
         &self,
         addresses: &[Address],
+        commitment: &str,
     ) -> Result<(u64, Vec<Option<Account>>)> {
         let method = "getMultipleAccounts";
         let bad = || malformed(method);
         let named: Vec<String> = addresses.iter().map(Address::to_string).collect();
         let reply = self.call(
             method,
-            json!([named, {"encoding":"base64","commitment":"finalized"}]),
+            json!([named, {"encoding":"base64","commitment":commitment}]),
         )?;
         let slot = reply["context"]["slot"].as_u64().ok_or_else(bad)?;
         let values = reply["value"]
@@ -118,6 +119,15 @@ impl Rpc {
             .map(|value| account_of(value, method, true))
             .collect::<Result<_>>()?;
         Ok((slot, accounts))
+    }
+
+    /// The accounts at `addresses` as one finalized bank holds them, with that bank's slot: one
+    /// read, so every account is of the same ledger state.
+    pub fn accounts_of_one_bank(
+        &self,
+        addresses: &[Address],
+    ) -> Result<(u64, Vec<Option<Account>>)> {
+        self.accounts_in(addresses, "finalized")
     }
 
     fn account_read_height(&self, slot: u64) -> Result<u64> {
@@ -440,6 +450,16 @@ impl Rpc {
         let account = account_of(reply.get("value").ok_or_else(bad)?, "getAccountInfo", false)?;
         Ok((reply, account))
     }
+
+    /// `isBlockhashValid` with `options`, and the slot of the bank that answered.
+    fn blockhash_at(&self, blockhash: &Hash, options: Value) -> Result<BlockhashRead> {
+        let bad = || malformed("isBlockhashValid");
+        let reply = self.call("isBlockhashValid", json!([blockhash.to_string(), options]))?;
+        Ok(BlockhashRead {
+            slot: reply["context"]["slot"].as_u64().ok_or_else(bad)?,
+            valid: reply["value"].as_bool().ok_or_else(bad)?,
+        })
+    }
 }
 
 impl Ledger for Rpc {
@@ -457,6 +477,11 @@ impl Ledger for Rpc {
         self.account_reply(address).map(|(_, account)| account)
     }
 
+    fn newest_accounts(&self, addresses: &[Address]) -> Result<Vec<Option<Account>>> {
+        self.accounts_in(addresses, "confirmed")
+            .map(|(_, accounts)| accounts)
+    }
+
     fn deposit(&self, len: u64) -> Result<u64> {
         self.call(
             "getMinimumBalanceForRentExemption",
@@ -468,7 +493,7 @@ impl Ledger for Rpc {
 
     fn recent(&self) -> Result<Recent> {
         let bad = || malformed("getLatestBlockhash");
-        let reply = self.call("getLatestBlockhash", json!([{"commitment":"finalized"}]))?;
+        let reply = self.call("getLatestBlockhash", json!([{"commitment":"confirmed"}]))?;
         let value = &reply["value"];
         let bytes: [u8; 32] = value["blockhash"]
             .as_str()
@@ -482,15 +507,31 @@ impl Ledger for Rpc {
         })
     }
 
-    /// The node checks the transaction against its finalized bank and does not send it again by
-    /// itself: the rail sends the identical bytes again while they are valid. The node
+    fn tip(&self) -> Result<u64> {
+        self.call("getEpochInfo", json!([{"commitment":"processed"}]))?["blockHeight"]
+            .as_u64()
+            .ok_or_else(|| malformed("getEpochInfo"))
+    }
+
+    fn slot_millis(&self) -> u64 {
+        self.call(lifetime::SAMPLES_METHOD, json!([lifetime::SAMPLES]))
+            .ok()
+            .and_then(|samples| lifetime::slot_millis_of(&samples))
+            .unwrap_or(lifetime::FALLBACK_SLOT_MILLIS)
+    }
+
+    /// The node checks the transaction against its confirmed bank, the bank that gave its
+    /// blockhash: a finalized bank does not know a confirmed blockhash yet. The network can drop a
+    /// transaction, so the call names no `maxRetries`: the node then sends the identical bytes
+    /// again until they are finalized or their blockhash expires. The same signed bytes run at
+    /// most once. The rail can also send them again while they are valid. The node
     /// acknowledges the transaction by its first signature; any other answer is no
     /// acknowledgment.
     fn submit(&self, wire: &[u8]) -> Result<()> {
         let answer = self.call(
             "sendTransaction",
             json!([STANDARD.encode(wire), {"encoding":"base64","skipPreflight":false,
-                "preflightCommitment":"finalized","maxRetries":0}]),
+                "preflightCommitment":"confirmed"}]),
         )?;
         // The wire starts with the count of signatures (one byte below 128), then the first one.
         let signature = wire
@@ -737,9 +778,10 @@ impl Chain for Rpc {
             .checked_sub(1)
             .ok_or_else(|| Error::config("The Custom cleanup probe is empty"))?;
         let wire = STANDARD.encode(probe.wire(&[])?);
+        // The probe names a confirmed blockhash, which a finalized bank does not know yet.
         let reply = self.call(
             method,
-            json!([wire, {"encoding": "base64", "commitment": "finalized", "sigVerify": false}]),
+            json!([wire, {"encoding": "base64", "commitment": "confirmed", "sigVerify": false}]),
         )?;
         let error = reply["value"].get("err").ok_or_else(|| malformed(method))?;
         if error.is_null() {
@@ -939,6 +981,20 @@ impl Chain for Rpc {
         let bank = self.history_bank(min_slot)?;
         let tip = (bank.slot, bank.height);
         let end_hint = last_valid_hint;
+        // The blockhash comes from a confirmed block, which this bank may not have finalized
+        // yet. The bank then holds no part of the validity window, and the scans below would
+        // walk back for a block that is ahead. The empty history is incomplete: it proves nothing.
+        if (1..=HISTORY_BLOCKS).contains(
+            &end_hint
+                .saturating_sub(BLOCKHASH_LIFE_BLOCKS)
+                .saturating_sub(bank.height),
+        ) {
+            return Ok(History {
+                slot: bank.slot,
+                height: bank.height,
+                ..History::default()
+            });
+        }
         let mut partial = Vec::new();
         let mut exact = HashSet::new();
         // A usable height hint locates the end of an archived window in a few requests.
@@ -986,19 +1042,20 @@ impl Chain for Rpc {
     /// `isBlockhashValid` at the finalized bank of a node at `min_slot` or past it, and the
     /// slot of that bank, which the reply's context names.
     fn blockhash_valid(&self, blockhash: &Hash, min_slot: u64) -> Result<BlockhashRead> {
-        let bad = || malformed("isBlockhashValid");
-        let reply = self.call(
-            "isBlockhashValid",
-            json!([blockhash.to_string(), {"commitment":"finalized","minContextSlot":min_slot}]),
+        let read = self.blockhash_at(
+            blockhash,
+            json!({"commitment":"finalized","minContextSlot":min_slot}),
         )?;
-        let slot = reply["context"]["slot"].as_u64().ok_or_else(bad)?;
-        let valid = reply["value"].as_bool().ok_or_else(bad)?;
-        if slot < min_slot {
+        if read.slot < min_slot {
             return Err(Error::uncertain(
                 "The Solana RPC answered from a bank before the one that the read needs; read again",
             ));
         }
-        Ok(BlockhashRead { slot, valid })
+        Ok(read)
+    }
+
+    fn blockhash_confirmed(&self, blockhash: &Hash) -> Result<BlockhashRead> {
+        self.blockhash_at(blockhash, json!({"commitment":"confirmed"}))
     }
 
     fn block_time(&self, slot: u64) -> Option<u64> {
@@ -1284,6 +1341,23 @@ mod tests {
         }
     }
 
+    /// SOL that arrived is on the confirmed bank before the finalized one, and the node checks a
+    /// transaction on the confirmed bank.
+    #[test]
+    fn the_newest_accounts_are_of_the_confirmed_bank() {
+        let at = Address::new_from_array([1; 32]);
+        let row = json!({"lamports": 7, "owner": crate::native::SYSTEM_PROGRAM.to_string(), "data": ["", "base64"]});
+        let (rpc, node) = rpc(vec![(
+            "getMultipleAccounts",
+            json!({"context": {"slot": 1}, "value": [row, null]}),
+        )]);
+        let held = rpc.newest_accounts(&[at, at]).unwrap();
+        assert_eq!(held[0].as_ref().unwrap().lamports, 7);
+        assert!(held[1].is_none());
+        let asked = node.asked.lock().unwrap();
+        assert_eq!(asked[0].1[1]["commitment"], "confirmed");
+    }
+
     #[test]
     fn a_blockhash_comes_with_its_last_valid_height_and_a_deposit_is_the_nodes() {
         let hash = Hash::new_from_array([3; 32]);
@@ -1311,8 +1385,109 @@ mod tests {
         assert!(bad.deposit(165).is_err());
     }
 
+    /// A finalized bank does not know a confirmed blockhash yet. So the blockhash, the check of
+    /// the send and the cleanup probe name one commitment, and the proofs keep the finalized bank.
     #[test]
-    fn a_submission_sends_the_exact_bytes_once() {
+    fn a_confirmed_blockhash_is_sent_and_simulated_on_the_confirmed_bank() {
+        let hash = Hash::new_from_array([3; 32]);
+        let mut wire = vec![1];
+        wire.extend([7; 64]);
+        wire.push(1);
+        let (ledger, node) = rpc(vec![
+            (
+                "getLatestBlockhash",
+                json!({"value":{"blockhash":hash.to_string(),"lastValidBlockHeight":250}}),
+            ),
+            (
+                "sendTransaction",
+                json!(bs58::encode([7; 64]).into_string()),
+            ),
+            ("simulateTransaction", json!({"value":{"err":null}})),
+            (
+                "isBlockhashValid",
+                json!({"context":{"slot":320},"value":true}),
+            ),
+            (
+                "getEpochInfo",
+                json!({"blockHeight":131,"absoluteSlot":320}),
+            ),
+        ]);
+        let recent = ledger.recent().unwrap();
+        ledger.submit(&wire).unwrap();
+        let instruction = solana_instruction::Instruction::new_with_bytes(
+            Address::new_from_array([6; 32]),
+            &[4],
+            vec![],
+        );
+        let payer = Address::new_from_array([5; 32]);
+        let probe = crate::native::Prepared::new(&[instruction], &payer, recent.blockhash).unwrap();
+        ledger.supports_check_cleanup(&probe).unwrap();
+        assert!(ledger.blockhash_confirmed(&hash).unwrap().valid);
+        assert!(ledger.blockhash_valid(&hash, 0).unwrap().valid);
+        assert_eq!(ledger.tip().unwrap(), 131);
+        let asked = node.asked.lock().unwrap();
+        let commitments: Vec<_> = asked
+            .iter()
+            .map(|(method, params)| {
+                let options = params.as_array().unwrap().last().unwrap();
+                let name = if method == "sendTransaction" {
+                    "preflightCommitment"
+                } else {
+                    "commitment"
+                };
+                (method.as_str(), options[name].as_str().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            commitments,
+            [
+                ("getLatestBlockhash", "confirmed"),
+                ("sendTransaction", "confirmed"),
+                ("simulateTransaction", "confirmed"),
+                ("isBlockhashValid", "confirmed"),
+                ("isBlockhashValid", "finalized"),
+                ("getEpochInfo", "processed"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_node_without_usable_samples_gets_the_low_slot_time() {
+        let slot = |replies| rpc(replies).0.slot_millis();
+        let sample = |slots: u64| json!({"numSlots":slots,"samplePeriodSecs":60});
+        let samples = |rows: Value| vec![(lifetime::SAMPLES_METHOD, rows)];
+        assert_eq!(slot(samples(json!([sample(250), sample(240)]))), 240);
+        for bad in [json!([]), json!("busy"), json!([sample(0)])] {
+            assert_eq!(slot(samples(bad)), lifetime::FALLBACK_SLOT_MILLIS);
+        }
+        // The node refuses the method.
+        assert_eq!(slot(vec![]), lifetime::FALLBACK_SLOT_MILLIS);
+    }
+
+    /// The finalized bank is behind the block that gave the blockhash. Its history holds no part
+    /// of the validity window, so it is incomplete and proves nothing. No block is read.
+    #[test]
+    fn a_finalized_bank_behind_the_blockhash_gives_an_incomplete_history() {
+        let (ledger, node) = rpc(vec![(
+            "getEpochInfo",
+            json!({"blockHeight":1_000,"absoluteSlot":1_200}),
+        )]);
+        let read = ledger
+            .authorization_history(
+                &Address::new_from_array([4; 32]),
+                &[1],
+                Hash::new_from_array([9; 32]),
+                1_182,
+                0,
+            )
+            .unwrap();
+        assert!(!read.complete && read.signatures.is_empty());
+        assert_eq!((read.slot, read.height), (1_200, 1_000));
+        assert_eq!(node.asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_submission_hands_the_exact_bytes_to_a_node_that_repeats_them() {
         // One signature, then the message.
         let mut wire = vec![1];
         wire.extend([7; 64]);
@@ -1344,7 +1519,9 @@ mod tests {
         }
         let asked = node.asked.lock().unwrap();
         assert_eq!(asked[0].1[0], STANDARD.encode(&wire));
-        assert_eq!(asked[0].1[1]["maxRetries"], 0);
+        // One call. A limit on the node's own retries would leave a dropped packet unsent.
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].1[1].get("maxRetries").is_none());
         assert_eq!(asked[0].1[1]["skipPreflight"], false);
         assert!(rpc(vec![]).0.submit(&[1]).is_err());
     }

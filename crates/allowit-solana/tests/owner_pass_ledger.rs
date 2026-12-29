@@ -141,6 +141,45 @@ fn a_step_that_never_left_is_refused_for_good_at_its_cutoff() {
     assert!(journal.record.is_none());
 }
 
+/// The clock is before the cutoff, but the network was faster than measured: the newest bank is
+/// near the end of the blockhash, and the finalized bank is behind and would still take the step.
+/// A step that never left is refused with the typed code, and nothing is recorded. A step that
+/// possibly left keeps its recovery: the same bytes go again.
+#[test]
+fn a_first_send_near_the_end_of_the_blockhash_is_refused_and_a_repeat_is_not() {
+    let f = fixture(5 * TOKEN, 10 * TOKEN);
+    let i = f.installed();
+    let (signed, _) = signed_pause(&f, &i);
+    let before = submissions(&f);
+    let mut journal = Kept::new(&f);
+    f.chain.0.lock().unwrap().tip_lead = 142;
+    let refused = f
+        .runtime
+        .run_owner_step(&mut journal, &signed, Some(&i), NOW)
+        .map(|pass| pass.state)
+        .unwrap_err();
+    assert_eq!(refused.api_code.as_deref(), Some(OWNER_TRANSACTION_EXPIRED));
+    assert_eq!(submissions(&f), before);
+    assert!(journal.record.is_none());
+
+    {
+        let mut state = f.chain.0.lock().unwrap();
+        state.tip_lead = 141;
+        state.lose = true;
+    }
+    assert!(matches!(
+        state(&f, &mut journal, &signed, &i, NOW),
+        OwnerStepState::Pending
+    ));
+    assert_eq!(submissions(&f), before + 1);
+    f.chain.0.lock().unwrap().tip_lead = 149;
+    assert!(matches!(
+        state(&f, &mut journal, &signed, &i, NOW + 1),
+        OwnerStepState::Pending
+    ));
+    assert_eq!(submissions(&f), before + 2);
+}
+
 /// A send whose outcome is not known leaves the step possibly sent: the next pass sends the
 /// same bytes again. At the cutoff the step closes and is never sent again. It stays pending
 /// while the ledger's finalized height is within its blockhash. With a finalized height past

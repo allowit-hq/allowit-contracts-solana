@@ -1157,7 +1157,7 @@ fn fixture(code: &[u8]) -> Value {
                         let tag = format!("allowit:owner:{}", hex(&Sha256::digest(case.of.as_bytes())));
                         ixs.push(Instruction::new_with_bytes(MEMO_PROGRAM, tag.as_bytes(), vec![]));
                     }
-                    Prepared::new(&ixs, &owner_at, blockhash).unwrap()
+                    Prepared::owner_step(&ixs, &owner_at, blockhash).unwrap()
                 }
             };
             let hash = hex(&message_hash(prepared.message_bytes()));
@@ -1205,7 +1205,7 @@ fn fixture(code: &[u8]) -> Value {
                 reads.as_array_mut().unwrap().push(json!({
                     "url": RPC,
                     "body": {"jsonrpc": "2.0", "id": 1, "method": "isBlockhashValid",
-                        "params": [blockhash.to_string(), {"commitment": "finalized"}]},
+                        "params": [blockhash.to_string(), {"commitment": "confirmed"}]},
                     "reply": {"jsonrpc": "2.0", "id": 1, "result": {"context": {"slot": SLOT}, "value": true}},
                 }));
             }

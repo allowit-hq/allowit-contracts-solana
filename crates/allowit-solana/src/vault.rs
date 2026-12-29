@@ -336,6 +336,30 @@ pub struct VaultState {
 }
 
 impl VaultState {
+    /// The bytes of a state that stores `rules` and `params`: every other field has one size.
+    pub(crate) fn stored_len(rules: Vec<u8>, params: Vec<Param>) -> u64 {
+        let state = Self {
+            abi: ABI,
+            bump: 0,
+            kind: 0,
+            paused: false,
+            version: 0,
+            owner: [0; 32],
+            agent: [0; 32],
+            server: [0; 32],
+            mint: [0; 32],
+            instance_id: [0; 32],
+            created_slot: 0,
+            source_hash: [0; 32],
+            check_program: [0; 32],
+            nonce: 0,
+            figures: Figures::default(),
+            rules,
+            params,
+        };
+        borsh::to_vec(&state).expect("a state is encoded").len() as u64
+    }
+
     /// The state that `data` holds: exactly one ABI 3 state, nothing before or after it.
     pub fn decode(data: &[u8]) -> Result<Self> {
         let state = Self::try_from_slice(data)
@@ -1242,15 +1266,44 @@ pub const CHECK_STAGING_SEED: &[u8] = b"staging";
 /// far, each as `u16`.
 pub const CHECK_STAGING_HEAD: usize = 44;
 /// The most stored bytes of values that the owner writes with one instruction
-/// ([`Vault::set_check_values`]): they fit the creation's transaction and an update's. More
-/// are staged in parts and committed.
-pub const DIRECT_VALUES: usize = 600;
-/// The most bytes of one staged part: a part, its deposit and the owner's tag fit one packet.
-pub const STAGED_PART: usize = 760;
+/// ([`Vault::set_check_values`]): they fit the creation's transaction and an update's, beside
+/// the compute-unit price of zero that every owner's step names. More are staged in parts and
+/// committed.
+pub const DIRECT_VALUES: usize = 556;
+/// The most bytes of one staged part: a part, its deposit, the owner's tag and the step's
+/// compute-unit price of zero fit one packet.
+pub const STAGED_PART: usize = 716;
 /// The most bytes of the first staged part of a creation: the part, its deposit, the
 /// assertion that the check state holds no values of the creation and the owner's tag fit one
 /// packet.
 pub const FIRST_STAGED_PART: usize = STAGED_PART - 128;
+
+/// How a rail splits the stored bytes of a Custom wallet's values over the owner's steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ValueSizes {
+    /// The most bytes that one instruction writes.
+    pub direct: usize,
+    /// The most bytes of one staged part.
+    pub part: usize,
+}
+impl ValueSizes {
+    /// The sizes of the steps that this rail prepares.
+    pub const CURRENT: Self = Self {
+        direct: DIRECT_VALUES,
+        part: STAGED_PART,
+    };
+    /// The sizes of an earlier release, whose steps name no compute-unit price. The owner's
+    /// client still takes the steps of such a server; this rail prepares none.
+    pub const EARLIER: Self = Self {
+        direct: 600,
+        part: 760,
+    };
+
+    /// The most bytes of the first staged part of a creation ([`FIRST_STAGED_PART`]).
+    pub const fn first_part(self) -> usize {
+        self.part - (STAGED_PART - FIRST_STAGED_PART)
+    }
+}
 
 /// The id of the staging of the stored values `values`: their SHA-256. Every part and the
 /// commit name it, and the check program commits only a staging of the id that the commit

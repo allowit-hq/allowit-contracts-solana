@@ -23,7 +23,7 @@ tags. `define()` registers the elements once; importing the module touches no DO
 | `explorer-link` | `allowit-solana-explorer-link` | `{network, kind, id, text?}` | none |
 | `amount` | `allowit-solana-amount` | `{network, asset, units}` | none |
 | `wallet-sign-in` | `allowit-solana-wallet-sign-in` | `{network, message}` | `allowit-signed-in {address, signature}`, `allowit-error` |
-| `owner-sign` | `allowit-solana-owner-sign` | `{network, step, summary, intent, owner?, installed?}` | `allowit-signed {signedPayload, hash}`, `allowit-cancel`, `allowit-error` |
+| `owner-sign` | `allowit-solana-owner-sign` | `{network, step, summary, intent, owner?, installed?}` | `allowit-signed {signedPayload, hash}`, `allowit-renew {hash, respond}`, `allowit-cancel`, `allowit-error` |
 | `owner-answer` | `allowit-solana-owner-answer` | `{network, owner, message}` | `allowit-signed {signature, answer, snapshot}`, `allowit-cancel`, `allowit-error` |
 | `receipt` | `allowit-solana-receipt` | `{network, receipt}` | none |
 | `binding-review` | `allowit-solana-binding-review` | `{network, installation}` | `allowit-verified {ok, detail}` |
@@ -49,13 +49,40 @@ Without that height a record is no clear answer.
 The element reads the public RPC node of the network. A node that limits the page (HTTP 429, or an error of code 429)
 is asked again after 1, 2, 4 and 8 seconds, or after the wait that its `Retry-After` names, up to 30 seconds
 (`call` in `src/rpc.ts`). `owner-sign` shows the owner each wait (`onRateLimited`). When the waits are spent, the
-call fails with the code `rate_limited`, and the element says so and signs nothing.
+call fails with the code `rate_limited`, and the element says so and signs nothing. The slot time and the newest block
+height, which only sharpen the stated end of a wallet setup, get one attempt of at most 3 seconds and then their
+fallback (`freshBlockhash`). The slot time is kept for a minute.
 
 `owner-sign` signs only a message that one key signs, whose hash is the reviewed `step.hash`, before `step.expiresAt`.
 The wallet gets the transaction without a signature and must return exactly that message with the owner's valid
-signature. A wallet that changes the transaction, for example by adding its own instruction, is refused with
+signature. Every owner step names a compute-unit price of zero as its first instruction: a wallet such as Phantom adds a
+priority fee of its own only to a transaction that names no price, and a price of zero leaves the fee as it is. A step
+of an earlier release has no price and is still read. A wallet that changes the transaction, for example by adding its own instruction, is refused with
 `wallet_signed_other_transaction` and nothing is reported as signed. The signed payload is the base64 text of the whole
 signed transaction, which is what the server's `native/owner/submit` reads.
+
+#### A fresh step inside the click
+
+A transaction step lives 28 to 34 seconds from its preparation. When the owner clicks `Sign in wallet` with less than
+22 seconds left, or less than 15 seconds are left when the wallet would open its prompt, or the step expired before
+that, the element emits `allowit-renew` with `{hash, respond}`. `hash` is the hash of the step to replace. A host that
+can prepare the same step again calls `respond(step)` **while the event runs**, with the new owner step or a promise of
+it. The click then goes on with the new step.
+
+- 15 seconds are for the owner to read and confirm in the wallet and for the host to send the bytes. The 22 seconds at
+  the click add about 7 seconds for the check of the step and for the wallet to connect. A step that was just prepared
+  has more than that, so it is not renewed.
+- The new step gets the whole check below, against the same copy of the intent, before the wallet is asked.
+- When the facts that the owner read changed, such as the amount of a return, the element shows the new step and waits
+  for a new click. The expiry is no such fact.
+- A step that a wallet of this page was asked to sign is never replaced, whatever the owner answered there.
+- One click asks for at most two new steps. After that the last one is used for what is left of it.
+- `allowit-signed` names the hash of the step that was signed. A host that answers `allowit-renew` must keep every step
+  that it gave, save and submit the one that `hash` names, and must not replace `.data` for a renewal: that starts a new
+  review and ends the click.
+- A rejected `respond` ends the click with `allowit-error`. When no host answers, a short step is used as it is, and an
+  expired one is reported with the code `expired`.
+- An approval message (`approve_policy`) has no blockhash and is never renewed.
 
 #### The check against the owner's intent
 
@@ -129,7 +156,8 @@ as `ownerSignComparesIntent`: a host offers the owner steps of a rail only when 
   approval states an absolute allowance; the assertions make the step fail when the delegate spent while the owner
   signed, so nothing is approved twice and nothing moves. The element compares the amount with the intent, and the
   delegate and the allowance with the network, and refuses an owner whose associated token account holds less than
-  the amount with `owner_balance_low`, before signing. It says what the step moves. An approval alone moves no tokens
+  the amount with `owner_balance_low`, before signing. The same code refuses every step whose owner holds less SOL than
+  the network fee, and a setup whose owner lacks its deposits; a balance that cannot be read refuses nothing. It says what the step moves. An approval alone moves no tokens
   and is no refill. A Native pause moves the whole allowance that
   the wallet's own delegate may still spend to an address that cannot sign and that names the wallet's agent and
   server (`pausedDelegateOf`): the wallet keeps naming its server. A resume moves that allowance back to the wallet's
@@ -275,8 +303,8 @@ of two, at an address derived from the owner, the agent and the server. No Allow
 
 `ownerChain.keypairSetup`:
 
-- `prepare` reads the finalized bank at both addresses, the two deposits, the owner's associated token account of the
-  mint and a finalized blockhash, and builds one transaction: each account that is not there yet, then
+- `prepare` reads the finalized bank at both addresses, the two deposits and the owner's associated token account of
+  the mint. It reads a confirmed blockhash last, and builds one transaction: each account that is not there yet, then
   `TransferChecked` of the amount from the owner's associated token account into the wallet, then `ApproveChecked` of
   the same amount to the delegate, then a memo (the crate's `Wallet::funded_setup_tagged`).
   Only the owner signs, so `complete` adds no signature: it checks that the wallet returned the same message with the
@@ -284,7 +312,8 @@ of two, at an address derived from the owner, the agent and the server. No Allow
 - The memo is `allowit:setup:<agent>:<server>:<valid until>`. `read` takes the agent and the server from it and
   accepts the bytes only when the setup builder makes exactly them from what was read, so the wallet and the delegate
   that the owner signs are the addresses of those roles. `validUntil` is the Unix time until which the workflow sends
-  the same bytes again, about the life of a blockhash. It is not what decides whether the bytes can still run: the
+  the same bytes again: the blocks that the blockhash has left, less a margin for the send, times the measured time of
+  a slot. That was about 34 seconds on Devnet on 2026-12-29, and it is never more than 60. It is not what decides whether the bytes can still run: the
   blockhash does, and `expiredRecord` reads it. A setup lapsed when the finalized bank then holds no
   wallet at its address. While it holds one, the wallet's own history
   (`getSignaturesForAddress`) must reach back to a transaction from before the setup without naming the setup. A
@@ -292,7 +321,7 @@ of two, at an address derived from the owner, the agent and the server. No Allow
 - `amount` is what the setup moves into the wallet and the **allowance**: what the agent and the server may spend
   together. So the wallet can pay once it is set up, and the SDK's workflow runs no funding step after it. An owner
   whose associated token account holds less than the amount is refused with `owner_balance_low` before anything is
-  signed. `read` states the amount that the signed bytes move into the wallet. The element says what the step moves.
+  signed. So is an owner whose account holds less SOL than the fee and the deposits of the setup. `read` states the amount that the signed bytes move into the wallet. The element says what the step moves.
 - SPL Token closes no multisig: when the owner closes the wallet, the delegate's deposit stays, and a later wallet of
   the same agent and server reuses the delegate. The signing element says so when a setup opens the delegate.
 - `checkAsset` reads the mint of signed setup bytes, or of the refill step that the server prepares (a refill as

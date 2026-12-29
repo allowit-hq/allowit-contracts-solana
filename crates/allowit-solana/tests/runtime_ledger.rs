@@ -629,10 +629,10 @@ fn a_payment_passes_every_step_and_settles_what_the_ledger_moved() {
         .provider()
         .prepared_metadata(&prepared.0)
         .unwrap();
-    assert_eq!(
-        metadata.expires_at,
-        NOW + 60,
-        "one blockhash, not ten minutes"
+    assert!(
+        blockhash_end(metadata.expires_at),
+        "one blockhash: {}",
+        metadata.expires_at - NOW
     );
     assert_eq!(metadata.debit_units, i128::from(2 * TOKEN));
     f.runtime
@@ -718,6 +718,118 @@ fn a_payment_passes_every_step_and_settles_what_the_ledger_moved() {
         Status::Submitted
     );
     assert_eq!(f.balance(&f.payee), 2 * TOKEN);
+}
+
+/// The end that a payment and an owner step state is the life that the blockhash has left. The
+/// blockhash is the last read of each preparation, so the other reads do not use up its life.
+#[test]
+fn each_preparation_states_the_life_that_its_blockhash_has_left() {
+    let f = fixture(5 * TOKEN, 10 * TOKEN);
+    let i = f.installed();
+    let accounting = Accounting::default();
+    let request = f
+        .runtime
+        .request(&i, [8; 32], f.transfer(TOKEN), Some(&accounting))
+        .unwrap();
+    let last_reads = |ends: u64| {
+        let reads = std::mem::take(&mut f.chain.0.lock().unwrap().reads);
+        assert!(reads.ends_with(&["slots", "tip", "blockhash"]), "{reads:?}");
+        assert_eq!(reads.iter().filter(|read| **read == "blockhash").count(), 1);
+        ends - NOW
+    };
+    let payment = || {
+        f.chain.0.lock().unwrap().reads.clear();
+        let prepared = f
+            .runtime
+            .prepare(
+                &i,
+                &request,
+                &Terms::default(),
+                Some(&accounting),
+                f.validity(),
+            )
+            .unwrap();
+        last_reads(
+            prepared
+                .0
+                .provider()
+                .prepared_metadata(&prepared.0)
+                .unwrap()
+                .expires_at,
+        )
+    };
+    let owner_step = |step: allowit_core::vendor::runtime::OwnerPacket| {
+        last_reads(step.0.provider().owner_info(&step.0).unwrap().expires_at)
+    };
+    let pause = || {
+        f.chain.0.lock().unwrap().reads.clear();
+        owner_step(
+            f.runtime
+                .prepare_owner(&i, OwnerAction::SetPause { paused: true }, 5_000, NOW)
+                .unwrap(),
+        )
+    };
+    let close = || {
+        f.chain.0.lock().unwrap().reads.clear();
+        owner_step(f.runtime.prepare_close(&i, 5_000, NOW).unwrap())
+    };
+    // The test itself takes some seconds at most.
+    let about = |seconds: u64, ends: u64| {
+        assert!((seconds..seconds + 10).contains(&ends), "{ends}");
+    };
+    for prepare in [&payment as &dyn Fn() -> u64, &pause, &close] {
+        about(34, prepare());
+        // The bank that gave the blockhash is 50 blocks behind the newest one.
+        f.chain.0.lock().unwrap().recent_lag = 50;
+        about(22, prepare());
+        // Slow slots never give more than the 60 seconds that clients accept.
+        {
+            let mut state = f.chain.0.lock().unwrap();
+            state.recent_lag = 0;
+            state.slot_millis = 1_000;
+        }
+        assert_eq!(prepare(), 60);
+        f.chain.0.lock().unwrap().slot_millis = 240;
+    }
+}
+
+/// The newest bank is past the end of the blockhash, and the finalized bank is behind and would
+/// still take the payment. The check before the send refuses it. That is no lapse: the payment
+/// stays unknown until the finalized bank proves its end.
+#[test]
+fn a_payment_that_no_later_block_can_take_is_not_sent_and_is_not_called_lapsed() {
+    let f = fixture(5 * TOKEN, 10 * TOKEN);
+    let i = f.installed();
+    let accounting = Accounting::default();
+    let request = f
+        .runtime
+        .request(&i, [9; 32], f.transfer(TOKEN), Some(&accounting))
+        .unwrap();
+    let prepared = f
+        .runtime
+        .prepare(
+            &i,
+            &request,
+            &Terms::default(),
+            Some(&accounting),
+            f.validity(),
+        )
+        .unwrap();
+    let by = |key| f.runtime.sign(&i, &prepared, key, NOW).unwrap();
+    let signed = f
+        .runtime
+        .authorize(&i, &prepared, &[by(&f.agent), by(&f.server)], NOW)
+        .unwrap();
+    f.chain.0.lock().unwrap().tip_lead = 149;
+    f.runtime.validate_signed(&signed, NOW).unwrap();
+    f.chain.0.lock().unwrap().tip_lead = 150;
+    let refused = f.runtime.validate_signed(&signed, NOW).unwrap_err();
+    assert_eq!(refused.message, "The signed payment expired");
+    assert_eq!(
+        f.runtime.status(&signed).unwrap(),
+        Status::SubmissionUnknown
+    );
+    assert!(!f.runtime.lapsed(&prepared).unwrap());
 }
 
 #[test]
@@ -1596,6 +1708,7 @@ fn native_owner_steps_save_the_remaining_allowance_and_return_to_the_owners_ata(
     let confirmations = RefCell::new(Vec::new());
     let confirm = |statement: &str| {
         confirmations.borrow_mut().push(statement.to_owned());
+        f.chain.0.lock().unwrap().reads.push("confirm");
         Ok(())
     };
     let run = |request_id, action| {
@@ -1607,6 +1720,13 @@ fn native_owner_steps_save_the_remaining_allowance_and_return_to_the_owners_ata(
             confirm: &confirm,
         };
         let first = wallet_step_on(&f.runtime, &book, &f.owner, &f.config, r()).unwrap_err();
+        // The time that the owner takes to confirm does not use up the life of the blockhash. The
+        // newest height is read before the send.
+        assert!(
+            std::mem::take(&mut f.chain.0.lock().unwrap().reads)
+                .windows(3)
+                .any(|reads| reads == ["confirm", "blockhash", "tip"])
+        );
         let sent = f.chain.0.lock().unwrap().submissions;
         let second = wallet_step_on(&f.runtime, &book, &f.owner, &f.config, r()).unwrap();
         assert_eq!(
@@ -1729,13 +1849,136 @@ fn a_native_wallet_closes_with_and_without_funds_left() {
         let close = f.runtime.prepare_close(&i, 5_000, NOW + 2).unwrap();
         let message = owner_message(&close);
         let token = token_instructions(&message);
-        // One CloseAccount and the memo.
-        assert_eq!(message.instructions.len(), 2);
-        assert_eq!(message.instructions[0].data, [9]);
+        // The price of zero, one CloseAccount and the memo.
+        assert_eq!(message.instructions.len(), 3);
+        assert_eq!(message.instructions[1].data, [9]);
         assert_eq!(token.len(), 1);
         assert_eq!(token[0].1[..2], [f.wallet.token_account(), f.wallet.owner]);
         assert_eq!(send(&f, &i, close), Status::Confirmed);
         assert!(f.runtime.wallet_closed(&i, 1).unwrap().is_some());
         assert_eq!(f.balance(&ata(&f)), 10 * TOKEN);
     }
+}
+
+/// The owner's account had no SOL on Devnet on 2026-12-29. The close was signed, the node refused
+/// it, and the owner read only that it expired. Each step says what is missing before a signature.
+#[test]
+fn an_owner_step_without_the_sol_that_it_needs_is_refused_before_a_signature() {
+    let owner_action = |f: &Fixture, action: OwnerAction, exact: bool| {
+        let i = f.installed();
+        owner_sol_agrees(&f.chain, &f.owner, exact, &|| {
+            f.runtime.prepare_owner(&i, action.clone(), 5_000, NOW)
+        });
+    };
+    let set_pause = |paused| OwnerAction::SetPause { paused };
+    let f = fixture(5 * TOKEN, 10 * TOKEN);
+    owner_action(&f, set_pause(true), true);
+    // The owner's token account is not open yet: the return and the close pay its deposit.
+    let back = OwnerAction::Recover {
+        units: None,
+        recipient: None,
+    };
+    owner_action(&f, back, true);
+    // The close gives the deposit of the wallet back at its end, after the owner paid the other.
+    let i = f.installed();
+    owner_sol_agrees(&f.chain, &f.owner, false, &|| {
+        f.runtime.prepare_close(&i, 5_000, NOW)
+    });
+    let empty = fixture(5 * TOKEN, 0);
+    let i = empty.installed();
+    owner_sol_agrees(&empty.chain, &empty.owner, false, &|| {
+        empty.runtime.prepare_close(&i, 5_000, NOW)
+    });
+    // The text of the case that was seen: an account that does not exist.
+    empty
+        .chain
+        .0
+        .lock()
+        .unwrap()
+        .svm
+        .set_account(empty.wallet.owner, Account::default())
+        .unwrap();
+    let refused = empty.runtime.prepare_close(&i, 5_000, NOW).unwrap_err();
+    // This ledger asks 650,240 lamports of an account without data: the text has its figure.
+    assert_eq!(empty.chain.deposit(0).unwrap(), 650_240);
+    assert_eq!(
+        refused.message,
+        "The owner's account holds 0 SOL, and this step needs 0.00065524 SOL in it: 0.000005 SOL for the network fee and 0.00065024 SOL that the network requires an account to keep. Add SOL to the owner's account and try again. Nothing was signed."
+    );
+    // The server gives the owner that code and that text for every action.
+    let problem = empty.runtime.problem(&refused);
+    assert_eq!((problem.status, problem.code), (409, "owner_balance_low"));
+    assert!(
+        problem.message.contains("holds 0 SOL"),
+        "{}",
+        problem.message
+    );
+}
+
+/// The SOL is read before the slot time, the height and the blockhash.
+#[test]
+fn the_owners_sol_is_read_once_and_before_the_blockhash() {
+    let f = fixture(5 * TOKEN, 10 * TOKEN);
+    let i = f.installed();
+    f.chain.0.lock().unwrap().reads.clear();
+    f.runtime
+        .prepare_owner(&i, OwnerAction::SetPause { paused: true }, 5_000, NOW)
+        .unwrap();
+    let reads = std::mem::take(&mut f.chain.0.lock().unwrap().reads);
+    assert_eq!(reads.iter().filter(|read| **read == "newest").count(), 1);
+    let at = reads.iter().position(|read| *read == "newest").unwrap();
+    let slots = reads.iter().position(|read| *read == "slots").unwrap();
+    assert!(at < slots, "{reads:?}");
+}
+
+/// The owner's client asks nothing of an owner who cannot pay for the step: no confirmation, no
+/// signature and no journal entry. A balance that cannot be read stops no pause.
+#[test]
+fn the_owners_client_refuses_a_step_without_its_sol_before_the_owner_confirms() {
+    use allowit_core::vendor::owner::{WalletStep, WalletStepAction};
+    use allowit_solana::owner_client::steps::wallet_step_on;
+    let f = fixture(3 * TOKEN, 5 * TOKEN);
+    let book = Book::default();
+    let asked = std::cell::Cell::new(0);
+    let confirm = |_: &str| {
+        asked.set(asked.get() + 1);
+        Err(Error::usage("not confirmed"))
+    };
+    let run = |action| {
+        let step = WalletStep {
+            document: b"",
+            request_id: "step",
+            fee_limit: "5000",
+            action,
+            confirm: &confirm,
+        };
+        wallet_step_on(&f.runtime, &book, &f.owner, &f.config, step).unwrap_err()
+    };
+    let hold = |lamports: u64| {
+        let account = Account {
+            lamports,
+            ..Account::default()
+        };
+        let mut state = f.chain.0.lock().unwrap();
+        state.svm.set_account(f.wallet.owner, account).unwrap();
+    };
+    for lamports in [0, 4_999] {
+        hold(lamports);
+        for action in [
+            WalletStepAction::Pause,
+            WalletStepAction::Withdraw { amount: None },
+            WalletStepAction::Close,
+        ] {
+            let refused = run(action);
+            assert_eq!(refused.api_code.as_deref(), Some("owner_balance_low"));
+        }
+    }
+    assert_eq!(asked.get(), 0);
+    f.chain.0.lock().unwrap().refuse_newest_reads = true;
+    assert_eq!(run(WalletStepAction::Pause).message, "not confirmed");
+    f.chain.0.lock().unwrap().refuse_newest_reads = false;
+    hold(1_000_000);
+    assert_eq!(run(WalletStepAction::Pause).message, "not confirmed");
+    assert_eq!(asked.get(), 2);
+    assert!(book.0.lock().unwrap().is_empty());
 }

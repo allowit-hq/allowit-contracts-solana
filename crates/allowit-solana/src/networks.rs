@@ -133,11 +133,12 @@ pub fn explorer(network: &str, kind: LinkKind, id: &str) -> Option<String> {
     ))
 }
 
-/// The client's timeouts: a recent blockhash is valid for 150 blocks, about 60 seconds at 400 ms a
-/// slot, so a request and an owner step are given 60 seconds. The time is a timeout, not the proof
-/// of a lapse: blocks can come slower than that. A signed transaction counts as lapsed only when
-/// the finalized block height is past its blockhash's last valid block height and its signature
-/// has no status; only then is a replacement prepared.
+/// The client's timeouts: the longest that a request and an owner step are given. A recent
+/// blockhash is valid for 150 blocks. On 2026-12-29 that was about 36 seconds on Devnet and 32
+/// seconds on Mainnet, so most steps end before the 60 seconds: each prepared step states its own
+/// end. The time is a timeout, not the proof of a lapse: blocks can come slower than that. A signed
+/// transaction counts as lapsed only when the finalized block height is past its blockhash's last
+/// valid block height and its signature has no status; only then is a replacement prepared.
 pub fn deadlines(_network: &str) -> Deadlines {
     Deadlines {
         max_validity_secs: 60,

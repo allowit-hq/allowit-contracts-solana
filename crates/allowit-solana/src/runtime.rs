@@ -9,6 +9,7 @@
 //! blockhash's last valid block height with no status for the signature. Until then an unknown
 //! outcome stays unknown.
 use crate::config::{self, Route, WalletConfig, hex32};
+use crate::lifetime::{self, Preparation};
 use crate::native::{Address, OwnerStep, TOKEN_ACCOUNT_LEN, TOKEN_PROGRAM, Wallet, fee};
 use crate::owner::{Account, Ledger, Status as Seen};
 use crate::packets::{
@@ -45,7 +46,9 @@ type Retain<'a, T> = Box<dyn FnOnce(&T) -> Result<()> + 'a>;
 /// An account's balance of a mint before and after a transaction, as its receipt states it.
 type BalanceChange<'a> = &'a dyn Fn(&Address, &Address) -> Option<(u64, u64)>;
 
-/// The longest life of a prepared payment or owner step, in seconds: one blockhash.
+/// The longest life that the rail states for a prepared payment or owner step, in seconds. It is
+/// an upper bound, and not the life itself: that is the life of the blockhash, which is about 36
+/// seconds on Devnet (the module `lifetime`). A client refuses a step that states more.
 pub const MAX_VALIDITY_SECS: u64 = 60;
 
 /// A finalized bank: its block height, and the time of its block where the node states it.
@@ -157,6 +160,13 @@ pub trait Chain: Ledger + Receipts + Send + Sync {
     /// Whether the finalized bank of a node at the slot `min_slot` or past it still takes a
     /// transaction with `blockhash`, and the slot of that bank.
     fn blockhash_valid(&self, blockhash: &Hash, min_slot: u64) -> Result<BlockhashRead>;
+    /// Whether the confirmed bank takes a transaction with `blockhash`, and the slot of that
+    /// bank. A new transaction names a confirmed blockhash, and the finalized bank does not know
+    /// it for about 13 seconds. So a `true` here says that a finalized "no" is no expiry. A
+    /// `false` proves nothing: only the finalized bank proves an expiry.
+    fn blockhash_confirmed(&self, blockhash: &Hash) -> Result<BlockhashRead> {
+        self.blockhash_valid(blockhash, 0)
+    }
     /// The block time in Unix seconds of the finalized bank at `slot`, if available.
     fn block_time(&self, _slot: u64) -> Option<u64> {
         None
@@ -169,7 +179,8 @@ pub struct BlockhashRead {
     /// The slot of the finalized bank that answered.
     pub slot: u64,
     /// Whether that bank takes a transaction with the blockhash. A bank that does not know the
-    /// blockhash, since it is behind the bank that gave it, says no too.
+    /// blockhash, since it is behind the bank that gave it, says no too. A finalized bank does so
+    /// for each fresh blockhash.
     pub valid: bool,
 }
 
@@ -203,12 +214,12 @@ struct Carried {
     lapsed: bool,
 }
 
-/// What a read of a payment's blockhash at a finalized bank said ([`Runtime::carried_at`]).
+/// What the reads of a payment's blockhash said ([`Runtime::carried_at`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HashState {
-    /// The bank still takes a transaction with it.
+    /// The finalized or the confirmed bank still takes a transaction with it.
     Live,
-    /// The bank takes none with it: it expired, or the bank is behind the one that gave it.
+    /// Neither bank takes one with it: it expired, or both are behind the one that gave it.
     Expired,
     /// No bank answered.
     Unknown,
@@ -222,6 +233,10 @@ impl HashState {
             None => Self::Unknown,
         }
     }
+}
+
+fn payment_expired() -> Error {
+    Error::usage("The signed payment expired")
 }
 
 /// The absence of a transaction in a history that the read did not reach to the end.
@@ -250,7 +265,8 @@ pub struct AuthorizationRead {
 pub struct AuthorizationKnown<'a> {
     /// The signature of the transaction that an earlier read or the server named as its carrier.
     pub carrier: Option<&'a [u8; 64]>,
-    /// The slot of a finalized bank at which the agent's earlier read found its blockhash valid.
+    /// The slot of the bank, finalized or confirmed, at which the agent's earlier read found its
+    /// blockhash valid.
     pub valid_at: Option<u64>,
     /// The Unix time at which the agent signed it, by the agent's clock.
     pub signed_at: Option<u64>,
@@ -905,7 +921,11 @@ impl Runtime {
         let account = doc.config.token_account()?;
         let blockhash = payment::blockhash(&message)?;
         let hash = hash.unwrap_or_else(|| {
-            HashState::of(self.chain.blockhash_valid(&blockhash, min_slot).ok())
+            let bank = self.chain.blockhash_valid(&blockhash, min_slot).ok();
+            match self.live_ahead(&blockhash, bank) {
+                Some(_) => HashState::Live,
+                None => HashState::of(bank),
+            }
         });
         let window = |from: u64| -> Result<Carried> {
             let mut window = self.chain.authorization_history(
@@ -968,6 +988,17 @@ impl Runtime {
             return index;
         }
         window(index.as_ref().map_or(min_slot, |read| read.history.slot))
+    }
+
+    /// The slot of a confirmed bank that takes `blockhash`, when the finalized read `bank` does
+    /// not say that it is valid. The finalized bank is then only behind the block that gave the
+    /// blockhash. This read can only stop a lapse: it never proves one.
+    fn live_ahead(&self, blockhash: &Hash, bank: Option<BlockhashRead>) -> Option<u64> {
+        if bank.is_some_and(|bank| bank.valid) {
+            return None;
+        }
+        let ahead = self.chain.blockhash_confirmed(blockhash).ok()?;
+        ahead.valid.then_some(ahead.slot)
     }
 
     /// The finalized transaction among `signatures` that carried `message`, and whether every
@@ -1133,7 +1164,8 @@ impl Runtime {
     /// blockhash valid. Without that observation, it needs a block time at least
     /// [`HISTORY_CLOCK_MARGIN_SECS`] after the latest time it could have been signed. This
     /// allows for clock skew when ruling out a bank behind the one that issued the blockhash.
-    /// A read that finds the blockhash valid returns its bank's slot for the next read.
+    /// A read that finds the blockhash valid returns its bank's slot for the next read. The
+    /// confirmed bank answers for a blockhash that the finalized bank does not know yet.
     pub fn read_authorization(
         &self,
         p: &Signed,
@@ -1169,15 +1201,25 @@ impl Runtime {
             .chain
             .blockhash_valid(&blockhash, known.valid_at.unwrap_or(0))
             .ok();
-        let valid_at = bank.filter(|bank| bank.valid).map(|bank| bank.slot);
+        // A finalized bank does not know a fresh blockhash yet. The confirmed bank then says that
+        // it is valid, and its slot is kept: a later finalized bank past that slot has either
+        // seen the block of the blockhash or finalized another fork, where it never runs.
+        let ahead = self.live_ahead(&blockhash, bank);
+        let bank = bank.filter(|_| ahead.is_none());
+        let valid_at = ahead.or(bank.filter(|bank| bank.valid).map(|bank| bank.slot));
         if !search {
             return Ok(AuthorizationRead {
                 valid_at,
                 ..Default::default()
             });
         }
-        let min_slot = bank.map_or(known.valid_at.unwrap_or(0), |bank| bank.slot);
-        let read = match self.carried_at(&doc.prepared, min_slot, Some(HashState::of(bank))) {
+        // The finalized history is read as it stands when only the confirmed bank knows the hash.
+        let (min_slot, state) = match (ahead, bank) {
+            (Some(_), _) => (0, HashState::Live),
+            (None, Some(bank)) => (bank.slot, HashState::of(Some(bank))),
+            (None, None) => (known.valid_at.unwrap_or(0), HashState::Unknown),
+        };
+        let read = match self.carried_at(&doc.prepared, min_slot, Some(state)) {
             Ok(read) => read,
             Err(_) if valid_at.is_some() => {
                 return Ok(AuthorizationRead {
@@ -1520,6 +1562,19 @@ impl Runtime {
         })
     }
 
+    /// The signed packet `p`, when it is this network's and `now` is before its end.
+    fn in_time(&self, p: &Signed, now: u64) -> Result<SignedPacket> {
+        let doc = SignedPacket::read(&p.0)?;
+        doc.validate_for_submission()?;
+        if doc.network() != self.network {
+            return Err(Error::config("The payment belongs to another network"));
+        }
+        if now >= doc.expires_at() {
+            return Err(payment_expired());
+        }
+        Ok(doc)
+    }
+
     /// Send `wire` once and say what is known afterwards.
     fn send(&self, wire: &[u8], signature: &[u8; 64]) -> Result<Status> {
         if self.chain.submit(wire).is_ok() {
@@ -1552,7 +1607,7 @@ impl Runtime {
                 "The time bound of the code transaction is not after its start: nothing was signed",
             ));
         }
-        let now = validity.now;
+        let preparation = Preparation::begin(validity.now);
         let upload = self.check_buffer_pieces(config, code)?;
         let Some(piece) = upload.pieces.first() else {
             return Ok(None);
@@ -1575,7 +1630,7 @@ impl Runtime {
             ));
         }
         self.endpoint_network()?;
-        let recent = self.chain.recent()?;
+        let (recent, ends_at) = preparation.blockhash(&*self.chain)?;
         let message = crate::native::Prepared::new(
             &upload.instructions(piece),
             &upload.server,
@@ -1609,8 +1664,8 @@ impl Runtime {
             step,
             transaction_hash: message_hash(bytes),
             last_valid_block_height: recent.last_valid_height,
-            created_at: now,
-            expires_at: validity.expires_at.min(now + MAX_VALIDITY_SECS),
+            created_at: validity.now,
+            expires_at: validity.expires_at.min(ends_at),
             wire: STANDARD.encode(wire),
         };
         doc.validate()?;
@@ -1706,7 +1761,8 @@ impl RuntimeProvider for Runtime {
 
     /// A ledger read that the network did not answer, or that its node turned away before it
     /// read it (HTTP 429), decided nothing: the server answers 503 `network_unavailable`, and
-    /// the caller sends the same request ID again. Any other error is Core's default refusal.
+    /// the caller sends the same request ID again. An owner step that the owner's account cannot
+    /// pay for keeps its code. Any other error is Core's default refusal.
     fn problem(&self, error: &Error) -> Problem {
         if error.code == crate::plugin::NETWORK_UNAVAILABLE && error.api_code.is_none() {
             return Problem {
@@ -1716,9 +1772,14 @@ impl RuntimeProvider for Runtime {
                 details: Some(json!({"retry": "same_request_id"})),
             };
         }
+        let low = error.api_code.as_deref() == Some(crate::owner::OWNER_BALANCE_LOW);
         Problem {
             status: 409,
-            code: "",
+            code: if low {
+                crate::owner::OWNER_BALANCE_LOW
+            } else {
+                ""
+            },
             message: error.to_string(),
             details: None,
         }
@@ -2006,7 +2067,8 @@ impl RuntimeProvider for Runtime {
     }
 
     /// Build the payment of `r` on a recent blockhash. Nothing is signed. The payment lives as
-    /// long as its blockhash, so its validity is at most [`MAX_VALIDITY_SECS`].
+    /// long as its blockhash: its validity ends there or before, and the blockhash is read after
+    /// the reads that decide the payment.
     fn prepare(
         &self,
         i: &Installation,
@@ -2015,6 +2077,7 @@ impl RuntimeProvider for Runtime {
         a: Option<&Accounting>,
         v: Validity,
     ) -> Result<Prepared> {
+        let preparation = Preparation::begin(v.now);
         let (config, wallet) = self.config(i)?;
         let request: Request = decode(&r.0)?;
         if request.policy_instance != config.policy_instance {
@@ -2040,7 +2103,7 @@ impl RuntimeProvider for Runtime {
             ));
         }
         self.payee_ready(&wallet, &request)?;
-        let recent = self.chain.recent()?;
+        let (recent, ends_at) = preparation.blockhash(&*self.chain)?;
         // A payment that the seller's facilitator settles lapses within the seller's settlement
         // time. The seller must allow the whole life of the blockhash: the blocks from the
         // height of the bank that gave it to its last valid height. The time of the bank read
@@ -2071,7 +2134,7 @@ impl RuntimeProvider for Runtime {
                     Error::coded(
                         OPERATION_REFUSED,
                         format!(
-                            "{} The server signs a payment on the newest finalized blockhash and takes no older one, so it pays no seller that allows less time. Nothing was signed.",
+                            "{} The server signs a payment on the newest confirmed blockhash and takes no older one, so it pays no seller that allows less time. Nothing was signed.",
                             bound.message
                         ),
                     )
@@ -2089,7 +2152,7 @@ impl RuntimeProvider for Runtime {
             last_valid_block_height: recent.last_valid_height,
             observed_height,
             created_at: v.now,
-            expires_at: v.expires_at.min(v.now + MAX_VALIDITY_SECS),
+            expires_at: v.expires_at.min(ends_at),
             config,
             request,
             vault: None,
@@ -2258,14 +2321,20 @@ impl RuntimeProvider for Runtime {
         })
     }
 
+    /// The check before a send, and before the caller records that the bytes are possibly sent.
+    ///
+    /// Besides the time, it reads the newest block height. A transaction that this server sends is
+    /// refused when no later block can take it. The refusal is safe: on a first send the caller
+    /// has recorded and sent nothing, and on a later one the caller keeps the status that the
+    /// ledger gave and omits only a copy that cannot land. It proves no lapse and releases
+    /// nothing. No margin is added here, since this check does not know whether the bytes left
+    /// before; the time `expires_at` holds the margin already.
     fn validate_signed(&self, p: &Signed, now: u64) -> Result<()> {
-        let doc = SignedPacket::read(&p.0)?;
-        doc.validate_for_submission()?;
-        if doc.network() != self.network {
-            return Err(Error::config("The payment belongs to another network"));
-        }
-        if now >= doc.expires_at() {
-            return Err(Error::usage("The signed payment expired"));
+        let doc = self.in_time(p, now)?;
+        if doc.validate()?.is_some()
+            && lifetime::too_late(&*self.chain, doc.last_valid_block_height(), 0)
+        {
+            return Err(payment_expired());
         }
         Ok(())
     }
@@ -2274,8 +2343,9 @@ impl RuntimeProvider for Runtime {
     /// facilitator signs it as fee payer and sends it, and `Submitted` says that the server
     /// handed it over.
     fn broadcast(&self, p: &Signed, now: u64) -> Result<Status> {
-        self.validate_signed(p, now)?;
-        let doc = SignedPacket::read(&p.0)?;
+        // The height was checked before the caller recorded the send. A refusal by height here
+        // would come after that record.
+        let doc = self.in_time(p, now)?;
         let Some(signature) = doc.validate()? else {
             return Ok(Status::Submitted);
         };
@@ -2654,7 +2724,7 @@ impl RuntimeProvider for Runtime {
     /// allowance that it raises, so what the delegate spends while the owner signs is not
     /// approved again. A refill of a paused wallet resumes it. An owner whose associated token
     /// account holds less than the amount is refused with `owner_balance_low` before anything is
-    /// signed.
+    /// signed. So is every step of an owner whose account holds less SOL than the step needs.
     fn prepare_owner(
         &self,
         i: &Installation,
@@ -2662,9 +2732,10 @@ impl RuntimeProvider for Runtime {
         fee_limit: u64,
         now: u64,
     ) -> Result<OwnerPacket> {
+        let preparation = Preparation::begin(now);
         let (config, wallet) = self.config(i)?;
         if config.route == Route::Vault {
-            return self.vault_prepare_owner(&config, a, fee_limit, now);
+            return self.vault_prepare_owner(&config, a, fee_limit, preparation);
         }
         if fee_limit < config::MIN_FEE_LAMPORTS {
             return Err(Error::usage(
@@ -2672,7 +2743,8 @@ impl RuntimeProvider for Runtime {
             ));
         }
         let (action, steps) = self.native_owner_steps(&config, &wallet, a, false)?;
-        let recent = self.chain.recent()?;
+        self.check_native_owner_sol(&wallet, &steps)?;
+        let (recent, expires_at) = preparation.blockhash(&*self.chain)?;
         // The tag separates this step from the same step prepared on the same blockhash.
         let tag = format!(
             "allowit:owner:{}",
@@ -2686,7 +2758,7 @@ impl RuntimeProvider for Runtime {
             message: STANDARD.encode(message.message_bytes()),
             transaction_hash: message_hash(message.message_bytes()),
             last_valid_block_height: recent.last_valid_height,
-            expires_at: now + MAX_VALIDITY_SECS,
+            expires_at,
         })
     }
 
@@ -2718,7 +2790,12 @@ impl RuntimeProvider for Runtime {
         now: u64,
     ) -> Result<()> {
         let (doc, _, _) = self.owner_doc(p)?;
-        if now >= doc.original.expires_at {
+        // By the clock, or by the newest height when no later block can take the step. The refusal
+        // is of this send alone: a step that possibly left before still ends only by its receipt
+        // or its lapse.
+        if now >= doc.original.expires_at
+            || lifetime::too_late(&*self.chain, doc.original.last_valid_block_height, 0)
+        {
             return Err(Error::coded(
                 OWNER_TRANSACTION_EXPIRED,
                 "The owner step is past its send cutoff",
@@ -2821,13 +2898,14 @@ impl RuntimeProvider for Runtime {
         fee_limit: u64,
         now: u64,
     ) -> Result<OwnerPacket> {
+        let preparation = Preparation::begin(now);
         let (config, _) = self.config(i)?;
         if config.route != Route::Vault {
             return Err(unsupported(
                 "keeps its params on the server: the owner approves a new policy",
             ));
         }
-        self.vault_prepare_params_update(&config, update, fee_limit, now)
+        self.vault_prepare_params_update(&config, update, fee_limit, preparation)
     }
 
     /// The next transaction of the server's upload of a Custom wallet's check program to its
@@ -2933,6 +3011,7 @@ impl RuntimeProvider for Runtime {
     }
 
     fn prepare_close(&self, i: &Installation, fee_limit: u64, now: u64) -> Result<OwnerPacket> {
+        let preparation = Preparation::begin(now);
         let (config, wallet) = self.config(i)?;
         if fee_limit < config::MIN_FEE_LAMPORTS {
             return Err(Error::usage(
@@ -2940,14 +3019,15 @@ impl RuntimeProvider for Runtime {
             ));
         }
         if config.route == Route::Vault {
-            return self.vault_prepare_close(&config, now);
+            return self.vault_prepare_close(&config, preparation);
         }
         let action = OwnerAction::Recover {
             units: None,
             recipient: None,
         };
         let (_, steps) = self.native_owner_steps(&config, &wallet, action, true)?;
-        let recent = self.chain.recent()?;
+        self.check_native_owner_sol(&wallet, &steps)?;
+        let (recent, expires_at) = preparation.blockhash(&*self.chain)?;
         let tag = format!("allowit:owner:close:{now}");
         let message = wallet.owner_steps_tagged(&steps, &tag, recent.blockhash)?;
         packets::owner_packet(&OwnerDoc {
@@ -2957,7 +3037,7 @@ impl RuntimeProvider for Runtime {
             message: STANDARD.encode(message.message_bytes()),
             transaction_hash: message_hash(message.message_bytes()),
             last_valid_block_height: recent.last_valid_height,
-            expires_at: now + MAX_VALIDITY_SECS,
+            expires_at,
         })
     }
 }
@@ -3094,6 +3174,17 @@ impl Runtime {
             }
         };
         Ok((step.0, vec![step.1]))
+    }
+
+    /// The owner of `wallet` holds the SOL that `steps` need, or they are refused with
+    /// `owner_balance_low` before a signature.
+    pub(crate) fn check_native_owner_sol(
+        &self,
+        wallet: &Wallet,
+        steps: &[OwnerStep],
+    ) -> Result<()> {
+        let ixs = wallet.owner_step_ixs(steps)?;
+        crate::owner_sol::check(&*self.chain, &wallet.owner, None, &ixs)
     }
 
     pub(crate) fn check_native_update_installation(&self, wallet: &Wallet) -> Result<()> {

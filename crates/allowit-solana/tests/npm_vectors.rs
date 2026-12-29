@@ -192,7 +192,7 @@ fn vectors() -> Value {
             owner_tag.as_bytes(),
             vec![],
         ));
-        let prepared = Prepared::new(&ixs, &held.owner, blockhash).unwrap();
+        let prepared = Prepared::owner_step(&ixs, &held.owner, blockhash).unwrap();
         let mut vector = message(prepared.message_bytes());
         vector["action"] = json!(action);
         vector
@@ -259,7 +259,7 @@ fn vectors() -> Value {
             owner_tag.as_bytes(),
             vec![],
         ));
-        let prepared = Prepared::new(&ixs, &earlier.owner, blockhash).unwrap();
+        let prepared = Prepared::owner_step(&ixs, &earlier.owner, blockhash).unwrap();
         let mut vector = message(prepared.message_bytes());
         vector["action"] = json!(action);
         vector

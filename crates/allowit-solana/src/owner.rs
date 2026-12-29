@@ -66,10 +66,32 @@ pub struct Observation {
 pub trait Ledger {
     /// The account at `address`, if any.
     fn account(&self, address: &Address) -> Result<Option<Account>>;
+    /// The accounts at `addresses`, in one read of the confirmed bank: the bank on which the node
+    /// checks a transaction before it takes it. SOL that arrived is there some 13 seconds before
+    /// the finalized bank shows it. A ledger that cannot answer it gives an error.
+    fn newest_accounts(&self, _addresses: &[Address]) -> Result<Vec<Option<Account>>> {
+        Err(Error::uncertain(
+            "The ledger does not read its confirmed bank",
+        ))
+    }
     /// The deposit that keeps an account of `len` bytes: its rent-exempt minimum, in lamports.
     fn deposit(&self, len: u64) -> Result<u64>;
-    /// A recent blockhash for a new transaction.
+    /// A recent blockhash for a new transaction, from the confirmed bank. A transaction lives
+    /// from the block of its blockhash, and a finalized block is about 32 blocks old already.
     fn recent(&self) -> Result<Recent>;
+    /// The block height of the newest bank that the node has processed. It bounds how long a
+    /// transaction can still live. It proves nothing of a transaction. A ledger that cannot say
+    /// it answers an error.
+    fn tip(&self) -> Result<u64> {
+        Err(Error::uncertain(
+            "The ledger does not state its newest height",
+        ))
+    }
+    /// A low estimate of the time of a slot, in milliseconds. It never fails: a ledger that
+    /// cannot measure it answers a time below every measured one.
+    fn slot_millis(&self) -> u64 {
+        crate::lifetime::FALLBACK_SLOT_MILLIS
+    }
     /// Submit the signed `wire`. An error means that the result is unknown, not that nothing
     /// was sent.
     fn submit(&self, wire: &[u8]) -> Result<()>;
@@ -325,7 +347,8 @@ pub fn remaining(ledger: &dyn Ledger, wallet: &Wallet) -> Result<u64> {
     })
 }
 
-/// The refusal of a refill whose owner holds less of the wallet's token than the amount.
+/// The refusal of an owner step whose owner holds less than it takes: less of the wallet's token
+/// than a refill moves, or less SOL than the network fee and the deposits of the step.
 pub const OWNER_BALANCE_LOW: &str = "owner_balance_low";
 
 /// What the owner's associated token account of the wallet's mint holds, in base units: 0 when
@@ -425,17 +448,21 @@ fn find(
     )
 }
 
+/// The transaction of `request` for the owner to sign.
+///
+/// The blockhash is the last read, so the other reads do not use up its life. The answer names
+/// the last block height at which the transaction is valid.
 fn prepare(
     ledger: &dyn Ledger,
     wallet: &Wallet,
     request_id: &str,
     request: &Request,
-    blockhash: Hash,
-) -> Result<Prepared> {
+) -> Result<(Prepared, u64)> {
     // The request id is the transaction's memo: two requests for the same step on one
     // blockhash would otherwise be one transaction, and one execution would settle both.
     let tag = format!("allowit:{request_id}");
-    match request {
+    let recent;
+    let prepared = match request {
         Request::Setup {
             allowance,
             decimals,
@@ -449,14 +476,33 @@ fn prepare(
             let delegate = find(ledger, &wallet.delegate(), MULTISIG_LEN, |s, d| {
                 wallet.delegate_found(s, d)
             })?;
-            wallet.setup_tagged(*allowance, *decimals, token, delegate, &tag, blockhash)
+            let ixs = wallet.setup_ixs(*allowance, *decimals, token, delegate, 0)?;
+            crate::owner_sol::check(ledger, &wallet.owner, None, &ixs)?;
+            recent = ledger.recent()?;
+            wallet.setup_tagged(
+                *allowance,
+                *decimals,
+                token,
+                delegate,
+                &tag,
+                recent.blockhash,
+            )
         }
-        Request::Steps(steps) => wallet.owner_steps_tagged(steps, &tag, blockhash),
+        Request::Steps(steps) => {
+            let ixs = wallet.owner_step_ixs(steps)?;
+            crate::owner_sol::check(ledger, &wallet.owner, None, &ixs)?;
+            recent = ledger.recent()?;
+            wallet.owner_steps_tagged(steps, &tag, recent.blockhash)
+        }
         Request::Refill { units, decimals } => {
             let step = refill_step(ledger, wallet, *units, *decimals)?;
-            wallet.owner_steps_tagged(&[step], &tag, blockhash)
+            let ixs = wallet.owner_step_ixs(std::slice::from_ref(&step))?;
+            crate::owner_sol::check(ledger, &wallet.owner, None, &ixs)?;
+            recent = ledger.recent()?;
+            wallet.owner_steps_tagged(&[step], &tag, recent.blockhash)
         }
-    }
+    }?;
+    Ok((prepared, recent.last_valid_height))
 }
 
 /// The network fee of every owner transaction: one signature, the owner's, and no
@@ -580,9 +626,8 @@ pub fn send(
         identity(wallet, request),
         |retained| request.repeats_safely() || proven_absent(ledger, wallet, request, retained),
         || {
-            let recent = ledger.recent()?;
-            let prepared = prepare(ledger, wallet, request_id, request, recent.blockhash)?;
-            sign_step(signer, prepared, recent.last_valid_height)
+            let (prepared, last_valid_height) = prepare(ledger, wallet, request_id, request)?;
+            sign_step(signer, prepared, last_valid_height)
         },
     )
 }
@@ -639,6 +684,19 @@ pub(crate) fn send_step(
         }
     }
     let (wire, signature, last_valid_height) = sign()?;
+    // The owner can take longer to sign than the transaction lives. These bytes are new: they
+    // were never saved or sent, and an earlier transaction of this id is proven to never run.
+    // So the refusal leaves nothing that could still settle, and the step can be signed again.
+    if crate::lifetime::too_late(
+        ledger,
+        last_valid_height,
+        crate::lifetime::SEND_MARGIN_BLOCKS,
+    ) {
+        return Err(Error::coded(
+            allowit_core::vendor::runtime::OWNER_TRANSACTION_EXPIRED,
+            "The owner step was signed too late: its blockhash is about to expire. Nothing was sent. Sign the step again.",
+        ));
+    }
     journal.save(
         request_id,
         &Retained {
@@ -879,12 +937,12 @@ mod tests {
     }
 
     /// Each owner transaction costs what the fee limit is checked against: the owner's one
-    /// signature, with no compute-budget instruction that would add a priority fee.
+    /// signature. It names a compute-unit price of zero as its first instruction and no other
+    /// compute-budget instruction: a browser wallet adds a priority fee only to a transaction
+    /// that names no price.
     #[test]
-    fn an_owner_transaction_costs_one_signature_and_no_priority_fee() {
-        let budget: Address = "ComputeBudget111111111111111111111111111111"
-            .parse()
-            .unwrap();
+    fn an_owner_transaction_costs_one_signature_and_names_a_price_of_zero() {
+        let budget = crate::native::COMPUTE_BUDGET_PROGRAM;
         // A refill is the transaction of one `Approve` step, which this ledger needs no account
         // to build.
         let refill = Request::Steps(vec![OwnerStep::Approve {
@@ -898,9 +956,17 @@ mod tests {
             pending(send(DEVNET, &chain, &book, &owner, &wallet(&owner), id, request).unwrap());
             let wire = book.load(id).unwrap().unwrap().wire;
             assert_eq!(wire[0], 1, "{id}: one signature");
-            assert!(
-                !wire.windows(32).any(|w| w == budget.to_bytes()),
-                "{id}: no compute-budget instruction"
+            // The header, the keys, the blockhash and the instruction count come before the first
+            // instruction: the budget program, no account and the nine bytes of the price.
+            let message = &wire[65..];
+            let keys = usize::from(message[3]);
+            let first = 4 + 32 * keys + 32 + 1;
+            let program = usize::from(message[first]);
+            assert_eq!(message[4 + 32 * program..][..32], budget.to_bytes(), "{id}");
+            assert_eq!(
+                message[first + 1..][..11],
+                [0, 9, 3, 0, 0, 0, 0, 0, 0, 0, 0],
+                "{id}"
             );
         }
         assert_eq!(OWNER_FEE_LAMPORTS, 5_000);

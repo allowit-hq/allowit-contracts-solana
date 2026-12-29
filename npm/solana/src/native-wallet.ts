@@ -17,9 +17,9 @@
  */
 import type {ReviewedPolicy, WalletAsset} from '@allowit/core';
 import {base58, base64, concat, equal, hex, readU64, sha256, u32, u64, unbase64, utf8} from './bytes.js';
-import {MAX_TRANSACTION_BYTES, address, canSign, compile, instructionsOf, messageBytes, programAddress, readMessage, readWire, verify, withSeed, type Instruction, type Message} from './message.js';
+import {MAX_TRANSACTION_BYTES, address, canSign, compileOwnerStep, ownerStepInstructions, messageBytes, programAddress, readMessage, readWire, verify, withSeed, type Instruction, type Message} from './message.js';
 import {assets, canonicalNetwork} from './networks.js';
-import {account, accountAt, blockHeight, deposit, recentBlockhashContext, sendRaw, status, type Send} from './rpc.js';
+import {account, accountAt, blockHeight, deposit, freshBlockhash, leastLamports, newestLamports, sendRaw, status, type Send} from './rpc.js';
 import {approvalFinalizedAt, approving} from './approvals.js';
 import {remember} from './signatures.js';
 
@@ -56,8 +56,6 @@ export const MAX_FEE_LAMPORTS = 20_000;
  * installation whose ceiling is lower (`MIN_FEE_LAMPORTS` of the crate's `config.rs`), since no payment fits under it.
  */
 export const MIN_FEE_LAMPORTS = 5_000;
-/** How long a prepared setup asks to be sent again, in seconds: about the life of its blockhash. */
-const SETUP_WINDOW_SECS = 90;
 /** The most that one setup approves, in base units of the wallet's token. */
 const MAX_ALLOWANCE = 0xffff_ffff_ffff_ffffn;
 
@@ -147,7 +145,7 @@ export interface SetupTerms extends Roles {allowance: bigint; decimals: number; 
  * `funded_setup_tagged`, or `setup_tagged` without funding). Only the owner signs, and the owner pays the fee and the
  * deposits.
  */
-export function setupMessage(terms: SetupTerms): Message {
+export function setupMessage(terms: SetupTerms, priced = true): Message {
   const {owner, mint, agent, server, allowance, decimals} = terms;
   const own = walletOf(terms);
   if (allowance < 0n || allowance > MAX_ALLOWANCE || !Number.isInteger(decimals) || decimals < 0 || decimals > 255) throw new Error('The allowance is out of range.');
@@ -166,7 +164,7 @@ export function setupMessage(terms: SetupTerms): Message {
   if (funding > 0n) ixs.push(token(12, [w(associatedTokenAccount(owner, mint)), r(mint), w(own.tokenAccount), rs(owner)], concat(u64(funding), [decimals])));
   ixs.push(token(13, [w(own.tokenAccount), r(mint), r(own.delegate), rs(owner)], concat(u64(allowance), [decimals])));
   ixs.push({program: MEMO_PROGRAM, accounts: [], data: memo});
-  const message = compile(ixs, owner, terms.blockhash);
+  const message = compileOwnerStep(ixs, owner, terms.blockhash, priced);
   if (1 + 64 * message.signers + messageBytes(message).length > MAX_TRANSACTION_BYTES) throw new Error('The setup transaction is too large.');
   return message;
 }
@@ -201,7 +199,7 @@ export interface SetupFacts extends Roles {
  */
 export function setupOf(messageBytesIn: Uint8Array, parsed: Message): SetupFacts | null {
   try {
-    const ixs = instructionsOf(parsed);
+    const {instructions: ixs, priced} = ownerStepInstructions(parsed);
     const memo = ixs.at(-1), approve = ixs.at(-2);
     if (parsed.signers !== 1 || !memo || !approve || memo.program !== MEMO_PROGRAM || memo.accounts.length !== 0
       || approve.program !== TOKEN_PROGRAM || approve.data.length !== 10 || approve.data[0] !== 13 || approve.accounts.length !== 4) return null;
@@ -228,7 +226,7 @@ export function setupOf(messageBytesIn: Uint8Array, parsed: Message): SetupFacts
     // The funding, when the instruction before the approval is a token transfer; the rebuilt bytes decide its accounts.
     const fund = ixs.at(-3);
     const funding = fund && fund.program === TOKEN_PROGRAM && fund.data.length === 10 && fund.data[0] === 12 ? readU64(fund.data, 1) : 0n;
-    const rebuilt = setupMessage({...roles, allowance, decimals, token: tokenFound, delegate: delegateFound, tag, blockhash: parsed.blockhash, funding});
+    const rebuilt = setupMessage({...roles, allowance, decimals, token: tokenFound, delegate: delegateFound, tag, blockhash: parsed.blockhash, funding}, priced);
     if (!equal(messageBytes(rebuilt), messageBytesIn)) return null;
     const lamports = (f: Found) => f === 'ready' ? 0n : 'nothing' in f ? f.nothing : f.funded;
     return {...roles, wallet, delegate, allowance, funding, decimals, deposits: lamports(tokenFound) + lamports(delegateFound), opens: {token: tokenFound, delegate: delegateFound},
@@ -277,7 +275,7 @@ export function isTokenBalanceGuard(ix: Instruction | undefined): boolean {
  * The message of owner steps, as the crate's `Wallet::owner_steps_tagged` makes it: each step on the wallet of
  * `roles`, then a memo that names the agent and the server. Only the owner signs, and the owner pays the fee.
  */
-export function ownerStepsMessage(roles: Roles, steps: readonly OwnerStepFact[], tag: string, blockhash: string): Message {
+export function ownerStepsMessage(roles: Roles, steps: readonly OwnerStepFact[], tag: string, blockhash: string, priced = true): Message {
   const own = walletOf(roles);
   if (steps.length === 0 || steps.length > MAX_OWNER_STEPS) throw new Error(`An owner transaction has 1 to ${MAX_OWNER_STEPS} steps.`);
   const checked = (value: bigint, decimals: number) => {
@@ -327,7 +325,7 @@ export function ownerStepsMessage(roles: Roles, steps: readonly OwnerStepFact[],
   const memo = utf8(`allowit:steps:${roles.agent}:${roles.server}:${tag}`);
   if (tag.length === 0 || memo.length > 256) throw new Error('A transaction tag has 1 to 256 bytes.');
   ixs.push({program: MEMO_PROGRAM, accounts: [], data: memo});
-  return compile(ixs, roles.owner, blockhash);
+  return compileOwnerStep(ixs, roles.owner, blockhash, priced);
 }
 
 /** What an owner-steps message does, read from its bytes. */
@@ -347,7 +345,7 @@ export interface OwnerStepsFacts extends Roles {
 export function ownerStepsOf(messageBytesIn: Uint8Array, parsed: Message, network: string): OwnerStepsFacts | null {
   try {
     const id = canonicalNetwork(network);
-    const ixs = instructionsOf(parsed);
+    const {instructions: ixs, priced} = ownerStepInstructions(parsed);
     const memo = ixs.at(-1), body = ixs.slice(0, -1);
     if (!id || parsed.signers !== 1 || !memo || memo.program !== MEMO_PROGRAM || memo.accounts.length !== 0
       || body.length === 0 || body.some(ix => ix.accounts.length === 0)) return null;
@@ -375,7 +373,7 @@ export function ownerStepsOf(messageBytesIn: Uint8Array, parsed: Message, networ
       && approval.program === TOKEN_PROGRAM && approval.data[0] === 13) {
       const step: OwnerStepFact = {kind: 'fund', amount: readU64(fund.data, 1), allowance: readU64(allowanceGuard.data, 3), decimals: fund.data[9],
         paused: base58(delegateGuard.data.subarray(4, 36)) === paused};
-      const rebuilt = ownerStepsMessage(roles, [step], tag, parsed.blockhash);
+      const rebuilt = ownerStepsMessage(roles, [step], tag, parsed.blockhash, priced);
       if (!equal(messageBytes(rebuilt), messageBytesIn)) return null;
       const own = walletOf(roles);
       return {...roles, wallet: own.tokenAccount, delegate: own.delegate, steps: [step]};
@@ -395,7 +393,7 @@ export function ownerStepsOf(messageBytesIn: Uint8Array, parsed: Message, networ
       return null;
     });
     if (steps.some(step => step === null)) return null;
-    const rebuilt = ownerStepsMessage(roles, steps as OwnerStepFact[], tag, parsed.blockhash);
+    const rebuilt = ownerStepsMessage(roles, steps as OwnerStepFact[], tag, parsed.blockhash, priced);
     if (!equal(messageBytes(rebuilt), messageBytesIn)) return null;
     const own = walletOf(roles);
     return {...roles, wallet: own.tokenAccount, delegate: own.delegate, steps: steps as OwnerStepFact[]};
@@ -503,8 +501,29 @@ export interface PreparedSetup {
 /** The hash of a step: the SHA-256 of the message that the owner signs, as lowercase hexadecimal. */
 export const messageHash = (message: Uint8Array): string => hex(sha256(message));
 
-/** The refusal of a setup or a refill whose owner holds less of the wallet's token than the amount: Core's `OWNER_BALANCE_LOW`. */
+/**
+ * The refusal of a step whose owner holds less than it takes: Core's `OWNER_BALANCE_LOW`. It is less of the wallet's
+ * token than a setup or a refill moves, or less SOL than the network fee and the deposits of the step.
+ */
 export const OWNER_BALANCE_LOW = 'owner_balance_low';
+/** The least lamports that a plain account keeps, at the rate that Solana started with. The network can lower it. */
+const LEAST_LAMPORTS = 890_880n;
+
+/**
+ * Why the account `owner` cannot pay for a step that costs the network fee of one signature and `deposits` lamports, or
+ * null when it can. The same rules as the crate's `owner_sol.rs`: the account must hold what the step takes, and an
+ * account at or above the network's minimum for an account stays there or ends at exactly 0. A read that fails refuses
+ * nothing: the node decides then. `balance` is a read of `newestLamports` that the caller started already.
+ */
+export async function solRefusal(network: string, owner: string, deposits: bigint, send?: Send,
+  balance: Promise<bigint | null> = newestLamports(network, owner, send)): Promise<string | null> {
+  const held = await balance, fee = BigInt(MIN_FEE_LAMPORTS), spent = fee + deposits;
+  if (held === null || held >= spent + LEAST_LAMPORTS) return null;
+  const least = await leastLamports(network, send);
+  if (held >= spent && (least === null || held === spent || held < least || held - spent >= least)) return null;
+  const sol = (lamports: bigint) => `${plainDecimal(lamports, 9)} SOL`, kept = least ?? LEAST_LAMPORTS;
+  return `Your account holds ${sol(held)}, and this step needs ${sol(spent + kept)} in it: ${deposits > 0n ? `${sol(deposits)} for account deposits, ` : ''}${sol(fee)} for the network fee and ${sol(kept)} that the network requires an account to keep. Add SOL to your account and try again. Nothing was signed.`;
+}
 
 /**
  * What the owner's associated token account of `mint` holds, in base units: 0 when it is not open, or holds another
@@ -517,11 +536,12 @@ export async function ownerTokensOf(network: string, owner: string, mint: string
 }
 
 /**
- * Prepares the setup of the wallet of an agent: one transaction on a finalized blockhash, built from what the
+ * Prepares the setup of the wallet of an agent: one transaction on a confirmed blockhash, built from what the
  * finalized bank holds at the wallet's two addresses. It funds the wallet with `amount` from the owner's associated
  * token account of the token and approves the same amount to the delegate, so the wallet can pay once it is set up.
- * An owner whose associated token account holds less is refused with `OWNER_BALANCE_LOW` before anything is signed.
- * Only the owner signs it.
+ * An owner whose associated token account holds less is refused with `OWNER_BALANCE_LOW` before anything is signed, and
+ * so is an owner whose account holds less SOL than the fee and the deposits of the setup.
+ * Only the owner signs it. The step expires when the blockhash does: the time that it states is the life that is left.
  */
 export async function prepareSetup({network, owner, agent, server, amount, asset, fetch: send, now = Date.now}: SetupInput): Promise<PreparedSetup> {
   const id = canonicalNetwork(network);
@@ -539,8 +559,11 @@ export async function prepareSetup({network, owner, agent, server, amount, asset
       throw Object.assign(new Error(`Your account holds ${plainDecimal(balance, held.decimals)} ${held.symbol}, less than the ${plainDecimal(allowance, held.decimals)} ${held.symbol} that the setup moves into the wallet. Add ${held.symbol} to your account and try again. Nothing was signed.`),
         {code: OWNER_BALANCE_LOW});
   }
-  const {blockhash, at: validAt} = await recentBlockhashContext(id, send);
-  const validUntil = Math.floor(now() / 1000) + SETUP_WINDOW_SECS;
+  const pays = (opened: Found) => opened === 'ready' ? 0n : 'nothing' in opened ? opened.nothing : opened.funded;
+  const short = await solRefusal(id, owner, pays(tokenFound) + pays(delegateFound), send);
+  if (short !== null) throw Object.assign(new Error(short), {code: OWNER_BALANCE_LOW});
+  const {blockhash, at: validAt, endsAt} = await freshBlockhash(id, now, send);
+  const validUntil = Math.floor(endsAt / 1000);
   const message = messageBytes(setupMessage({...roles, allowance, funding: allowance, decimals: held.decimals, token: tokenFound, delegate: delegateFound, tag: setupTag(agent, server, validUntil), blockhash}));
   const hash = messageHash(message);
   return {

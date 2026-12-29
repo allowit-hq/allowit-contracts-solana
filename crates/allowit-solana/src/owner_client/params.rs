@@ -1107,15 +1107,18 @@ fn check_update_message(
     if u64::from(held.state.version) != revision {
         return Err(refused());
     }
-    let instructions = runtime.params_update_instructions(config, updated, &held.state)?;
     let vault = config.vault()?.ok_or_else(refused)?;
+    // Compare the message to the same instructions that were derived from the reviewed
+    // revision. A second read can produce a different next revision.
+    let instructions =
+        crate::vault_client::values_message_is(config, updated, bytes, "params update", |sizes| {
+            runtime.params_update_instructions(config, updated, &held.state, sizes)
+        })?;
     let stages = Runtime::stages_a_part(&instructions, &vault.check_program());
     if action != if stages { STAGE_PARAMS } else { UPDATE_PARAMS } {
         return Err(refused());
     }
-    // Compare the message to the same instructions that were derived from the reviewed
-    // revision. A second read can produce a different next revision.
-    crate::vault_client::message_is(config, bytes, instructions, "params update")
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1356,7 +1359,7 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
         let runtime = Runtime::new(crate::DEVNET, Arc::new(Rpc(Arc::new(node)))).unwrap();
         let message = |version| {
             let roles = config.roles().unwrap();
-            crate::native::Prepared::new(
+            crate::native::Prepared::owner_step(
                 &[
                     vault.update_policy(
                         version,
@@ -1426,9 +1429,12 @@ pub fn execute(ctx: &AllowitContext) -> allowit::Result {
                 vec![],
             ),
         ];
-        let transaction =
-            crate::native::Prepared::new(&instructions, &roles.owner, solana_hash::Hash::default())
-                .unwrap();
+        let transaction = crate::native::Prepared::owner_step(
+            &instructions,
+            &roles.owner,
+            solana_hash::Hash::default(),
+        )
+        .unwrap();
         let refused = crate::vault_client::check_custom_update(
             &runtime,
             &config,

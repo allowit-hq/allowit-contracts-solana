@@ -572,7 +572,8 @@ impl Ledger {
             signature_error: AtomicBool::new(false),
             signature_failed: AtomicBool::new(false),
             signature_confirmed: AtomicBool::new(false),
-            block_height: AtomicUsize::new(VALID_HEIGHT - 1),
+            // The bank that gave the blockhash: its whole life is ahead.
+            block_height: AtomicUsize::new(VALID_HEIGHT - 150),
             complete_history: AtomicBool::new(false),
             succeeded: AtomicBool::new(false),
             broadcasts: AtomicUsize::new(0),

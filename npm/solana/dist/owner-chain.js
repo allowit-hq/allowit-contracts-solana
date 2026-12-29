@@ -3,7 +3,7 @@ import { base58, unbase64 } from './bytes.js';
 import { readWire } from './message.js';
 import { canonicalNetwork } from './networks.js';
 import { approvalHolds, approvalSignedBy, approvalStep, checkAsset, messageHash, policyApproval, prepareSetup, sendSetup, signedSetupOf, TOKEN_PROGRAM, walletConfiguration, walletOwner } from './native-wallet.js';
-import { accountAt, blockHeight, blockTime, blockhashValid, signaturesFor, status } from './rpc.js';
+import { accountAt, blockHeight, blockTime, blockhashConfirmed, blockhashValid, signaturesFor, status } from './rpc.js';
 import { remember, signatureOf } from './signatures.js';
 /**
  * The record of the step with `hash`: its ledger and whether it succeeded once the finalized bank holds it, `'missing'`
@@ -66,6 +66,10 @@ export async function expiredRecord(network, hash, signedPayload, send) {
         throw new Error('The transaction can still run: its blockhash is valid.');
     if (seen.at < lapsed.at)
         throw new Error('The node that read the signature is behind the finalized bank.');
+    // A blockhash comes from a confirmed block. A finalized bank that is behind that block calls it invalid too, and the
+    // confirmed bank then says that it is valid. This read can only stop a lapse; the finalized reads prove it.
+    if ((await blockhashConfirmed(network, signed.parsed.blockhash, send)).valid)
+        throw new Error('The transaction can still run: its blockhash is valid.');
     const setup = signedSetupOf(signedPayload, network);
     if (setup) {
         const validAt = approvalValidAt(canonicalNetwork(network), setup.wallet, hash);
